@@ -1090,7 +1090,7 @@ _PARTIAL = {"partial": True, "completed_targets": ["a"]}
         pytest.param(
             {"pid": os.getpid()},
             {"sim/2/progress.json": _CHECKPOINT},
-            _PARTIAL,
+            None,
             id="running-checkpoint",
         ),
     ],
@@ -1107,10 +1107,6 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
 
     payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i", "wait_seconds": 0})
 
-    if shown is None:
-        assert payload.structured_content is None
-        return
-    assert shown.items() <= payload.structured_content["reports"][0].items()
     if "pid" in record:
         text = _text(payload)
         lines = text.splitlines()
@@ -1118,7 +1114,10 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
-        assert set(payload.structured_content) == {"reports"}
+    if shown is None:
+        assert payload.structured_content is None
+        return
+    assert shown.items() <= payload.structured_content["reports"][0].items()
 
 
 def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypatch, tmp_path):
@@ -1193,7 +1192,7 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
     for text in (handoff_text, _text(polled_payload)):
         lines = text.splitlines()
         assert f"work_dir: {wt}" in lines and "Target: a,b" in lines and expected_root in lines
-    assert set(polled_payload.structured_content) == {"reports"}
+    assert polled_payload.structured_content is None
     assert f"report_root: {explicit_dir}" in rep_text.splitlines()
     assert f"report_root: {rec_root / 'flow-reports'}" in lint_text.splitlines()
 

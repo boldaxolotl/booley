@@ -16,6 +16,7 @@ from booley.core.boundary import (
     require_finite_number,
     require_opt_str,
 )
+from booley.flows import flow_inputs
 from booley.flows.implementation_profiles import (
     DEFAULT_PPA_PROFILE,
     PPA_PROFILE_CHOICES,
@@ -47,53 +48,62 @@ def add_ppa_arguments(parser: argparse.ArgumentParser) -> None:
         "--ppa-profile",
         choices=PPA_PROFILE_CHOICES,
         default=None,
-        help="Override the project PPA profile for this call",
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "ppa_profile"),
     )
     parser.add_argument(
         "--abc-recipe",
         choices=("default", "balanced", "fast"),
         default=None,
-        help="Expert Yosys override for the profile's ABC recipe",
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "abc_recipe"),
     )
-    parser.add_argument("--abc-script", default=None, help="Expert raw Yosys ABC +script")
+    parser.add_argument(
+        "--abc-script",
+        default=None,
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "abc_script"),
+    )
     _add_bool_pair(
         parser,
         "generic-abc-before-mapping",
-        "Expert Yosys: run generic ABC before technology mapping (overrides the selected Target)",
+        flow_inputs.field_help(flow_inputs.SynthInput, "generic_abc_before_mapping"),
     )
-    parser.add_argument("--abc-delay-ps", type=int, default=None, help="Expert ABC delay target")
     parser.add_argument(
-        "--utilization-pct", type=float, default=None, help="Expert OpenROAD floorplan override"
+        "--abc-delay-ps",
+        type=int,
+        default=None,
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "abc_delay_ps"),
+    )
+    parser.add_argument(
+        "--utilization-pct",
+        type=float,
+        default=None,
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "utilization_pct"),
     )
     parser.add_argument(
         "--placement-density",
         type=float,
         default=None,
-        help="Expert OpenROAD global-placement density override",
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "placement_density"),
     )
     _add_bool_pair(
-        parser,
-        "repair-setup",
-        "Expert OpenROAD: repair setup timing (overrides the selected Target)",
+        parser, "repair-setup", flow_inputs.field_help(flow_inputs.SynthInput, "repair_setup")
     )
     _add_bool_pair(
-        parser,
-        "repair-hold",
-        "Expert OpenROAD: repair hold timing (overrides the selected Target)",
+        parser, "repair-hold", flow_inputs.field_help(flow_inputs.SynthInput, "repair_hold")
     )
     _add_bool_pair(
-        parser,
-        "gate-cloning",
-        "Expert OpenROAD: enable gate cloning (overrides the selected Target)",
+        parser, "gate-cloning", flow_inputs.field_help(flow_inputs.SynthInput, "gate_cloning")
     )
     parser.add_argument(
-        "--setup-margin-ns", type=float, default=None, help="Expert OpenROAD setup margin"
+        "--setup-margin-ns",
+        type=float,
+        default=None,
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "setup_margin_ns"),
     )
     parser.add_argument(
         "--repair-tns-percent",
         type=float,
         default=None,
-        help="Expert OpenROAD violating-endpoint repair percentage",
+        help=flow_inputs.field_help(flow_inputs.SynthInput, "repair_tns_percent"),
     )
 
 

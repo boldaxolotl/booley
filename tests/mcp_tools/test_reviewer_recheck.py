@@ -76,7 +76,12 @@ def _reviewer(root: Path, monkeypatch: pytest.MonkeyPatch, args: list[str], outp
     reviewer = adapter_call(ReviewerSpecialist())
     reviewer.parse_args(["--work-dir", str(root), *args])
     invoke = MagicMock(
-        return_value=SimpleNamespace(output=output, captured_agent_capability_calls={})
+        side_effect=lambda params: SimpleNamespace(
+            output=output,
+            # As a backend does: structured output only when the call asks for a schema.
+            structured=json.loads(output) if params.output_format else None,
+            structured_fallback=False,
+        )
     )
     monkeypatch.setattr(reviewer, "_invoke_agent", invoke)
     return reviewer, invoke
@@ -1096,10 +1101,10 @@ def test_developer_agent_supplied_severity_is_rejected() -> None:
     from jsonschema import Draft202012Validator
 
     from booley.harness.booley import _build_parser
+    from booley.mcp.catalog import utility_tool_def
     from booley.mcp.flow_adapter import flow_schema
-    from booley.mcp.review_tool import review_tool_def
 
-    rev_val = Draft202012Validator(review_tool_def()["schema"])
+    rev_val = Draft202012Validator(utility_tool_def("booley_review")["schema"])
     assert list(rev_val.iter_errors({"verify": True, "severity": "MINOR"}))
     assert list(
         rev_val.iter_errors(

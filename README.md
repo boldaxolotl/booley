@@ -17,82 +17,37 @@ and blog.
 
 ## What it does
 
-### Agents equipped for hardware work
-
-A general-purpose coding agent knows little about EDA tools, so Booley gives it
-one short command per job: simulate, synthesize, lint, build for FPGA. The same
-commands work whichever EDA tool runs underneath, such as Verilator or Icarus
-Verilog for simulation.
-
-It also gets tools for checking its own work. Waveform queries let it ask
-questions about real simulation traces ("when did `data_o` equal `0xDEADBEEF`?")
-instead of guessing from the RTL, and the agent can open scoped waveform views
-for you in Booley UI's preview panel. Mutation testing plants small bugs in the
-RTL and counts how many the testbench catches, which shows whether the tests
-would notice a real bug.
-
-For a second opinion, the agent can call an independent reviewer that didn't
-write the code. Reviewers follow guides written by hardware engineers, covering
-common RTL bugs, style rules and typical optimization opportunities. Each review
-looks for one kind of problem, so nothing gets skimmed.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://booley.dev/docs/assets/feature-tools-dark.svg">
-  <img alt="The agent presses buttons on a Booley panel: Run and Check buttons
-  drive the EDA tools, Review buttons go only to a separate Reviewer agent"
-  src="https://booley.dev/docs/assets/feature-tools-light.svg">
-</picture>
-
-### Run many agents, stay in control
-
-Agents work best when they don't stop to ask permission, and Booley makes that
-safe. Each agent runs in a container that sees only your project, with internet
-access limited to the LLM provider. You can leave it running unattended; it
-can't touch the rest of your machine. The same container gives everyone on the
-team identical tool versions.
-
-Run several agents at once. Booley gives each one a separate git worktree and
-branch, so they work independently and never overwrite each other. A built-in
-scheduler learns how much memory each simulation or synthesis run needs and
-starts as many together as your machine can hold.
-
-Agent chats and terminals sit in Booley UI, a web interface in your browser
-built on open-source [T3 Code](https://github.com/pingdotgg/t3code), and a
-dashboard in its preview panel shows each worktree's Jobs and links to each
-traced simulation's waveform view.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://booley.dev/docs/assets/feature-parallel-dark.svg">
-  <img alt="Inside the container each agent works in its own worktree and
-  branch; only the LLM provider is reachable, and you review and merge finished
-  work into main"
-  src="https://booley.dev/docs/assets/feature-parallel-light.svg">
-</picture>
-
-### Results you can trust
-
-Normally the result of a task reaches you second-hand: a project-specific script
-runs the EDA tool, then the agent reads the log and tells you what it found.
-Each hand-off can go wrong.
-
-Booley comes with built-in, tested recipes for each supported EDA tool, built on
-the open-source FuseSoC. They launch the run and read the numbers out of the
-tool's reports, the same way on every project. Nobody writes a script for your
-repo, and no agent interprets a log.
-
-Set limits for your design, such as area, timing, coverage or mutation score. An
-agent works far better against a bound it can check than against "make it
-smaller". Booley measures every finished commit against all of them, so a change
-that cuts area but halves Fmax fails instead of slipping through, and the
-recorded numbers show how the design moved over time.
-
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="https://booley.dev/docs/assets/feature-results-dark.svg">
-  <img alt="Without Booley, results pass through glue scripts and an agent
-  reading logs, and either can go wrong; with Booley, Booley runs the tool and
-  extracts the numbers, and the commit carries them marked Measured"
-  src="https://booley.dev/docs/assets/feature-results-light.svg">
-</picture>
+- **Sandboxed agents.** Agents run in the Booley Sandbox, a container that sees
+  only your project, with internet access limited to the LLM provider. You can
+  leave one running unattended on a long task; it can't touch the rest of your
+  machine.
+- **One command per job.** Simulate, synthesize, lint, build for FPGA: one short
+  command each, for agents and humans, the same whichever EDA tool runs
+  underneath (built on open-source FuseSoC). Booley reads the numbers out of the
+  tool's reports, so no agent spends tokens on ad-hoc scripts or misreads a log.
+- **Many agents at once.** Run several Claude Code and Codex agents side by side
+  in Booley UI, a web interface in your browser built on open-source [T3
+  Code](https://github.com/pingdotgg/t3code). Each agent works in its own git
+  worktree and branch, so they never overwrite each other.
+- **Memory-aware scheduling.** A built-in scheduler learns how much memory each
+  simulation or synthesis run needs and starts as many together as your machine
+  can hold. Several agents can launch EDA tools at once without running the
+  machine out of memory.
+- **Design metrics with limits.** Set limits on area, timing, coverage, lint
+  findings, cycle counts or mutation score. One command measures a commit
+  against all of them and writes a report, so a change that cuts area but halves
+  Fmax fails instead of slipping through.
+- **Waveform queries.** The agent asks questions of real simulation traces
+  ("when did `data_o` equal `0xDEADBEEF`?") and can open a scoped waveform view
+  for you in Booley UI. An agent can't read a waveform file on its own, and
+  reasoning about a complex bug from the code alone is error-prone.
+- **Mutation testing.** Booley plants small bugs in the RTL and counts how many
+  the testbench catches. The resulting mutation score gives the agent a number
+  to improve its testbench against.
+- **Independent reviewers.** Reviewers that didn't write the code follow guides
+  written by hardware engineers, covering common RTL bugs, style rules and
+  typical optimization opportunities. They catch bugs and rule violations that
+  deterministic EDA tools can't.
 
 ## Quick Start
 

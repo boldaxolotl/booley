@@ -314,13 +314,17 @@ pub(crate) fn select_target_streams<'a>(
     bank: &'a VirtualBank,
     pattern: &str,
 ) -> Vec<SignalStream<'a>> {
-    let matchers = match compile_patterns(&[pattern.to_string()], cache.scope_prefix()) {
-        Ok(m) => m,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            std::process::exit(2);
-        }
-    };
+    resolve_target_streams(cache, bank, pattern).unwrap_or_else(|error| exit_with(&error))
+}
+
+/// `select_target_streams` without I/O: a bad glob is returned.
+pub(super) fn resolve_target_streams<'a>(
+    cache: &'a ColumnCache,
+    bank: &'a VirtualBank,
+    pattern: &str,
+) -> Result<Vec<SignalStream<'a>>, QueryError> {
+    let matchers = compile_patterns(&[pattern.to_string()], cache.scope_prefix())
+        .map_err(QueryError::BadPattern)?;
     let mut seen = std::collections::HashSet::new();
     let mut streams: Vec<SignalStream<'a>> = cache
         .signals
@@ -337,7 +341,7 @@ pub(crate) fn select_target_streams<'a>(
             .filter(|(_, name)| match_signal(name, &matchers))
             .map(|(idx, _)| SignalStream::virtual_signal(cache, bank, idx)),
     );
-    streams
+    Ok(streams)
 }
 
 pub(super) fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {

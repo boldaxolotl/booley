@@ -101,7 +101,7 @@ def test_docker_module_and_private_names_are_renamed() -> None:
 def test_status_tool_description_uses_no_retired_mode_name() -> None:
     from booley.mcp import catalog
 
-    definition = catalog._status_mcp_tool_def()  # pyright: ignore[reportPrivateUsage]
+    definition = catalog.utility_tool_def(catalog.STATUS_MCP_TOOL_NAME)
 
     assert not _PHRASE.search(definition["description"])
 

@@ -85,7 +85,8 @@ def mutant_logs_dir(logs_dir: Path | str | None = None) -> Path:
     simulator transcript independent from build-tool layout.  A surviving
     (not-detected) mutant is the whole point of the run, and it is exactly the
     case with no failure text to read, so each run's full output is persisted
-    here as ``mutant_<index>.log``.
+    here as ``mutant_<index>.log``.  A run that publishes a campaign to its report
+    directory keeps them there instead.
     """
     return workspace_dir(logs_dir) / "mutant_logs"
 
@@ -96,7 +97,10 @@ def failed_builds_dir(logs_dir: Path | str | None = None) -> Path:
 
 
 def baseline_log_path(logs_dir: Path | str | None = None) -> Path:
-    """Return the current campaign's pristine-baseline simulator log path."""
+    """Return the current campaign's pristine-baseline simulator log path.
+
+    A run that publishes a campaign to its report directory keeps the log there instead.
+    """
     return workspace_dir(logs_dir) / "baseline.log"
 
 

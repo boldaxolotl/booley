@@ -104,6 +104,8 @@ _T3_START_TIMEOUT_SECONDS = 30.0
 PAIRING_TTL = "5m"
 NO_UI_ENV = "BOOLEY_NO_UI"  # "1" in a hook's environment: start no T3 Code or Dashboard
 _T3_SERVER_NOT_READY = 78  # `t3 project add` before the server published its runtime record
+_T3_SERVER_MIGRATING = "ServerOwnsDatabaseError"  # `t3 serve` still migrates a new database
+_T3_RETRY_PAUSE_SECONDS = 0.2
 _IDENTITY_TIMEOUT_SECONDS = 1.0  # the whole identity exchange
 _IDENTITY_REPLY_LIMIT = 1 << 20  # reply bytes
 T3_LOG_CAP_BYTES = 200_000_000  # decimal MB, so the cap also holds read as MiB
@@ -335,7 +337,7 @@ def ensure_dashboard_server(project_root: Path) -> str:
     """Start the web Dashboard on loopback unless its port already answers.
 
     Returns ``"running"`` (the port answers: nothing is started), ``"started"`` or
-    ``"failed"``. Never raises, so MCP registration still runs.
+    ``"failed"``. Never raises, so the rest of the start still runs.
     """
     if _port_is_serving(DASHBOARD_PORT):
         return "running"
@@ -534,7 +536,7 @@ def ensure_t3_server(project_root: Path) -> str:
     ``"started"``, ``"unregistered"`` (serving, whether newly started or already
     running, but Project registration did not complete), ``"policy-rejected"``
     (``t3 policy check`` did not accept the policy, so nothing is started), or
-    ``"failed"``. Never raises, so MCP registration still runs. Just before T3
+    ``"failed"``. Never raises, so the rest of the start still runs. Just before T3
     Code starts, its logs are pruned and the image's headless Chrome is linked
     where it looks for its preview browser.
     """
@@ -685,7 +687,7 @@ def _register_t3_project(project_root: Path, title: str | None) -> bool:
     cmd = ["t3", "project", "add", "--base-dir", t3_base_dir(), *titled, str(project_root)]
     deadline = time.monotonic() + _T3_START_TIMEOUT_SECONDS
     while True:
-        result = _run_t3_project(cmd, "registration")
+        result = _run_t3_project(cmd, "registration", deadline - time.monotonic())
         if result is None:
             return False
         if result.returncode == 0:
@@ -694,12 +696,22 @@ def _register_t3_project(project_root: Path, title: str | None) -> bool:
             if title:
                 _rename_t3_project(project_root, title)
             return True
-        if result.returncode != _T3_SERVER_NOT_READY or time.monotonic() >= deadline:
-            print(
-                f"T3 Code project registration failed (exit {result.returncode})", file=sys.stderr
-            )
-            return False
-        time.sleep(0.2)
+        # the next attempt must start before the deadline, and its timeout ends there
+        if _t3_server_not_ready(result) and time.monotonic() + _T3_RETRY_PAUSE_SECONDS < deadline:
+            time.sleep(_T3_RETRY_PAUSE_SECONDS)
+            if time.monotonic() < deadline:  # a sleep may wake late
+                continue
+        print(f"T3 Code project registration failed (exit {result.returncode})", file=sys.stderr)
+        return False
+
+
+def _t3_server_not_ready(result: subprocess.CompletedProcess[str]) -> bool:
+    """Whether ``t3 serve`` cannot take the command yet: no runtime record, or still migrating.
+
+    T3 Code names the migration in an error on stdout or stderr.
+    """
+    output = f"{result.stdout}{result.stderr}"
+    return result.returncode == _T3_SERVER_NOT_READY or _T3_SERVER_MIGRATING in output
 
 
 def _rename_t3_project(project_root: Path, title: str) -> None:
@@ -710,7 +722,9 @@ def _rename_t3_project(project_root: Path, title: str) -> None:
         print(f"T3 Code project rename failed (exit {result.returncode})", file=sys.stderr)
 
 
-def _run_t3_project(cmd: list[str], action: str) -> subprocess.CompletedProcess[str] | None:
+def _run_t3_project(
+    cmd: list[str], action: str, timeout: float = _T3_START_TIMEOUT_SECONDS
+) -> subprocess.CompletedProcess[str] | None:
     """Run a ``t3 project`` command; report one that could not run and return ``None``."""
     try:
         return subprocess.run(
@@ -719,7 +733,7 @@ def _run_t3_project(cmd: list[str], action: str) -> subprocess.CompletedProcess[
             capture_output=True,
             text=True,
             errors="replace",
-            timeout=_T3_START_TIMEOUT_SECONDS,
+            timeout=timeout,
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired) as exc:

@@ -1,8 +1,8 @@
 pub(super) mod diff;
 pub(super) mod distance;
-mod find;
+pub(super) mod find;
 pub(super) mod list;
-mod sample;
+pub(super) mod sample;
 pub(super) mod snapshot;
 pub(super) mod stats;
 pub(super) mod stuck;

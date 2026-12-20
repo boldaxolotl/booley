@@ -1,0 +1,18 @@
+CAPI=2:
+name: booley:doctor:lint_fail_fixture:0
+description: Known-bad input for deep Doctor's lint fail-path self-test
+filesets:
+  rtl:
+    files:
+      - lint_fail.v: {file_type: verilogSource-2001}
+targets:
+  booley_lint_fail_verilator:
+    flow: lint
+    flow_options: {tool: verilator, booley: {doctor_selftest: true}}
+    filesets: [rtl]
+    toplevel: booley_lint_fail
+  booley_lint_fail_verible:
+    flow: lint
+    flow_options: {tool: verible, booley: {doctor_selftest: true}}
+    filesets: [rtl]
+    toplevel: booley_lint_fail

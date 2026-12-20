@@ -39,6 +39,7 @@ from booley.runtime.agents import (
     configure_agent_call,
     entry_skip_reason,
     get_backend_config,
+    launch_credential_refusal,
 )
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
@@ -148,18 +149,12 @@ class Specialist(McpTool):
     JOB_CLASS = job_slots.CLASS_MEMORY
     uses_resource_history = False
 
-    def _concurrent_agent_calls(self) -> int:
-        """Maximum concurrent Agent CLI calls this invocation may run."""
-        return 1
-
     def _memory_admission_plan(
         self,
         project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
         requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
-        fanout = self._concurrent_agent_calls()
-        self._admitted_concurrency = fanout
-        return measure_specialist_claim(fanout)
+        return measure_specialist_claim()
 
     # Default max conversation turns
     default_max_turns: int | None = None
@@ -187,14 +182,6 @@ class Specialist(McpTool):
         self._last_session_id: str | None = None
         # The model the latest agent call ran on (and any [models] list fallback).
         self._model_run: ModelRun | None = None
-        # Concurrent agent calls (one per Reviewer guide kind) share the totals above.
-        self._usage_lock = threading.Lock()
-        self._thread_model_run = threading.local()
-        self._admitted_concurrency: int | None = None
-
-    def reset_report_metadata(self) -> None:
-        super().reset_report_metadata()
-        self._admitted_concurrency = None
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -284,7 +271,7 @@ class Specialist(McpTool):
         return super().prepare_endpoint_invocation()
 
     def _pre_state_gate(self) -> McpToolResult | None:
-        """Refuse host or disabled execution before loading state or admission."""
+        """Refuse host, disabled, or credential-less execution before state or admission."""
         from booley.mcp.endpoint_config import (
             EndpointConfigError,
             endpoint_is_enabled,
@@ -303,7 +290,20 @@ class Specialist(McpTool):
             return McpToolResult(
                 exit_code=EXIT_ERROR, report_text=f"Specialist {self.name!r} is disabled."
             )
-        return None
+        return self._credential_gate()
+
+    def _credential_gate(self) -> McpToolResult | None:
+        """Refuse a run whose Agent CLI has no credential; a dry run needs none."""
+        if getattr(self.args, "dry_run", False):
+            return None
+        try:
+            settings = self._settings()
+        except BackendConfigError:
+            return None  # the run reports invalid agent settings itself
+        refusal = launch_credential_refusal(settings, self.name)
+        if refusal is None:
+            return None
+        return McpToolResult(exit_code=EXIT_ERROR, report_text=refusal)
 
     def model_call_timeout_ms(self, asked_ms: int) -> int:
         """The timeout a model call really gets: *asked_ms*, raised to this Specialist's minimum."""
@@ -450,16 +450,8 @@ class Specialist(McpTool):
                 self.emit_progress(f"trying [models] entry {model} on {cli}")
             return self._invoke_agent_once(call_params, on_event)
 
-        result, model_run = call_with_fallback(settings, self.name, attempt)
-        with self._usage_lock:
-            self._model_run = model_run
-        # Concurrent calls share ``_model_run``; each thread also keeps the model its own call ran on.
-        self._thread_model_run.value = model_run
+        result, self._model_run = call_with_fallback(settings, self.name, attempt)
         return result
-
-    def last_call_model_run(self) -> ModelRun | None:
-        """The model the calling thread's latest ``_invoke_agent`` ran on."""
-        return getattr(self._thread_model_run, "value", None)
 
     def _on_agent_workspace(self, workspace_cwd: Path) -> None:
         """Hook invoked inside an isolated snapshot right before the agent call runs."""
@@ -503,13 +495,12 @@ class Specialist(McpTool):
         # standalone runs a real persistence path, anything non-str would now
         # reach `Path.write_text` and raise instead of being quietly ignored.
         session_id = getattr(result, "session_id", None)
-        with self._usage_lock:
-            self._total_input_tokens += getattr(result, "input_tokens", 0)
-            self._total_output_tokens += getattr(result, "output_tokens", 0)
-            self._total_cached_tokens += getattr(result, "cached_tokens", 0)
-            self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
-            self._total_cost_usd += getattr(result, "cost_usd", 0.0)
-            self._last_session_id = session_id if isinstance(session_id, str) else None
+        self._total_input_tokens += getattr(result, "input_tokens", 0)
+        self._total_output_tokens += getattr(result, "output_tokens", 0)
+        self._total_cached_tokens += getattr(result, "cached_tokens", 0)
+        self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
+        self._total_cost_usd += getattr(result, "cost_usd", 0.0)
+        self._last_session_id = session_id if isinstance(session_id, str) else None
         return result
 
     # --- Session persistence helpers ---
@@ -703,7 +694,6 @@ def parent_death_watchdog(label: str, interval: float = _PARENT_WATCHDOG_INTERVA
     No-op when disabled by env, on Windows (no reparenting to observe), or
     when already parented to init (nothing left to lose).
     """
-    import threading
 
     if (os.environ.get(_PARENT_WATCHDOG_ENV, "") or "").strip() in {"0", "false", "no"}:
         yield

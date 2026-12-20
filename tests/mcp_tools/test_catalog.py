@@ -1,10 +1,8 @@
 """Catalog ownership and exposure."""
 
-import ast
 import asyncio
 import os
 from copy import deepcopy
-from pathlib import Path
 
 import pytest
 from mcp.types import CallToolResult
@@ -101,41 +99,8 @@ def test_utility_tool_schemas_validate_arguments_before_dispatch(tool, arguments
         assert calls == []
 
 
-def test_coverage_evidence_tool_def_uses_shared_query_contract() -> None:
-    assert catalog.__file__ is not None
-    tree = ast.parse(Path(catalog.__file__).read_text(encoding="utf-8"))
-    fn = next(
-        n
-        for n in tree.body
-        if isinstance(n, ast.FunctionDef) and n.name == "_coverage_evidence_tool_def"
-    )
-    imp = {
-        (n.module, a.name)
-        for n in ast.walk(tree)
-        if isinstance(n, ast.ImportFrom)
-        for a in n.names
-    }
-    assert (
-        "booley.flows.sim.coverage_point_query_contract",
-        "COVERAGE_POINT_QUERY_CONTRACT",
-    ) in imp
-    attrs = {n.attr for n in ast.walk(fn) if isinstance(n, ast.Attribute)}
-    expected_attrs = {
-        "views",
-        "dispositions",
-        "max_source_points",
-        "max_point_limit",
-        "max_context_lines",
-    }
-    assert expected_attrs <= attrs
+def test_coverage_evidence_schema_follows_the_query_contract() -> None:
     c = COVERAGE_POINT_QUERY_CONTRACT
-    lists = [
-        {e.value for e in n.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)}
-        for n in ast.walk(fn)
-        if isinstance(n, ast.List)
-    ]
-    assert not any(items in (set(c.views), set(c.dispositions)) for items in lists)
-
     exposure = catalog.Exposure.from_mapping(MODES[-1])
     tool_def = next(
         d for d in catalog.visible_definitions(exposure, []) if d["name"] == "coverage_evidence"

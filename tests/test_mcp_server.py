@@ -6,6 +6,7 @@ import asyncio
 import json
 import math
 import os
+import re
 import signal
 import sys
 import tempfile
@@ -766,9 +767,6 @@ def test_bwave_definition_states_the_investigation_contract():
 
 class TestBooleyStatus:
     def test_status_mcp_tool_list_entry_is_appended(self, monkeypatch):
-        # Empties the B-Wave list so the listing shows only meta tools and Flows;
-        # the list is module data with no public setter or environment switch.
-        monkeypatch.setattr(catalog, "BWAVE_MCP_TOOLS", [])
         monkeypatch.delenv("BOOLEY_NESTED_AGENT", raising=False)
         monkeypatch.delenv("BOOLEY_MCP_TOOLS", raising=False)
         monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
@@ -785,6 +783,7 @@ class TestBooleyStatus:
             "booley_report",
             "booley_status",
             "booley_targets",
+            "bwave",
             "sim",
         ]
 
@@ -1344,10 +1343,8 @@ def test_fetched_simulation_card_never_expands_top_level_counts(monkeypatch, tmp
 
 
 @pytest.mark.parametrize("response_kind", ["handoff", "attach", "poll", "adopted_poll"])
-def test_live_sim_checkpoint_survives_mcp_background_responses(
-    tmp_path, monkeypatch, response_kind
-):
-    """A gated real Job keeps its current checkpoint through every MCP handoff."""
+def test_running_sim_responses_show_the_model_only_text(tmp_path, monkeypatch, response_kind):
+    """A gated real Job answers every running MCP response with its text card alone."""
     # Private seams below: attaching needs a live child whose `/proc` argv matches the Job
     # record, and the stand-in child runs in this process, so the Job manager, the dispatch and
     # the Job root are driven directly; the shared runner fake supplies the gated child.
@@ -1394,7 +1391,7 @@ async def _live_checkpoint_scenario(server, context, tmp_path, monkeypatch, resp
         )
         write_progress_json(tmp_path / "flow-reports/sim/1/progress.json", checkpoint)
         # A newer sibling invocation cannot substitute its active checkpoint.
-        foreign = {**checkpoint, "run_id": "other-invocation", "active": []}
+        foreign = {**checkpoint, "run_id": "other-invocation", "pending_targets": []}
         write_progress_json(tmp_path / "flow-reports/sim/2/progress.json", foreign)
         checkpoints[run_id] = checkpoint
         entered.set()
@@ -1417,10 +1414,10 @@ async def _live_checkpoint_scenario(server, context, tmp_path, monkeypatch, resp
         handoff = await _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=context)
         run_id = next(iter(checkpoints))
         assert _job_dispatch.job_record(run_id).status == "running"
-        structured = await _live_checkpoint_response(
+        results = await _live_checkpoint_response(
             server, jobs, context, response_kind, handoff, run_id, monkeypatch
         )
-        _assert_live_checkpoint(structured, checkpoints[run_id])
+        _assert_running_text_card(response_kind, results, run_id)
     finally:
         release.set()
         await asyncio.wait_for(asyncio.gather(*jobs._tasks.values()), timeout=hang_guard_s())
@@ -1432,35 +1429,35 @@ async def _live_checkpoint_response(
     from booley.mcp import _bootstrap, _job_dispatch
 
     if response_kind == "handoff":
-        assert handoff.structured_content is not None, "handoff lost structured checkpoint"
-        structured = handoff.structured_content
-    elif response_kind == "attach":
+        return [handoff]
+    if response_kind == "attach":
         attached = await _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=context)
         assert len(jobs._tasks) == 1
-        assert attached.structured_content is not None, "idempotent attach lost checkpoint"
-        structured = attached.structured_content
-    else:
-        selected_jobs = jobs
-        if response_kind == "adopted_poll":
-            selected_jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
-        monkeypatch.setattr(_job_dispatch, "JobManager", lambda _lifetime: selected_jobs)
-        tools, call_tool = _bootstrap.build_mcp_dispatch([], [], server._McpLifetime(None, None))
-        assert "booley_poll" in [tool.name for tool in tools]
-        payload = await call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0}, None, None)
-        assert not payload.is_error
-        structured = payload.structured_content
-        assert "synthesis verdict" not in payload.content[0].text
-    return structured
+        return [attached]
+    selected_jobs = jobs
+    if response_kind == "adopted_poll":
+        selected_jobs = _job_dispatch.JobManager(server._McpLifetime(None, None))
+    monkeypatch.setattr(_job_dispatch, "JobManager", lambda _lifetime: selected_jobs)
+    tools, call_tool = _bootstrap.build_mcp_dispatch([], [], server._McpLifetime(None, None))
+    assert "booley_poll" in [tool.name for tool in tools]
+    arguments = {"run_id": run_id, "wait_seconds": 0}
+    return [await call_tool("booley_poll", arguments, None, None) for _ in range(2)]
 
 
-def _assert_live_checkpoint(structured, checkpoint):
-    assert structured is not None
-    report = structured["reports"][0]
-    assert report == {**checkpoint, "partial": True}
-    assert report["complete"] is False
-    assert report["pending_targets"] == ["dut"]
-    assert "passed" not in structured
-    assert "exit_code" not in report
+def _assert_running_text_card(response_kind, results, run_id):
+    views = [fake.model_view(result) for result in results]
+    for result, view in zip(results, views, strict=True):
+        assert result.structured_content is None and not result.is_error
+        assert run_id in view and "run.log" not in view
+        assert "synthesis verdict" not in view
+    handoffs = {"handoff": "This is NOT the result", "attach": "already in flight"}
+    if response_kind in handoffs:
+        assert handoffs[response_kind] in views[0]
+        return
+    assert "pending targets ['dut']" in views[0]
+    assert f"run_id={run_id}" in views[0] and "no run_id" in views[0]
+    stamps = [re.findall(r"is still in progress\. Polled at (\S+Z)\.", view) for view in views]
+    assert len(stamps[0]) == len(stamps[1]) == 1 and stamps[0] != stamps[1]
 
 
 def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatch):
@@ -1469,6 +1466,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
     from threading import Event
 
     from booley.core.timefmt import utc_now_rfc3339
+    from booley.mcp import _job_dispatch
     from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
 
     run_id = "gated-record-sim"
@@ -1513,10 +1511,13 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             payload = asyncio.run(
                 call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0}, None, None)
             )
-            report = payload.structured_content["reports"][0]
+            assert payload.structured_content is None
+            view = fake.model_view(payload)
+            assert "pending targets ['sim']" in view and "run.log" not in view
+            report = _job_dispatch.running_progress(run_id)
             assert report["run_id"] == run_id
             assert report["phase"] == "running"
-            assert report["partial"] is True and report["complete"] is False
+            assert report["complete"] is False
             assert report["completed_targets"] == []
             assert report["pending_targets"] == ["sim"]
             assert len(report["active"]) == 1
@@ -1524,7 +1525,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             assert active["stage"] == "executing"
             assert active["log"]["live"] is True
             assert Path(active["log"]["path"]).parts[-2:] == ("execution-evidence", "run.log")
-            assert "passed" not in payload.structured_content
+            assert "passed" not in report
         finally:
             release.set()
             # The released run must finish cleanly, not merely stop blocking.

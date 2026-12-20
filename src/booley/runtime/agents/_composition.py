@@ -259,11 +259,43 @@ def _check_usable(settings: AgentSettings, name: str, model: str, cli: str) -> N
         raise AgentAuthError(
             f"No Agent CLI can run {name}: this Sandbox offers no Agent CLI.", cli
         )
-    fixes = "; ".join(
-        f"{each}: {auth_token.missing_credential_fix(each, settings.auth_for(each))}"
-        for each in offered
-    )
+    fixes = _sign_in_fixes(settings, offered)
     raise AgentAuthError(f"No Agent CLI is signed in to run {name}: {fixes}.", cli)
+
+
+def _sign_in_fixes(settings: AgentSettings, clis: tuple[str, ...]) -> str:
+    """What each of *clis* needs to sign in, for a missing-credential message."""
+    return "; ".join(
+        f"{cli}: {auth_token.missing_credential_fix(cli, settings.auth_for(cli))}" for cli in clis
+    )
+
+
+def launch_credential_refusal(settings: AgentSettings, name: str) -> str | None:
+    """Why Specialist *name* cannot start for want of an Agent CLI credential, else ``None``.
+
+    Checked before Job setup and admission, so a Specialist that cannot sign in does not
+    queue. Makes no model call. ``visitor`` defers auth to the CLI and is not refused.
+    """
+    candidates = settings.model_candidates(name)
+    offered = offered_agent_clis()
+    if candidates is not None:
+        entries = map(settings.cli_for_model_id, candidates)
+        clis = tuple(dict.fromkeys(cli for cli in entries if cli in offered))
+    elif name not in settings.specialist_models and settings.default_picked_at_launch:
+        clis = offered
+    else:
+        clis = (settings.cli_for_specialist(name),)
+    if not clis or any(
+        auth_token.defers_to_cli(settings.auth_for(cli)) or cli_usable(settings, cli)
+        for cli in clis
+    ):
+        return None
+    entry = settings.specialist_models.get(name)
+    needed_by = "" if entry is None else f", which `[models] {name}` = {entry!r} needs"
+    return (
+        f"Specialist {name!r} cannot start: no usable credential for the "
+        f"{' or '.join(clis)} Agent CLI{needed_by} ({_sign_in_fixes(settings, clis)})."
+    )
 
 
 def call_with_fallback(

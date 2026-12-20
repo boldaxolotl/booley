@@ -9,7 +9,7 @@ const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
 const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
 const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
-const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace';
+const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
   const values = pairs.filter(([k]) => k === key).map(([, v]) => v);
@@ -212,21 +212,24 @@ function parseTimeUnit(timeUnit) {
   const match = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
   return match ? [BigInt(match[1]), match[2]] : [1n, 't'];
 }
-function buildTimeAxis(start, end, timeUnit, width) {
+function buildTimeAxis(start, end, timeUnit, width, measure) {
   const [factor, unit] = parseTimeUnit(timeUnit);
-  const maxTicks = Math.max(2, Math.floor(width / 90));
+  const label = (t) => `${t * factor}${unit}`;
+  // Labels only grow with the tick, so the end tick's label is the widest.
+  const maxTicks = Math.max(2, Math.floor(width / (measure(label(end)) + AXIS_LABEL_GAP)));
   const step = niceStep(end - start, maxTicks);
   const first = start % step === 0n ? start : start + (step - (start % step));
   const ticks = [];
-  for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) {
-    ticks.push({ tick: t.toString(), x: tickToX(t, start, end, width), label: `${t * factor}${unit}` });
-  }
-  if (ticks.length === 0) {
-    for (const t of [start, end]) {
-      ticks.push({ tick: t.toString(), x: tickToX(t, start, end, width), label: `${t * factor}${unit}` });
-    }
-  }
-  return ticks;
+  for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) ticks.push(t);
+  if (ticks.length === 0) ticks.push(start, end);
+  let shownRight = -Infinity;
+  return ticks.map((t, i) => {
+    const text = label(t), x = tickToX(t, start, end, width), w = measure(text);
+    const left = Math.max(2, Math.min(width - 2 - w, x - w / 2));
+    const show = i === 0 || left >= shownRight + AXIS_LABEL_GAP;
+    if (show) shownRight = left + w;
+    return { tick: t.toString(), x, label: text, labelX: show ? left : null };
+  });
 }
 
 const bitState = (b) => (b == null ? 'known' : (/x/i.test(b) ? 'x' : (/z/i.test(b) ? 'z' : 'known')));
@@ -280,7 +283,7 @@ function buildRowDrawing(row, start, end, columns, width) {
   return { name: row.name, width: row.width, segments };
 }
 
-function buildDrawing(info, windowData, width, selection = null, cursorWindow = null) {
+function buildDrawing(info, windowData, width, selection = null, cursorWindow = null, measure) {
   if (selection !== null && typeof selection !== 'object') selection = { cursor: String(selection) };
   const [start, end] = [BigInt(windowData.start), BigInt(windowData.end)];
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
@@ -308,7 +311,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   return {
     width: w, height: headerHeight + groups.length * GROUP_HEIGHT + rows.length * ROW_HEIGHT,
     axisHeight: AXIS_HEIGHT, markerHeight, headerHeight, groupHeight: GROUP_HEIGHT, rowHeight: ROW_HEIGHT,
-    axis: buildTimeAxis(start, end, info && info.time_unit, w), markers, bracket, cursor, groups, rows, notices,
+    axis: buildTimeAxis(start, end, info && info.time_unit, w, measure), markers, bracket, cursor, groups, rows, notices,
   };
 }
 
@@ -383,10 +386,11 @@ function renderWaveform(ctx, drawing, p) {
     const x = Math.round(tick.x) + 0.5;
     ctx.strokeStyle = p.grid; ctx.beginPath(); ctx.moveTo(x, hh); ctx.lineTo(x, height); ctx.stroke();
     ctx.strokeStyle = p.axis; ctx.beginPath(); ctx.moveTo(x, hh - 5); ctx.lineTo(x, hh); ctx.stroke();
-    ctx.fillStyle = p.axis;
-    ctx.textAlign = tick.x < 30 ? 'left' : (tick.x > width - 30 ? 'right' : 'center');
-    const tx = tick.x < 30 ? Math.max(2, tick.x) : (tick.x > width - 30 ? Math.min(width - 2, tick.x) : tick.x);
-    ctx.fillText(tick.label, tx, mh + axisHeight / 2 - 1);
+    if (tick.labelX !== null) {
+      ctx.fillStyle = p.axis;
+      ctx.textAlign = 'left';
+      ctx.fillText(tick.label, tick.labelX, mh + axisHeight / 2 - 1);
+    }
   }
   rows.forEach((row, idx) => {
     const rowTop = row.y ?? hh + idx * rowHeight, rowBot = rowTop + (row.height || rowHeight);
@@ -669,8 +673,11 @@ function boot() {
     const effSel = cursorTick !== null ? { ...activeSel, cursor: cursorTick.toString() } : activeSel;
     const validCursorWindow = committed && cursorWindowSelSeq === committed.seq ? cursorWindow : null;
     const cWin = cursorTick !== null ? null : validCursorWindow;
+    const ctx = canvasEl.getContext('2d');
+    ctx.font = MONO_FONT;
+    const measure = (text) => ctx.measureText(text).width;
     let width = currentWidth();
-    let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin);
+    let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
     if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
@@ -682,11 +689,10 @@ function boot() {
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
-    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin); }
+    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
-    const ctx = canvasEl.getContext('2d');
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);

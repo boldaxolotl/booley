@@ -26,7 +26,7 @@ from booley.core.boundary import BoundaryError
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
-from booley.flows import state_retention
+from booley.flows import flow_inputs, state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -250,6 +250,8 @@ class SimulateFlow(
     BuiltinFlow[SimRequest],
 ):
     """Run RTL simulation for one or more Targets."""
+
+    target_help: str = flow_inputs.SIM_TARGET_HELP
 
     def __init__(
         self,
@@ -1453,18 +1455,38 @@ class SimulateFlow(
         if invocation is None:
             return
         views = [SimulationRecordOutcomeView(outcome) for outcome in outcomes]
-        completed = [view.target.selector for view in views]
+        self._publish_progress(
+            targets,
+            [view.target.selector for view in views],
+            simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            phase=phase,
+            complete=complete,
+        )
+
+    def _publish_progress(
+        self,
+        targets: Sequence[str],
+        completed: Sequence[str],
+        detail: dict[str, Any],
+        *,
+        phase: str,
+        complete: bool,
+    ) -> None:
+        """Publish one `progress.json` checkpoint of the invocation's record."""
+        invocation = self.reserve_invocation_dir()
+        if invocation is None:
+            return
         payload = progress_document(
             flow=self.name,
             run_id=os.environ.get("BOOLEY_RUN_ID", ""),
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            detail=detail,
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
-            raise ValueError("Simulation Record progress complete and phase disagree")
+            raise ValueError("sim progress complete and phase disagree")
         publish_checkpoint(invocation / "progress.json", payload)
 
     def _preview_ordinary_simulation_records(

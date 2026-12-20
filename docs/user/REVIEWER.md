@@ -25,26 +25,21 @@ a [Flow](FLOW_REFERENCE.md) instead.
 The `bugs` review skips problems your [Lint](FLOW-LINT.md) Targets already
 report, so run lint alongside it.
 
-A `bugs`, `protocol`, or `security` review runs two searches side by side: one
-checks the code against a list of known patterns, the other hunts by tracing
-scenarios. The `bugs` hunt traces scenarios such as reset, back-to-back
-operations, and full or empty states; the `protocol` hunt traces stalls,
-back-pressure, aborts, and clock or reset domain crossings through each
-interface; the `security` hunt traces attacker-controlled inputs, debug and test
-access, resets, and error and fault paths. An `optimization` review pairs its
-checklist with a hunt for redundant, oversized, or critical-path logic and
-registers that could share storage. Each reports the findings of both searches
-and merges findings the two searches report at the same file and line. It uses
-about twice the model time and tokens of one search. A search that fails runs
-once more; if it fails again, the whole review is an error instead of a partial
-result.
+A `bugs`, `protocol`, or `security` review gives one search two methods: a
+checklist of known patterns and a hunt that traces scenarios. The `bugs` hunt
+traces scenarios such as reset, back-to-back operations, and full or empty
+states. The `protocol` hunt traces stalls, back-pressure, aborts, and clock or
+reset domain crossings through each interface. The `security` hunt traces
+attacker-controlled inputs, debug and test access, resets, and error and fault
+paths. An `optimization` review pairs its checklist with a hunt for redundant,
+oversized, or critical-path logic and registers that could share storage. A
+failed review is an error, never a partial result.
 
-A testbench `quality` review runs two searches the same way: the checklist for
-the testbench language (SystemVerilog, cocotb or C/C++), and a hunt that traces
-how each test decides pass or fail, looking for paths where a test passes
-without checking the DUT. The hunt follows the pass and fail messages and
-trace files your project configures. Expect about twice the model time and
-tokens of the checklist alone.
+A testbench `quality` review works the same way. It has the checklist for the
+testbench language (SystemVerilog, cocotb or C/C++). It also has a hunt that
+traces how each test decides pass or fail, looking for paths where a test
+passes without checking the DUT. The hunt follows the pass and fail messages
+and trace files your project configures.
 
 A review sees only one side of the RTL/testbench split. A testbench review
 never reads the RTL, so it judges the tests against the spec rather than

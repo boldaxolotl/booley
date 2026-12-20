@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -293,8 +294,8 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
         {
             "mode": "drawing",
             "info": {"time_unit": "1ns", "end_tick": 48, "rows": []},
-            "windowData": {"start": 1, "end": 48, "columns": 250, "rows": []},
-            "width": 250,
+            "windowData": {"start": 1, "end": 48, "columns": 60, "rows": []},
+            "width": 60,
         },
         tmp_path / "narrow",
     )["drawing"]
@@ -1808,3 +1809,57 @@ def _assert_inline_to_spillover(
     assert spill_out["views"][3]["errorHidden"] is True
     assert fresh_rec in spill_out["views"][3]["linkHref"]
     assert spill_out["views"][3]["labels"][-1]["title"] == long_sig
+
+
+def test_time_ruler_spaces_ticks_by_label_width_and_drops_colliding_labels(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    char_w, gap = 6.6, 8  # The probe measures 6.6 px per character; labels keep 8 px apart.
+
+    def ruler(
+        start: int, end: int, width: int
+    ) -> tuple[list[str], list[str], set[tuple[str, float]]]:
+        out = _run_probe(
+            assets,
+            {
+                "mode": "drawing",
+                "info": {"time_unit": "1ps", "end_tick": end, "rows": []},
+                "windowData": {"start": start, "end": end, "columns": 1, "rows": []},
+                "width": width,
+                "renderThemes": ["light"],
+            },
+            tmp_path / f"{start}-{width}",
+        )
+        ops = out["renders"]["light"]
+        drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
+        boxes = [(x, x + len(text) * char_w) for text, x in drawn]
+        assert all(left >= 2 and right <= width - 2 for left, right in boxes)
+        assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
+        # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
+        lines = {
+            (o["stroke"], o["args"][0])
+            for o in ops
+            if o["op"] == "moveTo"
+            and o["stroke"] in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
+        }
+        return [t["label"] for t in out["drawing"]["axis"]], [t for t, _ in drawn], lines
+
+    # 16-character labels (~106 px) space ticks wider than the old fixed 90 px budget.
+    ticks, drawn, _ = ruler(10_000_000_000_000, 19_000_000_000_000, 900)
+    assert ticks == drawn == [f"{n}000000000000ps" for n in (10, 12, 14, 16, 18)]
+    # The issue's zoom: the right-edge label would crowd its neighbour, so only its text goes.
+    repro = (1_804_271_250, 3_007_118_750)
+    ticks, drawn, _ = ruler(*repro, 280)
+    assert ticks == ["2000000000ps", "2500000000ps", "3000000000ps"]
+    assert drawn == ticks[:2]
+    ticks, drawn, _ = ruler(*repro, 640)
+    assert ticks == [f"{n}00000000ps" for n in (20, 22, 24, 26, 28, 30)]
+    assert drawn == ticks[:-1]
+    # Too narrow for two labels: the first label stays; both ticks keep grid line and mark.
+    ticks, drawn, lines = ruler(*repro, 100)
+    assert ticks == ["2000000000ps", "3000000000ps"] and drawn == ["2000000000ps"]
+    assert {
+        (c, x)
+        for c in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
+        for x in (16.5, 99.5)
+    } <= lines

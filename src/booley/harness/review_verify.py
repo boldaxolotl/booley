@@ -27,9 +27,11 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    changed_paths,
     exported_commit,
     failure_text,
     key_of,
+    listed_paths,
     load_live_settings,
     load_reviews,
     publish_review_report,
@@ -38,11 +40,13 @@ from booley.harness.review_support import (
     run_reviewer,
     stored_runs_of,
 )
+from booley.measurement.base import changed_files
 from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
+    NOTHING_TO_REVIEW,
     OPEN,
     PASS,
     VERIFY_KIND,
@@ -270,6 +274,8 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
+        changes = changed_files(project_root, base_commit, sha)
+        changed, _ = changed_paths(changes, checkout, declared)
         path = str(
             booley_dir_parts.REVIEW_RUNS.under(main)
             / discovery["commit"]
@@ -288,6 +294,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
         reviews,
         keyed.message,
         rules_changed,
+        listed_paths(changes, changed),
     )
     document = verify_document(facts)
     chain = _chain(history, discovery, document)
@@ -317,8 +324,8 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 def review_status(project_root: Path, request: ReviewRequest) -> int:
     """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not.
 
-    The commit's latest Review Run against the default Base decides and is named, with its
-    Review Report.
+    The commit's latest Review Run against the default Base decides. It is named, with its
+    Review Report, unless it reviewed nothing.
     """
     sha = resolve_commit(project_root, request.revision)
     main = BooleyPaths.for_checkout(project_root).common_dir
@@ -337,6 +344,10 @@ def review_status(project_root: Path, request: ReviewRequest) -> int:
         print(f"{short}: not Reviewed ({why})")
         return 1
     path, run, verdict = decided
+    if run["outcome"] == NOTHING_TO_REVIEW:
+        # No link: an older release's report of such a run says Reviewed.
+        print(f"{short}: not Reviewed (nothing to review)")
+        return 1
     named = f"{run['kind']} Review Run {run['run_id']}"
     said = (
         f"Reviewed ({named})" if verdict else f"not Reviewed (latest {named} is {run['outcome']})"

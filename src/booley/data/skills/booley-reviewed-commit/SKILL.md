@@ -7,9 +7,9 @@ disable-model-invocation: true
 # Produce a Reviewed Commit
 
 A Reviewed Commit is a commit whose latest Review Run against the default Base,
-discovery or verify, left no finding open at or above the Declared Reviews'
-threshold (each Declared Review's `resolve` severity in `reviews.toml`) and had
-no failed review. This
+discovery or verify, ran at least one review, left no finding open at or above
+the Declared Reviews' threshold (each Declared Review's `resolve` severity in
+`reviews.toml`) and had no failed review. This
 skill runs the review loop once: discovery, fixes, one verify. Run it only
 when the user asks for a reviewed commit or a reviewed and measured commit.
 
@@ -24,7 +24,9 @@ as `work_dir`.
 
 1. **Commit the work.** A review never sees uncommitted changes.
 2. **Run review discovery.** Call `booley_review` with no other option. On
-   exit 0 the commit is Reviewed: go to step 5.
+   exit 0 with the state line `Reviewed`, go to step 5. On exit 0 with
+   `Not Reviewed: nothing to review`, no Declared Review covers the change:
+   tell the user, name the uncovered files the report lists, and stop.
 3. **Resolve each introduced finding at or above `resolve`.** Fix it in the
    code. When a finding is wrong, do not change the code for it: prepare a
    waiver with its `finding_id` and a justification that says why it is

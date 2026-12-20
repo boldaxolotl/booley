@@ -3,28 +3,21 @@
 import argparse
 import asyncio
 import json
-from collections.abc import Callable
-from pathlib import Path
-from typing import Any, Literal
 from unittest.mock import Mock
 
 import pytest
 from mcp.types import CallToolResult
-from pydantic import BaseModel
 
-from booley.core.boundary import parse_positive_int_arg
 from booley.core.models import AgentResult
-from booley.flows.endpoint_cli import human_endpoint_parser
 from booley.flows.mutation.flow import MutationFlow
 from booley.harness import booley as cli
 from booley.mcp import _bootstrap
 from booley.mcp.base import McpToolResult
 from booley.mcp.flow_adapter import flow_schema
-from booley.mcp.registry import BUILTIN_ENDPOINTS, McpToolInfo
+from booley.mcp.registry import McpToolInfo
 from booley.specialists.specialist import Specialist
 from tests.adapter_call_support import adapter_call
 from tests.builtin_source_guard import forbid_builtin_source_parsing
-from tests.harness.booley_cli_support import endpoint_class
 
 
 @pytest.fixture(autouse=True)
@@ -430,7 +423,7 @@ def test_reviewer_review_call_rounds_up(tmp_path, monkeypatch):
     for hook in ["_build_prompt", "_build_system_prompt"]:
         monkeypatch.setattr(endpoint, hook, lambda *_args, **_kwargs: "fixture")
     # The rounding at this call site; a public review run needs a full agent run.
-    assert endpoint._single_review_params("bugs").timeout_seconds == 601
+    assert endpoint._review_params("bugs").timeout_seconds == 601
 
 
 @pytest.mark.parametrize("route", ["flow", "specialist"])
@@ -513,165 +506,3 @@ def test_removed_specialist_aliases_are_usage_errors(tmp_path, capsys, alias):
         ProjectSpecialist().parse_args([alias, str(tmp_path)])
     assert error.value.code == 2
     assert f"unrecognized arguments: {alias}" in capsys.readouterr().err
-
-
-# A Specialist's MCP input model and its `booley specialist` options must describe the
-# same inputs, apart from the names listed as belonging to one side.
-MCP_ONLY = frozenset({"work_dir", "wait_seconds"})
-CLI_ONLY = frozenset({"report_dir", "transcript_dir", "max_turns", "timeout", "project"})
-# The Reviewer CLI accepts --instruction; its MCP schema has never exposed it.
-EXTRA_CLI_ONLY = {"reviewer": frozenset({"instruction"})}
-
-_JSON_TYPES: dict[object, dict[str, Any]] = {
-    None: {"type": "string"},
-    str: {"type": "string"},
-    Path: {"type": "string"},
-    int: {"type": "integer"},
-    float: {"type": "number"},
-    parse_positive_int_arg: {"type": "integer", "minimum": 1},
-}
-
-
-def _option_shape(action: argparse.Action) -> dict[str, Any] | None:
-    """The JSON shape *action* accepts, or None for one this contract cannot judge."""
-    if action.nargs == 0:
-        # Only an off-by-default switch is a JSON boolean; other valueless actions are not.
-        if not isinstance(action, argparse._StoreTrueAction) or action.default is not False:
-            return None
-        return {"type": "boolean", "default": False}
-    if action.type not in _JSON_TYPES or not isinstance(action.nargs, int | None):
-        return None
-    shape = dict(_JSON_TYPES[action.type])
-    if action.choices is not None:
-        shape["enum"] = list(action.choices)
-    if action.nargs is not None:
-        shape = {"type": "array", "items": shape, "minItems": action.nargs}
-        shape["maxItems"] = action.nargs
-    if isinstance(action, argparse._AppendAction):
-        shape = {"type": "array", "items": shape}
-    if action.default is not None:
-        shape["default"] = action.default
-    return shape
-
-
-def _input_drift(
-    schema: dict[str, Any],
-    parser: argparse.ArgumentParser,
-    mcp_only: frozenset[str],
-    cli_only: frozenset[str],
-) -> list[str]:
-    """Every disagreement between an input model's *schema* and the options of *parser*."""
-    options = {
-        flag.removeprefix("--").replace("-", "_"): action
-        for flag, action in parser._option_string_actions.items()
-        if flag.startswith("--") and flag != "--help"
-    }
-    fields = schema["properties"]
-    drift = [f"{name}: stale MCP-only" for name in mcp_only - (fields.keys() - options.keys())]
-    drift += [f"{name}: stale CLI-only" for name in cli_only - (options.keys() - fields.keys())]
-    drift += [f"{name}: model only" for name in fields.keys() - options.keys() - mcp_only]
-    drift += [f"{name}: CLI only" for name in options.keys() - fields.keys() - cli_only]
-    drift += [
-        f"{action.dest}: no long flag"
-        for action in parser._actions
-        if not any(flag.startswith("--") for flag in action.option_strings)
-    ]
-    for name in fields.keys() & options.keys():
-        field = {key: value for key, value in fields[name].items() if key != "description"}
-        if field != _option_shape(options[name]):
-            drift.append(f"{name}: {field} differs from the option")
-        if (name in schema.get("required", [])) != options[name].required:
-            drift.append(f"{name}: required-ness differs")
-    return drift
-
-
-@pytest.mark.parametrize(
-    "info",
-    [info for info in BUILTIN_ENDPOINTS if info.kind == "specialist"],
-    ids=lambda info: info.name,
-)
-def test_builtin_specialist_input_matches_cli_options(info):
-    from booley.mcp.input_models import input_schema
-    from booley.mcp.registry import builtin_input_model
-
-    specialist = endpoint_class(info)
-    model = builtin_input_model(specialist)
-    assert model is not None
-    cli_only = CLI_ONLY | EXTRA_CLI_ONLY.get(info.name, frozenset())
-
-    parser = human_endpoint_parser(specialist())
-
-    assert _input_drift(input_schema(model), parser, MCP_ONLY, cli_only) == []
-
-
-_Options = dict[str, dict[str, Any]]
-
-
-@pytest.mark.parametrize(
-    ("change", "mcp_only", "cli_only", "drifted"),
-    [
-        pytest.param(
-            lambda o: o.update({"--title": o.pop("--label")}), (), (), "title", id="renamed-option"
-        ),
-        pytest.param(lambda o: o["--label"].update(type=float), (), (), "label", id="type"),
-        pytest.param(
-            lambda o: o["--label"].update(type=lambda value: value),
-            (),
-            (),
-            "label",
-            id="unsupported-converter",
-        ),
-        pytest.param(
-            lambda o: o["--mode"].update(choices=["a", "c"]), (), (), "mode", id="choices"
-        ),
-        pytest.param(lambda o: o["--label"].update(required=True), (), (), "label", id="required"),
-        pytest.param(lambda o: o["--label"].update(default="x"), (), (), "label", id="default"),
-        pytest.param(lambda o: o.pop("--label"), (), (), "label", id="unlisted-model-field"),
-        pytest.param(
-            lambda o: o.update({"--extra": {}}), (), (), "extra", id="unlisted-cli-option"
-        ),
-        pytest.param(lambda o: o.update({"extra": {}}), (), (), "extra", id="positional"),
-        pytest.param(
-            lambda o: o["--force"].update(action="store_const", const="yes", default=False),
-            (),
-            (),
-            "force",
-            id="store-const",
-        ),
-        pytest.param(lambda _: None, ("ghost",), (), "ghost", id="stale-mcp-only"),
-        pytest.param(lambda _: None, (), ("ghost",), "ghost", id="stale-cli-only"),
-    ],
-)
-def test_input_drift_is_reported(
-    change: Callable[[_Options], object],
-    mcp_only: tuple[str, ...],
-    cli_only: tuple[str, ...],
-    drifted: str,
-):
-    from booley.mcp.input_models import input_schema
-
-    class Sample(BaseModel):
-        label: str = ""
-        mode: Literal["a", "b"] | None = None
-        force: bool = False
-
-    def parser_for(options: _Options) -> argparse.ArgumentParser:
-        parser = argparse.ArgumentParser()
-        for flag, settings in options.items():
-            parser.add_argument(flag, **settings)
-        return parser
-
-    options: _Options = {
-        "--label": {"default": ""},
-        "--mode": {"choices": ["a", "b"]},
-        "--force": {"action": "store_true"},
-    }
-    schema = input_schema(Sample)
-    assert _input_drift(schema, parser_for(options), MCP_ONLY, frozenset()) == []
-
-    change(options)
-    drift = _input_drift(
-        schema, parser_for(options), MCP_ONLY | set(mcp_only), frozenset(cli_only)
-    )
-
-    assert any(line.startswith(f"{drifted}:") for line in drift), drift

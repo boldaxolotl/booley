@@ -10,7 +10,9 @@ absent from the catalog.
 from __future__ import annotations
 
 import sys
-from typing import Any
+from typing import Any, ClassVar
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from booley.measurement.mcp_job import REVIEW_ENDPOINT
 
@@ -30,62 +32,48 @@ _DESCRIPTION = (
     "stops the review."
 )
 
-_WAIVE_SCHEMA: dict[str, Any] = {
-    "type": "array",
-    "description": "With 'verify': a justified waiver for each open finding it names.",
-    "items": {
-        "type": "object",
-        "properties": {"finding_id": {"type": "string"}, "justification": {"type": "string"}},
-        "required": ["finding_id", "justification"],
-        "additionalProperties": False,
-    },
-}
+
+class Waiver(BaseModel):
+    """One proposed waiver of an open finding."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    finding_id: str
+    justification: str
 
 
-def review_tool_def() -> dict[str, Any]:
-    """The tool definition: the options of ``booley review`` as JSON Schema properties."""
-    flag = "boolean"
-    return {
-        "name": REVIEW_TOOL_NAME,
-        "description": _DESCRIPTION,
-        "schema": {
-            "type": "object",
-            "properties": {
-                "revision": {
-                    "type": "string",
-                    "description": "The commit to review (default: HEAD); uncommitted work "
-                    "is never reviewed.",
-                },
-                "base": {
-                    "type": "string",
-                    "description": "Compare with this commit; the run is stored but never "
-                    "makes a Reviewed Commit.",
-                },
-                "target": {
-                    "type": "string",
-                    "description": "Review only this Target's reviews; the run is printed "
-                    "and never stored.",
-                },
-                "json": {"type": flag, "description": "Print the Review Run as JSON."},
-                "verify": {
-                    "type": flag,
-                    "description": "Re-check the open findings of the latest discovery run.",
-                },
-                "status": {
-                    "type": flag,
-                    "description": "Only report whether the commit is Reviewed.",
-                },
-                "waive": _WAIVE_SCHEMA,
-                "work_dir": {
-                    "type": "string",
-                    "description": "Linked worktree root whose HEAD and Project are reviewed "
-                    "(same validation as the Booley Flows' work_dir).",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    }
+class ReviewInput(BaseModel):
+    """Inputs of ``booley_review``: the options of ``booley review``."""
+
+    # Pydantic omits an empty ``required`` list; this tool has always exposed it.
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"required": []})
+
+    tool_description: ClassVar[str] = _DESCRIPTION
+
+    revision: str | None = Field(
+        None,
+        description="The commit to review (default: HEAD); uncommitted work is never reviewed.",
+    )
+    base: str | None = Field(
+        None,
+        description="Compare with this commit; the run is stored but never makes a Reviewed Commit.",
+    )
+    target: str | None = Field(
+        None, description="Review only this Target's reviews; the run is printed and never stored."
+    )
+    json_: bool | None = Field(None, alias="json", description="Print the Review Run as JSON.")
+    verify: bool | None = Field(
+        None, description="Re-check the open findings of the latest discovery run."
+    )
+    status: bool | None = Field(None, description="Only report whether the commit is Reviewed.")
+    waive: list[Waiver] | None = Field(
+        None, description="With 'verify': a justified waiver for each open finding it names."
+    )
+    work_dir: str | None = Field(
+        None,
+        description="Linked worktree root whose HEAD and Project are reviewed "
+        "(same validation as the Booley Flows' work_dir).",
+    )
 
 
 def review_argv(arguments: dict[str, Any]) -> list[str]:
@@ -105,4 +93,4 @@ def review_argv(arguments: dict[str, Any]) -> list[str]:
     return argv
 
 
-__all__ = ["REVIEW_ENDPOINT", "REVIEW_TOOL_NAME", "review_argv", "review_tool_def"]
+__all__ = ["REVIEW_ENDPOINT", "REVIEW_TOOL_NAME", "ReviewInput", "review_argv"]
