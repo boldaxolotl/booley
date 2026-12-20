@@ -85,7 +85,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import DRY_RUN_HELP, Specialist, UnsupportedAgentOptionError, steer_help
+from .specialist import DRY_RUN_HELP, Specialist, steer_help
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -981,7 +981,6 @@ class ReviewerSpecialist(Specialist):
     accepts_target: bool = False
     non_persisting_dry_run: bool = True
     announce_success_report: bool = True
-    default_max_turns: int = 30
     default_timeout: int = 1800  # 30 min
     min_timeout: int = 600  # 10 min — read-only, faster
 
@@ -2113,7 +2112,6 @@ object, even after calling the capability.
             system_prompt=self._build_system_prompt(focus, guides),
             output_format=self._output_format(),
             capture_agent_capability_calls=[REPORT_FINDINGS_CAPABILITY],
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=transcript_path
             if transcript_path is not None
@@ -2195,9 +2193,6 @@ object, even after calling the capability.
             self._non_corrective_issues = []
             run.kept = self._filter_review_issues(issues, run.lines)
             run.observations = self._non_corrective_issues
-        except UnsupportedAgentOptionError as exc:
-            run.kept = None
-            run.lines.append(str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             run.kept = None
             run.lines.append(
@@ -2220,7 +2215,7 @@ object, even after calling the capability.
         """
         retries: list[_GuideCallRun] = []
         for index, run in enumerate(runs):
-            if run.kept is not None or isinstance(run.error, UnsupportedAgentOptionError):
+            if run.kept is not None:
                 continue
             retry = _GuideCallRun(
                 guides=run.guides,
@@ -2606,7 +2601,6 @@ object, even after calling the capability.
             system_prompt=recheck_system_prompt(
                 recheck.category, recheck.focus, waivers=bool(proposals)
             ),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=f"review-recheck-{recheck.category}-{recheck.focus}",
@@ -2623,8 +2617,6 @@ object, even after calling the capability.
         self.emit_progress(f"re-checking {recheck.category}/{recheck.focus}")
         try:
             output = self._invoke_agent(self._recheck_params(recheck, proposals)).output
-        except UnsupportedAgentOptionError as exc:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             return McpToolResult(
                 exit_code=EXIT_ERROR,

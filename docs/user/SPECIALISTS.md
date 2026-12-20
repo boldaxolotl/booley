@@ -33,14 +33,10 @@ booley specialist reviewer --help             # its options
 ```
 
 Specialists accept `-C/--project`, `--report-dir`, and, where
-it applies, `--target`. Two options exist only on the command line:
-
-- `--max-turns N` caps the conversation length on Claude Code. Codex does not
-  support a turn limit, so passing `--max-turns` when the Specialist runs on
-  Codex is refused; use `--timeout` instead.
-- `--timeout DURATION` limits each model call, not the whole run, in the
-  format of a Flow's [`--timeout`](FLOW_REFERENCE.md#common-options). A value
-  below the Specialist's minimum of 10 minutes is raised to it.
+it applies, `--target`. One option exists only on the command line:
+`--timeout DURATION` limits each model call, not the whole run, in the
+format of a Flow's [`--timeout`](FLOW_REFERENCE.md#common-options). A value
+below the Specialist's minimum of 10 minutes is raised to it.
 
 Reports go to `build/mcp-tool-reports/` in the Booley Directory, or under
 `--report-dir`.
