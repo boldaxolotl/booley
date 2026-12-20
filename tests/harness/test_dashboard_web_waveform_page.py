@@ -531,7 +531,7 @@ def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp
         "leftEdge": True,
         "rightEdge": False,
     }
-    assert d.get("range") == "0.00 ns – 1.00 ns"
+    assert d.get("range") == "0.00 ns \u2013 1.00 ns"
     assert d["cursor"] == {
         "tick": "50",
         "label": "0.50 ns",
@@ -1001,7 +1001,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
     ]
     assert [q["ticks"][0] for q in win_qs] == [f"{s}:{e}" for s, e in expected]
     assert all(q["columns"] == ["400"] for q in win_qs)
-    assert out["url"] == url and out["range"] == "0.000 µs – 1.000 µs" and out["dragging"] == ""
+    assert (
+        out["url"] == url
+        and out["range"] == "0.000 \u00b5s \u2013 1.000 \u00b5s"
+        and out["dragging"] == ""
+    )
 
 
 def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(world, tmp_path):
@@ -1059,7 +1063,7 @@ def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses
     pt_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"]
     assert len(win_f) == 4 and len(pt_f) == 5
     assert win_f[1]["aborted"] is True and win_f[2]["aborted"] is False
-    assert [out["views"][i]["range"] for i in (3, 4)] == ["150 ns – 250 ns"] * 2
+    assert [out["views"][i]["range"] for i in (3, 4)] == ["150 ns \u2013 250 ns"] * 2
     assert out["views"][4]["errorHidden"] is False and out["views"][4]["viewHidden"] is False
     assert pt_f[0]["aborted"] is True and pt_f[1]["aborted"] is True
     assert out["views"][9]["values"][0]["text"] == "FRESH" and out["views"][9]["errorHidden"]
@@ -1815,80 +1819,127 @@ def _assert_inline_to_spillover(
     assert spill_out["views"][3]["labels"][-1]["title"] == long_sig
 
 
+def _ruler(
+    assets: tuple[str, str], tmp_path: Path, window: tuple[int, int, int], time_unit: str = "1ps"
+) -> tuple[list[str], list[str], str, set[tuple[str, float]]]:
+    """Axis labels, drawn labels, range label, and tick line x of a ruler, checked for overlap."""
+    char_w, gap = 6.6, 8  # The probe measures 6.6 px per character; labels keep 8 px apart.
+    start, end, width = window
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": time_unit, "end_tick": str(end), "rows": []},
+            # A JSON string, so ticks beyond 2^53 reach the page's own decoder intact.
+            "windowJson": f'{{"start":{start},"end":{end},"columns":1,"rows":[]}}',
+            "width": width,
+            "renderThemes": ["light"],
+        },
+        tmp_path / f"{start}-{end}-{width}-{time_unit}",
+    )
+    ops = out["renders"]["light"]
+    drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
+    boxes = [(x, x + len(text) * char_w) for text, x in drawn]
+    assert all(left >= 2 and right <= width - 2 for left, right in boxes)
+    assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
+    # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
+    lines = {
+        (o["stroke"], o["args"][0])
+        for o in ops
+        if o["op"] == "moveTo"
+        and o["stroke"] in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
+    }
+    axis = [t["label"] for t in out["drawing"]["axis"]]
+    return axis, [t for t, _ in drawn], out["drawing"].get("range", ""), lines
+
+
 def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
-    char_w, gap = 6.6, 8  # The probe measures 6.6 px per character; labels keep 8 px apart.
-
-    def ruler(
-        start: int, end: int, width: int, time_unit: str = "1ps"
-    ) -> tuple[list[str], list[str], str, set[tuple[str, float]]]:
-        out = _run_probe(
-            assets,
-            {
-                "mode": "drawing",
-                "info": {"time_unit": time_unit, "end_tick": str(end), "rows": []},
-                # A JSON string, so ticks beyond 2^53 reach the page's own decoder intact.
-                "windowJson": f'{{"start":{start},"end":{end},"columns":1,"rows":[]}}',
-                "width": width,
-                "renderThemes": ["light"],
-            },
-            tmp_path / f"{start}-{end}-{width}",
-        )
-        ops = out["renders"]["light"]
-        drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
-        boxes = [(x, x + len(text) * char_w) for text, x in drawn]
-        assert all(left >= 2 and right <= width - 2 for left, right in boxes)
-        assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
-        # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
-        lines = {
-            (o["stroke"], o["args"][0])
-            for o in ops
-            if o["op"] == "moveTo"
-            and o["stroke"] in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
-        }
-        axis = [t["label"] for t in out["drawing"]["axis"]]
-        return axis, [t for t, _ in drawn], out["drawing"].get("range", ""), lines
-
-    ticks, drawn, _, _ = ruler(0, 600, 280)
-    assert ticks == drawn == ["0 ps", "200 ps", "400 ps", "600 ps"]
-    # A label that would crowd its neighbour loses its text but keeps grid line and tick mark.
-    ticks, drawn, _, lines = ruler(0, 5000, 280, "100ps")
-    assert ticks == [f"{n} ns" for n in (0, 100, 200, 300, 400, 500)]
-    assert drawn == [f"{n} ns" for n in (0, 200, 300, 400)]
-    assert {
-        (c, 56.5) for c in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
-    } <= lines
-    for width, step in ((280, 100), (640, 50)):
-        ticks, drawn, shown_range, _ = ruler(0, 300_000_000, width)
-        assert ticks == drawn == [f"{n} µs" for n in range(0, 301, step)]
-        assert max(len(label) for label in ticks) <= 8
-        assert shown_range == "0.000 µs – 300.000 µs"
+    dash = "\u2013"
     repro = (1_804_271_250, 3_007_118_750)
-    ticks, drawn, shown_range, _ = ruler(*repro, 280)
-    assert ticks == drawn == ["2.0 ms", "2.5 ms", "3.0 ms"]
-    assert shown_range == "1.804 ms – 3.007 ms"
-    ticks, drawn, _, _ = ruler(*repro, 640)
-    assert ticks == [f"{n / 10:.1f} ms" for n in range(19, 31)]
-    assert drawn == ticks[:-1]
-    ticks, drawn, _, _ = ruler(10_000_000_000_000, 19_000_000_000_000, 280)
-    assert ticks == drawn == [f"{n} s" for n in (10, 12, 14, 16, 18)]
-    # Shorter than a picosecond stays in ps.
-    ticks, _, shown_range, _ = ruler(0, 600, 280, "1fs")
-    assert ticks == ["0.0 ps", "0.2 ps", "0.4 ps", "0.6 ps"]
-    assert shown_range == "0.000 ps – 0.600 ps"
-    # Half up, carrying into the integer part.
-    ticks, _, shown_range, _ = ruler(999_500, 2_999_500, 280)
-    assert ticks == ["1.0 µs", "1.5 µs", "2.0 µs", "2.5 µs"]
-    assert shown_range == "1.000 µs – 3.000 µs"
-    # No round tick inside the window: the end labels are not rounded to the missing step.
-    ticks, _, _, _ = ruler(5001, 9101, 60)
-    assert ticks == ["5.001 ns", "9.101 ns"]
-    # Beyond 2^53.
-    ticks, _, shown_range, _ = ruler(9_007_199_254_740_993, 9_007_199_255_040_993, 280)
-    assert ticks == ["9007199254800 ns", "9007199255000 ns"]
-    assert shown_range == "9007199254740.993 ns – 9007199255040.993 ns"
-    # A unit the viewer cannot convert keeps raw ticks, even one naming an Object property.
-    for unit, first in (("1constructor", "0constructor"), ("2 weeks", "0t")):
-        ticks, _, _, _ = ruler(0, 600, 280, unit)
-        assert ticks[0] == first
+    # (window, trace unit, axis labels, drawn labels or None for all, range label or None)
+    cases: list[tuple[tuple[int, int, int], str, list[str], list[str] | None, str | None]] = [
+        ((0, 600, 280), "1ps", ["0 ps", "200 ps", "400 ps", "600 ps"], None, None),
+        # A label that would crowd its neighbour loses its text but keeps its grid line.
+        (
+            (0, 5000, 280),
+            "100ps",
+            [f"{n} ns" for n in (0, 100, 200, 300, 400, 500)],
+            [f"{n} ns" for n in (0, 200, 300, 400)],
+            None,
+        ),
+        (
+            (0, 300_000_000, 280),
+            "1ps",
+            [f"{n} \u00b5s" for n in (0, 100, 200, 300)],
+            None,
+            f"0.000 \u00b5s {dash} 300.000 \u00b5s",
+        ),
+        (
+            (0, 300_000_000, 640),
+            "1ps",
+            [f"{n} \u00b5s" for n in range(0, 301, 50)],
+            None,
+            f"0.000 \u00b5s {dash} 300.000 \u00b5s",
+        ),
+        ((*repro, 280), "1ps", ["2.0 ms", "2.5 ms", "3.0 ms"], None, f"1.804 ms {dash} 3.007 ms"),
+        (
+            (*repro, 640),
+            "1ps",
+            [f"{n / 10:.1f} ms" for n in range(19, 31)],
+            [f"{n / 10:.1f} ms" for n in range(19, 30)],
+            None,
+        ),
+        (
+            (10_000_000_000_000, 19_000_000_000_000, 280),
+            "1ps",
+            [f"{n} s" for n in (10, 12, 14, 16, 18)],
+            None,
+            None,
+        ),
+        # Shorter than a picosecond stays in ps.
+        (
+            (0, 600, 280),
+            "1fs",
+            ["0.0 ps", "0.2 ps", "0.4 ps", "0.6 ps"],
+            None,
+            f"0.000 ps {dash} 0.600 ps",
+        ),
+        # Half up, carrying into the integer part.
+        (
+            (999_500, 2_999_500, 280),
+            "1ps",
+            ["1.0 \u00b5s", "1.5 \u00b5s", "2.0 \u00b5s", "2.5 \u00b5s"],
+            None,
+            f"1.000 \u00b5s {dash} 3.000 \u00b5s",
+        ),
+        # No round tick inside the window: the end labels keep the readout's precision.
+        ((5001, 9101, 60), "1ps", ["5.001 ns", "9.101 ns"], ["5.001 ns"], None),
+        # Beyond 2^53.
+        (
+            (9_007_199_254_740_993, 9_007_199_255_040_993, 280),
+            "1ps",
+            ["9007199254800 ns", "9007199255000 ns"],
+            None,
+            f"9007199254740.993 ns {dash} 9007199255040.993 ns",
+        ),
+        # A unit the viewer cannot convert keeps raw ticks, even one named like an Object property.
+        ((0, 600, 280), "1constructor", ["0constructor", "500constructor"], None, None),
+        (
+            (0, 600, 280),
+            "2 weeks",
+            [f"{n}t" for n in range(0, 601, 100)],
+            [f"{n}t" for n in range(0, 600, 100)],
+            "0t " + dash + " 600t",
+        ),
+    ]
+    for window, unit, axis, drawn, shown_range in cases:
+        got_axis, got_drawn, got_range, _ = _ruler(assets, tmp_path, window, unit)
+        assert got_axis == axis, (window, unit)
+        assert got_drawn == (axis if drawn is None else drawn), (window, unit)
+        assert shown_range is None or got_range == shown_range, (window, unit)
+        if window[1] == 300_000_000:
+            assert max(len(label) for label in got_axis) <= 8
+    _, _, _, lines = _ruler(assets, tmp_path, (0, 5000, 280), "100ps")
+    assert {(c, 56.5) for c in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")} <= lines
