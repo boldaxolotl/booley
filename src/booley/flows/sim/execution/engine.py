@@ -1,4 +1,7 @@
-"""Deep execution boundary for one selected Simulation Target."""
+"""Deep execution boundary for one selected Simulation Target.
+
+It also parses the simulation wrapper's telemetry lines.
+"""
 
 from __future__ import annotations
 
@@ -90,7 +93,6 @@ from booley.flows.sim.config import (
     unfilled_run_cwd,
 )
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_patch import coverage_option_patch
 from booley.flows.sim.custom_metrics import (
     CustomSimMetric,
     extract_custom_metrics,
@@ -149,11 +151,17 @@ from .contract import (
 )
 from .freshness import ArtifactValidationError, validate_fresh_artifact
 from .pre_sim import test_run_environment
-from .telemetry import parse_build_seconds, parse_run_seconds, process_resources
 
 _DEFAULT_CYCLE_SENTINEL = "[SIM_CYCLES]"
 logger = logging.getLogger(__name__)
 _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
+_BUILD_MILLISECONDS_RE = re.compile(r"^BOOLEY_BUILD_MILLISECONDS: (\d+)$", re.MULTILINE)
+_RUN_STAGE_RE = re.compile(
+    r"^BOOLEY_RUN_STAGE token=[0-9a-f]+ rc=-?\d+ duration_ms=(\d+)$", re.MULTILINE
+)
+_SIM_CPU_RE = re.compile(
+    r"^BOOLEY_SIM_CPU_SECONDS: user=(\d+(?:\.\d+)?) system=(\d+(?:\.\d+)?)$", re.MULTILINE
+)
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
 TRACE_CLEANUP_MARGIN_S = 90
@@ -1504,7 +1512,7 @@ def _build_patch(
 ) -> tuple[OptionPatch | None, TraceMode]:
     """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
-        patch = coverage_option_patch(
+        patch = trace_patch.coverage_option_patch(
             handle, instrumentation=coverage.instrumentation, trace=trace
         )
     elif trace:
@@ -2613,6 +2621,40 @@ def _output_tail(attempt: _Attempt, process: SubprocessResult, build_failed: boo
     combined = process.stdout + ("\n" + process.stderr if process.stderr else "")
     source = combined if build_failed or not process.stdout.strip() else process.stdout
     return attempt.project_paths.project_text("\n".join(source.strip().splitlines()[-50:]))
+
+
+def parse_build_seconds(output: str) -> float:
+    """Extract build wall time from the millisecond marker."""
+    milliseconds = _BUILD_MILLISECONDS_RE.search(output)
+    return int(milliseconds.group(1)) / 1000 if milliseconds else 0.0
+
+
+def parse_run_seconds(output: str) -> float | None:
+    """Extract the wrapper's high-resolution run-half duration, when present."""
+    matches = _RUN_STAGE_RE.findall(output)
+    return int(matches[-1]) / 1000 if matches else None
+
+
+def parse_sim_cpu_seconds(output: str) -> tuple[float, float] | None:
+    """Extract simulator-child user and system CPU seconds, when supported."""
+    matches = _SIM_CPU_RE.findall(output)
+    if not matches:
+        return None
+    user_s, system_s = matches[-1]
+    return float(user_s), float(system_s)
+
+
+def process_resources(output: str, process: SubprocessResult) -> dict[str, float | int | None]:
+    """Normalize process-tree and simulator-child resource observations."""
+    resources: dict[str, float | int | None] = {
+        "command_peak_rss_mb": process.peak_rss_mb,
+        "command_oom_kill_delta": process.oom_kill_delta,
+    }
+    cpu = parse_sim_cpu_seconds(output)
+    if cpu is not None:
+        resources["simulation_user_cpu_s"] = round(cpu[0], 6)
+        resources["simulation_system_cpu_s"] = round(cpu[1], 6)
+    return resources
 
 
 __all__ = ["PreparedOrdinaryGroup", "SimulationExecution"]
