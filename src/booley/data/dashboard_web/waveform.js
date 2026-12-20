@@ -852,7 +852,9 @@ function boot() {
     tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
     const [tw, th] = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
     tipEl.style.left = `${Math.max(0, Math.min(x + 12, shown.width - tw))}px`;
-    tipEl.style.top = `${y + 12 + th <= shown.height ? y + 12 : Math.max(0, y - 12 - th)}px`;
+    // Below the pointer only when it fits both the canvas and the visible window.
+    const fits = y + 12 + th <= shown.height && e.clientY + 12 + th <= window.innerHeight;
+    tipEl.style.top = `${fits ? y + 12 : Math.max(0, y - 12 - th)}px`;
   }
 
   function startSelection(sel, notices) {

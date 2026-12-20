@@ -245,6 +245,7 @@ const mediaQuery = {
 };
 const winObj = {
   devicePixelRatio: scenario.dpr || 2,
+  innerHeight: scenario.innerHeight || 800,
   addEventListener: (t, fn) => winListeners.push({ t, fn }),
   getComputedStyle: () => ({ getPropertyValue: (k) => PALETTES[theme][k] || '' }),
   matchMedia: () => mediaQuery,
@@ -315,7 +316,7 @@ const snap = () => ({
     : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
-  tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent } : null,
+  tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',

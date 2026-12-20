@@ -979,7 +979,10 @@ def _big(val: int | str) -> dict[str, str]:
     return {"$big": str(val)}
 
 
-def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(world, tmp_path):
+@pytest.mark.parametrize(("inner_height", "top"), [(800, "56px"), (50, "32px")])
+def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(
+    world, tmp_path, inner_height, top
+):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1000,6 +1003,7 @@ def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(wor
             "mode": "page",
             "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100",
             "width": 400,
+            "innerHeight": inner_height,
             "steps": steps,
             "routes": {
                 "/api/waveform/info": [_ok(info)],
@@ -1009,7 +1013,7 @@ def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(wor
         tmp_path / "hover",
     )
     tips = [view["tip"] for view in out["views"][1:]]
-    shown = {"hidden": False, "text": "7 changes here; zoom in to see them"}
+    shown = {"hidden": False, "text": "7 changes here; zoom in to see them", "top": top}
     assert [tips[0], tips[2], tips[4]] == [shown, shown, shown]
     assert [tips[1]["hidden"], tips[3]["hidden"], tips[5]["hidden"]] == [True, True, True]
     windows = [
