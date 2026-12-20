@@ -80,8 +80,12 @@ attached handoff with the existing `run_id`. `QUEUED`, `RUNNING`, attached, and
 running `booley_poll` handoff text includes effective `work_dir`, supplied
 Target(s), and effective report root (`flow-reports` for Flows,
 `mcp-tool-reports` for Specialists and other memory-admitted `McpTool`
-endpoints, or explicit `--report-dir`), while `structuredContent` stays
-report/progress-only.
+endpoints, or explicit `--report-dir`). These running results carry no
+`structuredContent`: Claude Code shows the model only `structuredContent` when
+it is present, which would hide the next action. The running `booley_poll` card
+also says when the poll ran, so unchanged progress does not read as a stalled
+Job. Only a finished result, and `booley_report`, attach the report as
+`structuredContent`.
 
 ## Discovery and visibility
 
