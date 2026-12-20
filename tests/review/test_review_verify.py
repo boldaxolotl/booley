@@ -515,6 +515,35 @@ def test_verify_pairs_only_runs_of_the_same_kind_of_base(
         assert verified["discovery"]["run_id"] == discovery["run_id"]
 
 
+def test_a_requested_base_verify_stays_apart_from_the_default_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: a requested verify skips default runs, and a clean one is not Reviewed."""
+    answer: Any = {"issues": [finding(summary=RESET, line=2)]}
+    root, commit, default = discovered(tmp_path, monkeypatch, feature_flags, agent, [answer])
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify", "--base", "main") == 2
+
+    assert "against requested Base" in capsys.readouterr().err
+    assert stored_runs(root, commit) == [default]
+
+    agent.answer([answer])
+    assert review(monkeypatch, root, "--base", "main") == 1
+    (requested,) = [r for r in stored_runs(root, commit) if r != default]
+    fixed: Any = {"verdicts": [verdict(ids_of(requested)[RESET], "fixed")]}
+    agent.answer([fixed])
+    capsys.readouterr()
+    assert review(monkeypatch, root, "--verify", "--base", "main") == 0
+    assert "Not Reviewed: requested Base" in capsys.readouterr().out
+    assert review(monkeypatch, root, "--status") == 1
+    assert default["run_id"] in capsys.readouterr().out
+
+
 def test_the_run_stored_last_decides_when_runs_overlap() -> None:
     """#7928: the run that started first but finished last is the latest one."""
     from booley.review.review_run import deciding_run

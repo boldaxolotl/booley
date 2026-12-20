@@ -413,8 +413,8 @@ _Avoid_: signed-off commit, passing commit, green commit; Sign-off run, Sign-off
 
 **Base**:
 The commit a measured or reviewed commit is compared with: by default its merge-base with the default branch. A stored Measurement Run of the Base is optional; it adds deltas to the Measurement Report and never decides a verdict.
-A Base named with `--base` is a requested Base; a **Review Run** against it
-never makes a **Reviewed Commit**.
+A Base the caller names (`--base`, or the MCP `base` argument) is a requested
+Base.
 _Avoid_: baseline (a Booley Flow's `--baseline` compares one Target with another revision), reference commit
 
 **Declared Review**:

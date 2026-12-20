@@ -58,12 +58,12 @@ in `booley measure`.
   Base, discovery or verify, leaves nothing open at or above `resolve` and had
   no failed review. An earlier run never decides: discovery is not
   reproducible, so a later open run outweighs an earlier clean one. A run with a
-  requested Base (`--base`) is stored and reported but never decides: the Base
-  is a scope choice, which the Developer Agent must not make (see Context). A
-  commit with no default Base therefore cannot become a Reviewed Commit. It is a
-  record of what happened on that sha, not a reproducible property, and never
-  gates CI. It is independent of Measured Commit; the user may ask for either or
-  both.
+  requested Base (`--base`, or the MCP `base` argument) is stored and reported
+  but never decides: the Base is a scope choice, which the Developer Agent must
+  not make (see Context). A commit with no default Base therefore cannot become
+  a Reviewed Commit. It is a record of what happened on that sha, not a
+  reproducible property, and never gates CI. It is independent of Measured
+  Commit; the user may ask for either or both.
 - **Review Run.** One stored `booley review` run, kept under
   `<booley_dir>/common/reviews/<sha>/`. A verify run links to the discovery run
   it checked. Its report lists waivers first and every fix made for a finding.
