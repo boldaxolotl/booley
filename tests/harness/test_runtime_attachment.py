@@ -15,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from booley.runtime import execution_records, job_slots
-from booley.runtime.pid import RUNNING, UNKNOWN, ProcessIdentity, observe_process
+from booley.runtime.pid import DEAD, ProcessIdentity, observe_process
 from booley.runtime.session import runtime_attachment
 from tests.execution_test_support import non_zombie_alive, setsid_leader_command
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
@@ -58,7 +58,7 @@ def _wait_for_execution_leader_exit(project: Path, *, timeout_s: float = hang_gu
             leader = ProcessIdentity.from_payload(
                 payload.get("leader") if payload is not None else None
             )
-            if leader is not None and observe_process(leader).state not in {RUNNING, UNKNOWN}:
+            if leader is not None and observe_process(leader).state == DEAD:  # reaped, not zombie
                 return True
         time.sleep(0.01)
     return False

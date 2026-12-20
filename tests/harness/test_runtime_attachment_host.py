@@ -20,5 +20,4 @@ def test_unhandled_interrupt_ends_the_process_as_the_host_reports_it() -> None:
 
     ended = subprocess.run([sys.executable, "-c", script], timeout=hang_guard_s(), check=False)
 
-    # Windows has no death by a signal, so it keeps 128+N.
     assert ended.returncode == (130 if os.name == "nt" else -signal.SIGINT)

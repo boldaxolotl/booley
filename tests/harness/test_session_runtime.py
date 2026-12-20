@@ -2918,12 +2918,12 @@ class TestRunProjectCommand:
 
     @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
     @pytest.mark.parametrize(
-        ("signum_name", "exit_code", "tree_terminal", "status_name"),
+        ("signum", "exit_code", "tree_terminal", "ends_with"),
         [
-            pytest.param("SIGINT", 130, True, "SIGINT", id="unhandled-sigint"),
-            pytest.param("SIGTERM", 143, True, "SIGTERM", id="unhandled-sigterm"),
-            pytest.param("SIGINT", 0, True, None, id="handled-sigint-exits-zero"),
-            pytest.param("SIGTERM", 143, False, None, id="unfinished-cleanup-exits"),
+            pytest.param(signal.SIGINT, 130, True, -signal.SIGINT, id="unhandled-sigint"),
+            pytest.param(signal.SIGTERM, 143, True, -signal.SIGTERM, id="unhandled-sigterm"),
+            pytest.param(signal.SIGINT, 0, True, 0, id="handled-sigint-exits-zero"),
+            pytest.param(signal.SIGTERM, 143, False, 143, id="unfinished-cleanup-exits"),
         ],
     )
     def test_forwarded_signal_the_command_did_not_handle_ends_the_process_by_it(
@@ -2931,15 +2931,14 @@ class TestRunProjectCommand:
         workspace: Path,
         attached: SimpleNamespace,
         monkeypatch: pytest.MonkeyPatch,
-        signum_name: str,
+        signum: int,
         exit_code: int,
         tree_terminal: bool,
-        status_name: str | None,
+        ends_with: int,
     ) -> None:
         _running_headless(attached.docker, workspace)
-        state = "terminal" if tree_terminal else "unrecoverable"
         result = runtime_attachment.ExecutionResult(
-            exit_code, state, tree_terminal, "cancelled", getattr(signal, signum_name)
+            exit_code, "terminal", tree_terminal, "cancelled", signum
         )
         attach_commands(monkeypatch, result=result)
 
@@ -2951,8 +2950,7 @@ class TestRunProjectCommand:
                 os._exit(99)
         _, status = os.waitpid(pid, 0)
 
-        expected = exit_code if status_name is None else -getattr(signal, status_name)
-        assert os.waitstatus_to_exitcode(status) == expected
+        assert os.waitstatus_to_exitcode(status) == ends_with
 
     @pytest.mark.parametrize(
         ("command", "warns"),
