@@ -10,11 +10,22 @@ from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Self, cast
 
-from booley.core.boundary import BoundaryError, require_int, require_str_value
+from booley.core.boundary import (
+    BoundaryError,
+    require_int,
+    require_sha256_digest,
+    require_str_value,
+)
 from booley.flows.artifact_durability import durable_create
 from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
 from booley.flows.sim.coverage_record_types import COVERAGE_RECORD_SCHEMA, MAX_MANIFEST_BYTES
-from booley.flows.sim.record_files import canonical_json, parse_json_object, read_bounded
+from booley.flows.sim.record_files import (
+    canonical_json,
+    contained_path,
+    normalized_relative,
+    parse_json_object,
+    read_bounded,
+)
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 
 if TYPE_CHECKING:
@@ -23,7 +34,6 @@ if TYPE_CHECKING:
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
 MAX_REFERENCE_BYTES = 1024 * 1024
-_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _WORK_ITEM_RE = re.compile(r"^item:[0-9]{4}:[0-9a-f]{16}$")
 
 
@@ -117,7 +127,9 @@ def _resolve_coverage_record_reference_query_bytes(
     reference = decode_coverage_record_reference(raw)
     document = reference.document
     nested = cast(Mapping[str, object], document["coverage_record"])
-    coverage_record_path = _contained_relative(absolute.parent, cast(str, nested["path"]))
+    coverage_record_path = contained_path(
+        absolute.parent, cast(str, nested["path"]), error=CoverageRecordReferenceError
+    )
     coverage_record_raw = read_bounded(
         coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
     )
@@ -285,8 +297,9 @@ def _validate_nested_reference(nested: Mapping[str, object]) -> None:
         )
     if nested["path_base"] != "origin_target":
         raise CoverageRecordReferenceError("coverage_record storage contract is invalid")
-    nested_path = _relative_path(nested["path"])
-    nested_parts = Path(nested_path).parts
+    nested_parts = normalized_relative(
+        _string(nested["path"], "coverage_record.path"), error=CoverageRecordReferenceError
+    ).parts
     if (
         len(nested_parts) != 7
         or nested_parts[:2] != (RECORD_DIRECTORY, "work-items")
@@ -333,36 +346,10 @@ def _uuid(value: object, field: str) -> None:
 
 
 def _digest(value: object, field: str) -> None:
-    if not isinstance(value, str) or not _DIGEST_RE.fullmatch(value):
-        raise CoverageRecordReferenceError(f"{field} must be a sha256 digest")
-
-
-def _relative_path(value: object) -> str:
-    text = _string(value, "coverage_record.path")
-    path = Path(text)
-    if (
-        "\\" in text
-        or "\x00" in text
-        or path.is_absolute()
-        or not path.parts
-        or any(part in {"", ".", ".."} for part in path.parts)
-    ):
-        raise CoverageRecordReferenceError("coverage_record.path is not normalized")
-    return text
-
-
-def _contained_relative(root: Path, relative: str) -> Path:
-    path = root / _relative_path(relative)
     try:
-        path.resolve().relative_to(root.resolve())
-    except ValueError as exc:
-        raise CoverageRecordReferenceError("coverage_record.path escapes origin Target") from exc
-    for parent in (path, *path.parents):
-        if parent == root.parent:
-            break
-        if parent.is_symlink():
-            raise CoverageRecordReferenceError("Coverage Record reference path contains a link")
-    return path
+        require_sha256_digest(value, field=field)
+    except BoundaryError as exc:
+        raise CoverageRecordReferenceError(f"{field} must be a sha256 digest") from exc
 
 
 __all__ = [

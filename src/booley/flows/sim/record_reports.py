@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import stat
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -27,6 +26,8 @@ from booley.core.path_links import is_link_or_junction
 from booley.flows import state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
+from booley.flows.sim.coverage_json import REFERENCE_JSON
+from booley.flows.sim.record_files import read_bounded
 from booley.runtime.session_paths import RUNTIME_DIR
 
 _MAX_PROJECTION_BYTES = 64 * 1024 * 1024
@@ -40,13 +41,7 @@ def target_report_directory(invocation: Path, selector: str) -> Path:
 
 def write_simulation_record_json(path: Path, document: dict[str, object]) -> None:
     """Publish a complete JSON document, never a partially written report."""
-    text = (
-        json.dumps(
-            document, sort_keys=True, separators=(",", ":"), ensure_ascii=False, allow_nan=False
-        )
-        + "\n"
-    )
-    raw = text.encode("utf-8")
+    raw = REFERENCE_JSON.encode(document)
     if len(raw) > _MAX_PROJECTION_BYTES:
         raise ValueError(f"Simulation projection exceeds {_MAX_PROJECTION_BYTES} bytes")
     atomic_replace_bytes(path, raw)
@@ -161,22 +156,12 @@ class ProjectionTrace:
     test_run: str = ""
 
 
-def _read_regular_file_bytes(path: Path, *, max_bytes: int = _MAX_PROJECTION_BYTES) -> bytes:
-    """Read a regular file without blocking on FIFOs or exceeding *max_bytes*."""
-    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0))
-    with os.fdopen(fd, "rb") as stream:
-        info = os.fstat(stream.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > max_bytes:
-            raise OSError(f"{path} is not a readable regular file within {max_bytes} bytes")
-        data = stream.read(max_bytes + 1)
-    if len(data) > max_bytes:
-        raise OSError(f"{path} exceeds {max_bytes} bytes")
-    return data
-
-
 def projection_traces(projection: Path) -> tuple[ProjectionTrace, ...]:
     """The ``trace`` entries the ``tests`` rows of one Target's *projection* name, unresolved."""
-    doc = require_dict(json.loads(_read_regular_file_bytes(projection).decode("utf-8")))
+    # The projection only feeds presentation (waveform links), so a link is followed.
+    target_file = Path(os.path.realpath(projection))
+    raw = read_bounded(target_file, limit=_MAX_PROJECTION_BYTES, error=OSError)
+    doc = require_dict(json.loads(raw.decode("utf-8")))
     target = as_str(doc.get("target")) or unquote(projection.parent.name)
     rows = (require_dict(raw) for raw in require_list(doc.get("tests")))
     return tuple(

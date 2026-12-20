@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import logging
 import os
@@ -90,6 +89,7 @@ from booley.flows.sim.config import (
     run_view_cwd,
     unfilled_run_cwd,
 )
+from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_patch import coverage_option_patch
 from booley.flows.sim.custom_metrics import (
     CustomSimMetric,
@@ -522,7 +522,7 @@ class PreparedOrdinaryGroup:
                     **({"source_path": source_path} if source_path is not None else {}),
                     "path": relative.as_posix(),
                     "bytes": len(raw),
-                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    "sha256": content_digest(raw),
                     "kind": "generated_input",
                 }
             )

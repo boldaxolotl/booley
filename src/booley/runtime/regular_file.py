@@ -113,7 +113,9 @@ def _open_posix(path: Path) -> int:
             child = os.open(part, directory_flags, dir_fd=directory)
             os.close(directory)
             directory = child
-        return os.open(absolute.name, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=directory)
+        # O_NONBLOCK: a FIFO must reach the regular-file check, not wait for a writer.
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        return os.open(absolute.name, flags, dir_fd=directory)
     finally:
         os.close(directory)
 
