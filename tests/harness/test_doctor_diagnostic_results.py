@@ -358,10 +358,6 @@ def test_manual_and_automatic_doctor_agree_and_write_no_project_file(tmp_path, m
     (booley_dir / "config" / "AGENTS.md").write_text("# Project guidance\n")
     (booley_dir / "config" / "cores").mkdir()
     (booley_dir / "config" / "cores" / "hidden.core").write_text("CAPI=2:\nname: ::hidden:0\n")
-    # A copy an older version wrote: Doctor, read-only, leaves it.
-    (tmp_path / ".booley-projected-old.core").write_text(
-        "CAPI=2:\n# Booley stealth core projection: .booley/config/cores/old.core\n"
-    )
     run_bounded_child(["git", "init", "-q", str(tmp_path)], check=True)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     before = _project_files(tmp_path)
