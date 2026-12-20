@@ -36,12 +36,16 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
 - **One bounded loop.** Discovery runs once. The Developer Agent fixes or
   waives each introduced finding at or above `resolve`, commits and runs
   `booley review --verify`, which re-checks only those findings and adds none.
+  It pairs with a discovery run of the same kind of Base, requested or default.
   What remains open is reported to the human.
-- **Reviewed Commit:** the commit whose latest Review Run, discovery or verify,
-  leaves nothing open at or above `resolve` and had no failed review. An earlier
-  run never decides: discovery is not reproducible, so a later open run
-  outweighs an earlier clean one. It records what happened on that sha, never
-  gates CI and is independent of Measured Commit.
+- **Reviewed Commit:** the commit whose latest Review Run against the default
+  Base, discovery or verify, leaves nothing open at or above `resolve` and had
+  no failed review. An earlier run never decides: discovery is not
+  reproducible, so a later open run outweighs an earlier clean one. A run with a
+  requested Base (`--base`, or the MCP `base` argument) is stored and reported
+  but never decides, since the Base is a scope choice; so a commit with no
+  default Base cannot become a Reviewed Commit. It records what happened on
+  that sha, never gates CI and is independent of Measured Commit.
 - **Local and exact.** Each Review Run is stored per commit in Common Booley
   State in the Main Booley Directory of the clone that ran it, shared by its
   linked worktrees; other clones, pull request reviewers and CI cannot check

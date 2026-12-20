@@ -89,16 +89,24 @@ def _history(project_root: Path, main: Path, sha: str) -> list[dict[str, Any]]:
     ]
 
 
-def _latest_discovery(history: list[dict[str, Any]], sha: str, base_commit: str) -> dict[str, Any]:
-    """The latest discovery run in *history* against *base_commit*; none is a refusal."""
+def _latest_discovery(
+    history: list[dict[str, Any]], sha: str, base_commit: str, *, requested: bool
+) -> dict[str, Any]:
+    """The latest discovery run in *history* against the same Base; none is a refusal.
+
+    The same Base is the same commit and the same kind of Base, requested or default.
+    """
     found = [
         document
         for document in history
-        if document["kind"] == DISCOVERY_KIND and document["base"]["commit"] == base_commit
+        if document["kind"] == DISCOVERY_KIND
+        and document["base"]["commit"] == base_commit
+        and (document["base"]["requested"] is not None) == requested
     ]
     if not found:
+        kind = "requested Base" if requested else "the default Base"
         raise ReviewRefusedError(
-            f"no discovery Review Run of {sha[:_SHORT]} or an ancestor against Base "
+            f"no discovery Review Run of {sha[:_SHORT]} or an ancestor against {kind} "
             f"{base_commit[:_SHORT]}; run booley review first"
         )
     latest = max(found, key=lambda document: document["run_id"])
@@ -253,7 +261,7 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     key_of(project_root, sha)
     main = BooleyPaths.for_checkout(project_root).common_dir
     history = _history(project_root, main, sha)
-    discovery = _latest_discovery(history, sha, base_commit)
+    discovery = _latest_discovery(history, sha, base_commit, requested=base.requested is not None)
     proposals = _proposals(discovery, request.waive)
     run_id = new_run_id()
     with exported_commit(project_root, sha, main, run_id) as checkout:
@@ -309,14 +317,24 @@ def _print_report(chain: list[dict[str, Any]], stored: Path, *, as_json: bool) -
 def review_status(project_root: Path, request: ReviewRequest) -> int:
     """Print whether ``<sha>`` is a Reviewed Commit; exit 0 when it is, 1 when it is not.
 
-    The commit's latest Review Run decides and is named, with its Review Report.
+    The commit's latest Review Run against the default Base decides and is named, with its
+    Review Report.
     """
     sha = resolve_commit(project_root, request.revision)
     main = BooleyPaths.for_checkout(project_root).common_dir
-    decided = deciding_run(stored_runs_of(main, sha))
+    runs = stored_runs_of(main, sha)
+    decided = deciding_run(runs)
     short = sha[:_SHORT]
     if decided is None:
-        print(f"{short}: not Reviewed (no Review Run)")
+        why = "no Review Run"
+        if unused := deciding_run(runs, of_requested_base=True):
+            # No link: an older release's report of such a run may say Reviewed.
+            run = unused[1]
+            why = (
+                f"no Review Run against the default Base; latest {run['kind']} Review Run "
+                f"{run['run_id']} used requested Base {run['base']['commit'][:_SHORT]}"
+            )
+        print(f"{short}: not Reviewed ({why})")
         return 1
     path, run, verdict = decided
     named = f"{run['kind']} Review Run {run['run_id']}"
