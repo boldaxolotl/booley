@@ -196,7 +196,17 @@ async def test_notice_is_bounded():
 
 @pytest.mark.asyncio
 async def test_notice_line_facts():
-    _write("pass-job", argv=["--target", "tb_top"])
+    _write(
+        "pass-job",
+        argv=[
+            "python",
+            "-m",
+            "booley.mcp.builtin_call",
+            "sim",
+            "--mcp-input",
+            '{"target":"tb_top"}',
+        ],
+    )
     _report("pass-job", {"flow": "sim", "detail": {"targets": 1, "targets_passed": 1}})
     _write("fail-job", status=jobrec.STATUS_FAILED, exit_code=1, ended_at="2026-01-01T00:01:00Z")
     _write(

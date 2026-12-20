@@ -358,6 +358,18 @@ def test_simulation_record_result_rows_and_failure_axes():
     res5 = present_report(report_of("sim", {"records": {"top": exact5}}, 1))
     assert all(row.label not in {"  Failures", "  Observations"} for row in res5.result_rows)
 
+    # Only the value of --mcp-input is read as a call's input, not other JSON text.
+    spec_text = ["--spec-text", '{"target":"x","mode":"elab_only"}']
+    presented = present_job_report(
+        report_of("sim", {}), endpoint="sim", exit_code=0, argv=spec_text
+    )
+    assert presented.args == ()
+    for unreadable in (["--mcp-input", "{"], ["--mcp-input"], ["--mcp-input", "[1]"]):
+        presented = present_job_report(
+            report_of("sim", {}), endpoint="sim", exit_code=0, argv=unreadable
+        )
+        assert presented.args == ()
+
     exec_dom = {
         "grade": "error",
         "observation_counts": {"execution": {"timeout": 3, "crash": 2}},

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 import uuid
@@ -10,11 +11,13 @@ from pathlib import Path
 from typing import Any
 
 from mcp.types import CallToolResult, TextContent
+from pydantic import ValidationError
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
+from booley.flows import builtin_cli
 from booley.mcp import _job_dispatch, _subprocess_runner, endpoint_process
 from booley.mcp._job_dispatch import JobManager
 from booley.mcp.call_context import CallContext, resolve_call_context
@@ -165,17 +168,82 @@ def validate_work_dir(value: Any) -> str | None:
 def endpoint_command(
     name: str, arguments: dict[str, Any], definition: dict[str, Any], call_counts: dict[str, int]
 ) -> list[str]:
-    """Build the canonical subprocess command for one endpoint definition."""
-    arguments = dict(arguments)
+    """Build the argv subprocess command of an endpoint without an input model."""
     argv = params_to_argv(arguments, definition.get("negative_flags"))
-    if definition.get("is_specialist"):
-        transcript_dir = resolve_transcript_dir(name, call_counts)
-        argv.extend(["--transcript-dir", str(transcript_dir)])
+    argv.extend(_transcript_args(name, definition, call_counts))
+    return _module_command(definition, argv)
+
+
+def _transcript_args(
+    name: str, definition: Mapping[str, Any], call_counts: dict[str, int]
+) -> list[str]:
+    """A Specialist call's own ``--transcript-dir`` pair; nothing for other endpoints."""
+    if not definition.get("is_specialist"):
+        return []
+    return ["--transcript-dir", str(resolve_transcript_dir(name, call_counts))]
+
+
+def _module_command(definition: Mapping[str, Any], argv: list[str]) -> list[str]:
     module = definition["module"]
     if definition.get("is_custom") and definition.get("custom_path"):
         return ["python", definition["custom_path"], *argv]
     module_path = definition.get("module_path") or f"booley.mcp.{module}"
     return ["python", "-m", module_path, *argv]
+
+
+def builtin_input(arguments: Mapping[str, Any], definition: Mapping[str, Any]) -> dict[str, Any]:
+    """Validate a built-in call and return the input its child process receives.
+
+    Raises ``ValueError`` (``pydantic.ValidationError`` for the model) when the
+    model or the Flow's typed request refuses the call. Omitted values, defaults,
+    and empty lists are left out, so equal calls give equal commands.
+    """
+    work_dir = arguments.get("work_dir")
+    validated = definition["input_model"].model_validate(
+        {key: value for key, value in arguments.items() if key not in ("work_dir", "wait_seconds")}
+    )
+    request_type = definition.get("request_type")
+    if request_type is not None:
+        # Built only for its cross-field rules; the child builds its own.
+        builtin_cli.request_from_input(request_type, validated.model_dump(), work_dir)
+    values = {
+        key: value
+        for key, value in validated.model_dump(exclude_defaults=True).items()
+        if value != []
+    }
+    if work_dir is not None:
+        values["work_dir"] = str(work_dir)
+    return values
+
+
+def _refused_input(exc: ValueError) -> str:
+    """Name what was refused without echoing the possibly-sensitive value."""
+    if not isinstance(exc, ValidationError):
+        return f"Invalid tool arguments: {exc}"
+    error = exc.errors(include_input=False, include_url=False)[0]
+    path = "$"
+    for part in error["loc"]:
+        path += f"[{part}]" if isinstance(part, int) else f".{part}"
+    return f"Invalid tool arguments at {path}: {error['msg']}"
+
+
+def builtin_call_command(
+    name: str,
+    values: Mapping[str, Any],
+    definition: Mapping[str, Any],
+    call_counts: dict[str, int],
+) -> list[str]:
+    """Build the command of a built-in call from its validated input."""
+    text = json.dumps(values, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return [
+        "python",
+        "-m",
+        "booley.mcp.builtin_call",
+        name,
+        jobrec.MCP_INPUT_OPTION,
+        text,
+        *_transcript_args(name, definition, call_counts),
+    ]
 
 
 async def run_inline_endpoint(
@@ -272,7 +340,20 @@ async def dispatch_booley_mcp_tool(
         if memory_admitted
         else arguments
     )
-    cmd = endpoint_command(name, endpoint_args, mcp_tool_def, mcp_tool_call_counts)
+    legacy_cmd = None
+    if mcp_tool_def.get("input_model") is None:
+        cmd = endpoint_command(name, endpoint_args, mcp_tool_def, mcp_tool_call_counts)
+    else:
+        try:
+            values = builtin_input(arguments, mcp_tool_def)
+        except ValueError as exc:
+            return _subprocess_runner.error_result(_refused_input(exc))
+        cmd = builtin_call_command(name, values, mcp_tool_def, mcp_tool_call_counts)
+        # A Job started before built-in calls carried their input recorded this
+        # command. It is only compared, so that an equal call still joins it.
+        legacy_cmd = _module_command(
+            mcp_tool_def, params_to_argv(endpoint_args, mcp_tool_def.get("negative_flags"))
+        )
 
     try:
         mcp_tool_timeout = mcp_tool_timeout_seconds(endpoint_args, mcp_tool_def, context=context)
@@ -291,6 +372,7 @@ async def dispatch_booley_mcp_tool(
             context=context,
             caller=caller,
             inline_wait=_job_dispatch.requested_inline_wait_seconds(arguments),
+            legacy_cmd=legacy_cmd,
         )
 
     exit_code, stdout, stderr, _timed_out = await run_inline_endpoint(
