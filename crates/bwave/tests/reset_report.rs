@@ -664,26 +664,39 @@ fn stuck_store() -> (tempfile::TempDir, String) {
     )
 }
 
-/// `diff` and `stuck` interleave stdout and stderr in a fixed order when both
-/// go to one stream.
+/// `diff`, `stuck`, and `sample` interleave stdout and stderr in a fixed order
+/// when both go to one stream.
 #[test]
-fn diff_and_stuck_keep_stream_order() {
+fn text_only_queries_keep_stream_order() {
     let (dir, fst) = stuck_store();
     let reset = "# reset: none detected; no cycles skipped\n";
     let limit = "# WARNING: limit (1) reached, output truncated\n";
-    for (command, args, rest) in [
+    for (command, args, expected) in [
         (
             "diff",
             &["0", "2", "--limit", "1"][..],
-            "# diff cycle 0 vs 2\n\
-             clk                                      @0=x            @2=1\n\
-             # scope: tb\n\
-             # 1 signal(s) differ\n",
+            format!(
+                "{reset}{limit}# diff cycle 0 vs 2\n\
+                 clk                                      @0=x            @2=1\n\
+                 # scope: tb\n\
+                 # 1 signal(s) differ\n"
+            ),
         ),
         (
             "stuck",
             &["--limit", "1"],
-            "# Stuck signals: 2 of 5 analyzed\n  a  1-bit  stuck at 0  (100%, 3 cycles)\n",
+            format!(
+                "{reset}{limit}# Stuck signals: 2 of 5 analyzed\n  \
+                 a  1-bit  stuck at 0  (100%, 3 cycles)\n"
+            ),
+        ),
+        (
+            "sample",
+            &["c", "1", "-s", "a", "-s", "b", "--limit", "1"],
+            format!(
+                "{reset}1 a 0\n# scope: tb\n# sample: 1 trigger signal(s)\n\
+                 {limit}# 1 trigger events\n"
+            ),
         ),
     ] {
         let path = dir.path().join(format!("{command}.log"));
@@ -697,7 +710,7 @@ fn diff_and_stuck_keep_stream_order() {
             .unwrap();
         assert_eq!(status.code(), Some(0), "{command}");
         let text = std::fs::read_to_string(&path).unwrap();
-        assert_eq!(text, format!("{reset}{limit}{rest}"), "{command}");
+        assert_eq!(text, expected, "{command}");
     }
 }
 
@@ -773,6 +786,33 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("stats", &[], 101),
         ("stats", &["--async"], 0),
         ("stats", &["-s", "nomatch", "--format", "json"], 2),
+        // The `sample` result and selection lines are dropped; its reset line
+        // and its trigger-miss and `--virtual` errors are not.
+        (
+            "sample",
+            &["clk", "rising", "-s", "data", "--async", "--limit", "1"],
+            0,
+        ),
+        (
+            "sample",
+            &["nomatch", "rising", "-s", "data", "--async"],
+            101,
+        ),
+        ("sample", &["clk", "rising", "-s", "nomatch", "--async"], 2),
+        (
+            "sample",
+            &[
+                "clk",
+                "rising",
+                "-s",
+                "data",
+                "--async",
+                "--virtual",
+                "v=nosuch",
+            ],
+            101,
+        ),
+        ("sample", &["clk", "rising", "-s", "data"], 101),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])
@@ -783,7 +823,8 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
-    // `diff` and `stuck` keep the stdout written before a failed stderr line.
+    // `diff`, `stuck`, and `sample` keep the stdout written before a failed
+    // stderr line.
     let (_stuck_dir, stuck_fst) = stuck_store();
     let clk = "clk                                      @0=0            @5=1\n";
     let row = |name: &str| {
@@ -806,6 +847,14 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("diff", &["0t", "999t", "--async"], 101, ""),
         ("stuck", &["--async"], 0, &stuck),
         ("stuck", &["--async", "--limit", "1"], 101, header),
+        (
+            "sample",
+            &[
+                "clk", "rising", "-s", "a", "-s", "b", "--async", "--limit", "1",
+            ],
+            0,
+            "5 a 0\n",
+        ),
     ] {
         let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &stuck_fst])
