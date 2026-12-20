@@ -548,3 +548,19 @@ def test_retention_table_audit(retention: dict[str, object], error: str | None) 
         assert finding.severity is Severity.FAIL
         assert error in finding.message
         assert "[retention]" in finding.fix
+
+
+def test_models_audit_decodes_settings_once(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # One warning per settings decode makes the number of decodes observable.
+    monkeypatch.setenv("BOOLEY_PRIMARY_PROVIDER", "codex")
+    data = {"agent": {"auth": "subscription"}, "models": {"reviewer": "bogus"}}
+
+    audit = agent_schema.audit_models_table(data)
+
+    (finding,) = audit.findings
+    assert finding.severity is Severity.FAIL
+    assert "reviewer='bogus'" in finding.message
+    assert finding.fix == "pin each Specialist with a claude-* or gpt-* model ID"
+    assert caplog.text.count("BOOLEY_PRIMARY_PROVIDER is retired") == 1
