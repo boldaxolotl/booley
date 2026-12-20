@@ -7,8 +7,9 @@
 > It **consumes the approved `SETUP-PLAN.md`** (Step 0): every decision-level
 > choice — flow routing, target names, toplevels, TB flavor, sentinels, image,
 > data-file strategy — is already made there. This step turns those decisions
-> into config files; it does not re-open them. When reality contradicts the
-> plan, follow the deviation rule in `SKILL.md`.
+> into config files and the Project's `AGENTS.md`
+> ([2e](#2e-agentsmd-row-15)); it does not re-open them. When reality
+> contradicts the plan, follow the deviation rule in `SKILL.md`.
 
 ## The three artifacts
 
@@ -828,6 +829,61 @@ listing marks as unreachable gets no table and one §3 deviation line. Then run
 bound count. If `metrics.toml` is missing, record a deviation and have the
 host re-run `booley init`; do not author the defaults by hand.
 
+### 2e. AGENTS.md (row 15)
+
+Create a minimal Project-level `AGENTS.md` for Developer Agents doing RTL work,
+from `../AGENTS_TEMPLATE.md`. The file is high leverage: do not auto-write,
+pad, or invent facts. With row 15 "not wanted" and no canonical file, skip this
+section.
+
+**Location.** The canonical file is `<booley_dir>/config/AGENTS.md` (usually
+`.booley/config/AGENTS.md`), versioned with the rest of the Project config; do
+not hardcode `<booley_dir>`. The Project Root carries only generated
+`AGENTS.md` and `CLAUDE.md` links to it. Write the canonical file here; Step
+4's host visit runs `booley init`, which creates or repairs the links. When you
+run this Step alone, have the user run `booley init` on the host afterward (a
+hand-written Sandbox runs it in place).
+
+**Inputs.** Read the existing canonical file and any Project Root `AGENTS.md`
+(migrate its content), `README.md`, the Project's glossary map and glossaries
+if it has any, `.booley/config/booley.toml`, the `.core`
+files, and `tests.toml`; list top-level directory names only when docs or
+config mention source or spec roots. A missing file is not an error. Do not
+read RTL, testbench, or test contents by default.
+
+**Template bullets.**
+
+- Follow the template's two sections. Keep its worktree bullet verbatim; omit
+  it only when worktree guidance is irrelevant.
+- Keep the `booley_status` bullet and the two Sandbox bullets ("Inside the
+  Sandbox…" and "If `booley_status` is absent…") verbatim. They tell the
+  Developer Agent how to point the user to files and changes, and why the
+  Booley Flows are missing on the host. Doctor warns if the "Inside the
+  Sandbox" bullet goes missing.
+- Keep the RISC-V reference-docs bullet verbatim only when `booley.toml`
+  selects `booley-sandbox-riscv`; otherwise remove it.
+- Keep the Metric-Driven Development bullet verbatim, adding it only when the
+  file does not already contain `booley cheat --metrics`. This holds for every
+  row 15 fate that leaves a canonical file, including leave, where the pointer
+  is the one line this step adds.
+
+**Content.** Only concrete, durable facts that change RTL work, in Booley's
+canonical terms. Gotchas come from an existing instruction file or the user's
+row 15 answers, never inferred from the README, sources, or config. Omit repo
+maps and large directory listings, `booley init` or setup instructions, raw
+simulator command guesses, Developer Agent lifecycle or execution-mode
+instructions, generic verification or coding advice, duplicated README
+material, and Booley internals that do not guide daily RTL work. Fill what is
+confident, omit the rest, and report the omissions.
+
+**Writing.** Apply the fate row 15 decided for an existing canonical file
+(merge, overwrite, or leave) and show what is kept, removed, or added; for a
+new file, show all of it. The plan approval covers the write. The one
+exception: an existing file with no decided fate is a plan gap, so stop and ask
+before merging or overwriting (deviation rule). Report whether the file was
+created, merged, overwritten, or left unchanged, and whether a Project Root
+`AGENTS.md` is a tracked copy rather than a generated link.
+
 ### Presenting the draft
 
 Per the **onboarding voice** (SKILL.md) — assume the reader is new to Booley.
@@ -904,9 +960,6 @@ a review artifact (not a question):
   in the plan's §3. List `metrics.toml` with its row 6a tie.
 - A short note that leaving a Flow disabled (`enabled = false`) is expected at this stage and will be wired
   on by the per-Flow setup skills.
-
-If the user wants contributor guidance next, use Step 3 (AGENTS.md) after the
-approved config is on disk.
 
 ## Project configuration notes
 

@@ -6,7 +6,7 @@ RTL work; omit unknown or low-value details.
 Write it to canonical `<booley_dir>/config/AGENTS.md`; the Project Root
 normally gets generated links.
 
-The RISC-V and worktree bullets are conditional; `steps/3-agents-md.md`
+The RISC-V and worktree bullets are conditional; `steps/2-project-config.md`
 says when to keep each. The Metric-Driven Development bullet is unconditional.
 
 ```markdown

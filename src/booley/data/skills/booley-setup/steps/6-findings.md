@@ -1,5 +1,7 @@
 # Step 6 — Findings: triage, report, and optional issue draft
 
+Runs only in report mode (`Report: true`).
+
 The reporting step of setup. Everything recorded in the run's scratch notes
 (written after `booley cleanup prepare` creates the run root at the end of
 Step 0 Part D, through Step 5) gets turned into `.booley/common/SETUP-REPORT.md`
@@ -81,7 +83,7 @@ unverified row, never a success inferred from the requested configuration. The
 walkthrough and final summary use the same evidence rows, including deviations
 and failures.
 
-When the report is complete, mark Step 6 complete in the §3 execution ledger.
+When the report is complete, mark Step 6 `done` in §3.
 
 ## 3. Walk the user through their report
 

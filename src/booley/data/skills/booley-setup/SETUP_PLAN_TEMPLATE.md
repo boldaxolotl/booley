@@ -7,6 +7,7 @@
 - **Status:** draft
 - **Date:** <DD MMM YYYY>
 - **Mode:** interactive | unattended
+- **Report:** true | false
 - **Repo:** <path or URL, commit at plan time>
 
 ## 1. Feasibility
@@ -52,7 +53,6 @@
 | 17 | Turn off any Specialist (AI reviewer, coverage analyst) from the start? | Keep optional AI helpers available by default, or record the ones you deliberately disable. | Specialists explicitly disabled from the start (reviewer, …) |  |  |  |  |  |
 | 18 | Cross-check Booley's results against your existing scripts (parity check)? | Compare results after setup only when both paths use the same EDA tool; propose sim for an identical runnable script, otherwise none. | Parity check (optional): native EDA-tool match per phase → tier, else `none` |  |  |  |  |  |
 | 19 | Which account pays for the AI agents? | Preserve a recorded billing policy; ask only when it is missing. | Agent backend: preserve a recorded `[agent] auth`; ask only for a missing value |  |  |  |  |  |
-| 21 | Keep setup's scratch evidence, or clean it up? | Preserve durable configuration and reports; minimal removes the run's scratch root, while diagnostic keeps it. | Setup artifact retention: `minimal` (recommended) or `diagnostic` |  |  |  |  |  |
 | 23 | Swap generic cells for your foundry library's cells (Tech Cell Replacement)? | Record one shared mapping and evidence for all synthesis builds; not applicable when synthesis is disabled. | Tech Cell Replacement: one Project-wide mapping shared by enabled synthesis Targets; `evidence-forced: not applicable` when synthesis is disabled |  |  |  |  |  |
 
 <!-- Repo-specific rows: continue numbering from 24 (git submodules, generator
@@ -130,7 +130,7 @@
 
 ### Execution-time checks
 
-<!-- Verifications that need the Sandbox and therefore run during Steps 2–4.
+<!-- Verifications that need the Sandbox and therefore run during Steps 2 and 4.
      A failed check that contradicts a decision triggers the stop-and-ask
      deviation rule. -->
 
@@ -159,18 +159,16 @@
 | --- | --- | --- |
 | | | |
 
-### Execution ledger
+### Execution status
 
-<!-- One resumable state machine for Steps 1–7 and cleanup. A plan without a
-     run ID has no cleanup. -->
+<!-- One status per execution Step, `pending | done | skipped`. A Step records
+     `done` when it finishes; Step 1 records `skipped` when the plan keeps the
+     base image, and Step 5 when row 18 is `none`. A resume starts at the first
+     `pending` Step. Report mode (`Report: true`) adds these lines:
+     `- **Step 6 status:** pending`, `- **Run ID:** <id>`,
+     `- **Scratch root:** <path>`, `- **Final disposition:** <unset>`. -->
 
-- **Run ID:** <unset>
-- **Scratch root:** <unset>
 - **Step 1 status:** pending
 - **Step 2 status:** pending
-- **Step 3 status:** pending
 - **Step 4 status:** pending
 - **Step 5 status:** pending
-- **Step 6 status:** pending
-- **Step 7 status:** pending
-- **Final disposition:** <unset>
