@@ -119,11 +119,11 @@ def test_stage_bad_run_overlay_shadows_runtime_assets_without_mutating_them(
 
 
 @_SYMLINKS
-def test_doctor_shadow_keeps_projected_core_outside_generation(
+def test_doctor_shadow_keeps_root_core_outside_generation(
     tmp_path: Path, bad_booley_dir: Path
 ) -> None:
-    projected = tmp_path / ".booley-projected-demo.core"
-    projected.write_text("generated core\n", encoding="utf-8")
+    root_core = tmp_path / "demo.core"
+    root_core.write_text("authored core\n", encoding="utf-8")
     generation_parent = bad_booley_dir / "build" / "edalize" / "sim" / "slot" / "g"
     generation_parent.mkdir(parents=True)
     generation = generation_parent / "abcd"
@@ -132,7 +132,7 @@ def test_doctor_shadow_keeps_projected_core_outside_generation(
 
     selftest_overlay.stage_bad_run_overlay(bad_booley_dir, "sim", tmp_path, shadow)
 
-    assert (shadow / projected.name).is_symlink()
+    assert (shadow / root_core.name).is_symlink()
     assert not any(generation.rglob("*.core"))
 
 

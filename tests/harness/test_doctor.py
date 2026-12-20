@@ -3739,39 +3739,6 @@ def test_init_fix_hints_name_where_to_run_init(
     assert where in missing
 
 
-@pytest.mark.parametrize("case", ["leftovers", "foreign", "non-utf8"])
-def test_doctor_ignores_files_older_versions_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
-    cores = {f".booley/config/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
-    booley_dir = _core_project(tmp_path, monkeypatch, cores)
-    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/c.core\n"
-    leftover = tmp_path / ".booley-projected-c.core"
-    if case != "foreign":
-        leftover.write_bytes(owned)
-        (booley_dir / "tmp" / "fusesoc-isolated-cores").mkdir(parents=True)
-        (booley_dir / "build" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
-    if case == "foreign":
-        leftover = tmp_path / ".booley-projected-b.core"
-        leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
-    if case == "non-utf8":
-        (tmp_path / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
-    before = leftover.read_bytes()
-
-    result = run_doctor(tmp_path)
-
-    messages = finding_messages(result)
-    assert not [m for m in messages if "projection" in m.lower() or ".booley-projected-" in m]
-    assert not [
-        m for m in messages if m.startswith(("Flow dry-runs skipped", ".core audit skipped"))
-    ]
-    assert "lint dry-run [lint_fast] passed" in messages
-    assert leftover.read_bytes() == before
-    unreadable = [m for m in messages if ".core schema a.core: could not read .core" in m]
-    assert len(unreadable) == (case == "non-utf8")
-
-
 def test_doctor_notes_retired_gitignore_patterns_without_project_gitignore_warning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

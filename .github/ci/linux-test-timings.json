@@ -244,7 +244,7 @@
     "tests/flows/sim/test_execution_engine.py::test_lease_wait_reports_and_is_bounded_by_the_build_timeout": 1.005,
     "tests/flows/sim/test_execution_engine.py::test_legacy_selector_root_is_preserved_but_not_used": 1.103,
     "tests/flows/sim/test_execution_engine.py::test_private_build_releases_its_lease_and_launches_many_times": 2.998,
-    "tests/flows/sim/test_execution_engine.py::test_projected_core_bad_overlay_reaches_design_failure": 9.373,
+    "tests/flows/sim/test_execution_engine.py::test_non_root_runtime_bad_overlay_reaches_design_failure": 9.373,
     "tests/flows/sim/test_execution_engine.py::test_real_icarus_declarations_build_authorize_and_launch_as_icarus[legacy-tool-api]": 1.121,
     "tests/flows/sim/test_execution_engine.py::test_real_icarus_declarations_build_authorize_and_launch_as_icarus[modern-flow-api]": 1.246,
     "tests/flows/sim/test_execution_engine.py::test_two_targets_never_launch_stale_image_after_equal_mtime_edit": 4.16,
