@@ -1442,9 +1442,20 @@ fn value_result_renders_text_and_json() {
     );
 
     cfg.async_mode = true;
+    cfg.at_time_is_cycle = false;
+    let error_lines = |cfg: &ExtractConfig| run(cfg).1.err().expect("query error").lines();
+    for (time, line) in [
+        (-1, "ERROR: value time -1 is outside simulation range"),
+        (99, "ERROR: value time 99 is beyond simulation range"),
+    ] {
+        cfg.at_time = Some(time);
+        cfg.at_str = Some(time.to_string());
+        assert_eq!(error_lines(&cfg), [line]);
+    }
+
     cfg.virtual_defs = owned(&["v=nosuch"]);
     assert_eq!(
-        run(&cfg).1.err().expect("bad virtual").lines(),
+        error_lines(&cfg),
         ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
     );
 }

@@ -674,7 +674,8 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
-        // The `value` scope line is dropped; its errors are not.
+        // The `value` scope line and total-miss error are dropped; its other
+        // errors are not.
         ("value", &["-s", "data", "--at", "1t", "--async"], 0),
         ("value", &["-s", "data", "--at", "99t", "--async"], 101),
         (

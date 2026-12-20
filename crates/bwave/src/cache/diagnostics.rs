@@ -76,7 +76,8 @@ pub(super) enum QueryError {
 }
 
 impl QueryError {
-    /// The stderr lines: `ERROR: ...`, then one indented line per hint.
+    /// The stderr lines: `ERROR: ...`, then any hints: indented lines for a
+    /// total miss, a `HINT:` line for a time error.
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
             Self::BadPattern(error) => vec![format!("ERROR: {error}")],
