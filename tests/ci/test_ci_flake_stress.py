@@ -223,33 +223,45 @@ def test_cost_charges_recorded_time_and_the_default_per_unrecorded_function(
         "class TestGroup:\n    def test_member(self): pass\n",
         encoding="utf-8",
     )
-    model = tmp_path / "timings.json"
-    model.write_text(
-        '{"schema": 1, "default_seconds": 0.5, "tests": {'
-        '"tests/test_mixed.py::test_slow[1]": 30.0, "tests/test_mixed.py::test_slow[2]": 20.0,'
-        '"tests/test_other.py::test_fast": 99.0}}',
-        encoding="utf-8",
+    durations = tmp_path / "durations"
+    durations.mkdir()
+    (durations / "windows.json").write_bytes(
+        b'{"tests/test_mixed.py::test_slow[1]": 30.0, "tests/test_mixed.py::test_slow[2]": 20.0,'
+        b'"tests/test_other.py::test_fast": 99.0}'
+    )
+    (durations / "linux.json").write_bytes(
+        b'{"tests/test_mixed.py::test_slow[1]": 10.0,'
+        b'"tests/test_mixed.py::TestGroup::test_member": 7.0}'
     )
 
-    linux = tmp_path / "linux-timings.json"
-    linux.write_text(
-        '{"schema": 1, "default_seconds": 0.5, "tests": {'
-        '"tests/test_mixed.py::test_slow[1]": 10.0,'
-        '"tests/test_mixed.py::TestGroup::test_member": 7.0}}',
-        encoding="utf-8",
-    )
+    costs = module_costs(["tests/test_mixed.py"], tmp_path, durations)
 
-    costs = module_costs(["tests/test_mixed.py"], tmp_path, (model, linux))
-
-    assert costs == {"tests/test_mixed.py": 57.5}
+    assert costs == {"tests/test_mixed.py": 58.0}
+    assert module_costs(["tests/test_mixed.py"], tmp_path, None) == {"tests/test_mixed.py": 3.0}
+    assert module_costs(["tests/test_mixed.py"], tmp_path, tmp_path / "absent") == {
+        "tests/test_mixed.py": 3.0
+    }
 
 
-def test_malformed_timing_model_is_rejected(tmp_path: Path) -> None:
-    model = tmp_path / "timings.json"
-    model.write_text('{"schema": 1, "default_seconds": 1.0}', encoding="utf-8")
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"not json",
+        b"\xff",
+        b"[]",
+        b'{"": 1.0}',
+        b'{"t::a": "1"}',
+        b'{"t::a": true}',
+        b'{"t::a": -1}',
+        b'{"t::a": NaN}',
+        b'{"t::a": Infinity}',
+    ],
+)
+def test_malformed_durations_are_rejected(tmp_path: Path, content: bytes) -> None:
+    (tmp_path / "linux.json").write_bytes(content)
 
-    with pytest.raises(ValueError, match="tests must be an object"):
-        module_costs(["tests/test_a.py"], tmp_path, (model,))
+    with pytest.raises(ValueError, match=r"linux\.json"):
+        module_costs(["tests/test_a.py"], tmp_path, tmp_path)
 
 
 def test_the_registry_is_read_without_importing_it(tmp_path: Path) -> None:

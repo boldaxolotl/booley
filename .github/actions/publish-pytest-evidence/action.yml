@@ -6,11 +6,7 @@ inputs:
     description: Human-readable test leg label used in the execution summary.
     required: true
   publish-shard:
-    description: Whether to upload shard-selection and timing evidence.
-    required: false
-    default: "false"
-  publish-timing:
-    description: Whether to upload complete-suite per-test phase timing evidence.
+    description: Whether to upload shard-selection evidence.
     required: false
     default: "false"
   shard-group:
@@ -18,7 +14,7 @@ inputs:
     required: false
     default: ""
   shard-index:
-    description: Zero-based shard index used in the evidence artifact name.
+    description: One-based shard index used in the evidence artifact name.
     required: false
     default: ""
 
@@ -53,20 +49,12 @@ runs:
         path: ${{ runner.temp }}/flaky/
         if-no-files-found: ignore
 
-    - name: Upload shard selection and timing evidence
+    - name: Upload shard selection evidence
       if: always() && inputs.publish-shard == 'true'
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: shard-${{ inputs.shard-group }}-${{ inputs.shard-index }}
         path: ${{ runner.temp }}/shard/
-        if-no-files-found: error
-
-    - name: Upload pytest phase timing evidence
-      if: always() && inputs.publish-timing == 'true'
-      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-      with:
-        name: pytest-timing-${{ inputs.label }}
-        path: ${{ runner.temp }}/timing/
         if-no-files-found: error
 
     - name: Upload worker timeout diagnostics
