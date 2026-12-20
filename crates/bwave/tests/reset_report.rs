@@ -718,7 +718,8 @@ fn queries_keep_stream_order() {
         format!("{limit}5 clk 1\n# scope: tb\n# 1 matches found\n")
     );
     // A long one: the warning lands where the row buffer stood, between the
-    // flushed rows and the buffered tail.
+    // flushed rows and the buffered tail. 16373 ends the last whole row that
+    // two 8 KiB row buffers had handed to line-buffered stdout.
     let (_long_dir, long) = store(&[("data", 1)], &[(0, "0 data")], 30000);
     let mut rows: String = (0..1500)
         .map(|i| format!("{} clk 1\n", 5 + 10 * i))

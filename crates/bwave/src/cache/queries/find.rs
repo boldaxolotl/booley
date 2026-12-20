@@ -145,7 +145,7 @@ pub(in crate::cache) fn find_result(
     let streams = resolve_target_streams(cache, &bank, find_pattern)?;
 
     // A missing target historically emits its error envelope before validating
-    // watched selectors unless query_config already validated explicit selectors.
+    // watched selectors unless resolve_query_config already validated explicit selectors.
     let mut warnings = if cfg.json_format
         && (!streams.is_empty() || compile_patterns(&cfg.patterns, cache.scope_prefix()).is_ok())
     {

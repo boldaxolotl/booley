@@ -1505,6 +1505,13 @@ fn find_result_renders_text_and_json() {
         ..rising.clone()
     };
     assert_eq!(text(&first), pair("5 clk 1\n", "# scope: tb\n"));
+    let data = json(&first)["data"].clone();
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["first_only"], true);
+    assert_eq!(
+        data["matches"],
+        serde_json::json!([{"time": 5, "name": "clk", "value": "1"}])
+    );
     let count = ExtractConfig {
         count_only: true,
         ..rising.clone()
