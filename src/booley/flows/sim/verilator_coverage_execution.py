@@ -240,6 +240,11 @@ class VerilatorCoverageExecution:
         """Install an attempt-owned publisher before any coverage run starts."""
         self._pre_sim_evidence_sink = sink
 
+    def pin_generation(self, holder: Path) -> Mapping[str, str]:
+        """Pin the last build's generation to *holder* while its build lease is held."""
+        assert self._group is not None, "a built coverage group has a generation"
+        return self._group.pin_generation(holder)
+
     def build_recovery_document(self) -> Mapping[str, object]:
         """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
         assert self._group is not None, "a built coverage group has build recovery evidence"

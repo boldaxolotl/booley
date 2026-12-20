@@ -222,3 +222,7 @@ warnings_as_errors = false   # default true
 `warnings_as_errors = false` makes a warnings-only run exit `0`, so a CI gate
 fails only on `FAIL` and `ERROR`. The console and report still show every
 warning, and `lint_report.json` still records `passed: false`.
+
+`booley doctor --deep` also checks that lint can fail: it lints a built-in
+known-bad file under these settings, `warnings_as_errors = false` included. See
+[Self-test fixtures](DOCTOR.md#self-test-fixtures).

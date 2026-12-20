@@ -26,6 +26,7 @@ from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
+from booley.flows import endpoint_cli
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
@@ -149,18 +150,12 @@ class Specialist(McpTool):
     JOB_CLASS = job_slots.CLASS_MEMORY
     uses_resource_history = False
 
-    def _concurrent_agent_calls(self) -> int:
-        """Maximum concurrent Agent CLI calls this invocation may run."""
-        return 1
-
     def _memory_admission_plan(
         self,
         project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
         requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
-        fanout = self._concurrent_agent_calls()
-        self._admitted_concurrency = fanout
-        return measure_specialist_claim(fanout)
+        return measure_specialist_claim()
 
     # Default max conversation turns
     default_max_turns: int | None = None
@@ -188,14 +183,6 @@ class Specialist(McpTool):
         self._last_session_id: str | None = None
         # The model the latest agent call ran on (and any [models] list fallback).
         self._model_run: ModelRun | None = None
-        # Concurrent agent calls (one per Reviewer guide kind) share the totals above.
-        self._usage_lock = threading.Lock()
-        self._thread_model_run = threading.local()
-        self._admitted_concurrency: int | None = None
-
-    def reset_report_metadata(self) -> None:
-        super().reset_report_metadata()
-        self._admitted_concurrency = None
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -227,6 +214,28 @@ class Specialist(McpTool):
             help_text=self._timeout_help_text(),
         )
         self._add_agent_args(parser)
+
+    def transport_arguments(
+        self, values: dict[str, Any], *, work_dir: str | None, transcript_dir: Path | None
+    ) -> argparse.Namespace:
+        """The arguments the parser yields for an MCP call with the input *values*.
+
+        Only for the built-in Specialists, whose input models name parser dests
+        and which take no ``--target``.
+        """
+        args = argparse.Namespace(
+            **{
+                "work_dir": Path.cwd() if work_dir is None else Path(work_dir),
+                "report_dir": None,
+                "instruction": "",
+                "transcript_dir": transcript_dir,
+                "max_turns": self.default_max_turns,
+                "timeout_ms": self.default_timeout * 1000,
+                **values,
+            }
+        )
+        endpoint_cli.collapse_steer(args)
+        return args
 
     def _max_turns_explicit(self) -> bool:
         return bool(getattr(self._args, "_max_turns_explicit", False))
@@ -464,16 +473,8 @@ class Specialist(McpTool):
                 self.emit_progress(f"trying [models] entry {model} on {cli}")
             return self._invoke_agent_once(call_params, on_event)
 
-        result, model_run = call_with_fallback(settings, self.name, attempt)
-        with self._usage_lock:
-            self._model_run = model_run
-        # Concurrent calls share ``_model_run``; each thread also keeps the model its own call ran on.
-        self._thread_model_run.value = model_run
+        result, self._model_run = call_with_fallback(settings, self.name, attempt)
         return result
-
-    def last_call_model_run(self) -> ModelRun | None:
-        """The model the calling thread's latest ``_invoke_agent`` ran on."""
-        return getattr(self._thread_model_run, "value", None)
 
     def _on_agent_workspace(self, workspace_cwd: Path) -> None:
         """Hook invoked inside an isolated snapshot right before the agent call runs."""
@@ -517,13 +518,12 @@ class Specialist(McpTool):
         # standalone runs a real persistence path, anything non-str would now
         # reach `Path.write_text` and raise instead of being quietly ignored.
         session_id = getattr(result, "session_id", None)
-        with self._usage_lock:
-            self._total_input_tokens += getattr(result, "input_tokens", 0)
-            self._total_output_tokens += getattr(result, "output_tokens", 0)
-            self._total_cached_tokens += getattr(result, "cached_tokens", 0)
-            self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
-            self._total_cost_usd += getattr(result, "cost_usd", 0.0)
-            self._last_session_id = session_id if isinstance(session_id, str) else None
+        self._total_input_tokens += getattr(result, "input_tokens", 0)
+        self._total_output_tokens += getattr(result, "output_tokens", 0)
+        self._total_cached_tokens += getattr(result, "cached_tokens", 0)
+        self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
+        self._total_cost_usd += getattr(result, "cost_usd", 0.0)
+        self._last_session_id = session_id if isinstance(session_id, str) else None
         return result
 
     # --- Session persistence helpers ---
@@ -717,7 +717,6 @@ def parent_death_watchdog(label: str, interval: float = _PARENT_WATCHDOG_INTERVA
     No-op when disabled by env, on Windows (no reparenting to observe), or
     when already parented to init (nothing left to lose).
     """
-    import threading
 
     if (os.environ.get(_PARENT_WATCHDOG_ENV, "") or "").strip() in {"0", "false", "no"}:
         yield

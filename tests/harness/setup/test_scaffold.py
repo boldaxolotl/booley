@@ -46,11 +46,8 @@ from tests.session_issuance_support import SANDBOX_IMAGE_ID, issue_project, sand
 from tests.subprocess_budget import run_bounded_child
 
 
-def _resolve(root, selector, build_root, *, doctor_private=False):
-    with pytest.MonkeyPatch.context() as patch:
-        if doctor_private:
-            patch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
-        handle = TargetCatalog.build(root).select(selector)
+def _resolve(root, selector, build_root):
+    handle = TargetCatalog.build(root).select(selector)
     return target_setup.resolve_target_handle(handle, build_root=build_root)
 
 
@@ -153,8 +150,6 @@ def test_default_combo_files_and_shapes() -> None:
         "tb/tb_my_ip.sv",
         "tb/sim_main.cpp",
         "my_ip.core",
-        "verif/booley_doctor_selftest.core",
-        "verif/booley_doctor_selftest/lint_bad.sv",
         "constraints/my_ip.sdc",
         ".booley/config/booley.toml",
         ".booley/config/tests.toml",
@@ -246,38 +241,20 @@ def test_sim_bad_overlay_only_injects_the_reset_defect() -> None:
         ("verible", False, ("lint_my_ip",)),
     ],
 )
-def test_scaffold_supplies_doctor_fail_path_fixtures(
-    tmp_path: Path, monkeypatch, lint_eda_tool: str, style_lint: bool, lint_targets: tuple
+def test_scaffold_supplies_only_the_sim_fail_path_fixture(
+    tmp_path: Path, lint_eda_tool: str, style_lint: bool, lint_targets: tuple
 ) -> None:
-    """Doctor's --deep self-test finds both fixtures; only Doctor sees the bad lint Target."""
+    """Doctor's lint fail path is built in; only the sim overlay is scaffolded."""
     files = scaffold_files(_choices(lint_eda_tool=lint_eda_tool, style_lint=style_lint))
     _write(tmp_path, files)
 
     assert selftest_overlay.has_bad_overlay(tmp_path / ".booley", "sim")
     assert target_matrix.doctor_targets(tmp_path, "lint") == lint_targets
-    core = _core(files)
-    assert "lint_selftest_bad" not in core["targets"]
-    selftest_core = yaml.safe_load(files["verif/booley_doctor_selftest.core"])
-    lint_bad = selftest_core["targets"]["lint_selftest_bad"]
-    assert lint_bad == {
-        "flow": "lint",
-        "flow_options": {"tool": lint_eda_tool, "booley": {"doctor_selftest": True}},
-        "filesets": ["lint_selftest_bad"],
-        "toplevel": "my_ip_lint_selftest_bad",
-    }
-    # An HDL file type keeps Lint from excluding the bad source it must fail on.
-    assert selftest_core["filesets"]["lint_selftest_bad"]["files"] == [
-        {"booley_doctor_selftest/lint_bad.sv": {"file_type": "systemVerilogSource"}}
-    ]
-    assert "lint_selftest_bad" not in core["filesets"]
-    assert core_schema_errors(tmp_path / "verif/booley_doctor_selftest.core") == []
+    assert not [path for path, text in files.items() if "doctor_selftest" in text]
 
     public = {handle.name for handle in TargetCatalog.build(tmp_path).list()}
     assert {"sim_my_ip", "synth_my_ip", *lint_targets} <= public
-    assert "lint_selftest_bad" not in public
-    assert "lint_selftest_bad" not in {entry.name for entry in collect_surface(tmp_path).entries()}
-    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
-    assert TargetCatalog.build(tmp_path).select("lint_selftest_bad").doctor_private
+    assert {entry.name for entry in collect_surface(tmp_path).entries()} == public
 
 
 def test_scaffold_sim_bad_overlay_replaces_the_staged_rtl(tmp_path: Path) -> None:
@@ -298,18 +275,19 @@ def test_scaffold_sim_bad_overlay_replaces_the_staged_rtl(tmp_path: Path) -> Non
     )
 
 
-def test_scaffold_lint_bad_target_resolves_from_dedicated_core(tmp_path: Path) -> None:
+def test_builtin_lint_fixture_resolves_beside_a_scaffold(tmp_path: Path, monkeypatch) -> None:
     pytest.importorskip("fusesoc")
     _write(tmp_path, scaffold_files(_choices()))
+    # Set for the whole test: the handle's snapshot covers the packaged core.
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.LINT_FIXTURE_KIND)
 
-    resolved = _resolve(tmp_path, "lint_selftest_bad", tmp_path / "build", doctor_private=True)
+    selector = doctor_selftest.LINT_FIXTURE_SELECTORS["verilator"]
+    resolved = _resolve(tmp_path, selector, tmp_path / "build")
 
-    assert resolved.vlnv == "::my_ip_booley_doctor_selftest:0"
+    assert resolved.vlnv == "booley:doctor:lint_fail_fixture:0"
     assert resolved.eda_tool == "verilator"
-    assert len(resolved.rtl_source_files) == 1
-    source = resolved.rtl_source_files[0]
-    normalized_source_name = source.name.replace("\\", "/")
-    assert normalized_source_name.endswith("/booley_doctor_selftest/lint_bad.sv")
+    (source,) = resolved.rtl_source_files
+    assert source.name.replace("\\", "/").endswith("lint_fail.v")
     assert source.absolute(resolved.build_root).is_file()
 
 

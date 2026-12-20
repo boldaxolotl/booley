@@ -1,0 +1,104 @@
+// tb_{{ c.name }} — self-checking testbench for the scaffold counter.
+//
+// Booley decides pass/fail by scanning stdout: print exactly ONE
+// `[SIM_RESULT] PASSED` or `[SIM_RESULT] FAILED` line, then $finish.
+// Test selection arrives as `+test_id=<index>` — the 0-based position of the
+// test name in `.booley/config/tests.toml` `[sim_{{ c.name }}] tests = [...]`.
+`timescale 1ns / 1ps
+
+module tb_{{ c.name }} #(
+    parameter int unsigned WIDTH = 8
+);
+
+  // 10 ns period = 100 MHz scaffold stimulus clock.
+  localparam int unsigned CLK_HALF_NS = 5;
+
+  logic             clk;
+  logic             rst_n;
+  logic             en;
+  logic [WIDTH-1:0] count;
+
+  int unsigned n_errors = 0;
+
+  // The DUT instance MUST be named `dut` — coverage tooling derives the
+  // `<tb_module>.dut.*` hierarchy from it (tb_style_guide.md §12).
+  {{ c.name }} #(
+      .WIDTH(WIDTH)
+  ) dut (
+      .clk  (clk),
+      .rst_n(rst_n),
+      .en   (en),
+      .count(count)
+  );
+
+  initial clk = 1'b0;
+  always #(CLK_HALF_NS) clk = ~clk;
+
+  // Watchdog: a hung test must FAIL, never stall the harness silently.
+  initial begin
+    #1ms;
+    $display("ERROR: watchdog timeout");
+    $display("[SIM_RESULT] FAILED");
+    $finish;
+  end
+
+  // Stimulus is driven on the falling edge so it can never race the DUT's
+  // rising-edge sampling. (The style guide prefers a clocking block; negedge
+  // driving is the portable equivalent that Icarus also handles.)
+  task automatic apply_reset();
+    en    = 1'b0;
+    rst_n = 1'b0;
+    repeat (3) @(negedge clk);
+    rst_n = 1'b1;
+    @(negedge clk);
+  endtask
+
+  task automatic check(input bit cond, input string what);
+    if (!cond) begin
+      n_errors++;
+      $display("ERROR: %s (count=%0d)", what, count);
+    end
+  endtask
+
+  // Test 0 — deterministic: reset clears the counter and it holds while idle.
+  task automatic test_reset();
+    apply_reset();
+    check(count == '0, "count not zero after reset");
+    repeat (5) @(negedge clk);
+    check(count == '0, "count changed while en=0");
+  endtask
+
+  // Test 1 — randomized enable pattern against a reference model, long enough
+  // to cover the wrap at 2**WIDTH (random vectors AND the edge case, §8).
+  task automatic test_count();
+    logic [WIDTH-1:0] expected;
+    apply_reset();
+    expected = '0;
+    for (int i = 0; i < 600; i++) begin
+      en = (($urandom % 4) != 0);  // ~75% enable duty
+      @(negedge clk);
+      if (en) expected = expected + {{ "{{" }}(WIDTH - 1) {1'b0}}, 1'b1};
+      check(count == expected, "count diverged from reference model");
+    end
+  endtask
+
+  initial begin
+    int unsigned test_id;
+    if (!$value$plusargs("test_id=%d", test_id)) test_id = 0;
+
+    case (test_id)
+      0: test_reset();
+      1: test_count();
+      default: begin
+        n_errors++;
+        $display("ERROR: unknown test_id %0d", test_id);
+      end
+    endcase
+
+    $display("tb_{{ c.name }}: test_id=%0d finished with %0d error(s)", test_id, n_errors);
+    if (n_errors == 0) $display("[SIM_RESULT] PASSED");
+    else $display("[SIM_RESULT] FAILED");
+    $finish;
+  end
+
+endmodule

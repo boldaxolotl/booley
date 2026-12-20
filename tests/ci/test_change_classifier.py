@@ -871,6 +871,8 @@ def test_riscv_image_input_requests_extended_image_smoke(path: str) -> None:
         (".github/scripts/verify_t3code_runtime.py", False),
         # The OpenROAD probe belongs to the standard image only.
         (".github/scripts/verify_openroad_runtime.sh", False),
+        # #7849: scaffold templates feed bwave-smoke's scaffold Verible e2e.
+        ("src/booley/data/scaffold/design.core.j2", False),
     ],
 )
 def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: bool) -> None:

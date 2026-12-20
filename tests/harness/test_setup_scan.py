@@ -74,11 +74,95 @@ _NATIVE_SYNTHESIS: dict[str, str | None] = {
     "syn.ys": "# synth later\nread_verilog rtl/top.sv; synth_xilinx\n",
 }
 
+_COCOTB_PYTEST: dict[str, str | None] = {
+    "requirements.txt": "# pins\ncocotb==1.8.1\npytest\n",
+    "docs/requirements-dev.txt": "# nothing pinned\n-r ../requirements.txt\n",
+    "pyproject.toml": '[project]\nname = "adder"\ndependencies = ["cocotb"]\n',
+    "tools/pyproject.toml": "[tool.ruff]\nline-length = 99\n",
+    "poetry/pyproject.toml": "[tool.poetry.dependencies]\n",
+    "dotted/pyproject.toml": '\ufeffproject.name = "x"\nproject."dependencies" = []\n',
+    "groups/pyproject.toml": '[dependency-groups]\ndev = ["pytest"]\n',
+    "inline/pyproject.toml": 'project = { dependencies = ["cocotb"] }\n',
+    "dynamic/pyproject.toml": '[project]\ndynamic = ["dependencies"]\n',
+    "broken/pyproject.toml": "[project\ndependencies = [\n",
+    "junk/pyproject.toml": "[project\n",
+    "rtl/adder.sv": "module adder; endmodule\n",
+    "tests/test_adder.py": (
+        "import os\n\nimport cocotb\nimport pytest\nfrom cocotb.triggers import Timer\n"
+    ),
+    "tests/test_bom.py": "\ufefffrom cocotb.clock import Clock\n",
+    "tests/runner.py": "from cocotb_test.simulator import run\n",
+    "tests/test_list.py": "import os, cocotb.handle as h, pytest  # both\n",
+}
+
+_SV_SENTINELS: dict[str, str | None] = {
+    "tb/tb_top.sv": (
+        "module tb_top;\n"
+        '  // $display("PASS");\n'
+        "  initial begin\n"
+        '    #100 $display("TIMEOUT: watchdog expired");\n'
+        "    $finish;\n"
+        "  end\n"
+        '  initial $display("*** TEST PASSED ***");\n'
+        '  final $error("TEST FAILED: %0d mismatches", errors);\n'
+        '  /* $display("FAIL in a block comment");\n'
+        '     $display("still a comment: FAIL"); */\n'
+        '  initial x = "a // b"; // $display("PASS in a trailing comment");\n'
+        r'  initial $display("\nALL_TESTS_PASSED");'
+        "\n"
+        '  initial $display("bypass password passive");\n'
+        "endmodule\n"
+    ),
+    "tb/uvm_top.sv": "module uvm_top;\n  initial run_test();\nendmodule\n",
+    "rtl/core.sv": (
+        "module core; // the testbench calls $finish\n"
+        "/* run_test() */\n"
+        '  initial $display("error-free");\n'
+        '  initial $display("call $finish or run_test() to stop, $readmemh(x, y)");\n'
+        # Unterminated and full of escaped quotes: scanned once, not once per quote.
+        '  initial $display("' + '\\"' * 100_000 + "\n"
+        "endmodule\n"
+    ),
+}
+
+_SUBMODULES_FIRMWARE: dict[str, str | None] = {
+    ".gitmodules": (
+        '[submodule "riscv-tests"]\n'
+        "\tpath = vendor/riscv-tests\n"
+        "\turl = https://example.invalid/riscv-tests.git\n"
+        '[submodule "fpu"]\n'
+        '\tpath = "vendor/fpu" # pinned\n'
+        "\turl = https://example.invalid/fpu.git\n"
+    ),
+    "firmware/start.S": "nop\n",
+    "firmware/main.c": "int main(void) { return 0; }\n",
+    "rtl/rom.sv": (
+        "module rom;\n"
+        "  logic [31:0] mem[4], boot[4];\n"
+        '  initial $readmemh("firmware/firmware.hex", mem);\n'
+        "  initial $readmemb(\n"
+        '    "rom/boot.mem", boot);\n'
+        '  // initial $readmemh("old.hex", mem);\n'
+        '  initial $readmemh({`DIR, "data.hex"}, mem);\n'
+        "endmodule\n"
+    ),
+    "docs/sw/notes.md": "software notes\n",
+    "sw/rom/x.c": "int x;\n",
+    "rtl/nested.sv": (
+        '  initial $readmemh($sformatf("%s/a,).hex", get_root()), mem);\n'
+        "  initial $readmemh(mem_file);\n"
+        "  initial $readmemh(broken(, mem;\n"
+    ),
+}
+
 # Files written after the commit: untracked ones count, ignored ones do not.
 _UNCOMMITTED = {
     "makefile-sv": {"tb/tb.sv": "module tb; endmodule\n", "out/gen.mk": "yosys\n"},
     "fusesoc-core": {"vendor/ip.core": "CAPI=2:\nname: [\n"},
     "native-synthesis": {},
+    "cocotb-pytest": {},
+    "sv-sentinels": {},
+    "submodules-firmware": {},
 }
 
 
@@ -93,6 +177,11 @@ def _document(**found: object) -> dict[str, object]:
         "native_synthesis": [],
         "toplevels": [],
         "skipped": [],
+        "testbenches": [],
+        "sentinels": [],
+        "python_requirements": [],
+        "submodules": [],
+        "firmware": [],
     }
     return {**empty, **found}
 
@@ -102,6 +191,18 @@ def _tool(tool: str, path: str, line: int) -> dict[str, object]:
 
 
 def _top(name: str, source: str, path: str, line: int) -> dict[str, object]:
+    return {"name": name, "source": source, "path": path, "line": line}
+
+
+def _testbench(flavor: str, path: str, line: int) -> dict[str, object]:
+    return {"flavor": flavor, "path": path, "line": line}
+
+
+def _sentinel(kind: str, text: str, line: int) -> dict[str, object]:
+    return {"kind": kind, "text": text, "path": "tb/tb_top.sv", "line": line}
+
+
+def _firmware(name: str, source: str, path: str, line: int) -> dict[str, object]:
     return {"name": name, "source": source, "path": path, "line": line}
 
 
@@ -175,6 +276,63 @@ _CASES = {
             ],
         ),
     ),
+    "cocotb-pytest": (
+        _COCOTB_PYTEST,
+        _document(
+            hdl_sources={".sv": 1},
+            testbenches=[
+                _testbench("cocotb", "tests/test_adder.py", 3),
+                _testbench("pytest", "tests/test_adder.py", 4),
+                _testbench("cocotb", "tests/test_bom.py", 1),
+                _testbench("cocotb", "tests/test_list.py", 1),
+                _testbench("pytest", "tests/test_list.py", 1),
+            ],
+            python_requirements=[
+                {"path": "broken/pyproject.toml", "line": 2},
+                {"path": "docs/requirements-dev.txt", "line": 1},
+                {"path": "dotted/pyproject.toml", "line": 2},
+                {"path": "groups/pyproject.toml", "line": 1},
+                {"path": "inline/pyproject.toml", "line": 1},
+                {"path": "poetry/pyproject.toml", "line": 1},
+                {"path": "pyproject.toml", "line": 3},
+                {"path": "requirements.txt", "line": 2},
+            ],
+        ),
+    ),
+    "sv-sentinels": (
+        _SV_SENTINELS,
+        _document(
+            hdl_sources={".sv": 3},
+            testbenches=[
+                _testbench("hdl", "tb/tb_top.sv", 5),
+                _testbench("hdl", "tb/uvm_top.sv", 2),
+            ],
+            sentinels=[
+                _sentinel("timeout", "TIMEOUT: watchdog expired", 4),
+                _sentinel("pass", "*** TEST PASSED ***", 7),
+                _sentinel("fail", "TEST FAILED: %0d mismatches", 8),
+                _sentinel("pass", r"\nALL_TESTS_PASSED", 12),
+            ],
+        ),
+    ),
+    "submodules-firmware": (
+        _SUBMODULES_FIRMWARE,
+        _document(
+            hdl_sources={".sv": 2},
+            submodules=[
+                {"dir": "vendor/riscv-tests", "path": ".gitmodules", "line": 2},
+                {"dir": "vendor/fpu", "path": ".gitmodules", "line": 5},
+            ],
+            firmware=[
+                _firmware("firmware", "directory", "firmware/main.c", 1),
+                _firmware('$sformatf("%s/a,).hex", get_root())', "$readmemh", "rtl/nested.sv", 1),
+                _firmware("firmware/firmware.hex", "$readmemh", "rtl/rom.sv", 3),
+                _firmware("rom/boot.mem", "$readmemb", "rtl/rom.sv", 4),
+                _firmware('{`DIR, "data.hex"}', "$readmemh", "rtl/rom.sv", 7),
+                _firmware("sw", "directory", "sw/rom/x.c", 1),
+            ],
+        ),
+    ),
 }
 
 
@@ -213,7 +371,7 @@ def _snapshot(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_setup_scan_exists_only_while_its_flag_is_on_and_writes_nothing(
+def test_setup_scan_exists_only_while_its_flag_is_on(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
@@ -230,9 +388,7 @@ def test_setup_scan_exists_only_while_its_flag_is_on_and_writes_nothing(
     assert not re.search(r"^  setup\s", capsys.readouterr().out, re.M)
 
     feature_flags.enable(repo / ".booley", "setup-command")
-    before = _snapshot(repo)
     assert _scan(monkeypatch, capsys)
-    assert _snapshot(repo) == before
     assert run_booley(monkeypatch, "--help") == 0
     assert re.search(r"^  setup\s", capsys.readouterr().out, re.M)
 
@@ -248,12 +404,18 @@ def test_setup_scan_reports_candidates_with_evidence(
     files, expected = _CASES[case]
     repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, files)
     _write(repo, _UNCOMMITTED[case])
+    if case == "submodules-firmware":
+        # A gitlink, as Git records a submodule that is not checked out.
+        gitlink = f"160000,{git(repo, 'rev-parse', 'HEAD')},vendor/riscv-tests"
+        git(repo, "update-index", "--add", "--cacheinfo", gitlink)
     # From a subdirectory the scan still covers the whole repository.
     below = repo / ".booley" / "config"
     monkeypatch.setenv("BOOLEY_DIR", str(repo / ".booley"))
     monkeypatch.chdir(below)
 
+    before = _snapshot(repo)
     assert _scan(monkeypatch, capsys) == expected
+    assert _snapshot(repo) == before
 
 
 def test_setup_scan_reads_inherited_and_malformed_content(

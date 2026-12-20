@@ -20,7 +20,15 @@ from mcp import MCPError
 from mcp.types import INVALID_PARAMS, CallToolResult
 
 from booley.flows import progress_lifecycle
-from booley.mcp import _bootstrap, catalog, catalog_worker, endpoint_process, job_lifecycle
+from booley.mcp import (
+    _bootstrap,
+    _job_dispatch,
+    catalog,
+    catalog_worker,
+    endpoint_process,
+    job_lifecycle,
+    job_results,
+)
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
@@ -998,6 +1006,48 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
+_PRE_SIM_COUNTS = {"pre_sim_total": 1, "pre_sim_current": 1, "pre_sim_preview_truncated": False}
+_SIM_STUB = {"grade": "pass", "simulation_record_id": "record-1"}
+_FULL_SIM = {
+    "flow": "sim",
+    "passed": True,
+    "detail": {
+        **_PRE_SIM_COUNTS,
+        "pre_sim_lines": ["PRE-SIM ok"],
+        "pre_sim_runs": [{"output": "ok"}],
+        "records": {"sim": {**_SIM_STUB, "observations": [{"test": "t"}]}},
+    },
+}
+
+
+@pytest.mark.parametrize("entry", ["sim", "booley_poll"])
+def test_sim_completion_sends_the_trimmed_report(app, monkeypatch, tmp_path, entry):
+    """The completion is trimmed; the report on disk stays whole."""
+    reports = tmp_path / "runtime" / "flow-reports"
+    stored = reports / "sim" / "1" / "report.json"
+
+    def store(run_id: str) -> None:
+        _write_report_files(reports, {"sim/1/report.json": {**_FULL_SIM, "run_id": run_id}})
+
+    async def child(_cmd, *, env, **_kwargs):
+        store(env["BOOLEY_RUN_ID"])
+        return (0, "DONE", "", False)
+
+    if entry == "sim":
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+        mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+        payload = mcp_runner_fake.call(app, "sim", {"target": "sim"})
+    else:
+        _write_job("sim-i", **_FINISHED)
+        store("sim-i")
+        payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
+
+    assert payload.structured_content["reports"][0]["detail"] == {
+        **_PRE_SIM_COUNTS,
+        "records": {"sim": _SIM_STUB},
+    }
+    assert json.loads(stored.read_text(encoding="utf-8"))["detail"] == _FULL_SIM["detail"]
+
 
 @pytest.mark.parametrize(
     ("nested", "pid", "prior", "report_s", "status", "exit_code"),
@@ -1526,3 +1576,72 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
         assert list(tmp_path.iterdir()) == []
     else:
         assert log.read_text(encoding="utf-8").splitlines() == ["to-agent"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        pytest.param(
+            "reviewer",
+            {"spec": "a.md", "spec_text": "b"},
+            "spec_text",
+            id="reviewer-spec-and-spec-text",
+        ),
+        pytest.param(
+            "mutation", {"target": "a", "count": "many"}, "count", id="mutation-count-word"
+        ),
+        pytest.param(
+            "sim",
+            {"target": "a", "no_waivers": True},
+            "no_waivers requires coverage",
+            id="sim-no-waivers-without-coverage",
+        ),
+    ],
+)
+def test_model_invalid_builtin_call_is_refused_before_any_process(
+    app, monkeypatch, tool, arguments, message
+):
+    calls = mcp_runner_fake.install(monkeypatch)
+
+    payload = asyncio.run(app(tool, arguments, None, None))
+
+    assert payload.is_error
+    assert _text(payload).startswith("Invalid tool arguments")
+    assert message in _text(payload)
+    assert calls == []
+    assert jobrec.list_records(root=session_jobs_dir()) == []
+
+
+# The literal command forms are the durable record format a server upgrade must match.
+_LEGACY_SIM = ["python", "-m", "booley.flows.sim.flow", "--target", "a"]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "arguments"),
+    [
+        pytest.param(_LEGACY_SIM, {"target": "a"}, id="legacy-argv"),
+        pytest.param(
+            _LEGACY_SIM, {"target": "a", "dry_run": False}, id="legacy-argv-explicit-default"
+        ),
+        pytest.param(
+            ["python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", '{"target":"a"}'],
+            {"target": "a"},
+            id="builtin-call",
+        ),
+    ],
+)
+def test_call_attaches_to_a_live_job_of_either_command_form(app, monkeypatch, recorded, arguments):
+    calls = mcp_runner_fake.install(monkeypatch)
+    # No /proc entry owns this PID, so the record's argv cannot be contradicted
+    # and the Job reads as live.
+    for module in (job_results, _job_dispatch):
+        alive = lambda pid: pid == _FAKE_CHILD_PID  # noqa: E731 — keeps the patch on one line
+        monkeypatch.setattr(module, "is_pid_alive", alive)  # boundary: process table
+    _write_job("live-job", argv=recorded, pid=_FAKE_CHILD_PID)
+
+    text = _text(asyncio.run(app("sim", arguments, None, None)))
+
+    assert calls == []
+    assert [record.run_id for record in jobrec.list_records(session_jobs_dir())] == ["live-job"]
+    assert text.startswith("RUNNING")
+    assert "live-job" in text

@@ -45,6 +45,10 @@ def requested_targets(argv: Sequence[str]) -> str | None:
             if value:
                 targets.append(value)
         index += 1
+    if not targets:
+        value = jobrec.call_input(list(argv)).get("target")
+        if isinstance(value, str) and value.strip():
+            targets.append(value.strip())
     return ", ".join(targets) or None
 
 

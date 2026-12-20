@@ -61,25 +61,27 @@ def _exempt_ids(tree: ast.AST) -> set[int]:
     return ids
 
 
-@pytest.mark.parametrize("slug", ["goal-mode", "stealth"])
+@pytest.mark.parametrize("slug", ["goal-mode", "stealth", "features", "specialists", "worktrees"])
 def test_retired_guide_is_gone_and_unlinked(slug: str) -> None:
-    """A retired user guide and every registration or link that pointed at it are gone."""
+    """A retired user guide and every registration, sidebar parent or link to it are gone."""
     file = f"{slug.upper()}.md"
     assert not (USER_DOCS_DIR / file).exists()
     assert file not in {doc.file for doc in USER_DOCS}
+    assert file not in {doc.parent for doc in USER_DOCS}
     assert slug not in {doc.slug for doc in USER_DOCS}
     assert not any(file in target for target in SHIPPED_DOCS)
     assert not any(file in target for target in PLAIN_TEXT_TARGETS)
     landing = REPO_ROOT / "website/docs/docs/index.md"
-    roots = (SOURCE_ROOT, USER_DOCS_DIR, REPO_ROOT / "docs/internals")
+    roots = (SOURCE_ROOT, USER_DOCS_DIR, REPO_ROOT / "docs/internals", REPO_ROOT / "qa")
+    paths = [path for root in roots for path in sorted([*root.rglob("*.md"), *root.rglob("*.py")])]
+    site_link = re.compile(rf"(?:docs/|\.\./){re.escape(slug)}/")
     linked = [
         str(path.relative_to(REPO_ROOT))
-        for root in roots
-        for path in sorted([*root.rglob("*.md"), *root.rglob("*.py")])
+        for path in [*paths, REPO_ROOT / "README.md", REPO_ROOT / "docs/GLOSSARY.md"]
         if "validation" not in path.parts
         and (
             file in path.read_text(encoding="utf-8")
-            or f"{slug}/" in path.read_text(encoding="utf-8")
+            or site_link.search(path.read_text(encoding="utf-8"))
         )
     ]
     assert linked == []

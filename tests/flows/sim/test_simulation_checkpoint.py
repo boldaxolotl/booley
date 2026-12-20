@@ -30,6 +30,7 @@ from booley.runtime.job_slots import SlotStore
 from tests.flows.sim import fault_point_support, test_coverage_transaction
 from tests.flows.sim import simulation_record_test_support as support
 from tests.flows.sim import test_simulation_record_manifest_codec as codec_support
+from tests.flows.sim.leased_session import UNKEYED_KEY
 from tests.flows.sim.simulation_record_test_support import recovery_of
 from tests.time_budget import hang_guard_s, scaled
 
@@ -1158,6 +1159,20 @@ def _assert_completed_with_t0_skipped(sim_json: Path) -> None:
     states = _read_json(sim_json)["checkpoint"]["work_item_states"]
     assert [i["state"] for i in states] == ["complete", "complete"]
     assert states[0]["attempt_count"] == 1
+    _assert_first_build_stays_recorded(sim_json.parents[5], sim_json)
+
+
+def _assert_first_build_stays_recorded(root: Path, sim_json: Path) -> None:
+    """Both results name the generation they ran on; the variant keeps the first."""
+    checkpoint = _read_json(sim_json)["checkpoint"]
+    t0, t1 = (item["result"]["build_generation"] for item in checkpoint["work_item_states"])
+    assert t0["build_identity_key"] == t1["build_identity_key"] == UNKEYED_KEY
+    assert t0["generation"] != t1["generation"]  # the resume rebuilt
+    (variant,) = {item["build_variant_id"] for item in checkpoint["work_items"]}
+    assert checkpoint["build_generations"] == {variant: t0}
+    for built in (t0, t1):
+        pattern = f".booley/build/edalize/sim/*/g/{built['generation']}"
+        assert len(list(root.glob(pattern))) == 1
 
 
 def _run_kept(run: Path) -> bool:
@@ -1209,8 +1224,58 @@ def _resume_traced_plain_run(plain_root: Path, monkeypatch: pytest.MonkeyPatch) 
     return sim_json
 
 
+def test_variant_generation_entry_follows_committed_results_only(tmp_path: Path) -> None:
+    """A failed write records no generation; a recovered result records its own."""
+    from booley.flows.sim.record import SimulationCheckpointWriter
+    from booley.flows.sim.record.checkpoint import CheckpointWorkItemRecovery
+
+    manifest = support._manifest_for(("only",))
+    item = manifest.document["work_items"][0]
+    wid, variant = str(item["work_item_id"]), str(item["build_variant_id"])
+    document = {"state": "completed", "grade": "pass", "evidence": [], "diagnostics": []}
+
+    def built(name: str) -> dict[str, object]:
+        return {**document, "attempt_ordinal": 1, "build_generation": {"generation": name}}
+
+    def recorded(target: Path) -> object:
+        return _read_json(target / "simulation.json")["checkpoint"]["build_generations"]
+
+    def fail_write(name: str) -> None:
+        if name == "before:simulation_checkpoint":
+            raise _InjectedCrash(name)
+
+    live = tmp_path / "live"
+    live.mkdir()
+    writer = SimulationCheckpointWriter.open(live, manifest, checkout_root=tmp_path)
+    writer.publish_initial()
+    with fault_point_support.inject_faults(fail_write), pytest.raises(_InjectedCrash):
+        writer.record_result(wid, model.SimulationResult(built("lost")))
+    writer.record_result(wid, model.SimulationResult(built("committed")))
+    assert recorded(live) == {variant: {"generation": "committed"}}
+
+    resumed = tmp_path / "resumed"
+    resumed.mkdir()
+    recovery = CheckpointWorkItemRecovery(wid, "complete", 1, None, built("recovered"))
+    SimulationCheckpointWriter.open(
+        resumed, manifest, checkout_root=tmp_path, recovery_items=(recovery,)
+    ).publish_initial()
+    assert recorded(resumed) == {variant: {"generation": "recovered"}}
+
+
+def _strip_build_generations(sim_json: Path) -> None:
+    """Make *sim_json* a checkpoint written before build generations were recorded."""
+    document = _read_json(sim_json)
+    checkpoint = document["checkpoint"]
+    checkpoint.pop("build_generations", None)
+    for item in checkpoint["work_item_states"]:
+        if item["result"] is not None:
+            item["result"].pop("build_generation", None)
+    sim_json.write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize("pre_change", [False, True], ids=["current", "pre-change"])
 def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_change: bool
 ) -> None:
     """AC4: Dashboard waveform/specialist views and Measurement metrics preserve fields and fractions."""
     from booley.flows.metric_declarations import MetricsUnavailableError
@@ -1220,12 +1285,16 @@ def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover
     from tests.flows.sim.test_sim_flow_metrics import _coverage_outcome, _MixedCoverageExecution
 
     sim_json = _resume_traced_plain_run(tmp_path / "plain", monkeypatch)
+    if pre_change:
+        _strip_build_generations(sim_json)
     assert sorted(t.test for t in record_reports.projection_traces(sim_json)) == ["t0", "t1"]
 
     cov_root = tmp_path / "cov"
     cov_root.mkdir()
     outcome, _detail = _coverage_outcome(cov_root, monkeypatch, _MixedCoverageExecution(cycles=40))
     cov_inv = cov_root / "reports/sim/1"
+    if pre_change:
+        _strip_build_generations(cov_inv / "targets/sim_0/simulation.json")
     run = SimRun(invocation=cov_inv, ended_at="2026-09-01T10:30:05Z")
     assert len(finished_coverage_records(cov_root, (run,))) == 1
     assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3

@@ -175,6 +175,13 @@ def test_demo_evidence_names_candidate_digest_and_base_source(tmp_path: Path) ->
     assert "source-build" in (tmp_path / "summary.md").read_text(encoding="utf-8")
 
 
+def test_pull_requests_run_demo_when_a_scaffold_template_changes() -> None:
+    # The measurement round trip renders its project from these templates.
+    patterns = _workflow_events()["pull_request"]["paths"]
+    template = "src/booley/data/scaffold/design.core.j2"
+    assert any(_glob_matches(pattern, template) for pattern in patterns)
+
+
 def test_stable_base_changes_run_demo_on_a_source_built_base() -> None:
     root = Path(__file__).parents[2]
     patterns = _workflow_events()["pull_request"]["paths"]

@@ -45,9 +45,11 @@ from booley.flows.sim.record.coordinator import (
     SimulationRecord,
     SimulationRecordPolicy,
 )
+from booley.flows.sim.record.flow_claim import WorkItemRequest
 from booley.flows.sim.record.model import SimulationRecordManifest, create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
+from booley.flows.sim.record.test_run_report import simulation_record_test_run_rows
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import EndpointOutcome, job_attempt, note_job_oom_kill
@@ -106,11 +108,19 @@ RUN_PEAKS = {"alpha": 100.0, "beta": 200.0, "gamma": 160.0}
 FLOW_REQUESTS = (JobRequest("sim", "sim", test_runs=NAMES),)
 
 
-def _record(target: str, phase: str, peak: float, *, test_run: str = "", flags=()) -> dict:
+def _record(
+    target: str,
+    phase: str,
+    peak: float,
+    *,
+    test_run: str = "",
+    flags=(),
+    wall_s: float | None = 1.0,
+) -> dict:
     return {
         "key": {"target": target, "phase": phase, "flags": list(flags), "test_run": test_run},
         "peak_memory_mb": peak,
-        "wall_s": 1.0,
+        "wall_s": wall_s,
     }
 
 
@@ -291,12 +301,14 @@ class _Scenario:
             self.admission,
         )
 
-    def simulation_record(self) -> SimulationRecord:
+    def simulation_record(
+        self, work_item_request: WorkItemRequest | None = _sizer
+    ) -> SimulationRecord:
         executor = SimulationRecordExecutor(
             invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
             execution_factory=lambda _options: _ObservedExecution(self.state),  # type: ignore[arg-type,return-value]
         )
-        return SimulationRecord(executor, work_item_request=_sizer)
+        return SimulationRecord(executor, work_item_request=work_item_request)
 
 
 # ``_scenario``'s keyword options -> a scenario over the test's lane step machine.
@@ -1479,3 +1491,86 @@ def test_admitted_lane_exposes_planned_keys_to_next_reservation(
     assert outcome.complete
     # Item runs with build=False: sim_build (1000 MiB) is excluded, sim_prepare (750 MiB) is included.
     assert observed == [750.0]
+
+
+# --- Longest expected item first (#7703) ---
+
+LPT_NAMES = ("alpha", "beta", "gamma", "delta")
+# Recorded run times (s) per Test, oldest first; gamma's newest and largest is an outlier.
+LPT_WALL_S: dict[str, tuple[float | None, ...]] = {
+    "alpha": (10.0, 10.0, 10.0),
+    "beta": (30.0, 30.0),
+    "gamma": (20.0, 20.0, 900.0),
+    "delta": (None,),
+}
+
+
+def _lpt_options(names: Sequence[str], cores: int = CORES) -> dict[str, Any]:
+    """The ``_scenario`` options where one 875 MiB item claim fits the budget at a time.
+
+    The completion order is then the order the items started in.
+    """
+    history = [
+        _record("sim", "sim_prepare", PREPARE_PEAK),
+        _record("sim", "sim_build", BUILD_PEAK),
+        *(
+            _record("sim", "sim_run", 700.0, test_run=name, wall_s=wall_s)
+            for name in names
+            for wall_s in LPT_WALL_S[name]
+        ),
+    ]
+    return {"flow_requests": _flow_requests(names), "history": history, "cores": cores}
+
+
+@pytest.mark.parametrize("resumed", [False, True], ids=["new", "resumed"])
+def test_items_start_longest_expected_first(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resumed: bool
+) -> None:
+    """Median run time orders the starts; delta has none and takes the phase median."""
+    manifest = _manifest_for(LPT_NAMES)
+    with _scenario(tmp_path, monkeypatch, **_lpt_options(LPT_NAMES)) as scenario:
+        request = scenario.request(manifest)
+        if resumed:
+            store = scenario.record()
+            publish_record(store.root, manifest, tmp_path)
+            SimulationCheckpointWriter.open(
+                store.root.parent, manifest, checkout_root=scenario.project
+            ).publish_initial()
+            request = replace(request, record_directory=store.root)
+        outcome = scenario.simulation_record().run(request)
+
+    assert outcome.complete is True
+    assert scenario.peak == 1
+    assert scenario.state.completion_order == ["beta", "gamma", "delta", "alpha"]
+    # The report and the resume status lists stay in manifest order.
+    assert [row["test"] for row in simulation_record_test_run_rows(outcome)] == list(LPT_NAMES)
+    assert outcome.recovery.completed == create_simulation_record_plan(manifest).work_item_ids
+
+
+@pytest.mark.parametrize("case", ["one-core", "one-item", "no-sizer", "unsized", "unreadable"])
+def test_items_keep_manifest_order_without_several_lanes_or_history(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    names = ("beta",) if case == "one-item" else LPT_NAMES
+    reads: list[Path] = []
+    load_records = resource_history.load_records
+
+    def spy(booley_dir: Path) -> list[dict[str, Any]]:
+        reads.append(booley_dir)
+        if case == "unreadable":
+            raise OSError("history is unreadable")
+        return load_records(booley_dir)
+
+    sizers: dict[str, WorkItemRequest | None] = {
+        "no-sizer": None,
+        "unsized": lambda _selector, _runs, _flags: None,
+    }
+    cores = 1 if case == "one-core" else CORES
+    with _scenario(tmp_path, monkeypatch, **_lpt_options(names, cores)) as scenario:
+        monkeypatch.setattr(resource_history, "load_records", spy)  # boundary: the history read
+        record = scenario.simulation_record(sizers.get(case, _sizer))
+        outcome = record.run(scenario.request(_manifest_for(names)))
+
+    assert outcome.complete is True
+    assert scenario.state.completion_order == list(names)
+    assert len(reads) == (1 if case == "unreadable" else 0)

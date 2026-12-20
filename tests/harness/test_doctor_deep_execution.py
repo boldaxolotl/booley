@@ -319,6 +319,7 @@ def _model_probe_run(
     failing=(),
     gateway=False,
     scratch_gone=False,
+    logged_in=("claude", "codex"),
 ):
     """A whole deep Doctor run in the Sandbox whose Specialists run on the models in *config*.
 
@@ -342,6 +343,9 @@ def _model_probe_run(
         "BOOLEY_GATEWAY_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(  # boundary: host login credential files
+        auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in
+    )
     # An issued Sandbox: it offers both Agent CLIs, Claude first.
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     codex_policy = "gateway" if gateway else "subscription"
@@ -405,6 +409,7 @@ def _messages(result, severity, text):
         ),
         ("gateway", ["claude-opus-5-5"], [], ()),
         ("scratch-unusable", [], [], ("model-access",)),
+        ("codex-only", ["gpt-6.1-sol"], [], ()),
     ],
     ids=[
         "accepted",
@@ -414,12 +419,14 @@ def _messages(result, severity, text):
         "model-probe-failed",
         "gateway",
         "scratch-unusable",
+        "codex-only",
     ],
 )
 def test_deep_probes_each_specialist_model(
     tmp_path, monkeypatch, request, row, probed, failures, incomplete
 ):
-    config = _MODEL_CONFIG
+    config = '[agent]\nauth = "subscription"\n' if row == "codex-only" else _MODEL_CONFIG
+    logged_in = ("codex",) if row == "codex-only" else ("claude", "codex")
     refused, failing = (), ()
     if row == "refused":
         refused = ("gpt-6-astra",)
@@ -442,6 +449,7 @@ def test_deep_probes_each_specialist_model(
         failing=failing,
         gateway=row == "gateway",
         scratch_gone=row == "scratch-unusable",
+        logged_in=logged_in,
     )
 
     # The internal model is covered by the memory probe; every other model gets one call.
@@ -493,7 +501,8 @@ def test_deep_probes_each_specialist_model(
             ("claude-opus-5-5",),
             ["claude-opus-5-5", "gpt-6-luna"],
         ),
-        ("no-login-falls-back", ("codex",), (), ["gpt-6-luna"]),
+        # The memory probe already called gpt-6-luna, the launch CLI's internal model.
+        ("no-login-falls-back", ("codex",), (), []),
         (
             "none-works",
             ("claude", "codex"),
@@ -514,9 +523,6 @@ def test_deep_probes_each_model_list_entry(
     tmp_path, monkeypatch, request, row, logged_in, refused, probed
 ):
     """A Specialist's model list passes on its first entry, warns on a fallback, fails with none."""
-    # Only *logged_in* have a login, as the model fallback list sees it.
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in)
-
     result, seen, _calls, record = _model_probe_run(
         tmp_path,
         monkeypatch,
@@ -524,6 +530,7 @@ def test_deep_probes_each_model_list_entry(
         config=_MODEL_LIST_CONFIG,
         refused=refused,
         failing=("claude-opus-5-5",) if row == "probe-failed" else (),
+        logged_in=logged_in,
     )
 
     assert seen == probed  # one probe serves both lists

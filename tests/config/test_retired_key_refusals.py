@@ -550,9 +550,6 @@ NOT_A_KEY: dict[str, str] = {
         "an environment hand-off outside a Sandbox, not a retired key"
     ),
     "src/booley/harness/host_sidecars.py::_remove_egress": "reports a removed Docker resource",
-    "src/booley/harness/setup/scaffold.py::_cocotb_testbench": (
-        "scaffold text about a renamed cocotb file, not configuration"
-    ),
     "src/booley/fusesoc/launcher.py::IgnoringCoreManager._load_core_file": (
         "mirrors FuseSoC's own CAPI1 core-file skip message, not a Booley configuration key"
     ),
