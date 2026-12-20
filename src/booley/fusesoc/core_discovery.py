@@ -1,7 +1,7 @@
 """Discover and read the project's authored ``.core`` files.
 
-Finds every authored ``.core`` under the Project Root (skipping build trees,
-the Booley Directory, and projected cores), reads one into a YAML document,
+Finds every authored ``.core`` under the Project Root (skipping build trees
+and the Booley Directory), reads one into a YAML document,
 detects static setup hazards, fingerprints the set into the Target catalog's snapshot id, plans
 the core library FuseSoC setup scans, and reads per-Target fields from a core
 document. Data-only: no FuseSoC CLI runs here.
@@ -20,7 +20,6 @@ import yaml
 from fusesoc.utils import yaml_read as fusesoc_yaml_read
 
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.targets.domain import FuseSocError
 from booley.targets.selection import vlnv_key as _vlnv_key
 
@@ -312,8 +311,6 @@ def _scan_core_root(root: Path, skip: Path) -> list[Path]:
         for name in filenames:
             if not name.endswith(".core"):
                 continue
-            if name.startswith(PROJECTED_CORE_PREFIX):
-                continue  # generated view; authoritative copy is scanned separately
             cores.append(directory / name)
     return cores
 

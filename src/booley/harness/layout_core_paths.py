@@ -141,9 +141,7 @@ def _scan_cores_root(
     for current, dirnames, filenames in os.walk(cores_root, followlinks=False, onerror=on_error):
         dirnames[:] = sorted(name for name in dirnames if name != ".git")
         for filename in sorted(filenames):
-            if not filename.endswith(".core") or filename.startswith(
-                core_discovery.PROJECTED_CORE_PREFIX
-            ):
+            if not filename.endswith(".core"):
                 continue
             core_file = Path(current) / filename
             try:
