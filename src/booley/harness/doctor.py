@@ -2623,7 +2623,9 @@ def _lint_selftest_plan(project: ProjectAudit, target: str, _note: Check) -> _Se
         )
     return _SelftestPlan(
         good=_SelftestCase(target, None, target),
-        bad=_SelftestCase(doctor_selftest.LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"),
+        bad=_SelftestCase(
+            doctor_selftest.LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"
+        ),
     )
 
 
@@ -2694,7 +2696,9 @@ def _prepare_selftest_invocation(
     )
     env = _doctor_subprocess_env(project)
     lint_bad = flow_name == "lint" and kind == "bad"
-    env[doctor_selftest.INTERNAL_KIND_ENV] = doctor_selftest.LINT_FIXTURE_KIND if lint_bad else kind
+    env[doctor_selftest.INTERNAL_KIND_ENV] = (
+        doctor_selftest.LINT_FIXTURE_KIND if lint_bad else kind
+    )
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
