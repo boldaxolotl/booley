@@ -1,0 +1,94 @@
+CAPI=2:
+name: ::{{ c.name }}:0
+description: {{ c.name }} starter IP (scaffolded by booley init --scaffold)
+
+filesets:
+  rtl:
+    files:
+      # copyto gives Doctor's bad overlay a stable staged destination.
+      - rtl/{{ c.name }}.sv: {file_type: systemVerilogSource, copyto: {{ c.name }}.sv}
+  tb:
+    files:
+{% if c.tb_style == "cocotb" %}
+      # Python TBs stage into the build root via copyto;
+      # the basename MUST match flow_options.cocotb_module below.
+      - tb/test_{{ c.name }}.py: {file_type: user, copyto: test_{{ c.name }}.py}
+{% else %}
+      - tb/tb_{{ c.name }}.sv: {file_type: systemVerilogSource}
+{% endif %}
+    tags: [tb]
+{% if owns_sim_main %}
+  tb_cpp:
+    files:
+      - tb/sim_main.cpp: {file_type: cppSource}
+    tags: [tb]
+{% endif %}
+{% if c.asic and c.synth_mode == "physical" %}
+  constraints:
+    files:
+      - constraints/{{ c.name }}.sdc: {file_type: SDC}
+{% endif %}
+{% if c.fpga_part %}
+  xdc:
+    files:
+      - constraints/{{ c.name }}.xdc: {file_type: xdc}
+{% endif %}
+parameters:
+  WIDTH: {datatype: int, paramtype: vlogparam, default: 8}
+
+targets:
+  sim_{{ c.name }}:
+    flow: sim
+    flow_options:
+      tool: {{ c.sim_eda_tool }}
+      booley:
+        doctor: [sim]
+{% if c.tb_style == "cocotb" %}
+      cocotb_module: test_{{ c.name }}
+      timescale: 1ns/1ps
+{% if c.sim_eda_tool == "verilator" %}
+      # The x-assign/x-initial options serve `xinit` in tests.toml.
+      verilator_options: [--timing, -Wno-fatal, --x-assign, unique, --x-initial, unique]
+{% else %}
+      iverilog_options: [-g2012]
+{% endif %}
+{% elif c.sim_eda_tool == "verilator" %}
+        coverage:
+          custom_main_hooks: [write_hook]
+      # The x-assign/x-initial options serve `xinit` in tests.toml.
+      verilator_options: [--timing, --exe, --x-assign, unique, --x-initial, unique]
+{% elif c.sim_eda_tool == "icarus" %}
+      iverilog_options: [-g2012]
+{% endif %}
+    filesets: [rtl, tb{% if owns_sim_main %}, tb_cpp{% endif %}]
+    toplevel: {{ c.name if c.tb_style == "cocotb" else "tb_" ~ c.name }}
+    parameters: [WIDTH]
+  lint_{{ c.name }}:
+    flow: lint
+    flow_options: {tool: {{ c.lint_eda_tool }}{% if c.lint_eda_tool == "verilator" %}, verilator_options: [-Wall]{% elif c.lint_eda_tool == "icarus" %}, iverilog_options: [-g2012]{% endif %}, booley: {doctor: [lint]}}
+    filesets: [rtl]
+    toplevel: {{ c.name }}
+{% if c.style_lint %}
+  lint_{{ c.name }}_style:
+    flow: lint
+    flow_options: {tool: verible, booley: {doctor: [lint]}}
+    filesets: [rtl]
+    toplevel: {{ c.name }}
+{% endif %}
+{% if c.asic %}
+  synth_{{ c.name }}:  # synth
+    flow: generic
+    # arch is required by Edalize's Yosys backend even though Booley overrides the pass.
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: {{ c.synth_mode }}, booley: {doctor: [synth]}}
+    filesets: [rtl{% if c.synth_mode == "physical" %}, constraints{% endif %}]
+    toplevel: {{ c.name }}
+    parameters: [WIDTH]
+{% endif %}
+{% if c.fpga_part %}
+  fpga_{{ c.name }}:  # fpga
+    flow: generic
+    flow_options: {tool: vivado, part: {{ c.fpga_part }}, ppa_profile: balanced, out_of_context: true, booley: {doctor: [fpga]}}
+    filesets: [rtl, xdc]
+    toplevel: {{ c.name }}
+    parameters: [WIDTH]
+{% endif %}
