@@ -658,8 +658,8 @@ def _choose(entry):
     return {"pick": entry}
 
 
-def _key(key):
-    return {"key": key, "on": "run-entry"}
+def _key(key, **modifiers):
+    return {"key": key, "on": "run-entry", **modifiers}
 
 
 def _entry_values(markup):
@@ -681,6 +681,20 @@ def _assert_closed(view):
     assert view["run-entry-list"]["hidden"] is True
     assert view["run-entry"]["attributes"]["aria-expanded"] == "false"
     assert "aria-activedescendant" not in view["run-entry"]["attributes"]
+
+
+def _assert_open_keys_on_the_chosen_entry(views):
+    """Up opens on the chosen entry; Alt+Up chooses it again (nothing to read); Alt+Down and Space open."""
+    up, alt_up, alt_down, escape, space, escape_open, escape_closed = views
+    assert _active_entry(up) == "flow:lint"
+    _assert_closed(alt_up)
+    assert alt_up["run-entry"]["html"] == "lint"
+    assert _active_entry(alt_down) == "flow:lint"
+    _assert_closed(escape)
+    assert _active_entry(space) == "flow:lint"
+    _assert_closed(escape_open)
+    assert escape_open["run"]["hidden"] is False
+    assert escape_closed["run"]["hidden"] is True
 
 
 def _option_values(markup, dest=None):
@@ -802,6 +816,12 @@ def test_entry_picker_works_from_the_keyboard_and_closes_without_choosing(world,
         _key("ArrowDown"),
         {"blur": "run-entry"},
         _choose("flow:lint"),
+        _key("ArrowUp"),
+        _key("ArrowUp", altKey=True),
+        _key("ArrowDown", altKey=True),
+        _key("Escape"),
+        _key(" "),
+        _key("Escape"),
         _key("Escape"),
     ]
     with _client(world) as client:
@@ -843,7 +863,7 @@ def test_entry_picker_works_from_the_keyboard_and_closes_without_choosing(world,
     _assert_closed(views[20])
     assert views[20]["run-entry"]["html"] == "synth"
     assert views[21]["run-entry"]["html"] == "lint"
-    assert views[22]["run"]["hidden"] is True
+    _assert_open_keys_on_the_chosen_entry(views[22:])
     keys = probe["keys"]
     assert keys[4] == {"key": "Escape", "prevented": True, "stopped": True}
     assert keys[7] == {"key": "Tab", "prevented": False, "stopped": False}

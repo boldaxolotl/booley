@@ -127,13 +127,12 @@
     }).join('');
   }
 
-  function chosenIndex() {
+  function indexOfValue(value) {
     return choices.map(function (item) {
       return item.value;
-    }).indexOf(chosen);
+    }).indexOf(value);
   }
 
-  // Opens the list, or keeps it open, with option `index` active and in view.
   function openList(index) {
     if (!choices.length) {
       return;
@@ -173,11 +172,10 @@
     }
   }
 
-  // Makes the next name starting with the typed prefix active; a repeated letter cycles.
   function typeAhead(char) {
     typed += char.toLowerCase();
     typedAt = Date.now();
-    var from = active === -1 ? chosenIndex() : active;
+    var from = active === -1 ? indexOfValue(chosen) : active;
     var repeated = typed.split(typed[0]).join('') === '';
     var prefix = repeated ? typed[0] : typed;
     var start = repeated ? from + 1 : Math.max(from, 0);
@@ -212,7 +210,7 @@
 
   function closedKey(key) {
     if (key === 'ArrowDown' || key === 'ArrowUp' || key === 'Enter' || (key === ' ' && !typed)) {
-      openList(Math.max(chosenIndex(), 0));
+      openList(Math.max(indexOfValue(chosen), 0));
     } else if (key === 'Home') {
       openList(0);
     } else if (key === 'End') {
@@ -231,7 +229,7 @@
       return;
     }
     if (key === 'Tab') {
-      closeList(); // focus moves on, and nothing is chosen
+      closeList();
       return;
     }
     var open = active !== -1;
@@ -248,7 +246,7 @@
 
   function togglePicker() {
     if (active === -1) {
-      openList(Math.max(chosenIndex(), 0));
+      openList(Math.max(indexOfValue(chosen), 0));
     } else {
       closeList();
     }
@@ -257,9 +255,7 @@
   function onListClick(event) {
     var clicked = event.target.closest('[role="option"]');
     if (clicked) {
-      commit(choices.map(function (item) {
-        return item.value;
-      }).indexOf(clicked.dataset.value));
+      commit(indexOfValue(clicked.dataset.value));
     }
   }
 
