@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 import re
 from pathlib import Path
 from unittest import mock
@@ -286,10 +285,6 @@ def test_setup_scan_reads_inherited_and_malformed_content(
     ]
 
 
-@pytest.mark.skipif(
-    os.name == "nt" or (hasattr(os, "geteuid") and os.geteuid() == 0),
-    reason="needs a file mode that denies reading",
-)
 def test_setup_scan_lists_an_unreadable_file_as_skipped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -298,6 +293,12 @@ def test_setup_scan_lists_an_unreadable_file_as_skipped(
 ) -> None:
     repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, {"a.mk": "yosys\n"})
     (repo / "a.mk").chmod(0)
+    try:
+        (repo / "a.mk").read_bytes()
+    except PermissionError:
+        pass
+    else:
+        pytest.skip("this file system or user reads a file whose mode denies it")
 
     document = _scan(monkeypatch, capsys)
 
