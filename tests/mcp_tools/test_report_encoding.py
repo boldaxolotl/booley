@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 
 import pytest
 
@@ -312,25 +313,103 @@ def test_sim_projection_and_live_oversize_keep_nonterminal_semantics():
     assert small == {"reports": [{"flow": "sim"}]}
 
 
-def test_sim_projection_drops_the_per_test_run_metrics_of_each_record():
+def test_sim_projection_trims_the_preview_and_passing_records():
+    metrics = {"per_test": {"cycle_count": {"t": 1}}}
+    artifacts = {"simulation": {"path": "targets/dut/simulation.json"}}
+    stub = {
+        "grade": "pass",
+        "complete": True,
+        "simulation_record_id": "record-1",
+        "observation_counts": {"functional": {"pass": 1}},
+        "artifacts": artifacts,
+        "warnings": ["slow"],
+    }
+    verbose = {
+        "manifest_sha256": "sha256:0",
+        "origin_invocation_id": "1",
+        "dependency": None,
+        "dependency_available": True,
+        "observations": [{"test": "t"}],
+        "observation_total": 1,
+        "observations_truncated": False,
+        "termination_counts": {},
+        "build_stage": [],
+        "test_runs": [{"test": "t"}],
+        "test_run_total": 1,
+        "test_runs_truncated": False,
+        "resolved_artifacts": {"simulation": "/abs/simulation.json"},
+    }
+    full = {**stub, **verbose}
+    measured = {"metrics": metrics, "sim_metrics": metrics}
+    pre_sim = {
+        "pre_sim_total": 2,
+        "pre_sim_current": 1,
+        "pre_sim_historical": 1,
+        "pre_sim_preview_truncated": False,
+        "pre_sim_roles": ["build"],
+    }
     report = {
         "flow": "sim",
+        "passed": False,
+        "report_text": "RESULT: FAIL",
+        "artifacts": {"report": "report.json"},
+        "cycle_counts": {"t": 1},
         "detail": {
+            **pre_sim,
+            "pre_sim_lines": ["line"],
+            "pre_sim_runs": [{"output": "x"}],
             "records": {
-                "dut": {
-                    "grade": "pass",
-                    "metrics": {"per_test": {"cycle_count": {"t": 1}}},
-                    "sim_metrics": {"per_test": {"cycle_count": {"t": 1}}},
-                }
-            }
+                "passing": {**full, **measured},
+                "failing": {**full, "grade": "fail", **measured},
+                "errored": {**full, "grade": "error", **measured},
+                "ungraded": {"test_runs": [], **measured},
+                "malformed": ["pass"],
+            },
         },
     }
     before = copy.deepcopy(report)
+
     payload = ReportEncoder().structured_report(report)
-    assert payload == {
-        "reports": [{"flow": "sim", "detail": {"records": {"dut": {"grade": "pass"}}}}]
+
+    sent = {
+        "flow": "sim",
+        "passed": False,
+        "report_text": "RESULT: FAIL",
+        "artifacts": {"report": "report.json"},
+        "detail": {
+            **pre_sim,
+            "records": {
+                "passing": stub,
+                "failing": {**full, "grade": "fail"},
+                "errored": {**full, "grade": "error"},
+                "ungraded": {"test_runs": []},
+                "malformed": ["pass"],
+            },
+        },
     }
-    assert report == before  # the stored report keeps them
+    assert payload == {"reports": [sent], "passed": False}
+    assert report == before  # the stored report keeps everything
+    other = {**report, "flow": "synth"}
+    assert ReportEncoder().structured_report(other) == {"reports": [other], "passed": False}
+
+
+def test_sim_projection_halves_a_passing_multi_target_report():
+    captured = Path(__file__).resolve().parents[1] / (
+        "qa/fixtures/taxi_simulation_record/mcp/mcp-sim-response.json"
+    )
+    response = json.loads(captured.read_text(encoding="utf-8"))
+    report = response["result"]["structuredContent"]["reports"][0]
+    # The capture already lacks cycle_counts and metrics: its size was the payload before.
+    (record,) = report["detail"]["records"].values()
+    report["detail"]["records"] = {f"sim_{index}": record for index in range(3)}
+
+    payload = ReportEncoder().structured_report(report)
+
+    stub_keys = {"grade", "complete", "simulation_record_id", "observation_counts", "artifacts"}
+    sent = payload["reports"][0]["detail"]["records"].values()
+    assert [set(item) for item in sent] == [stub_keys] * 3
+    before = json.dumps({"reports": [report], "passed": report["passed"]})
+    assert len(json.dumps(payload)) * 2 <= len(before)
 
 
 @pytest.mark.parametrize("report", [None, {}, {"flow": object()}])
