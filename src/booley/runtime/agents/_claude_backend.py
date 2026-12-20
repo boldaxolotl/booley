@@ -44,23 +44,22 @@ from ._artifacts import (
     write_claude_markdown,
     write_prompt_artifacts,
 )
+from ._backend_shared import (
+    call_with_retries,
+    classify_provider_failure,
+    credential_problem,
+    recover_structured_output,
+)
 from ._policy import (
     MAX_API_RETRIES,
     RATE_LIMIT_FALLBACK_BACKOFF_S,
     RATE_LIMIT_SLEEP_BUFFER_S,
     AgentProviderError,
-    ContextExhaustedError,
     TransientAPIError,
     UsageLimitError,
-    compute_backoff,
-    extract_json,
     format_usage_log,
-    is_context_exhausted,
-    is_model_refusal,
-    is_transient_error,
     is_usage_limit,
     is_workspace_id_required,
-    model_unavailable_error,
 )
 
 logger = logging.getLogger(__name__)
@@ -134,21 +133,14 @@ class ClaudeSDKBackend:
         return "Claude SDK"
 
     def health_check(self) -> str | None:
-        from booley.runtime import auth_token
-
-        plan = auth_token.credential_plan(auth_token.APP_CLAUDE, self._auth_mode)
-        if self._auth_mode == "api_key" and plan.selected is None:
-            return (
+        return credential_problem(
+            "claude",
+            self._auth_mode,
+            api_key_message=(
                 "[agent] auth = 'api_key' but ANTHROPIC_API_KEY is not set — "
                 "export it, or switch auth to 'subscription'"
-            )
-        if self._auth_mode == "subscription" and (plan.selected is None):
-            fix = auth_token.missing_credential_fix(auth_token.APP_CLAUDE, self._auth_mode)
-            return (
-                "[agent] auth = 'subscription' but claude is not signed in inside the Sandbox "
-                f"— {fix}"
-            )
-        return None
+            ),
+        )
 
     async def call(self, params: AgentCallParams, **kwargs: Any) -> AgentResult:
         """Call a Claude agent via the Agent SDK with retry."""
@@ -161,42 +153,25 @@ class ClaudeSDKBackend:
         options = _build_sdk_options(params, auth_mode=self._auth_mode)
         _log_call_start(params)
 
-        # --- Retry loop ---
-        for attempt in range(1, MAX_API_RETRIES + 1):
-            try:
-                return await self._call_once(
-                    params.prompt,
-                    options,
-                    params.timeout_seconds,
-                    transcript_path=_transcript_path_for_attempt(params.transcript_path, attempt),
-                    artifact_paths=params.artifact_paths,
-                    output_format=params.output_format,
-                    capture_agent_capability_calls=params.capture_agent_capability_calls,
-                    attempt=attempt,
-                    label=params.label,
-                    on_event=on_event,
-                    on_start=on_start,
-                )
-            except (UsageLimitError, ContextExhaustedError):
-                raise
-            except TransientAPIError as e:
-                if attempt >= MAX_API_RETRIES:
-                    logger.error("All %d retries exhausted: %s", MAX_API_RETRIES, e)
-                    if isinstance(e, _RateLimitRetryError):
-                        raise _still_limited_error(e) from e
-                    raise
-                backoff = compute_backoff(attempt, e.retry_after)
-                logger.warning(
-                    "Transient error (attempt %d/%d): %s. Retrying in %.0fs",
-                    attempt,
-                    MAX_API_RETRIES,
-                    e,
-                    backoff,
-                )
-                if backoff > 0:
-                    await anyio.sleep(backoff)
+        async def attempt_once(launch: int) -> AgentResult:
+            return await self._call_once(
+                params.prompt,
+                options,
+                params.timeout_seconds,
+                transcript_path=transcript_path_for_attempt(params.transcript_path, launch),
+                artifact_paths=params.artifact_paths,
+                output_format=params.output_format,
+                capture_agent_capability_calls=params.capture_agent_capability_calls,
+                attempt=launch,
+                label=params.label,
+                on_event=on_event,
+                on_start=on_start,
+            )
 
-        raise RuntimeError("Agent call exhausted all retries without result")
+        try:
+            return await call_with_retries(attempt_once, provider="Claude", honor_retry_after=True)
+        except _RateLimitRetryError as exc:  # escapes only once the retry budget is spent
+            raise _still_limited_error(exc) from exc
 
     # --- Internal helpers ---
 
@@ -887,17 +862,26 @@ def _handle_stream_exception(
         attempt=attempt,
         transcript_path=transcript_path,
     )
-    if is_context_exhausted(provider_message):
-        raise ContextExhaustedError(provider_message, provider="claude") from exc
-    if is_model_refusal(provider_message):
-        raise model_unavailable_error(model, "claude", provider_message) from exc
-    if is_workspace_id_required(provider_message):
-        raise AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude") from exc
-    if is_transient_error(RuntimeError(provider_message)):
+    error = classify_provider_failure(
+        provider_message,
+        provider="claude",
+        model=model,
+        transient_message=provider_message,
+        provider_check=_workspace_id_error,
+    )
+    if error is None:
+        log_exception(logger, exc, summary="Agent call failed")
+        raise exc
+    if isinstance(error, TransientAPIError):
         logger.warning("Transient API error: %s", provider_message)
-        raise TransientAPIError(provider_message) from exc
-    log_exception(logger, exc, summary="Agent call failed")
-    raise exc
+    raise error from exc
+
+
+def _workspace_id_error(detail: str) -> AgentProviderError | None:
+    """Return the actionable error for an API key that names no workspace, else ``None``."""
+    if not is_workspace_id_required(detail):
+        return None
+    return AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude")
 
 
 def _try_structured_fallback(
@@ -907,12 +891,8 @@ def _try_structured_fallback(
     if output_format is None or structured:
         return structured, False
 
-    extracted = extract_json(final_text)
-    if extracted is not None:
-        logger.warning("SDK structured_output missing/empty -- recovered via JSON extraction")
-        return extracted, True
-    logger.warning("SDK structured_output missing/empty and JSON extraction failed")
-    return None, True
+    logger.warning("SDK structured_output missing/empty")
+    return recover_structured_output([final_text])
 
 
 def _finalize_result(
@@ -1131,9 +1111,6 @@ async def _handle_rate_limit_event(event: RateLimitEvent) -> None:
             (info.utilization or 0) * 100,
             info.rate_limit_type,
         )
-
-
-_transcript_path_for_attempt = transcript_path_for_attempt
 
 
 def _write_prompt_header(f: io.TextIOBase, system_prompt: str | None, user_prompt: str) -> None:
