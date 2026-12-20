@@ -24,6 +24,10 @@ pub(super) trait QueryResult {
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
+    /// JSON mode: a stderr line written after the envelope.
+    fn json_trailer(&self) -> Option<String> {
+        None
+    }
     /// JSON mode: the `data` and the envelope metadata.
     fn into_json(self) -> (Self::Data, EnvelopeMeta);
 }
@@ -33,15 +37,8 @@ pub(super) trait TextResult {
     /// The rows to `out`, the stderr lines that belong to them to `err`.
     /// A failed stdout write does not stop the later writes and is returned.
     /// Each implementation picks, per stderr line, whether a failed write
-    /// panics ([`line_or_panic`]) or is ignored.
+    /// panics ([`write_line_or_panic`]) or is ignored.
     fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()>;
-}
-
-/// Write `line` to `err`; a failed write panics, as `eprintln!` does.
-pub(super) fn line_or_panic(err: &mut dyn Write, line: &str) {
-    if let Err(error) = err.write_all(format!("{line}\n").as_bytes()) {
-        panic!("failed printing to stderr: {error}");
-    }
 }
 
 /// CLI facade: write the collected text diagnostics, then the result to
@@ -78,11 +75,25 @@ pub(super) fn render<R: QueryResult>(
 ) -> io::Result<()> {
     if json_format {
         let written = result.write_json_err(err);
+        let trailer = result.json_trailer();
         let (data, meta) = result.into_json();
-        let envelope = write_json(out, R::COMMAND, data, meta);
+        let mut envelope = write_json(out, R::COMMAND, data, meta);
+        if let Some(line) = trailer {
+            // The envelope is out before a failing stderr can end the run.
+            let flushed = out.flush();
+            envelope = envelope.and(flushed).and(writeln!(err, "{line}"));
+        }
         written.and(envelope)
     } else {
         result.write_text(out, err)
+    }
+}
+
+/// Write `line` to `err`, panicking on failure as `eprintln!` does, for a
+/// writer whose failures are otherwise ignored.
+pub(super) fn write_line_or_panic(err: &mut dyn Write, line: &str) {
+    if let Err(error) = writeln!(err, "{line}") {
+        panic!("failed printing to stderr: {error}");
     }
 }
 

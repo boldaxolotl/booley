@@ -5,7 +5,7 @@ use crate::ExtractConfig;
 
 use super::super::config::{query_reset_deassert_tick, resolve_query_config};
 use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics, QueryError};
-use super::super::render::{line_or_panic, print_text_or_exit, TextResult};
+use super::super::render::{print_text_or_exit, write_line_or_panic, TextResult};
 use super::super::streams::{fmt_val, resolve_radix_map};
 use super::super::ColumnCache;
 
@@ -39,7 +39,7 @@ impl TextResult for StuckResult {
         );
         // After the header: if this panics, unwinding still flushes it.
         if self.truncated {
-            line_or_panic(err, &limit_warning(self.limit));
+            write_line_or_panic(err, &limit_warning(self.limit));
         }
         for (name, width, value) in &self.rows {
             written = written.and(writeln!(

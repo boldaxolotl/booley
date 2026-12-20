@@ -4,6 +4,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -85,10 +86,12 @@ def _wire_current(
     nangate = bootstrap.nangate_pdk
     monkeypatch.setattr(nangate, "cache_root", lambda: Path("nangate-cache"))
     monkeypatch.setattr(nangate, "secure_config_dir_for_cache", lambda _root: False)
+    # A current cache needs the pinned upstream files, which the public entry cannot supply.
     monkeypatch.setattr(
-        nangate, "validation_errors", lambda _root: calls.append("nangate45") or ()
+        nangate,
+        "inspect_cache",
+        lambda _root: calls.append("nangate45") or nangate.CacheInspection((), ()),
     )
-    monkeypatch.setattr(nangate, "inspect_cache", lambda _root: nangate.CacheInspection((), ()))
     monkeypatch.setattr(
         nangate, "fetch", lambda _root: pytest.fail("a current cache is not fetched")
     )
@@ -335,15 +338,30 @@ def test_noncanonical_install_stops_before_host_mutation(monkeypatch: pytest.Mon
     assert [finding.resource for finding in result.findings] == ["host-config", "host-install"]
 
 
+_NOT_UTF8 = UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+
+
+@pytest.mark.parametrize(
+    ("error", "intent"),
+    [
+        pytest.param(
+            HostConfigError(Path("config.toml"), "sandbox.max_sessions", "bad"),
+            Intent.ENSURE,
+            id="invalid",
+        ),
+        pytest.param(_NOT_UTF8, Intent.CHECK, id="non-utf8-check"),
+        pytest.param(_NOT_UTF8, Intent.ENSURE, id="non-utf8-ensure"),
+    ],
+)
 def test_invalid_config_stops_before_any_other_probe(
-    monkeypatch: pytest.MonkeyPatch, tmp_path
+    monkeypatch: pytest.MonkeyPatch, error: Exception, intent: Intent
 ) -> None:
     def invalid(**_kwargs: object):
-        raise HostConfigError(tmp_path / "config.toml", "sandbox.max_sessions", "bad")
+        raise error
 
     monkeypatch.setattr(bootstrap, "load_host_policy", invalid)
     _forbid_probes(monkeypatch)
-    result = bootstrap.reconcile_bootstrap(Intent.ENSURE)
+    result = bootstrap.reconcile_bootstrap(intent)
     assert result.exit_status == 2
     assert [finding.resource for finding in result.findings] == ["host-config"]
 
@@ -854,6 +872,13 @@ _FAILURE = _skill_event("error", "broken")
             None,
             id="conflict-plus-diagnostic",
         ),
+        pytest.param(
+            Intent.ENSURE,
+            OSError("denied"),
+            _ERROR,
+            "cannot reconcile skills from {source}: denied",
+            id="ensure-unreadable-source",
+        ),
     ],
 )
 def test_skill_finding(monkeypatch, tmp_path, intent, reconciliation, state, detail):
@@ -862,21 +887,39 @@ def test_skill_finding(monkeypatch, tmp_path, intent, reconciliation, state, det
     if reconciliation is not None:
         source.mkdir()
     monkeypatch.setattr(bootstrap, "skills_dir", lambda: source)
-    monkeypatch.setattr(bootstrap, "reconcile_host_skills", lambda *_a, **_kw: (reconciliation,))
+
+    # The public entry cannot portably reach an OSError here: permission bits do not deny
+    # reads to root or on Windows.
+    def reconcile(*_args: object, **_kwargs: object):
+        if isinstance(reconciliation, OSError):
+            raise reconciliation
+        return (reconciliation,)
+
+    monkeypatch.setattr(bootstrap, "reconcile_host_skills", reconcile)
 
     result = bootstrap.reconcile_bootstrap(intent, include_images=False)
 
     finding = next(item for item in result.findings if item.resource == "skills")
     assert finding.state is state
     if detail is not None:
-        assert finding.detail == detail
+        assert finding.detail == detail.format(source=source)
     # Doctor's hint and the remedy stay generic unless every failure is a conflict.
     assert finding.doctor_fix is None
     assert finding.remedy is None
 
 
+@dataclass(frozen=True)
+class _Errors:
+    """Cache inspection errors, as opposed to the pending work a plain tuple names."""
+
+    errors: tuple[str, ...]
+
+
+_UNREADABLE = _Errors(("cannot read x",))
+
+
 @pytest.mark.parametrize(
-    ("intent", "issues", "fetch_error", "config_error", "state", "expected"),
+    ("intent", "pending", "fetch_error", "config_error", "state", "expected"),
     [
         pytest.param(Intent.CHECK, (), None, None, _CURRENT, (), id="check-current"),
         pytest.param(
@@ -915,9 +958,27 @@ def test_skill_finding(monkeypatch, tmp_path, intent, reconciliation, state, det
             "unsafe config root",
             id="ensure-unsafe-config",
         ),
+        pytest.param(
+            Intent.CHECK,
+            _UNREADABLE,
+            None,
+            None,
+            _ERROR,
+            "cannot read x",
+            id="check-unreadable-member",
+        ),
+        pytest.param(
+            Intent.ENSURE,
+            _UNREADABLE,
+            None,
+            None,
+            bootstrap.BootstrapState.CHANGED,
+            ("Downloaded cache",),
+            id="ensure-unreadable-member",
+        ),
     ],
 )
-def test_nangate_finding(monkeypatch, intent, issues, fetch_error, config_error, state, expected):
+def test_nangate_finding(monkeypatch, intent, pending, fetch_error, config_error, state, expected):
     _wire_current(monkeypatch)
     nangate = bootstrap.nangate_pdk
 
@@ -931,7 +992,13 @@ def test_nangate_finding(monkeypatch, intent, issues, fetch_error, config_error,
             raise nangate.NangatePdkError(fetch_error)
 
     monkeypatch.setattr(nangate, "secure_config_dir_for_cache", secure)
-    monkeypatch.setattr(nangate, "validation_errors", lambda _root: issues)
+    inspection = (
+        nangate.CacheInspection((), pending.errors)
+        if isinstance(pending, _Errors)
+        else nangate.CacheInspection(pending, ())
+    )
+    # An unreadable cache member cannot be produced portably through the public entry.
+    monkeypatch.setattr(nangate, "inspect_cache", lambda _root: inspection)
     monkeypatch.setattr(nangate, "fetch", fetch)
 
     result = bootstrap.reconcile_bootstrap(intent, include_images=False)

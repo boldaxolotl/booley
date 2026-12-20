@@ -6,7 +6,7 @@ use crate::ExtractConfig;
 
 use super::super::config::resolve_query_config;
 use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics, QueryError};
-use super::super::render::{line_or_panic, print_text_or_exit, TextResult};
+use super::super::render::{print_text_or_exit, write_line_or_panic, TextResult};
 use super::super::streams::{fmt_val, resolve_radix_map};
 use super::super::{ColumnCache, SyncGrid};
 
@@ -74,7 +74,7 @@ impl TextResult for DiffResult {
             written = written.and(writeln!(out, "{name:<40} @{t1}={v1:<12} @{t2}={v2}"));
         }
         if self.truncated {
-            line_or_panic(quiet.get_mut(), &limit_warning(self.limit));
+            write_line_or_panic(quiet.get_mut(), &limit_warning(self.limit));
         }
         if self.rows.is_empty() {
             written = written.and(writeln!(out, "# no differences found"));
