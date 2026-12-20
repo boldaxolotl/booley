@@ -6,6 +6,7 @@ apart, and never run the Mutation Flow or any simulator.
 """
 
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -18,7 +19,18 @@ PROJECT = MUTATION_ROOT / "project"
 OPERATORS = ("relational", "arithmetic-logical", "condition", "constant", "bit-select", "deletion")
 # Replacements the user doc names for each operator whose set is closed.
 RELATIONAL_SWAPS = {"<=", "!="}
-ARITHMETIC_SWAPS = {"-", "|", ">>"}
+# Operator swaps, plus `>>` for the `>>>` signedness exchange.
+ARITHMETIC_SWAPS = {"-", "|", ">>", "&&", "<<<"}
+# Unary removal and reduction swaps, by the operator that leads the site.
+UNARY_REPLACEMENTS = {
+    "~": "({})",
+    "-": "({})",
+    "!": "(({}) != 0)",
+    "^": "(|({}))",
+    "~&": "(&({}))",
+}
+# The identity a dropped logical operand takes -> the operator it belongs to.
+LOGICAL_IDENTITIES = {"1'b0": "||", "1'b1": "&&"}
 DELETION_PLACEHOLDERS = {"/* deleted */", "begin end"}
 FILE_TAGS = {"tb", "vendored", "generated"}
 
@@ -50,8 +62,31 @@ def _line(file: str, number: int) -> str:
     return (PROJECT / file).read_text(encoding="utf-8").splitlines()[number - 1]
 
 
-def test_oracle_candidates_anchor_to_fixture_text() -> None:
+def _section(name: str) -> dict[str, Any]:
+    """Return the main oracle or its `kinds` section, which has the same shape."""
     oracle = _oracle()
+    return oracle if name == "main" else oracle["kinds"]
+
+
+def _is_arithmetic_form(site: str, replacement: str, line: str) -> bool:
+    """True if ``site -> replacement`` on ``line`` is a kind the doc lists under `arithmetic-logical`."""
+    if replacement in ARITHMETIC_SWAPS:
+        return True  # an operator swap or the `>>>` exchange
+    if replacement in LOGICAL_IDENTITIES:
+        # A dropped operand of the logical operator on its line takes that operator's identity.
+        return f" {LOGICAL_IDENTITIES[replacement]} " in line
+    if replacement in {f"(({site}) | ~({site}))", f"(({site}) & ~({site}))"}:
+        return True  # a dropped `&` or `|` operand
+    if (site, replacement) == ("$signed", "$unsigned"):
+        return True
+    operator = "~&" if site.startswith("~&") else site[:1]
+    form = UNARY_REPLACEMENTS.get(operator)
+    return form is not None and replacement == form.format(site[len(operator) :])
+
+
+@pytest.mark.parametrize("section", ["main", "kinds"])
+def test_oracle_candidates_anchor_to_fixture_text(section: str) -> None:
+    oracle = _section(section)
     assert list(oracle["operators"]) == list(OPERATORS)
     for operator, body in oracle["operators"].items():
         assert body["count"] == len(body["candidates"]), operator
@@ -73,17 +108,23 @@ def test_oracle_candidates_anchor_to_fixture_text() -> None:
         if operator == "relational":
             assert replacement in RELATIONAL_SWAPS, key
         elif operator == "arithmetic-logical":
-            allowed = ARITHMETIC_SWAPS | {f"(({site}) | ~({site}))", f"(({site}) & ~({site}))"}
-            assert replacement in allowed, key
+            assert _is_arithmetic_form(site, replacement, line), key
         elif operator == "condition":
             assert replacement in {f"!({site})", "1'b1", "1'b0"}, key
         elif operator == "constant":
-            assert site.isdigit() and replacement.isdigit(), key
+            # A literal's digits, or an enum member's name.
+            assert (site.isdigit() and replacement.isdigit()) or (
+                site.isidentifier() and replacement.isidentifier()
+            ), key
         elif operator == "bit-select":
             assert not set("[]") & set(site + replacement), key
         else:
             assert site.endswith(";") and replacement in DELETION_PLACEHOLDERS, key
+
+
+def test_auto_scope_lines_match_the_main_scope() -> None:
     # `--count auto` sizes from the scope's line count: keep it equal to the files.
+    oracle = _oracle()
     lines = 0
     for name in oracle["default_scope"]:
         data = (PROJECT / name).read_bytes()
@@ -121,8 +162,9 @@ def test_oracle_outcomes_name_listed_candidates() -> None:
     assert exhaustive["detected_by_timeout"] == len(hanging)
 
 
-def test_decoys_are_never_candidates() -> None:
-    oracle = _oracle()
+@pytest.mark.parametrize("section", ["main", "kinds"])
+def test_decoys_are_never_candidates(section: str) -> None:
+    oracle = _section(section)
     pairs = _candidates(oracle)
     for decoy in oracle["decoys"]:
         where = f"{decoy['file']}:{decoy['line']}"
@@ -155,8 +197,9 @@ def _fileset_files(fileset: dict[str, Any]) -> list[str]:
     return [next(iter(entry)) if isinstance(entry, dict) else entry for entry in fileset["files"]]
 
 
-def test_unmutated_files_carry_their_tags() -> None:
-    oracle = _oracle()
+@pytest.mark.parametrize(("section", "design_fileset"), [("main", "rtl"), ("kinds", "kinds")])
+def test_unmutated_files_carry_their_tags(section: str, design_fileset: str) -> None:
+    oracle = _section(section)
     filesets = _filesets()
     tags_by_file = {
         path: set(fileset.get("tags", []))
@@ -172,7 +215,9 @@ def test_unmutated_files_carry_their_tags() -> None:
         assert path not in candidate_files, path
     # The default scope is every untagged HDL file of the Target, in Target order.
     untagged = [
-        path for path in _fileset_files(filesets["rtl"]) if not FILE_TAGS & tags_by_file[path]
+        path
+        for path in _fileset_files(filesets[design_fileset])
+        if not FILE_TAGS & tags_by_file[path]
     ]
     assert oracle["default_scope"] == untagged
 
@@ -183,3 +228,49 @@ def test_both_targets_share_the_rtl_filesets(target: str) -> None:
     assert core["targets"][target]["filesets"][:3] == ["rtl", "vendored", "generated"]
     registry = (PROJECT / "project-data" / "tests.toml").read_text(encoding="utf-8")
     assert re.search(rf"\[{target}\]\ntests = \[\"full\", \"smoke\"\]", registry)
+
+
+def test_kinds_outcomes_follow_the_candidates() -> None:
+    """Icarus scores every kinds Mutant; Verilator drops the equivalent one and one per pair."""
+    kinds = _oracle()["kinds"]
+    keys = {_key(candidate) for _, candidate in _candidates(kinds)}
+    outcomes, totals = kinds["outcomes"], kinds["totals"]
+    equivalent = set(outcomes["equivalent"])
+    icarus, verilator = outcomes["icarus"], outcomes["verilator"]
+    pairs = verilator["duplicate_pairs"]
+    paired = {key for pair in pairs for key in pair}
+    assert equivalent <= keys and paired <= keys
+    assert len(paired) == 2 * len(pairs) and not paired & equivalent
+    # Icarus compares nothing, so the equivalent Mutant runs and survives.
+    assert set(icarus["survivors"]) == equivalent
+    assert not icarus["equivalent_dropped"] and not icarus["duplicate_pairs"]
+    # Verilator drops it, and the later pick of each duplicate pair; none is left to replace them.
+    assert set(verilator["equivalent_dropped"]) == equivalent and not verilator["survivors"]
+    total = len(keys)
+    assert totals["candidates"] == total
+    on_icarus, on_verilator = totals["icarus_exhaustive"], totals["verilator_exhaustive"]
+    assert on_icarus["command_count"] == on_icarus["scored"] == total
+    assert on_icarus["not_detected"] == len(icarus["survivors"])
+    assert on_verilator["command_count"] == total
+    assert on_verilator["scored"] == total - len(equivalent) - len(pairs)
+    assert on_verilator["not_detected"] == len(verilator["survivors"])
+    assert on_verilator["shortfall"] == (
+        f"only {on_verilator['scored']} Mutants could be scored ({total} requested)"
+    )
+    for tally in (on_icarus, on_verilator):
+        assert tally["detected"] == tally["scored"] - tally["not_detected"]
+        assert tally["equivalent_note"] is bool(tally["not_detected"])
+        # An unset `--min-detected` is 80 % of the Mutants scored, rounded up.
+        assert tally["threshold"] == math.ceil(0.8 * tally["scored"])
+        assert (tally["verdict"], tally["exit"]) == (
+            ("PASS", 0) if tally["detected"] >= tally["threshold"] else ("FAIL", 1)
+        )
+
+
+@pytest.mark.parametrize("target", ["kinds_icarus", "kinds_verilator"])
+def test_kinds_targets_build_the_kinds_design(target: str) -> None:
+    core = yaml.safe_load((PROJECT / "mutation.core").read_text(encoding="utf-8"))
+    assert core["targets"][target]["filesets"] == ["kinds", "kinds_tb"]
+    assert target in _oracle()["kinds"]["targets"].values()
+    registry = (PROJECT / "project-data" / "tests.toml").read_text(encoding="utf-8")
+    assert re.search(rf"\[{target}\]\ntests = \[\"full\"\]", registry)
