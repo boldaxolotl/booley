@@ -21,10 +21,10 @@ approvals in the chat, which the agent CLI route skips.
   the host, run `booley session enter -- codex` (or `claude`); a linked
   worktree's directory starts it in that worktree. For a new worktree, make
   it in the Sandbox with `git worktree add` and run `booley worktree prepare`
-  in it ([Worktrees](../../docs/user/WORKTREES.md)). Use this route only when
-  the operator's client has no `preview_*` tools, or when T3 Code fails after
-  the failure is recorded as a finding. Record the route and its reason in
-  `log.md`.
+  in it ([Worktrees](../../docs/user/USAGE.md#preparing-a-worktree)).
+  Use this route only when the operator's client has no `preview_*` tools, or
+  when T3 Code fails after the failure is recorded as a finding. Record the
+  route and its reason in `log.md`.
 
 Never start a child as a `claude` or `codex` process on the host itself: it
 would run outside the Sandbox. To stop a child, stop its turn or end its

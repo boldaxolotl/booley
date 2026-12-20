@@ -220,7 +220,7 @@ _Avoid_: syntax check, compile-only, Elaboration Flow, simulation substitute
 
 **Specialist**:
 An optional capability the **Developer Agent** invokes for one task, with fresh
-context ([list](user/SPECIALISTS.md); see [Coverage
+context ([list](user/FLOW_REFERENCE.md#specialists); see [Coverage
 Analyst](../src/booley/flows/sim/GLOSSARY.md)). Under **Specialist Source
 Isolation**, one that judges one side of the RTL/testbench divide cannot see the
 other side's sources.

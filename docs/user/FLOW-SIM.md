@@ -93,6 +93,9 @@ Without `--test`, Booley runs the default Variant of every Test at the Default
 Seed, minus the Tests in [`skip`](TESTS.md#skipping-known-bad-tests-skip).
 Naming Tests runs exactly those, skipped or not.
 
+Each run stands alone: Booley does not name or schedule regressions, compare
+results across runs, or group related failures.
+
 Booley refuses a request before anything builds when a named Test or Variant
 doesn't exist, two selectors mean the same Test Run, it asks for more than 1000
 Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
@@ -729,7 +732,7 @@ such as `.gitkeep`.
 If symlinks cannot be created in the Booley Directory, Booley warns and falls
 back to running attempts one at a time in the shared directory (the Project
 Root or the literal `run_cwd`); see
-[Windows support](FEATURES.md#windows-support).
+[Windows support](INSTALL.md#windows-support).
 
 </details>
 
