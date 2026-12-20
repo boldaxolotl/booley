@@ -344,7 +344,7 @@ def test_an_interrupted_review_reports_its_cancel_and_prints_no_traceback(
     args = argparse.Namespace(
         revision="HEAD", base=None, target=None, json=False, verify=False, status=False, waive=[]
     )
-    with pytest.raises(booley_cli._CancelledRun):
+    with pytest.raises(booley_cli.CancelledRun):
         booley_cli._cmd_review(args, tmp_path)
     assert "interrupted; review cancelled" in capsys.readouterr().err
 

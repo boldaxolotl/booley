@@ -18,8 +18,7 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.core.booley_dir import BooleyPaths
-from booley.harness import auto_doctor, doctor
-from booley.harness import booley as cli
+from booley.harness import auto_doctor, doctor, session_cmd
 from booley.harness import doctor_deep as deep
 from booley.harness.setup import readiness
 from booley.runtime import doctor_stamp, health, health_presentation
@@ -615,12 +614,12 @@ with pytest.MonkeyPatch.context() as mp:
     # Sandbox start needs a full issued container lifecycle; FakeDocker guards every CLI call.
     session_runtime.ensure = lambda *_a, **_kw: session_runtime.EnsureResult("sandbox", True)
 
-    from booley.harness import booley as cli
+    from booley.harness import session_cmd
 
     assert "booley.harness.doctor_deep" not in sys.modules
     assert "booley.harness.doctor" not in sys.modules
     # Private: main() resolves host Session context through Docker first; enter the session step directly.
-    code = cli._session_up(argparse.Namespace(), project_root)
+    code = session_cmd._session_up(argparse.Namespace(), project_root)
     assert code == 0
     assert "booley.harness.doctor_deep" in sys.modules
     assert "booley.harness.doctor" not in sys.modules
@@ -723,7 +722,7 @@ def test_session_up_deep_notice_uses_extracted_probe(
 
     # Private: main() resolves host Session context through Docker first, so enter the session step
     # directly, as tests/harness/test_booley.py and tests/harness/test_doctor_deep_execution.py do.
-    assert cli._session_up(argparse.Namespace(), tmp_path) == 0
+    assert session_cmd._session_up(argparse.Namespace(), tmp_path) == 0
 
     assert expected_line in capsys.readouterr().out.splitlines()
     probes = fake.calls("exec")
