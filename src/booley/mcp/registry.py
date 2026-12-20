@@ -12,9 +12,10 @@ starts with ``_`` and the ``SKIP_MODULES`` names are skipped. A file registers
 the first class with a direct base named ``BooleyFlow``, ``Specialist``, or
 ``McpTool`` (or a built-in Flow base) and literal ``name`` and ``description``
 strings; a class that reaches those bases only through a base of your own is
-not found. The protocol utilities (``booley_status`` and the like) live in
-``booley.mcp.catalog``, not here. The MCP server evaluates discovery and
-visibility once at startup, and ``ensure_unique_names`` refuses two enabled
+not found. The protocol utilities (``booley_status`` and the like) are not
+endpoints: ``UTILITY_TOOLS`` names them with their Pydantic input models, and
+``booley.mcp.catalog`` decides which are visible. The MCP server evaluates
+discovery and visibility once at startup, and ``ensure_unique_names`` refuses two enabled
 endpoints of one name, so a custom endpoint that reuses a built-in name blocks
 server startup until it is renamed and the server restarts. A
 ``[specialists.<name>]`` table that names no discovered Specialist is rejected.
@@ -23,6 +24,7 @@ server startup until it is renamed and the server restarts. A
 from __future__ import annotations
 
 import ast
+import importlib
 import logging
 import sys
 from dataclasses import dataclass
@@ -159,6 +161,37 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
         input_model="booley.specialists.reviewer:ReviewerInput",
     ),
 )
+
+
+@dataclass(frozen=True)
+class UtilityTool:
+    """A built-in MCP tool that is not an endpoint."""
+
+    name: str
+    # "module:Class", as McpToolInfo.input_model: reading the table imports no model.
+    input_model: str
+
+
+_UTILITY_INPUTS = "booley.mcp.utility_inputs"
+
+UTILITY_TOOLS: tuple[UtilityTool, ...] = (
+    UtilityTool("bwave", f"{_UTILITY_INPUTS}:BwaveInput"),
+    UtilityTool("booley_status", f"{_UTILITY_INPUTS}:StatusInput"),
+    UtilityTool("booley_report", f"{_UTILITY_INPUTS}:ReportInput"),
+    UtilityTool("booley_poll", f"{_UTILITY_INPUTS}:PollInput"),
+    UtilityTool("booley_cancel", f"{_UTILITY_INPUTS}:CancelInput"),
+    UtilityTool("booley_targets", f"{_UTILITY_INPUTS}:TargetsInput"),
+    UtilityTool("booley_measure", "booley.mcp.measure_tool:MeasureInput"),
+    UtilityTool("booley_review", "booley.mcp.review_tool:ReviewInput"),
+    UtilityTool("coverage_evidence", f"{_UTILITY_INPUTS}:CoverageEvidenceInput"),
+)
+
+
+def utility_tool_model(name: str) -> type[BaseModel]:
+    """Import and return the input model of the utility tool *name*."""
+    models = {tool.name: tool.input_model for tool in UTILITY_TOOLS}
+    module, _, class_name = models[name].partition(":")
+    return getattr(importlib.import_module(module), class_name)
 
 
 def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:

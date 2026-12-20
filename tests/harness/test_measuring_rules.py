@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.harness import cheatsheet
-from booley.mcp.measure_tool import measure_tool_def
+from booley.mcp.catalog import utility_tool_def
 from booley.measurement.measuring_rules import ERROR_RULE, MEASURING_RULES, UNMET_RULE
 from tests.harness.test_cheat_metrics import run_cli, sandboxed_cli  # noqa: F401
 from tests.harness.test_measure_cli import (
@@ -110,7 +110,7 @@ def test_cheat_metrics_prints_the_section_then_the_listing(
 
 def test_the_measure_tool_description_states_every_measuring_rule() -> None:
     """The MCP tool, the cheatsheet and the exit 1 and exit 2 output carry one text (#4134)."""
-    description = measure_tool_def()["description"]
+    description = utility_tool_def("booley_measure")["description"]
 
     _, marker, listed = description.partition("Rules:\n")
     assert marker, "the description has no 'Rules:' list"
