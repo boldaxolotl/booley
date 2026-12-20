@@ -9,6 +9,8 @@ const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
 const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
 const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
+// Continuous wheel and drag events arrive well under this apart: one link request after they stop.
+const LINK_REFRESH_DELAY_MS = 300;
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -603,6 +605,7 @@ function boot() {
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
+  let linkTimer = null, linkDue = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
@@ -637,10 +640,27 @@ function boot() {
       if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
     }
-    picker.renderLink(committed?.link || null);
+    if (!committed?.link || committed.link.viewKey === shownViewKey()) picker.renderLink(committed?.link || null);
+    else viewChanged();
     picker.refresh();
     redraw();
   }
+  const viewPayload = (sel) => selectionPayload(sel, { start: viewStart, end: viewEnd }, cursorTick !== null ? cursorTick : sel.cursor);
+  function shownViewKey() { return JSON.stringify(viewPayload(selection)); }
+  // The offered link was built from an older view: mark it pending and ask for a fresh one once changes stop.
+  function viewChanged() {
+    picker.renderLinkPending();
+    clearTimeout(linkTimer); linkDue = false;
+    linkTimer = setTimeout(() => { linkTimer = null; linkDue = true; flushLinkRefresh(); }, LINK_REFRESH_DELAY_MS);
+  }
+  // Runs once a refresh is due and the window on screen is final; a mint in flight must not be aborted.
+  function flushLinkRefresh() {
+    if (!linkDue || fatal || windowBusy || pendingRecordForSeq === selSeq) return;
+    linkDue = false;
+    if (offeredLink && offeredLink.viewKey === shownViewKey()) picker.renderLink(offeredLink);
+    else requestUpdatedLink(selection, selSeq);
+  }
+  function refreshLinkWhenIdle() { if (linkTimer === null) { linkDue = true; flushLinkRefresh(); } }
   const populateValues = (drawnRows) => {
     const activeSel = committed ? committed.sel : selection;
     const activeCursor = committed && cursorDataSelSeq === committed.seq ? cursorData : null;
@@ -713,7 +733,7 @@ function boot() {
         const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
         const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
         committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
-        clearTransientError(); redraw();
+        clearTransientError(); redraw(); flushLinkRefresh();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
@@ -721,14 +741,14 @@ function boot() {
         if (isReady()) {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
-          showTransientError(err);
+          showTransientError(err); flushLinkRefresh();
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
   }
   const navigateTo = (next) => {
     if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
-    viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth());
+    viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
   };
   function placeCursor(tick) {
     if (!isReady()) return;
@@ -753,7 +773,7 @@ function boot() {
   function requestUpdatedLink(targetSel, targetSelSeq) {
     if (linkController) linkController.abort();
     const ctrl = (linkController = new AbortController()), seq = ++linkSeq;
-    const body = selectionPayload(targetSel, { start: viewStart, end: viewEnd }, cursorTick !== null ? cursorTick : targetSel.cursor);
+    const body = viewPayload(targetSel), viewKey = JSON.stringify(body);
     fetch(buildLinkRequest(targetSel.worktree), {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), cache: 'no-store', signal: ctrl.signal,
     })
@@ -764,9 +784,10 @@ function boot() {
           throw new Error('The Dashboard server answered with an invalid waveform link.');
         }
         const fullUrl = new URL(data.url, location.href).href;
-        offeredLink = { url: data.url, fullUrl, record: data.record || null };
-        offeredLinkSelSeq = targetSelSeq;
-        picker.renderLink(offeredLink);
+        const link = { url: data.url, fullUrl, record: data.record || null, viewKey };
+        const current = viewKey === shownViewKey(), showNow = current && !windowBusy;
+        if (current) { offeredLink = link; offeredLinkSelSeq = targetSelSeq; }
+        if (showNow) picker.renderLink(link);
         if (pendingRecordForSeq === targetSelSeq) {
           pendingRecordForSeq = null; activeRecordId = data.record || null;
           fetchWindow(currentWidth());
@@ -774,18 +795,19 @@ function boot() {
         } else {
           if (data.record) activeRecordId = data.record;
           if (committed && committed.seq === targetSelSeq) {
-            committed = { ...committed, link: offeredLink, recordId: data.record || committed.recordId };
+            committed = { ...committed, link, recordId: data.record || committed.recordId };
           }
         }
+        if (!showNow) refreshLinkWhenIdle();
       })
       .catch((err) => {
         if (fatal || seq !== linkSeq || targetSelSeq !== selSeq || (err && err.name === 'AbortError')) return;
         if (pendingRecordForSeq === targetSelSeq) {
           rollbackPendingSelection(); showTransientError(err);
-        } else {
+        } else if (viewKey === shownViewKey()) {
           offeredLink = null; offeredLinkSelSeq = 0;
           picker.renderLinkError(err);
-        }
+        } else refreshLinkWhenIdle();
       })
       .finally(() => { if (linkController === ctrl) linkController = null; });
   }
@@ -797,6 +819,7 @@ function boot() {
     selection = res.selection; selSeq += 1;
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
+    clearTimeout(linkTimer); linkTimer = null; linkDue = false;
     picker.refresh();
     const targetSelSeq = selSeq;
     const inlineUrl = buildRequests(selection, currentWidth(), viewId, { start: viewStart, end: viewEnd }, null).windowUrl;
@@ -878,7 +901,7 @@ function boot() {
     if (!wasDrag && isReady()) {
       const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
-      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
+      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw)); viewChanged();
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });

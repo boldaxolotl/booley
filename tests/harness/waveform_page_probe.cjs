@@ -192,7 +192,24 @@ const winListeners = [];
 const mediaListeners = [];
 const fetches = [];
 const held = {};
+const holdNext = {};
 const routes = scenario.routes || {};
+// Manual clock for the page's setTimeout: nothing fires until an {"advance": ms} step.
+let clockNow = 0, timerSeq = 0;
+const timers = [];
+const fakeSetTimeout = (fn, ms) => { timerSeq += 1; timers.push({ id: timerSeq, at: clockNow + (ms || 0), fn }); return timerSeq; };
+const fakeClearTimeout = (id) => { const i = timers.findIndex((t) => t.id === id); if (i !== -1) timers.splice(i, 1); };
+function advanceClock(ms) {
+  const target = clockNow + ms;
+  for (let n = 0; n < 1000; n += 1) {
+    const due = timers.filter((t) => t.at <= target).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+    if (!due) break;
+    timers.splice(timers.indexOf(due), 1);
+    clockNow = due.at;
+    due.fn();
+  }
+  clockNow = target;
+}
 
 function replyWith(res) {
   if (res.reject !== undefined) return Promise.reject(new Error(res.reject));
@@ -217,7 +234,14 @@ function fetchStandIn(url, options) {
   };
   fetches.push(entry);
   const path = url.split('?')[0];
-  const res = (routes[path] || []).shift() || { status: 404, body: { error: 'Not Found' } };
+  const list = routes[path] || [];
+  let res = (list[0] && list[0].echoTicks ? list[0] : list.shift()) || { status: 404, body: { error: 'Not Found' } };
+  if (res.echoTicks) {
+    // The window answered is the one asked for: start/end come from the request's `ticks`.
+    const [start, end] = (new URL(url, 'http://127.0.0.1:8090').searchParams.get('ticks') || '').split(':').map(Number);
+    if (Number.isFinite(start) && Number.isFinite(end)) res = { ...res, body: { ...res.body, start, end } };
+  }
+  if (holdNext[path]) { holdNext[path] = false; res = { ...res, held: true }; }
   if (!res.held) {
     if (signal) signal.addEventListener('abort', () => { entry.aborted = true; });
     return replyWith(res);
@@ -275,6 +299,7 @@ const context = {
   matchMedia: winObj.matchMedia,
   devicePixelRatio: winObj.devicePixelRatio,
   URL, URLSearchParams, AbortController: FakeAbortController, fetch: fetchStandIn,
+  setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
   BigInt, Math, Number, String, Array, Object, Error, SyntaxError, RegExp, JSON,
 };
 
@@ -317,6 +342,7 @@ const snap = () => ({
   dragging: canvas.dataset.dragging || '',
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
+  fetchCount: fetches.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
   pickerPresent: Boolean(els['wave-picker']),
   pickerOpen: mainEl.dataset.pickerOpen === 'true',
@@ -355,6 +381,10 @@ const snap = () => ({
     } else if (s.theme !== undefined) {
       theme = s.theme;
       emitWin('booley-theme-change', { detail: { theme } });
+    } else if (s.advance !== undefined) {
+      advanceClock(s.advance);
+    } else if (s.holdNext !== undefined) {
+      holdNext[s.holdNext] = true;
     } else if (s.release !== undefined) {
       const fn = (held[s.release] || []).shift();
       if (fn) fn();
@@ -369,7 +399,7 @@ const snap = () => ({
     } else if (s.drag !== undefined) {
       const d = s.drag;
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
-      emitWin('pointermove', { pointerId: 1, clientX: d.toX });
+      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x });
       if (d.loseCapture) {
         canvas._emit('lostpointercapture', { pointerId: 1 });
       } else {
