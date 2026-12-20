@@ -322,17 +322,30 @@ def load_review_runs(main_booley_dir: Path, commit: str) -> list[tuple[Path, dic
     return runs
 
 
+def requested_base(run: Mapping[str, Any]) -> str | None:
+    """The Base commit of *run* when its caller named one; ``None`` for the default Base."""
+    base = run["base"]
+    return None if base["requested"] is None else base["commit"]
+
+
 def deciding_run(
-    runs: Collection[tuple[Path, dict[str, Any]]],
+    runs: Collection[tuple[Path, dict[str, Any]]], *, of_requested_base: bool = False
 ) -> tuple[Path, dict[str, Any], bool] | None:
     """The stored run that decides whether its commit is Reviewed; ``None`` without one.
 
-    The run stored last decides, discovery or verify: discovery is not reproducible, so an
-    earlier clean run must not outweigh a later open one, nor an earlier passing verify a
-    later discovery. A run is stored as it finishes; the run id (its start) breaks a tie.
+    The run against the default Base stored last decides, discovery or verify: discovery is
+    not reproducible, so an earlier clean run must not outweigh a later open one, nor an
+    earlier passing verify a later discovery. A run against a requested Base never decides:
+    its Base is a scope choice (ADR 0091). A run is stored as it finishes; the run id (its
+    start) breaks a tie. With *of_requested_base* it picks among the requested-Base runs
+    instead, only so that the caller can name one: such a run is never a Reviewed verdict.
     Returns its file, its document, and whether the commit is Reviewed: it left nothing open.
     """
-    if not runs:
+    eligible = [
+        item for item in runs if (requested_base(item[1]) is not None) == of_requested_base
+    ]
+    if not eligible:
         return None
-    path, run = max(runs, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
-    return path, run, run["outcome"] in (PASS, NOTHING_TO_REVIEW)
+    path, run = max(eligible, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
+    reviewed = not of_requested_base and run["outcome"] in (PASS, NOTHING_TO_REVIEW)
+    return path, run, reviewed

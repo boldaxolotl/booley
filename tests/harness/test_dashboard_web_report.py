@@ -1937,7 +1937,9 @@ def _measure_doc(
     }
 
 
-def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+def _review_discovery_doc(
+    *, clean: bool = False, xss: str = "", requested: str | None = None
+) -> dict[str, Any]:
     s = f"-{xss}" if xss else ""
     reviews = (
         [_rev_entry("rtl", "bugs", "pass", pre=[])]
@@ -1962,7 +1964,7 @@ def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, An
         "kind": "discovery",
         "run_id": f"disc-1{s}",
         "commit": "a" * 40,
-        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "message": f"Edit alu{s}\n\nBody detail{s}.",
         "rules_changed": [],
         "reviews": reviews,
@@ -1970,7 +1972,9 @@ def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, An
     }
 
 
-def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+def _review_verify_doc(
+    *, clean: bool = False, xss: str = "", requested: str | None = None
+) -> dict[str, Any]:
     s = f"-{xss}" if xss else ""
     waivers = [
         {"finding_id": "F-WOK", "accepted": True, "justification": f"safe{s}", "ruling": "ok"},
@@ -2027,7 +2031,7 @@ def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
         "kind": "verify",
         "run_id": f"ver-1{s}",
         "commit": "c" * 40,
-        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "discovery": {"commit": "a" * 40, "run_id": "20261008T100000-rev1"},
         "commits": ["d" * 40, "c" * 40],
         "message": f"Fix findings{s}\n\nVerify body{s}.",
@@ -2100,6 +2104,21 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     )
     older_html = pages["meas-older"].text
     assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
+
+
+def test_report_page_marks_clean_requested_base_reviews_not_reviewed(world, monkeypatch):
+    """#7927: a clean run against a requested Base never shows Reviewed."""
+    asked = "b" * 40
+    _write_root_job(
+        world, "rev-disc-req", "review", _review_discovery_doc(clean=True, requested=asked)
+    )
+    _write_root_job(
+        world, "rev-ver-req", "review", _review_verify_doc(clean=True, requested=asked)
+    )
+
+    for name, page in _fetch_reports(world, monkeypatch).items():
+        assert "report-banner-warn" in page.text and ">REVIEWED<" not in page.text, name
+        assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):

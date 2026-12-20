@@ -413,6 +413,8 @@ _Avoid_: signed-off commit, passing commit, green commit; Sign-off run, Sign-off
 
 **Base**:
 The commit a measured or reviewed commit is compared with: by default its merge-base with the default branch. A stored Measurement Run of the Base is optional; it adds deltas to the Measurement Report and never decides a verdict.
+A Base the caller names (`--base`, or the MCP `base` argument) is a requested
+Base.
 _Avoid_: baseline (a Booley Flow's `--baseline` compares one Target with another revision), reference commit
 
 **Declared Review**:
@@ -420,9 +422,10 @@ A Reviewer focus that a Target declares in `reviews.toml` for one source role (R
 _Avoid_: review kind, review type, Review Goal
 
 **Reviewed Commit**:
-A commit whose latest **Review Run**, discovery or verify, left no finding open
-at or above the Declared Reviews' threshold and had no failed review; an earlier
-run never decides. A **Review Run** is one stored run of its Declared Reviews:
+A commit whose latest **Review Run** against the default **Base**, discovery or
+verify, left no finding open at or above the Declared Reviews' threshold and had
+no failed review; an earlier run never decides. A **Review Run** is one stored
+run of its Declared Reviews:
 the discovery pass over changes since the **Base**, or the verify pass
 re-checking open findings. It is not reproducible, never gates CI, and is
 independent of being a **Measured Commit**.
