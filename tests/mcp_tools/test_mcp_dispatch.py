@@ -998,6 +998,48 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
+_PRE_SIM_COUNTS = {"pre_sim_total": 1, "pre_sim_current": 1, "pre_sim_preview_truncated": False}
+_SIM_STUB = {"grade": "pass", "simulation_record_id": "record-1"}
+_FULL_SIM = {
+    "flow": "sim",
+    "passed": True,
+    "detail": {
+        **_PRE_SIM_COUNTS,
+        "pre_sim_lines": ["PRE-SIM ok"],
+        "pre_sim_runs": [{"output": "ok"}],
+        "records": {"sim": {**_SIM_STUB, "observations": [{"test": "t"}]}},
+    },
+}
+
+
+@pytest.mark.parametrize("entry", ["sim", "booley_poll"])
+def test_sim_completion_sends_the_trimmed_report(app, monkeypatch, tmp_path, entry):
+    """The completion is trimmed; the report on disk stays whole."""
+    reports = tmp_path / "runtime" / "flow-reports"
+    stored = reports / "sim" / "1" / "report.json"
+
+    def store(run_id: str) -> None:
+        _write_report_files(reports, {"sim/1/report.json": {**_FULL_SIM, "run_id": run_id}})
+
+    async def child(_cmd, *, env, **_kwargs):
+        store(env["BOOLEY_RUN_ID"])
+        return (0, "DONE", "", False)
+
+    if entry == "sim":
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+        mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+        payload = mcp_runner_fake.call(app, "sim", {"target": "sim"})
+    else:
+        _write_job("sim-i", **_FINISHED)
+        store("sim-i")
+        payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
+
+    assert payload.structured_content["reports"][0]["detail"] == {
+        **_PRE_SIM_COUNTS,
+        "records": {"sim": _SIM_STUB},
+    }
+    assert json.loads(stored.read_text(encoding="utf-8"))["detail"] == _FULL_SIM["detail"]
+
 
 @pytest.mark.parametrize(
     ("nested", "pid", "prior", "report_s", "status", "exit_code"),
@@ -1090,7 +1132,7 @@ _PARTIAL = {"partial": True, "completed_targets": ["a"]}
         pytest.param(
             {"pid": os.getpid()},
             {"sim/2/progress.json": _CHECKPOINT},
-            _PARTIAL,
+            None,
             id="running-checkpoint",
         ),
     ],
@@ -1107,10 +1149,6 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
 
     payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i", "wait_seconds": 0})
 
-    if shown is None:
-        assert payload.structured_content is None
-        return
-    assert shown.items() <= payload.structured_content["reports"][0].items()
     if "pid" in record:
         text = _text(payload)
         lines = text.splitlines()
@@ -1118,7 +1156,10 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
-        assert set(payload.structured_content) == {"reports"}
+    if shown is None:
+        assert payload.structured_content is None
+        return
+    assert shown.items() <= payload.structured_content["reports"][0].items()
 
 
 def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypatch, tmp_path):
@@ -1193,7 +1234,7 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
     for text in (handoff_text, _text(polled_payload)):
         lines = text.splitlines()
         assert f"work_dir: {wt}" in lines and "Target: a,b" in lines and expected_root in lines
-    assert set(polled_payload.structured_content) == {"reports"}
+    assert polled_payload.structured_content is None
     assert f"report_root: {explicit_dir}" in rep_text.splitlines()
     assert f"report_root: {rec_root / 'flow-reports'}" in lint_text.splitlines()
 

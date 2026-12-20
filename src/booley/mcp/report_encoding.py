@@ -161,30 +161,48 @@ def _enforce_structured_budget(payload: dict[str, Any]) -> None:
             payload["passed"] = passed
 
 
-def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
-    """Drop the per-Test-Run maps (``cycle_counts``, ``records.*.metrics`` and
-    ``records.*.sim_metrics``) from a ``sim`` report.
+# A passing Target's record shrinks to these keys; the full record stays in ``report.json``.
+_PASSING_RECORD_KEYS = (
+    "grade",
+    "complete",
+    "simulation_record_id",
+    "observation_counts",
+    "artifacts",
+    "warnings",
+)
 
-    They grow with the Test Run count; the full values stay in ``report.json``.
+
+def _transport_record(record: object) -> object:
+    """A passing record's stub, or any other mapping without its per-Test-Run metrics."""
+    if not isinstance(record, dict):
+        return record
+    if record.get("grade") == "pass":
+        return {key: record[key] for key in _PASSING_RECORD_KEYS if key in record}
+    return {k: v for k, v in record.items() if k not in ("metrics", "sim_metrics")}
+
+
+def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
+    """Trim a ``sim`` report to what the structured payload carries.
+
+    Drops the per-Test-Run maps (``cycle_counts``, ``records.*.metrics`` and
+    ``records.*.sim_metrics``), the Pre-Sim preview (``pre_sim_runs`` and
+    ``pre_sim_lines``) and all but ``_PASSING_RECORD_KEYS`` of a passing
+    record. The full values stay in ``report.json``.
     """
     if report.get("flow") != "sim":
         return report
     report = dict(report)
     report.pop("cycle_counts", None)
     detail = report.get("detail")
-    records = detail.get("records") if isinstance(detail, dict) else None
-    if isinstance(detail, dict) and isinstance(records, dict):
-        report["detail"] = {
-            **detail,
-            "records": {
-                selector: (
-                    {k: v for k, v in record.items() if k not in ("metrics", "sim_metrics")}
-                    if isinstance(record, dict)
-                    else record
-                )
-                for selector, record in records.items()
-            },
+    if not isinstance(detail, dict):
+        return report
+    detail = {k: v for k, v in detail.items() if k not in ("pre_sim_runs", "pre_sim_lines")}
+    records = detail.get("records")
+    if isinstance(records, dict):
+        detail["records"] = {
+            selector: _transport_record(record) for selector, record in records.items()
         }
+    report["detail"] = detail
     return report
 
 

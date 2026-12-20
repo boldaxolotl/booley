@@ -20,9 +20,9 @@ from typing import Any
 
 import pytest
 
-from booley.mcp import _protocol_handlers
+from booley.mcp import _protocol_handlers, catalog
 from booley.mcp._job_dispatch import JobManager
-from booley.mcp.review_tool import REVIEW_TOOL_NAME, review_tool_def
+from booley.mcp.review_tool import REVIEW_TOOL_NAME
 from booley.runtime import job_records as jobrec
 from booley.runtime.paths import skills_dir
 from booley.runtime.session_paths import session_jobs_dir
@@ -215,19 +215,17 @@ def test_a_review_job_polls_progress_then_the_cli_result(
     root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
-    agent.answer({"bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
+    agent.answer({"bugs-checklist+bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
     dashboard_session(monkeypatch, root)
 
     code, seen = run_as_job(monkeypatch, agent, root, "review-1", {})
 
     captured = capsys.readouterr()
     assert code == 1  # a finding the commit introduced is open
-    *bugs, code_style = seen  # the bugs review asks the model twice, code_style once
-    assert bugs
-    for polls in bugs:
-        assert all("0 of 2 reviews finished; running: rtl bugs" in text for text in polls)
+    bugs, code_style = seen  # one model call per review
+    assert all("0 of 2 reviews finished; running: rtl bugs" in text for text in bugs)
     assert all("1 of 2 reviews finished; running: rtl code_style" in text for text in code_style)
-    assert "Still running" in bugs[0][1]  # the argument-free poll
+    assert "Still running" in bugs[1]  # the argument-free poll
     finalize("review-1", code, 1)
     jobs = JobManager(_FakeLifetime())
     jobs._results["review-1"] = (code, captured.out, captured.err, False)  # as the server holds it
@@ -362,7 +360,7 @@ def _alive(pid: int) -> bool:
 def test_reviewed_commit_skill_drives_booley_review() -> None:
     folder = skills_dir() / "booley-reviewed-commit"
     text = " ".join((folder / "SKILL.md").read_text(encoding="utf-8").split())
-    schema = review_tool_def()["schema"]["properties"]
+    schema = catalog.utility_tool_def(REVIEW_TOOL_NAME)["schema"]["properties"]
     assert f"`{REVIEW_TOOL_NAME}`" in text
     assert {"verify", "waive", "work_dir"} <= schema.keys()
     assert {"finding_id", "justification"} <= schema["waive"]["items"]["properties"].keys()

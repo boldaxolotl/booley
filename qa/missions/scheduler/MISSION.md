@@ -243,10 +243,9 @@ Try:
 - With the budget free: `booley specialist reviewer --category rtl --focus
   bugs --scope src/ecc/rtl/ecc_adder.sv` (do not pass a `--timeout` below 10
   minutes; `docs/user/SPECIALISTS.md` enforces a 10-minute minimum per model
-  call, raising smaller values to `10m`). Its claim reserves `512 MiB` per
-  concurrent guide call (`1024 MiB` for a two-guide review) as an ordinary
-  claim; `booley resources` lists only Target rows and no Target's figures
-  change.
+  call, raising smaller values to `10m`). Its claim reserves `512 MiB` for
+  its one model call as an ordinary claim; `booley resources` lists only
+  Target rows and no Target's figures change.
 - `small-budget` that fits `sim_caliptra`'s build and little else: start
   `sim_caliptra` with a forced rebuild, then the Specialist. It waits with a
   queue reason and starts when the build's reservation shrinks or ends.

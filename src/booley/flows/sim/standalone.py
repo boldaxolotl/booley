@@ -7,7 +7,6 @@ import math
 import os
 import re
 import shlex
-import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -48,19 +47,16 @@ _ERROR_TAIL_CHARS = 2000
 _extract_error_gist = extract_error_gist
 
 
-# One probe outcome: module, file, frontend, dialect flags, fallback flag, and
-# compiler output.
+# One probe outcome: module, file, frontend, dialect flags, and compiler output.
 _ProbeRecord = dict[str, Any]
 
 
 def _standalone_entries(records: list[_ProbeRecord]) -> list[dict[str, Any]]:
-    """Report-shaped rows for a list of standalone probe outcomes.
+    """Report-shaped rows for the failed standalone probes.
 
     The full compiler output stays in the sweep's run.log; the report keeps
-    only the gist. Shared by the ``failures`` and ``unparsed`` lists so the two
-    never drift into different shapes. Each row names the frontend that
-    produced it, the dialect flags it ran with, and whether that frontend was a
-    fallback probe.
+    only the gist. Each row names the frontend that produced it and the dialect
+    flags it ran with.
     """
     return [
         {
@@ -68,7 +64,6 @@ def _standalone_entries(records: list[_ProbeRecord]) -> list[dict[str, Any]]:
             "file": r["file"],
             "frontend": r["frontend"],
             "dialect_flags": r["dialect_flags"],
-            "fallback": r["fallback"],
             "error_gist": _extract_error_gist(r["error"]),
         }
         for r in records
@@ -100,11 +95,9 @@ _SHARED_DECL_RE = re.compile(r"^\s*(?:package|interface)\s+", re.MULTILINE)
 _FRONTEND_IVERILOG = "iverilog"
 _FRONTEND_VERILATOR = "verilator"
 
-# Edalize eda_tool name -> the probe frontend that is *the same compiler*.
-# Only the two the probe can drive need an entry; every other eda_tool a Target
-# may resolve to is by construction a
-# different compiler from the probe. Edalize spells Icarus `icarus`; older
-# Booley configs said `iverilog` (see normalize_eda_tool).
+# Edalize eda_tool name -> the probe frontend that is *the same compiler*. It
+# covers every simulator the sim Flow selects. Edalize spells Icarus `icarus`;
+# older Booley configs said `iverilog` (see normalize_eda_tool).
 _EDA_TOOL_AS_FRONTEND = {
     "verilator": _FRONTEND_VERILATOR,
     "icarus": _FRONTEND_IVERILOG,
@@ -119,11 +112,6 @@ _FRONTEND_OPTIONS_KEY = {
     _FRONTEND_VERILATOR: "verilator_options",
 }
 
-# Dialect flags a fallback probe runs with: the Target's own flags do not apply
-# to a compiler the Target does not use. Icarus needs SystemVerilog enabled to
-# parse the sources at all; Verilator's default already accepts them.
-_FALLBACK_FLAGS = {_FRONTEND_IVERILOG: ("-g2012",), _FRONTEND_VERILATOR: ()}
-
 # Verilator options that select the language generation, each followed by its
 # value token (``--default-language 1364-2005``).
 _VERILATOR_LANGUAGE_OPTIONS = frozenset(
@@ -135,15 +123,6 @@ _VERILATOR_LANGUAGE_OPTIONS = frozenset(
 _VERILATOR_LANGUAGE_EXT_RE = re.compile(
     r"^\+(?:1364-\d{4}|1800-\d{4}|1800\+VAMS|systemverilog|verilog1995|verilog2001)ext\+"
 )
-
-# Compiler output that means "this frontend cannot parse the construct",
-# as opposed to "your design is broken": Icarus emits a bare syntax error on
-# SystemVerilog it never implemented, Verilator names it `Unsupported:`.
-# A genuinely malformed source produces the identical text, so this pattern is
-# only ever consulted when the claim "the *other* frontend accepted these very
-# sources" can actually be made — only a fallback probe (a Target simulator the
-# probe cannot drive) can make it; see _StandaloneProbe.fallback.
-_PARSE_GAP_RE = re.compile(r"syntax error|Unsupported:|sorry: ", re.IGNORECASE)
 
 
 def _scan_hdl_declarations(text: str) -> tuple[list[str], bool]:
@@ -229,16 +208,13 @@ def _probe_label(frontend: str, flags: tuple[str, ...]) -> str:
     return shlex.join([frontend, *flags]) if flags else f"{frontend} (default dialect)"
 
 
-def _target_dialect(inspection: TargetInspection) -> _ProbeDialect | None:
-    """The probe dialect a Target's simulator implies, or ``None`` if not drivable.
+def _target_dialect(inspection: TargetInspection) -> _ProbeDialect:
+    """The probe dialect a selected Target's simulator implies.
 
     Options are read the way the Target build reads them: modern
     ``flow_options`` first, then the legacy ``tools: <tool>:`` options.
     """
-    eda_tool = inspection.eda_tool
-    frontend = _EDA_TOOL_AS_FRONTEND.get(eda_tool.lower()) if isinstance(eda_tool, str) else None
-    if frontend is None:
-        return None
+    frontend = _EDA_TOOL_AS_FRONTEND[str(inspection.eda_tool).lower()]
     key = _FRONTEND_OPTIONS_KEY[frontend]
     options: list[object] = []
     for authored in (inspection.flow_options.get(key), inspection.tool_options.get(key)):
@@ -260,7 +236,7 @@ class StandaloneOutcome:
 
 @dataclass(frozen=True)
 class _StandaloneProbe:
-    """One planned per-module compile: compiler, dialect flags, and fallback role."""
+    """One planned per-module compile: compiler and dialect flags."""
 
     module: str
     file: str
@@ -269,8 +245,6 @@ class _StandaloneProbe:
     # Language-dialect flags of the Target(s) this probe stands for; empty means
     # the compiler's default dialect.
     flags: tuple[str, ...]
-    # True only for a fallback probe that no covering Target's own compiler matches.
-    fallback: bool
     # Shared package/interface files this probe compiles before the module.
     prereqs: tuple[str, ...]
 
@@ -332,7 +306,7 @@ class StandaloneMixin:
         mode = getattr(self.args, "mode", None)
         return isinstance(mode, SimulationMode) and mode.includes_standalone
 
-    def _standalone_rtl_scope(self, targets: list[str]) -> dict[str, set[_ProbeDialect | None]]:
+    def _standalone_rtl_scope(self, targets: list[str]) -> dict[str, set[_ProbeDialect]]:
         """Project-relative HDL files in the Targets' RTL scope, with their dialects.
 
         Reuses the same fileset resolution the per-target report already
@@ -341,19 +315,17 @@ class StandaloneMixin:
         and vendor/harness files outside the declared RTL filesets are exempt
         by construction. Union across the selected Targets, first-seen order,
         narrowed to compiled (System)Verilog sources. Each file maps to the
-        native probe dialects (frontend plus the Target's language flags) of
-        the Targets covering it; ``None`` means a
-        covering Target simulates with a tool the probe cannot drive and needs
-        a fallback. Raises on resolution failure — the caller grades that a
-        Flow ERROR (no verdict reached).
+        probe dialects (frontend plus the Target's language flags) of the
+        Targets covering it. Raises on resolution failure — the caller grades
+        that a Flow ERROR (no verdict reached).
         """
-        coverage: dict[str, set[_ProbeDialect | None]] = {}
+        coverage: dict[str, set[_ProbeDialect]] = {}
         catalog = TargetCatalog.build(self.args.work_dir)
         for tgt in targets:
             inspection = catalog.inspect(self._target_handle(tgt))
-            native = _target_dialect(inspection)
+            dialect = _target_dialect(inspection)
             for rel in inspection.rtl_files:
-                coverage.setdefault(rel, set()).add(native)
+                coverage.setdefault(rel, set()).add(dialect)
         return {
             rel: needs
             for rel, needs in coverage.items()
@@ -385,40 +357,11 @@ class StandaloneMixin:
                 shared.append(rel)
         return modules, shared
 
-    @staticmethod
-    def _standalone_fallback_frontend() -> str:
-        """Probe compiler for Targets whose simulator the probe cannot drive.
-
-        Verilator when it is on PATH (the stricter, SystemVerilog-complete
-        frontend), otherwise Icarus.
-        """
-        return _FRONTEND_VERILATOR if shutil.which(_FRONTEND_VERILATOR) else _FRONTEND_IVERILOG
-
-    @staticmethod
-    def _file_probes(
-        needs: set[_ProbeDialect | None], fallback: str | None
-    ) -> list[tuple[_ProbeDialect, bool]]:
-        """``(dialect, is_fallback)`` probes one file needs, in stable order.
-
-        Every distinct native dialect of a covering Target probes once. A
-        Target whose simulator is not drivable adds the fallback probe, unless
-        the fallback compiler already is one of the native frontends — then
-        that native probe is graded normally.
-        """
-        probes = [(dialect, False) for dialect in sorted(d for d in needs if d is not None)]
-        if (
-            None in needs
-            and fallback is not None
-            and all(dialect.frontend != fallback for dialect, _ in probes)
-        ):
-            probes.append((_ProbeDialect(fallback, _FALLBACK_FLAGS[fallback]), True))
-        return probes
-
     def _standalone_probes(
         self,
         modules: list[tuple[str, str]],
         shared: list[str],
-        coverage: dict[str, set[_ProbeDialect | None]],
+        coverage: dict[str, set[_ProbeDialect]],
     ) -> list[_StandaloneProbe]:
         """Expand every ``(module, file)`` into one probe per covering dialect.
 
@@ -427,22 +370,12 @@ class StandaloneMixin:
         probe never builds a package only a Verilator Target uses, nor a
         ``-g2005`` probe one only a ``-g2012`` Target uses.
         """
-        fallback = (
-            self._standalone_fallback_frontend()
-            if any(None in needs for needs in coverage.values())
-            else None
-        )
         probes: list[_StandaloneProbe] = []
         for module, rel in modules:
-            for dialect, is_fallback in self._file_probes(coverage[rel], fallback):
-                contributors: set[_ProbeDialect | None] = {None} if is_fallback else {dialect}
-                if not is_fallback and dialect.frontend == fallback and None in coverage[rel]:
-                    contributors.add(None)
-                prereqs = tuple(s for s in shared if s != rel and coverage[s] & contributors)
+            for dialect in sorted(coverage[rel]):
+                prereqs = tuple(s for s in shared if s != rel and dialect in coverage[s])
                 probes.append(
-                    _StandaloneProbe(
-                        module, rel, dialect.frontend, dialect.flags, is_fallback, prereqs
-                    )
+                    _StandaloneProbe(module, rel, dialect.frontend, dialect.flags, prereqs)
                 )
         return probes
 
@@ -482,16 +415,10 @@ class StandaloneMixin:
         return ["iverilog", *flags, "-o", os.devnull, "-s", module, *prereqs, rel]
 
     def _run_standalone_probes(
-        self, probes: tuple[_StandaloneProbe, ...], *, primary_ok: bool
-    ) -> tuple[list[_ProbeRecord], list[_ProbeRecord], list[str], str]:
-        """Probe every planned compile under one deadline and classify its outcome.
-
-        Only a fallback probe can be graded "ungraded" (a parse gap), and only
-        when the per-Target legs accepted the sources (*primary_ok*): a probe
-        that runs the Target's own compiler has no excuse for a parse error.
-        """
+        self, probes: tuple[_StandaloneProbe, ...]
+    ) -> tuple[list[_ProbeRecord], list[str], str]:
+        """Probe every planned compile under one deadline and collect the failures."""
         failures: list[_ProbeRecord] = []
-        unparsed: list[_ProbeRecord] = []
         log_chunks: list[str] = []
         label = "+".join(sorted({p.frontend for p in probes}))
         deadline = monotonic() + (self._effective_timeout_ms() / 1000)
@@ -500,28 +427,23 @@ class StandaloneMixin:
             if remaining_s <= 0:
                 return (
                     failures,
-                    unparsed,
                     log_chunks,
                     f"{label} standalone sweep timed out after {self._get_timeout()}s",
                 )
             record, log_chunk, eda_tool_error = self._run_standalone_probe(
                 probe, timeout_s=max(1, math.ceil(remaining_s))
             )
-            role = " (fallback)" if probe.fallback else ""
             via = _probe_label(probe.frontend, probe.flags)
             log_chunks.append(
-                f"# standalone probe: {probe.module} ({probe.file}) via {via}{role}\n{log_chunk}"
+                f"# standalone probe: {probe.module} ({probe.file}) via {via}\n{log_chunk}"
             )
             if eda_tool_error:
-                return failures, unparsed, log_chunks, eda_tool_error
+                return failures, log_chunks, eda_tool_error
             if record is not None:
                 record["frontend"] = probe.frontend
                 record["dialect_flags"] = list(probe.flags)
-                record["fallback"] = probe.fallback
-                parse_gap = probe.fallback and primary_ok and _PARSE_GAP_RE.search(record["error"])
-                destination = unparsed if parse_gap else failures
-                destination.append(record)
-        return failures, unparsed, log_chunks, ""
+                failures.append(record)
+        return failures, log_chunks, ""
 
     def _run_standalone_probe(
         self, probe: _StandaloneProbe, *, timeout_s: int
@@ -555,9 +477,7 @@ class StandaloneMixin:
             message += f": {combined}"
         return None, log_chunk, message
 
-    def _run_standalone_check(
-        self, targets: list[str], *, primary_ok: bool = True
-    ) -> StandaloneOutcome:
+    def _run_standalone_check(self, targets: list[str]) -> StandaloneOutcome:
         """Run the optional per-module sweep."""
         t0 = monotonic()
         sweep_root = work_root_for(self.args.work_dir, "sim", "standalone", variant="sweep")
@@ -567,13 +487,11 @@ class StandaloneMixin:
             return self._standalone_error(str(exc))
         try:
             with shared_work_root_lease(sweep_root, timeout_s=self._effective_timeout_ms() / 1000):
-                return self._execute_standalone_check(targets, t0, primary_ok=primary_ok)
+                return self._execute_standalone_check(targets, t0)
         except BuildTreeLeaseError as exc:
             return self._standalone_error(str(exc))
 
-    def _execute_standalone_check(
-        self, targets: list[str], started: float, *, primary_ok: bool
-    ) -> StandaloneOutcome:
+    def _execute_standalone_check(self, targets: list[str], started: float) -> StandaloneOutcome:
         """Execute the standalone sweep while the sweep tree's shared lease is held."""
         recipe = self._prepare_standalone_check(targets)
         if isinstance(recipe, StandaloneOutcome):
@@ -582,18 +500,11 @@ class StandaloneMixin:
         # the scalar unset rather than inventing one.
         if self._eda_tool is None and len(recipe.frontends) == 1:
             self._eda_tool = recipe.frontends[0]
-        failures, unparsed, log_chunks, eda_tool_error = self._run_standalone_probes(
-            recipe.probes, primary_ok=primary_ok
-        )
+        failures, log_chunks, eda_tool_error = self._run_standalone_probes(recipe.probes)
         log_pointer = self._persist_standalone_log("".join(log_chunks))
-        error = self._standalone_probe_error(
-            recipe, failures, unparsed, eda_tool_error, log_pointer
-        )
-        if error is not None:
-            return error
-        return self._standalone_verdict(
-            recipe, failures, unparsed, log_pointer, monotonic() - started
-        )
+        if eda_tool_error:
+            return self._standalone_error(eda_tool_error, log_pointer=log_pointer)
+        return self._standalone_verdict(recipe, failures, log_pointer, monotonic() - started)
 
     def _prepare_standalone_check(
         self, targets: list[str]
@@ -637,33 +548,10 @@ class StandaloneMixin:
         )
         return StandalonePlanRecipe(probes=tuple(probes), shared=tuple(shared), commands=commands)
 
-    def _standalone_probe_error(
-        self,
-        recipe: StandalonePlanRecipe,
-        failures: list[_ProbeRecord],
-        unparsed: list[_ProbeRecord],
-        eda_tool_error: str,
-        log_pointer: str | None,
-    ) -> StandaloneOutcome | None:
-        """Return the no-verdict outcome for probe infrastructure/gaps."""
-        if eda_tool_error:
-            return self._standalone_error(eda_tool_error, log_pointer=log_pointer)
-        if unparsed and not failures:
-            return self._standalone_error(
-                self._parse_gap_message(unparsed, len(recipe.modules)),
-                log_pointer=log_pointer,
-                extra_detail={
-                    "frontend": recipe.frontend_label,
-                    "unparsed": _standalone_entries(unparsed),
-                },
-            )
-        return None
-
     def _standalone_verdict(
         self,
         recipe: StandalonePlanRecipe,
         failures: list[_ProbeRecord],
-        unparsed: list[_ProbeRecord],
         log_pointer: str | None,
         elapsed: float,
     ) -> StandaloneOutcome:
@@ -680,20 +568,12 @@ class StandaloneMixin:
         lines = [header]
         if failures:
             lines.extend(self._standalone_failure_lines(failures, log_pointer))
-        # A capability gap on some modules must not erase the verdict on the
-        # others: modules the probe genuinely rejected are named as failures
-        # and the ungraded ones are listed alongside, so neither the real
-        # defect nor the hole in coverage is silently dropped.
-        if unparsed:
-            lines.extend(self._standalone_ungraded_lines(unparsed, log_pointer))
-        detail = self._standalone_detail(recipe, failures, unparsed, log_pointer)
+        detail = self._standalone_detail(recipe, failures, log_pointer)
         detail["mode"] = self._mode.value
-        # `passed` implies no unparsed modules (a gap-only sweep returned above).
-        ungraded = f" ({len(unparsed)} ungraded)" if unparsed else ""
         display = (
             f"standalone: {module_count} modules OK"
             if passed
-            else f"standalone: {failed_modules}/{module_count} modules FAIL{ungraded}"
+            else f"standalone: {failed_modules}/{module_count} modules FAIL"
         )
         return StandaloneOutcome(
             lines=lines,
@@ -705,20 +585,17 @@ class StandaloneMixin:
 
     @staticmethod
     def _standalone_detail(
-        recipe: StandalonePlanRecipe,
-        failures: list[_ProbeRecord],
-        unparsed: list[_ProbeRecord],
-        log_pointer: str | None,
+        recipe: StandalonePlanRecipe, failures: list[_ProbeRecord], log_pointer: str | None
     ) -> dict[str, Any]:
         """Build the durable detail payload for a completed sweep.
 
         ``frontend`` is the ``+``-joined probe frontend label (the plain
         frontend name for a one-frontend sweep); ``probes`` groups the
-        ``(module, file)`` pairs by ``(frontend, dialect flags, fallback)``.
+        ``(module, file)`` pairs by ``(frontend, dialect flags)``.
         """
-        groups: dict[tuple[str, tuple[str, ...], bool], list[dict[str, str]]] = {}
+        groups: dict[tuple[str, tuple[str, ...]], list[dict[str, str]]] = {}
         for probe in recipe.probes:
-            groups.setdefault((probe.frontend, probe.flags, probe.fallback), []).append(
+            groups.setdefault((probe.frontend, probe.flags), []).append(
                 {"module": probe.module, "file": probe.file}
             )
         detail: dict[str, Any] = {
@@ -726,18 +603,11 @@ class StandaloneMixin:
             "shared_files": list(recipe.shared),
             "frontend": recipe.frontend_label,
             "probes": [
-                {
-                    "frontend": frontend,
-                    "dialect_flags": list(flags),
-                    "fallback": fallback,
-                    "modules": modules,
-                }
-                for (frontend, flags, fallback), modules in sorted(groups.items())
+                {"frontend": frontend, "dialect_flags": list(flags), "modules": modules}
+                for (frontend, flags), modules in sorted(groups.items())
             ],
             "failures": _standalone_entries(failures),
         }
-        if unparsed:
-            detail["unparsed"] = _standalone_entries(unparsed)
         if log_pointer:
             detail["log"] = log_pointer
         return detail
@@ -782,65 +652,11 @@ class StandaloneMixin:
             lines.append(f"[sim:elab-only]   ... and {more} more{where}")
         return lines
 
-    @staticmethod
-    def _standalone_ungraded_lines(
-        unparsed: list[_ProbeRecord], log_pointer: str | None
-    ) -> list[str]:
-        """Name the modules the probe could not grade, next to the real failures.
-
-        A sweep that both found a genuine standalone failure and hit a probe
-        capability gap has two things to say; the gap must not swallow the
-        failure (nor the reverse). One compact line per ungraded module — the
-        failures own the verbose per-module echo — so the reader still learns
-        the sweep covered less than the module count suggests.
-        """
-        where = f" (see {log_pointer})" if log_pointer else ""
-        frontends = "+".join(sorted({u["frontend"] for u in unparsed}))
-        lines = [
-            f"[sim:elab-only]   {len(unparsed)} module(s) ungraded — {frontends} is only a "
-            f"fallback for a Target simulator it cannot drive, and the per-Target "
-            f"build accepted the sources{where}:"
-        ]
-        for u in unparsed[:_MAX_ECHOED_STANDALONE_FAILURES]:
-            gist = _extract_error_gist(u["error"]) or "(no compiler output)"
-            via = _probe_label(u["frontend"], tuple(u["dialect_flags"]))
-            lines.append(f"[sim:elab-only]     {u['module']} ({u['file']}) via {via}: {gist}")
-        if len(unparsed) > _MAX_ECHOED_STANDALONE_FAILURES:
-            more = len(unparsed) - _MAX_ECHOED_STANDALONE_FAILURES
-            lines.append(f"[sim:elab-only]     ... and {more} more")
-        return lines
-
-    @staticmethod
-    def _parse_gap_message(unparsed: list[_ProbeRecord], total: int) -> str:
-        """Explain a fallback-probe capability gap and name the way out.
-
-        Deliberately not phrased as a design failure: the per-Target elaborate
-        accepted these same sources in this same invocation, so the only thing
-        established is that the *fallback* frontend cannot read them.
-        """
-        first = unparsed[0]
-        frontends = "+".join(sorted({u["frontend"] for u in unparsed}))
-        gist = _extract_error_gist(first["error"]) or "(no compiler output)"
-        return (
-            f"{frontends} cannot parse {len(unparsed)}/{total} module(s) in the RTL "
-            f"scope, but the per-Target elaborate accepted the same sources — "
-            f"{frontends} is only a fallback probe for a Target simulator it cannot drive, "
-            f"so this is a frontend capability gap, not a design defect, and the "
-            f"sweep reached no verdict. First: {first['module']} ({first['file']}): "
-            f"{gist}. Use --mode elab-only for the Target elaboration check."
-        )
-
     def _standalone_error(
-        self,
-        message: str,
-        *,
-        log_pointer: str | None = None,
-        extra_detail: dict[str, Any] | None = None,
+        self, message: str, *, log_pointer: str | None = None
     ) -> StandaloneOutcome:
         """Return a no-verdict standalone Flow ERROR without changing Criteria."""
         detail: dict[str, Any] = {"error": message}
-        if extra_detail:
-            detail.update(extra_detail)
         if log_pointer:
             detail["log"] = log_pointer
         return StandaloneOutcome(

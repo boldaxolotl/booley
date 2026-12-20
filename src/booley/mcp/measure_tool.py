@@ -12,7 +12,9 @@ import json
 import stat
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
+
+from pydantic import BaseModel, ConfigDict, Field
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
@@ -36,49 +38,40 @@ _DESCRIPTION = (
 )
 
 
-def measure_tool_def() -> dict[str, Any]:
-    """The tool definition; its description ends with every measuring rule, verbatim."""
-    flag = "boolean"
-    return {
-        "name": MEASURE_TOOL_NAME,
-        "description": _DESCRIPTION + "\n".join(f"- {rule}" for rule in MEASURING_RULES),
-        "schema": {
-            "type": "object",
-            "properties": {
-                "revision": {
-                    "type": "string",
-                    "description": "The commit to measure (default: HEAD); uncommitted work "
-                    "is never measured.",
-                },
-                "base": {"type": "string", "description": "Compare with this commit."},
-                "target": {
-                    "type": "string",
-                    "description": "Measure only this Target's tables; the run is never "
-                    "stored or Measured.",
-                },
-                "all": {
-                    "type": flag,
-                    "description": "Evaluate every table even after an unmet or error verdict.",
-                },
-                "again": {
-                    "type": flag,
-                    "description": "Measure again even when the commit is already Measured.",
-                },
-                "validate": {
-                    "type": flag,
-                    "description": "Check metrics.toml against the Flows, Targets and tests; "
-                    "measure nothing. Takes no other option.",
-                },
-                "work_dir": {
-                    "type": "string",
-                    "description": "Linked worktree root whose HEAD and Project are measured "
-                    "(same validation as the Booley Flows' work_dir).",
-                },
-            },
-            "required": [],
-            "additionalProperties": False,
-        },
-    }
+class MeasureInput(BaseModel):
+    """Inputs of ``booley_measure``: the options of ``booley measure``."""
+
+    # Pydantic omits an empty ``required`` list; this tool has always exposed it.
+    model_config = ConfigDict(extra="forbid", json_schema_extra={"required": []})
+
+    # The description ends with every measuring rule, verbatim.
+    tool_description: ClassVar[str] = _DESCRIPTION + "\n".join(f"- {r}" for r in MEASURING_RULES)
+
+    revision: str | None = Field(
+        None,
+        description="The commit to measure (default: HEAD); uncommitted work is never measured.",
+    )
+    base: str | None = Field(None, description="Compare with this commit.")
+    target: str | None = Field(
+        None, description="Measure only this Target's tables; the run is never stored or Measured."
+    )
+    all: bool | None = Field(
+        None, description="Evaluate every table even after an unmet or error verdict."
+    )
+    again: bool | None = Field(
+        None, description="Measure again even when the commit is already Measured."
+    )
+    validate_: bool | None = Field(
+        None,
+        alias="validate",
+        description="Check metrics.toml against the Flows, Targets and tests; "
+        "measure nothing. Takes no other option.",
+    )
+    work_dir: str | None = Field(
+        None,
+        description="Linked worktree root whose HEAD and Project are measured "
+        "(same validation as the Booley Flows' work_dir).",
+    )
 
 
 def measure_argv(arguments: dict[str, Any]) -> list[str]:
@@ -218,8 +211,8 @@ def result_text(
 __all__ = [
     "MEASURE_ENDPOINT",
     "MEASURE_TOOL_NAME",
+    "MeasureInput",
     "cancelled_summary",
     "measure_argv",
-    "measure_tool_def",
     "result_text",
 ]

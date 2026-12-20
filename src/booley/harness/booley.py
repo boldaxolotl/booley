@@ -103,6 +103,7 @@ COMMAND_LOCATIONS = {
     "measure": CommandLocation.SESSION_RUNTIME,
     "review": CommandLocation.SESSION_RUNTIME,
     "cleanup": CommandLocation.EITHER,
+    "setup": CommandLocation.EITHER,
 }
 
 _HIDDEN_COMMANDS = frozenset({"cleanup", "upgrade", "session", "shell"})
@@ -144,6 +145,7 @@ COMMAND_PROJECT_BINDINGS = {
     "review": ProjectBinding.REQUIRED,
     "cleanup": ProjectBinding.REQUIRED,
     "shell": ProjectBinding.REQUIRED,
+    "setup": ProjectBinding.INDEPENDENT,
 }
 
 RETIRED_COMMAND_POINTERS = {
@@ -154,7 +156,7 @@ RETIRED_COMMAND_POINTERS = {
 
 
 # Command word -> the Feature Flag that hides it (ADR 0095).
-GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits"}
+GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits", "setup": "setup-command"}
 
 # The diagnostic commands: dispatch lets them report a problem other commands refuse on.
 # `host` has one subcommand, `doctor`; a second one would need its own entry rules.
@@ -1072,6 +1074,15 @@ def _add_shell_subparser(sub) -> None:
     )
 
 
+def _add_setup_subparser(sub) -> None:
+    """Add the Project Setup group (read-only repository scan)."""
+    help_text = "Inspect a repository for Project Setup"
+    setup_p = sub.add_parser("setup", help=help_text, description=f"{help_text}.")
+    setup_sub = setup_p.add_subparsers(dest="setup_command", required=True)
+    scan_help = "Print Project Setup candidates from this Git repository's files as JSON"
+    setup_sub.add_parser("scan", help=scan_help, description=f"{scan_help}. It writes nothing.")
+
+
 def _add_utility_subparsers(sub) -> None:
     """Add host utilities, setup commands, and direct Flow commands."""
     _add_cheat_subparser(sub)
@@ -1084,6 +1095,7 @@ def _add_utility_subparsers(sub) -> None:
     _add_host_subparser(sub)
     _add_bootstrap_subparser(sub)
     _add_init_subparser(sub)
+    _add_setup_subparser(sub)
     _add_flow_subparser(sub)
     _add_specialist_subparser(sub)
     _add_commit_subparsers(sub)
@@ -2088,6 +2100,12 @@ def _cmd_auth(args: argparse.Namespace, project_root: Path | None) -> int:
     return run_auth(args, project_root)
 
 
+def _cmd_setup(_args: argparse.Namespace, project_root: Path) -> int:
+    from booley.harness import setup_scan
+
+    return setup_scan.run(project_root)
+
+
 # Startup rule (enforced by tests/harness/test_cli_startup_imports.py): a module that only a
 # handler needs is imported inside that handler, never at the top of this file. Top-level
 # imports serve parser build, CLI normalization and dispatch, so `booley --help` and
@@ -2098,6 +2116,7 @@ _EARLY_COMMANDS: dict[str, Callable] = {
     "doctor": _cmd_doctor,
     "host": _cmd_host,
     "init": _cmd_init,
+    "setup": _cmd_setup,
     "auth": _cmd_auth,
     "shell": _cmd_shell,
     "session": _cmd_session,

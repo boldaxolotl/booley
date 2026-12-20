@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import shlex
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
@@ -12,7 +11,6 @@ from pathlib import Path
 from time import monotonic
 from typing import TYPE_CHECKING, Any
 
-from booley.config.project_config import lookup_target_section
 from booley.core.atomic_files import Durability, atomic_write_text
 from booley.core.build_paths import prepare_work_roots, shared_work_root_lease, work_root_for
 from booley.core.directories import make_directories
@@ -29,13 +27,9 @@ from booley.flows.plan import (
     plan_value_fingerprint,
     stable_unit_id,
 )
-from booley.flows.progress_lifecycle import (
-    ProgressLifecycle,
-    ProgressPublicationError,
-    progress_document,
-)
+from booley.flows.progress_lifecycle import ProgressLifecycle, ProgressPublicationError
 from booley.flows.run_log import RUN_LOG_NAME, write_run_log
-from booley.flows.sim.live_progress import attempt_scope, observe_stage, publish_checkpoint
+from booley.flows.sim.live_progress import attempt_scope, observe_stage
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.runtime.endpoint_execution import (
@@ -54,6 +48,7 @@ from .build import (
     BuildOutcome,
     PreparedSimulationBuild,
     SimulationBuildPreparationError,
+    build_output_tail,
     classify_build_outcome,
     measured_setup_runner,
     prepare_simulation_build,
@@ -70,8 +65,8 @@ from .build_session import (
     resolve_target_compile_surface,
 )
 from .execution.artifacts import artifact_path_component as _artifact_path_component
+from .execution.engine import simulation_target_environment
 from .standalone import StandaloneOutcome, StandalonePlanRecipe
-from .test_selection import get_test_envs
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -81,20 +76,6 @@ if TYPE_CHECKING:
     from booley.flows.sim.request import SimRequest
 
 logger = logging.getLogger(__name__)
-
-
-class MissingExecutableError(RuntimeError):
-    """A required EDA binary is absent — a Flow error, never a test failure.
-
-    Carries the binary name so :meth:`SimulateFlow._missing_executable_result`
-    can name it in the exit-2 verdict instead of inventing a per-test FAIL row
-    for a test that never ran.
-    """
-
-    def __init__(self, binary: str, context: str = "") -> None:
-        super().__init__(f"required executable not found: {binary}")
-        self.binary = binary
-        self.context = context
 
 
 @dataclass
@@ -126,7 +107,6 @@ class ElabOnlyMixin:
         def args(self) -> SimRequest: ...
         @property
         def _mode(self) -> SimulationMode: ...
-        def _target_identity(self, target: str) -> str: ...
         def _target_handle(self, target: str) -> TargetHandle: ...
         def _with_simulation_record_paths(
             self, result: EndpointOutcome, published: Sequence[Path] = ()
@@ -143,9 +123,16 @@ class ElabOnlyMixin:
         def _effective_timeout_ms(self) -> int: ...
         def _standalone_requested(self) -> bool: ...
         def _plan_standalone_check(self, targets: list[str]) -> StandalonePlanRecipe: ...
-        def _run_standalone_check(
-            self, targets: list[str], *, primary_ok: bool = True
-        ) -> StandaloneOutcome: ...
+        def _run_standalone_check(self, targets: list[str]) -> StandaloneOutcome: ...
+        def _publish_progress(
+            self,
+            targets: Sequence[str],
+            completed: Sequence[str],
+            detail: dict[str, Any],
+            *,
+            phase: str,
+            complete: bool,
+        ) -> None: ...
         def reserve_invocation_dir(self) -> Path | None: ...
         def _record_eda_tool(self, target: str, eda_tool: str | None) -> None: ...
         def _open_run_log(
@@ -160,44 +147,6 @@ class ElabOnlyMixin:
             child: ChildIo | None = None,
         ) -> SubprocessResult: ...
         def _dry_run_result(self, plan: object) -> EndpointOutcome: ...
-
-    def _target_sim_env(self, target: str) -> dict[str, str]:
-        """*target*'s declared simulator environment (tests.toml ``env``, F-5).
-
-        The Booley answer to an env-parameterized testbench — a cocotb module
-        that branches on ``os.getenv("FLAVOR")``, or an SV TB whose C++ main
-        reads a config var. Neither existing mechanism covers it:
-        ``pre_run_commands`` run in a *separate* shell whose exports die with
-        it, and the test filter selects tests, not configuration. Without this
-        knob a port has to edit a testbench it does not own.
-
-        Per-Target because that is where the variance lives: the same cocotb
-        module run under two RTL flavours is two Targets, and each declares its
-        own value. ``{}`` when the Target declares none — the run then inherits
-        the ambient environment exactly as before.
-        """
-        return dict(
-            lookup_target_section(get_test_envs(self.args.work_dir), self._target_identity(target))
-            or {}
-        )
-
-    def _sim_env_preview_lines(self, target: str) -> list[str]:
-        """Shell export lines for the Target's configured simulator environment."""
-        return [
-            f"export {name}={shlex.quote(value)}"
-            for name, value in self._target_sim_env(target).items()
-        ]
-
-    def _redact_plan_environment(self, target: str, command: tuple[str, ...]) -> tuple[str, ...]:
-        """Retain configured variable names while excluding their values."""
-        if len(command) != 3 or command[:2] != ("sh", "-c"):
-            return command
-        script = command[2]
-        for name, value in self._target_sim_env(target).items():
-            script = script.replace(
-                f"export {name}={shlex.quote(value)}", f"export {name}=<configured>"
-            )
-        return (*command[:2], script)
 
     def _run_elab_only(self) -> EndpointOutcome:
         """Validate the build-only selection before reserving execution resources."""
@@ -226,19 +175,8 @@ class ElabOnlyMixin:
                 self._elab_progress_results = results
                 missing = self._elab_only_missing_executable(results)
                 if missing is not None:
-                    target, exc = missing
-                    result = self._missing_executable_result(exc, target)
-                    result.detail["mode"] = self._mode.value
-                    result.detail["targets"] = [
-                        self._elab_only_detail(target_result) for target_result in results
-                    ]
-                    artifacts = {
-                        target_result.target: {"log": target_result.log_path}
-                        for target_result in results
-                        if target_result.log_path
-                    }
-                    if artifacts:
-                        result.detail["artifacts"] = artifacts
+                    result = self._missing_executable_result(*missing)
+                    result.detail.update(self._elab_only_targets_detail(results))
                     lifecycle.complete()
                     return result
                 exit_code, standalone = self._run_optional_standalone(targets, results)
@@ -266,16 +204,14 @@ class ElabOnlyMixin:
     @staticmethod
     def _elab_only_missing_executable(
         results: list[ElabOnlyTargetResult],
-    ) -> tuple[str, MissingExecutableError] | None:
-        """Return the first absent binary from an inconclusive build attempt."""
+    ) -> tuple[ElabOnlyTargetResult, str] | None:
+        """Return the first inconclusive build attempt and its absent binary."""
         for result in results:
             if result.outcome.failure_kind != "infrastructure":
                 continue
             binary = find_missing_executable(result.outcome.output)
             if binary is not None:
-                return result.target, MissingExecutableError(
-                    binary, context=result.project_paths.project_text(result.outcome.output)
-                )
+                return result, binary
         return None
 
     def _elab_only_preflight(self) -> list[str] | EndpointOutcome:
@@ -324,7 +260,9 @@ class ElabOnlyMixin:
         build_root = preview_generation_root(handle)
         recipe = {
             "build_timeout_ms": self._effective_build_timeout_ms(),
-            "environment_fingerprint": plan_value_fingerprint(self._target_sim_env(target)),
+            "environment_fingerprint": plan_value_fingerprint(
+                simulation_target_environment(handle)
+            ),
             "flow_options": inspection.flow_options,
             "mode": self._mode.value,
             "toplevel": inspection.toplevel,
@@ -344,11 +282,7 @@ class ElabOnlyMixin:
             recipe=recipe,
             commands=(
                 CommandPlan(
-                    normalize_plan_argv(
-                        self._redact_plan_environment(target, command), self.args.work_dir
-                    ),
-                    cwd=".",
-                    template=True,
+                    normalize_plan_argv(command, self.args.work_dir), cwd=".", template=True
                 ),
             ),
             expected_artifacts=(
@@ -398,7 +332,6 @@ class ElabOnlyMixin:
                         "source": probe.file,
                         "frontend": probe.frontend,
                         "dialect_flags": list(probe.flags),
-                        "fallback": probe.fallback,
                         "shared_sources": list(probe.prereqs),
                     }
                     for probe in standalone.probes
@@ -439,9 +372,7 @@ class ElabOnlyMixin:
         if not self._standalone_requested():
             return exit_code, None
         with attempt_scope(targets[0], operation="standalone"):
-            standalone = self._run_standalone_check(
-                targets, primary_ok=all(result.outcome.passed for result in results)
-            )
+            standalone = self._run_standalone_check(targets)
         if standalone.eda_tool_failed:
             exit_code = EXIT_ERROR
         elif not standalone.passed and exit_code == EXIT_SUCCESS:
@@ -466,15 +397,7 @@ class ElabOnlyMixin:
         ).report_text
         for result in results:
             self._record_eda_tool(result.target, result.eda_tool)
-        detail: dict[str, Any] = {
-            "mode": self._mode.value,
-            "targets": [self._elab_only_detail(result) for result in results],
-        }
-        artifacts = {
-            result.target: {"log": result.log_path} for result in results if result.log_path
-        }
-        if artifacts:
-            detail["artifacts"] = artifacts
+        detail = self._elab_only_targets_detail(results)
         display_lines = [
             f"{result.target}: {self._elab_only_status(result)}" for result in results
         ]
@@ -512,7 +435,8 @@ class ElabOnlyMixin:
                     raise SimulationBuildSlotError(
                         "Project compile inputs changed during elaboration preparation"
                     )
-                self._register_prepared_build(target, prepared)
+                self._open_run_log(target, Path(prepared.build_root), temporary=True)
+                self._record_eda_tool(target, prepared.eda_tool)
                 inputs = session.capture_inputs(prepared)
                 with judged_commands_failing_on_error() as commands:
                     result = self._execute_elab_only_build(target, prepared)
@@ -534,7 +458,7 @@ class ElabOnlyMixin:
             return prepare_simulation_build(
                 handle,
                 build_root=build_root,
-                environment=self._target_sim_env(target),
+                environment=simulation_target_environment(handle),
                 setup_runner=measured_setup_runner(
                     self._execute_boundary,
                     target=handle.selector,
@@ -549,11 +473,6 @@ class ElabOnlyMixin:
             result = ElabOnlyTargetResult(target=target, outcome=outcome)
             result.log_path = self._persist_elab_only_log(target, outcome.output)
             return result
-
-    def _register_prepared_build(self, target: str, prepared: PreparedSimulationBuild) -> None:
-        """Register prepared Target state used by reports and optional sweeps."""
-        self._open_run_log(target, Path(prepared.build_root), temporary=True)
-        self._record_eda_tool(target, prepared.eda_tool)
 
     def _execute_elab_only_build(
         self, target: str, prepared: PreparedSimulationBuild
@@ -650,6 +569,19 @@ class ElabOnlyMixin:
             "log": result.log_path,
         }
 
+    def _elab_only_targets_detail(self, results: list[ElabOnlyTargetResult]) -> dict[str, Any]:
+        """The mode, per-Target rows, and archived logs of a build-only result."""
+        detail: dict[str, Any] = {
+            "mode": self._mode.value,
+            "targets": [self._elab_only_detail(result) for result in results],
+        }
+        artifacts = {
+            result.target: {"log": result.log_path} for result in results if result.log_path
+        }
+        if artifacts:
+            detail["artifacts"] = artifacts
+        return detail
+
     def _write_elab_only_target_report(self, result: ElabOnlyTargetResult) -> None:
         report_dir = self.args.report_dir
         if report_dir is None:
@@ -676,22 +608,13 @@ class ElabOnlyMixin:
         complete: bool = False,
     ) -> None:
         """Checkpoint an Elaboration Check record after every Target."""
-        invocation_dir = self.reserve_invocation_dir()
-        if invocation_dir is None:
-            return
-        completed = [result.target for result in results]
-        payload = progress_document(
-            flow=self.name,
-            run_id=os.environ.get("BOOLEY_RUN_ID", ""),
+        self._publish_progress(
+            targets,
+            [result.target for result in results],
+            {result.target: self._elab_only_detail(result) for result in results},
             phase=phase,
-            targets=targets,
-            completed_targets=completed,
-            detail={result.target: self._elab_only_detail(result) for result in results},
-            extra={"mode": self._mode.value},
+            complete=complete,
         )
-        if complete != bool(payload["complete"]):
-            raise ValueError("elaboration progress complete and phase disagree")
-        publish_checkpoint(invocation_dir / "progress.json", payload)
 
     def _elab_only_dry_command(self, target: str) -> list[str]:
         try:
@@ -702,14 +625,15 @@ class ElabOnlyMixin:
             return [f"ERROR: sim elab-only dry-run: {exc}"]
         rel = edam_layer.relpath_for_make(build_root, self.args.work_dir)
         parts = [
-            *self._sim_env_preview_lines(target),
+            # Names only: the plan never carries configured values.
+            *(f"export {name}=<configured>" for name in simulation_target_environment(handle)),
             shlex.join(setup),
             shlex.join(edam_layer.make_command(rel)),
         ]
         return ["sh", "-c", " && ".join(parts)]
 
     def _missing_executable_result(
-        self, exc: MissingExecutableError, target: str
+        self, result: ElabOnlyTargetResult, binary: str
     ) -> EndpointOutcome:
         """Grade an absent EDA binary as a Flow error (exit 2), not a failure.
 
@@ -722,13 +646,13 @@ class ElabOnlyMixin:
         observed nothing may not grade anything.
         """
         message = (
-            f"sim: required executable {exc.binary!r} was not found in the "
-            f"Sandbox while running Target {target!r}. No "
+            f"sim: required executable {binary!r} was not found in the "
+            f"Sandbox while running Target {result.target!r}. No "
             "simulation ran, so there is no pass/fail verdict about the design. "
-            f"Install {exc.binary!r} (or put it on PATH) in the Sandbox "
+            f"Install {binary!r} (or put it on PATH) in the Sandbox "
             "and re-run; `booley doctor` checks the toolchain."
         )
-        tail = "\n".join(exc.context.strip().splitlines()[-15:])
+        tail = build_output_tail(result.project_paths.project_text(result.outcome.output))
         report_text = self._with_simulation_record_paths(
             EndpointOutcome(
                 report_text=f"{message}\n\n--- output tail ---\n{tail}" if tail else message
@@ -736,11 +660,11 @@ class ElabOnlyMixin:
         ).report_text
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
-            display_lines=[f"Flow error: {exc.binary} not found"],
+            display_lines=[f"Flow error: {binary} not found"],
             detail={
                 "eda_tool_error": "missing_executable",
-                "missing_executable": exc.binary,
-                "target": target,
+                "missing_executable": binary,
+                "target": result.target,
             },
             report_text=report_text,
         )

@@ -6,9 +6,10 @@ import argparse
 from pathlib import Path
 from typing import Any
 
+from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
-from booley.flows.cli_help import HelpGroup, HelpOption, SurfaceHelp
-from booley.flows.test_runs import MAX_SEED, TestRunNameError, parse_seed_request
+from booley.flows.cli_help import HelpGroup, HelpOption
+from booley.flows.test_runs import TestRunNameError, parse_seed_request
 
 from .mode import SimulationMode, parse_simulation_mode
 
@@ -71,26 +72,14 @@ class SimArguments(BuiltinArguments):
             action="append",
             default=None,
             metavar="TEST_RUN",
-            help=SurfaceHelp(
-                "Select Test Runs: test, test+variant, test@seed, test+variant@seed, or "
-                "test[+variant]@xN for N drawn seeds; a bare test means its default Test "
-                "Variant (coverage: deterministic sorted order; plain: input order; "
-                "CLI: repeat; MCP: array)",
-                cli=(
-                    "Run only the named Test Runs: test, test+variant, test@seed, "
-                    "test+variant@seed, or test[+variant]@xN for N drawn seeds; a bare test "
-                    "means its default Test Variant; repeat the flag for more. With --coverage "
-                    "the report lists them in sorted order, otherwise in the order given"
-                ),
-            ),
+            help=flow_inputs.SIM_TEST_HELP,
         )
         parser.add_argument(
             "--seed",
             type=parse_seed_argument,
             default=None,
             metavar="{N,random}",
-            help=f"Seed for every selected Test Run (1..{MAX_SEED}), or 'random' to draw "
-            "one seed per Test Run",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "seed"),
         )
         parser.add_argument(
             "--tests-file",
@@ -108,12 +97,12 @@ class SimArguments(BuiltinArguments):
             "--coverage",
             "--cov",
             action="store_true",
-            help="Collect a native Verilator Coverage Record for each selected Target",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "coverage"),
         )
         parser.add_argument(
             "--no-waivers",
             action="store_true",
-            help="With --coverage, report raw coverage without applying approved waivers",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "no_waivers"),
         )
         SimArguments._add_elaboration_args(parser)
         SimArguments._add_test_run_args(parser)
@@ -122,7 +111,7 @@ class SimArguments(BuiltinArguments):
             type=Path,
             default=None,
             metavar="SIMULATION_JSON",
-            help="Resume one exact Simulation Record simulation.json",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "resume_from"),
         )
         SimArguments._add_run_control_args(parser)
 
@@ -135,8 +124,7 @@ class SimArguments(BuiltinArguments):
             choices=list(SimulationMode),
             default=None,
             metavar="{simulate,elab-only,elab-only-standalone}",
-            help="Execution mode: run tests, elaborate only, or elaborate then "
-            "perform the standalone module sweep",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "mode"),
         )
 
     @staticmethod
@@ -145,10 +133,14 @@ class SimArguments(BuiltinArguments):
         parser.add_argument(
             "--trace",
             action="store_true",
-            help="Enable waveform trace (debugging only — do not use for pass/fail checks)",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "trace"),
         )
         # --trace-scope is omitted from the CLI surface: a --trace build traces
         # the full hierarchy at a fixed depth, so there is no per-call scope
         # knob. Scoping, when a specialist needs it, lives on the specialist's
         # own surface, not the built-in simulate one.
-        parser.add_argument("--no-kill", action="store_true", help="Skip zombie process cleanup")
+        parser.add_argument(
+            "--no-kill",
+            action="store_true",
+            help=flow_inputs.field_help(flow_inputs.SimInput, "no_kill"),
+        )

@@ -58,8 +58,7 @@ def test_done_findings_do_not_block_discovery(
     agent.calls.clear()
     agent.answer({"issues": []})
     assert discovery(project, next_focus).exit_code == 0
-    # rtl/bugs and rtl/security each declare a checklist and a hunt guide: one agent call each.
-    assert len(agent.calls) == 2
+    assert len(agent.calls) == 1
 
 
 def test_mcp_pair_forwarding_is_generic() -> None:

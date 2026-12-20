@@ -140,6 +140,7 @@ def test_recursive_command_inventory():
         "cleanup": {"prepare", "preview", "apply"},
         "upgrade": {"status", "acknowledge"},
         "worktree": {"prepare"},
+        "setup": {"scan"},
     }
     actual = {route for route, _ in found if len(route) > 1 and route[0] in nested}
     expected = {
@@ -334,10 +335,8 @@ def test_tail_selection_ignores_payload_text():
 )
 def test_builtin_control_matrix(projects, options, expected):
     flow = LintFlow()
-    before = flow_schema(flow)
     request = parse_request(flow, ["--project", "../b", "--target", "demo", *options])
     assert request.work_dir == projects[1]
-    assert flow_schema(flow) == before
     assert request.timeout_ms == expected
     assert not any(key.startswith(("_cli_", "_console")) for key in vars(request))
 

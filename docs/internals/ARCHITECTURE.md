@@ -141,8 +141,10 @@ Agent CLIs call MCP tools natively, so a Flow is a typed function call rather
 than prose turned into a shell command. It also gives Booley:
 
 - **Schemas with no drift**, derived from each command-line parser. A built-in
-  Specialist's comes from a Pydantic input model that a contract test keeps in
-  step with its CLI options; `bwave`'s is written by hand.
+  Flow's or Specialist's comes from a Pydantic input model that a contract test
+  keeps in step with its CLI options. `bwave` and the other utility tools also
+  declare Pydantic input models; a test checks those of `booley_measure` and
+  `booley_review` against their CLI commands.
 - **Curated results**: exit code, output tails, and main report fields.
 - **Hidden tools stay hidden**: allowlists remove them from the agent's list.
 

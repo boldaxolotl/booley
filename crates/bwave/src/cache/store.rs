@@ -516,28 +516,17 @@ impl ColumnCache {
     /// matched" instead of "bad pattern" — and erased the exit-code signal
     /// for scripts and CI.
     pub fn match_signals(&self, patterns: &[String]) -> Vec<usize> {
-        self.select_signals_with_names(patterns, &[], true).stored
-    }
-
-    pub(super) fn select_signals_with_names(
-        &self,
-        patterns: &[String],
-        extra_names: &[String],
-        report: bool,
-    ) -> SignalSelection {
         let mut diagnostics = Diagnostics::default();
-        let result = self.select_signals(patterns, extra_names, &mut diagnostics);
+        let result = self.select_signals(patterns, &[], &mut diagnostics);
         let selection = result.unwrap_or_else(|error| exit_with(&error));
-        if report {
-            // The selection collects only lines shown in both modes, so the
-            // mode passed here does not matter.
-            diagnostics.print(false);
-        }
-        selection
+        // The selection collects only lines shown in both modes, so the mode
+        // passed here does not matter.
+        diagnostics.print(false);
+        selection.stored
     }
 
-    /// `select_signals_with_names` without side effects: the stderr lines go
-    /// to `diagnostics` and a bad glob is returned.
+    /// `match_signals` without side effects, also matching `extra_names`: the
+    /// stderr lines go to `diagnostics` and a bad glob is returned.
     pub(super) fn select_signals(
         &self,
         patterns: &[String],

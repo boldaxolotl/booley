@@ -523,7 +523,13 @@ def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     result = run_doctor(tmp_path, deep=True)
 
     assert result.exit_code == 0
-    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 6
+    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 8
+    lint_selftest = [
+        call[call.index("--target") + 1]
+        for call in calls
+        if "booley.flows.lint" in call and "--dry-run" not in call
+    ][-2:]
+    assert lint_selftest == ["lint_fast", doctor_selftest.LINT_FIXTURE_SELECTORS["verilator"]]
     dry, deep = [call for call in calls if "booley.flows.sim" in call]
     for argv in (dry, deep):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
