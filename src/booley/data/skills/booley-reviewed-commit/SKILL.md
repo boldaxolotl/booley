@@ -6,8 +6,8 @@ disable-model-invocation: true
 
 # Produce a Reviewed Commit
 
-A Reviewed Commit is a commit whose latest Review Run, discovery or verify,
-left no finding open at or above the Declared Reviews'
+A Reviewed Commit is a commit whose latest Review Run against the default Base,
+discovery or verify, left no finding open at or above the Declared Reviews'
 threshold (each Declared Review's `resolve` severity in `reviews.toml`) and had
 no failed review. This
 skill runs the review loop once: discovery, fixes, one verify. Run it only

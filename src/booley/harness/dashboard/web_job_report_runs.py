@@ -505,7 +505,9 @@ def _collect_verify_buckets(reviews: Sequence[Mapping[str, Any]]) -> _VerifyBuck
     return buckets
 
 
-def _verify_state(outcome: str, buckets: _VerifyBuckets, *, stored: bool) -> tuple[str, str, str]:
+def _verify_state(
+    outcome: str, buckets: _VerifyBuckets, *, stored: bool, requested: str
+) -> tuple[str, str, str]:
     if buckets.errored or outcome == ERROR:
         state = ("NOT REVIEWED", "fail", "Not Reviewed: a verification failed")
     elif buckets.blocking_count:
@@ -521,6 +523,8 @@ def _verify_state(outcome: str, buckets: _VerifyBuckets, *, stored: bool) -> tup
         state = ("NEEDS REVIEW", "warn", "Needs Review: report contains malformed entries")
     elif not stored:
         state = ("NOT REVIEWED", "warn", "Not Reviewed: not stored (--target)")
+    elif requested:
+        state = ("NOT REVIEWED", "warn", f"Not Reviewed: requested Base {requested[:_SHORT]}")
     elif outcome == NOTHING_TO_REVIEW:
         state = ("REVIEWED", "pass", "Reviewed: nothing to review")
     elif outcome == PASS:
@@ -541,7 +545,11 @@ def _render_review_verify(report: Mapping[str, Any], *, stored: bool) -> RootRep
     ):
         return None
     buckets = _collect_verify_buckets(reviews)
-    pill, tone, state_text = _verify_state(_s(report, "outcome"), buckets, stored=stored)
+    base = as_dict(report.get("base")) or {}
+    requested = "" if base.get("requested") is None else _s(base, "commit")
+    pill, tone, state_text = _verify_state(
+        _s(report, "outcome"), buckets, stored=stored, requested=requested
+    )
     sections: list[Section] = [
         _verify_run_section(report),
         ("Errored verifications", buckets.errored),
