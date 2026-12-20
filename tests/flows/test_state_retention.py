@@ -1571,6 +1571,8 @@ def test_a_pinned_slot_stays_while_its_record_exists(
     run = _reports(booley_dir) / "lint" / "1"
     run.mkdir(parents=True)
     generation, _identity = pinned_generation(handle, run)
+    if os.name != "nt":  # the pin made it read-only: retention still removes it
+        assert not generation.stat().st_mode & 0o222
     run.rmdir()
     _run_folder(run.parent, 1, record_days, now)
     slot = simulation_build_slot(handle)

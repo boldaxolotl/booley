@@ -2,16 +2,16 @@
 
 from __future__ import annotations
 
-import shutil
 import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
@@ -205,7 +205,8 @@ def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) ->
         _prepare_checkout(checkout, main, run_id)
         yield checkout
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        with suppress(OSError):
+            safe_rmtree(scratch, protect_git_root=False)
 
 
 def _prepare_checkout(checkout: Path, main: Path, run_id: str) -> None:

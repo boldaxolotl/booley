@@ -220,6 +220,30 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
 
 
+def test_a_pinned_coverage_generation_is_reused_read_only(coverage_env: Path) -> None:
+    invoker = _Invoker(coverage_env)
+    execution = _execution(coverage_env, invoker)
+    holder = coverage_env.parent / "record"
+    holder.mkdir()
+    _build(execution, coverage_env)
+    with execution.retaining_build_lease():
+        _build(execution, coverage_env)
+        identity = execution.pin_generation(holder)
+    slot = simulation_build_slot(_handle(coverage_env), _PLAIN.name)
+    generation = slot / "g" / identity["generation"]
+    before = engine._tree_state(generation)
+
+    with execution.retaining_build_lease():
+        second = _build(execution, coverage_env)
+
+    assert _HIT in second.output
+    assert invoker.builds == 1
+    # The reuse hit wrote nothing into the pinned generation, which stays read-only.
+    assert engine._tree_state(generation) == before
+    if os.name != "nt":
+        assert not generation.stat().st_mode & 0o222
+
+
 def _build_plain(project: Path, invoker: _Invoker, *, trace: bool = False) -> bool:
     """Build the Target without coverage; return whether it reused a build."""
     execution = SimulationExecution(invoke=invoker, options=SimulationOptions(trace=trace))

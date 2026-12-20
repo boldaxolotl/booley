@@ -61,8 +61,13 @@ def run_prepared_group(
     attempt_root: Path | None = None,
     copy_build_root: bool = False,
     on_compiled: Callable[[Path], None] | None = None,
+    pin_to: Path | None = None,
 ) -> SimulationTargetOutcome:
-    """Compile one ordinary group and launch a copy of its image, as records do.
+    """Compile one ordinary group and launch a copy of its image, as a coverage record does.
+
+    With *pin_to* it behaves as an ordinary record does instead: the generation is pinned
+    (and so made read-only) to that folder while the lease is held, and the launch runs in
+    place from the group's build root without a copy.
 
     The bundle and the launch's execution evidence live under
     ``attempt_root``, which must be fresh per call. By default it is a new
@@ -84,13 +89,17 @@ def run_prepared_group(
         bundle = (attempt_root / "bundle").resolve()
         # Read build_root after compile(): a reuse hit re-points it at the
         # retained generation.
-        _capture_bundle(
-            group.build_root,
-            group.artifact_paths,
-            runtime_inputs,
-            bundle,
-            copy_build_root=copy_build_root,
-        )
+        if pin_to is None:
+            _capture_bundle(
+                group.build_root,
+                group.artifact_paths,
+                runtime_inputs,
+                bundle,
+                copy_build_root=copy_build_root,
+            )
+        else:
+            group.pin_generation(pin_to)
+            bundle = group.build_root
     # Like a record, launch from the configured source cwd, not group.work.run_cwd:
     # under a Doctor fail-path run the latter already names the attempt's view.
     cwd = (handle.project_root / (configured_run_cwd(handle.project_root) or ".")).resolve()

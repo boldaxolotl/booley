@@ -678,6 +678,16 @@ class PreparedOrdinaryGroup:
             raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         return self._session.pin_generation(self._attempt.prepared, holder)
 
+    def bind_pinned_generation(self, recorded: Mapping[str, str]) -> None:
+        """Point this group at the generation a record pinned, while the build lease is held.
+
+        Raises ``SimulationBuildSlotError`` when that generation is gone or is a different build.
+        """
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        prepared = self._session.restore_pinned(self._attempt.prepared, recorded)
+        self._attempt = replace(self._attempt, prepared=prepared)
+
     def build_recovery_document(self) -> dict[str, object]:
         """Return the exact compiler process and normalized build for durability."""
         process, build = self._compiled()
@@ -1231,20 +1241,19 @@ class SimulationExecution:
         )
         if selected is None:
             return replace(attempt, build_inputs=inputs, cache_key=key, cache_decision=decision)
-        candidate = attempt.prepared.work_root
         reused = self._prepare_attempt(
             handle,
             attempt.test_names,
             prepared_override=(selected, TraceMode(attempt.work.trace_mode)),
             adapter_override=attempt.adapter,
             test_runs=attempt.test_runs,
+            open_log=False,
         )
-        session.discard_candidate(candidate)
-        try:
-            _require_attempt_log(handle, reused)
-        except OSError as exc:
-            raise SimulationBuildSlotError(f"cannot open retained generation log: {exc}") from exc
-        return replace(reused, cache_key=key, reused=True, cache_decision=decision)
+        # The candidate keeps its preparation log: nothing is written into the retained
+        # generation, which a record pins read-only. The lease's prune removes the candidate.
+        return replace(
+            reused, log=attempt.log, cache_key=key, reused=True, cache_decision=decision
+        )
 
     def _observed_adapter(
         self, handle: TargetHandle, attempt: _Attempt, request: AdapterAttemptRequest

@@ -357,8 +357,13 @@ class _Directory:
     def empty(self, sweep: _Sweep) -> bool:
         """Remove this directory's contents until the deadline; return whether it is empty.
 
-        A link or reparse point is removed, never entered. The directory itself stays.
+        A link or reparse point is removed, never entered. The directory itself stays; a
+        read-only one (a pinned Simulation generation) is made owner-writable first.
         """
+        if _BY_DESCRIPTOR:
+            mode = os.fstat(self._fd).st_mode
+            if not mode & stat.S_IWUSR:
+                os.fchmod(self._fd, stat.S_IMODE(mode) | stat.S_IWUSR | stat.S_IXUSR)
         for name in self.names():
             if sweep.spent():
                 return False

@@ -277,7 +277,9 @@ _Avoid_: Simulation Campaign, campaign, regression run, test batch
 
 **Simulator Bundle**:
 An authenticated simulator executable and its supporting outputs, shared by
-compatible work items of one **Simulation Record**.
+compatible work items of one **Simulation Record**. An ordinary or Cocotb
+attempt launches it in place from the read-only build the Record pinned, with
+its hashes recorded at build; a coverage Record keeps a private copy.
 _Avoid_: binary cache, global build cache, simulator image
 
 **Run View**:

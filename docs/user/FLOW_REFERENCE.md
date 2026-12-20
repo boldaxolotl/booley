@@ -275,4 +275,7 @@ Booley always keeps:
   that finds it.
 
 You can delete the whole `.booley/build/edalize/sim/` directory when no
-simulation is running. The next run rebuilds.
+simulation is running. The next run rebuilds. A build a simulation record
+kept is read-only, so make it writable first:
+`chmod -R u+w .booley/build/edalize/sim && rm -rf .booley/build/edalize/sim`.
+Booley's own cleanup removes it without this step.
