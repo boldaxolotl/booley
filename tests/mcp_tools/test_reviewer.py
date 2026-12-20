@@ -14,6 +14,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
+from booley.core.models import AgentResult
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import (
     REVIEW_GUIDES,
@@ -21,13 +22,11 @@ from booley.specialists.reviewer import (
     SEVERITY_CRITICAL,
     SEVERITY_MAJOR,
     SEVERITY_MINOR,
-    MirrorFinding,
     ReviewerSpecialist,
     ReviewIssue,
     count_by_severity,
     format_summary_line,
     parse_review_output,
-    report_findings_to_mirror,
     validate_scope_category,
 )
 from tests.adapter_call_support import adapter_call
@@ -111,9 +110,10 @@ def prompts(agent: ScriptedAgent, argv: list[str]) -> tuple[str, str]:
 
 
 def system_of(agent: ScriptedAgent, guide: str) -> str:
-    """The system prompt of the call that carries one guide."""
-    (params,) = [call for call in agent.calls if guide_of(call) == guide]
-    return params.system_prompt or ""
+    """One guide's section of the single review call's system prompt."""
+    (params,) = agent.calls
+    section = (params.system_prompt or "").split(f"({guide})\n", 1)[1]
+    return section.split("\n## Review guide — ", 1)[0]
 
 
 def squash(text: str) -> str:
@@ -152,70 +152,34 @@ def _without(entry: dict[str, Any], key: str) -> dict[str, Any]:
     return {k: v for k, v in entry.items() if k != key}
 
 
-_PROSE_BRACES = (
-    "Initial thought: something like { a stray { unbalanced ref }\n"
-    "Actually here is the review:\n"
-    '{"issues": [{"severity": "MINOR", "confidence": "LOW", '
-    '"category": "quality", "kind": "code_defect", '
-    '"disposition": "advisory", "ticket_clause": "Keep names clear.", '
-    '"file": "a.sv", "line": 1, '
-    '"summary": "nit"}]}'
-)
-
-
 class _Wrapper(NamedTuple):
-    output: str
+    payload: object
     issue_count: int
-    json_present: bool | None  # None: the case does not pin it
+    json_present: bool
 
 
 @pytest.mark.parametrize(
     "case",
     [
-        _Wrapper(
-            json.dumps({"issues": [issue(severity="CRITICAL"), issue(severity="MINOR")]}), 2, True
-        ),
-        _Wrapper(
-            "Here is my review:\n```json\n"
-            + json.dumps({"issues": [issue(severity="CRITICAL")]})
-            + "\n```\n",
-            1,
-            True,
-        ),
-        # Bare arrays are not the spec'd wrapper: the old greedy ``\[.*\]`` fallback
-        # swallowed prose like ``[MAJOR] ...`` headings and masked real wrappers.
-        _Wrapper(json.dumps([issue()]), 0, None),
-        _Wrapper(json.dumps(CLEAN), 0, True),
-        _Wrapper("Looks fine to me, no issues!", 0, False),
-        _Wrapper("{issues: [broken json", 0, None),
-        _Wrapper(_PROSE_BRACES, 1, True),
+        _Wrapper({"issues": [issue(severity="CRITICAL"), issue(severity="MINOR")]}, 2, True),
+        _Wrapper([issue()], 0, False),
+        _Wrapper(CLEAN, 0, True),
+        _Wrapper(None, 0, False),
+        _Wrapper({"issues": "x"}, 0, False),
     ],
     ids=[
         "object",
-        "embedded_in_text",
         "bare_array_rejected",
         "empty_list_is_json_present",
-        "no_json",
-        "broken_json",
-        "prose_braces_do_not_mask_wrapper",
+        "no_structured_output",
+        "issues_not_a_list",
     ],
 )
 def test_wrapper_extraction(case: _Wrapper) -> None:
-    result = parse_review_output(case.output)
+    result = parse_review_output(case.payload)
 
     assert len(result.issues) == case.issue_count
-    if case.json_present is not None:
-        assert result.json_present is case.json_present
-
-
-def test_brackets_in_string_dont_break_scan() -> None:
-    """``]}`` inside a JSON string value is not a wrapper terminator."""
-    entry = issue(spec_clause="value [a:b]} with embedded brackets")
-
-    result = parse_review_output(json.dumps({"issues": [entry]}))
-
-    assert result.json_present is True
-    assert len(result.issues) == 1
+    assert result.json_present is case.json_present
 
 
 class _Malformed(NamedTuple):
@@ -244,9 +208,9 @@ class _Malformed(NamedTuple):
     ids=lambda case: f"{case.field}-{str(case.entry)[:12]}",
 )
 def test_malformed_issue_is_rejected(case: _Malformed) -> None:
-    output = json.dumps({"issues": [case.entry]})
+    payload = {"issues": [case.entry]}
 
-    result = parse_review_output(output, allowed_category=case.allowed_category)
+    result = parse_review_output(payload, allowed_category=case.allowed_category)
 
     assert result.issues == []
     assert [index for index, _ in result.rejected] == [1]
@@ -255,7 +219,7 @@ def test_malformed_issue_is_rejected(case: _Malformed) -> None:
 
 def test_lowercase_severity_accepted() -> None:
     """The enum check is case-insensitive: strictness is on the values, not the casing."""
-    result = parse_review_output(json.dumps({"issues": [issue(severity="critical")]}))
+    result = parse_review_output({"issues": [issue(severity="critical")]})
 
     assert len(result.issues) == 1
     assert result.rejected == []
@@ -270,18 +234,16 @@ def test_parse_review_output_drops_malformed_entries() -> None:
         "line": 1,
         "summary": "s",
     }
-    output = json.dumps(
-        {
-            "issues": [
-                issue(severity="CRITICAL"),
-                {"severity": "MAJOR"},  # missing required fields
-                issue(severity="MINOR"),
-                bad_severity,
-            ]
-        }
-    )
+    payload = {
+        "issues": [
+            issue(severity="CRITICAL"),
+            {"severity": "MAJOR"},  # missing required fields
+            issue(severity="MINOR"),
+            bad_severity,
+        ]
+    }
 
-    result = parse_review_output(output)
+    result = parse_review_output(payload)
 
     assert result.json_present is True
     assert {i.severity for i in result.issues} == {"CRITICAL", "MINOR"}
@@ -290,68 +252,12 @@ def test_parse_review_output_drops_malformed_entries() -> None:
 
 
 def test_parse_review_output_rejects_wrong_focus_category() -> None:
-    output = json.dumps({"issues": [issue(category="bugs"), issue(category="protocol")]})
+    payload = {"issues": [issue(category="bugs"), issue(category="protocol")]}
 
-    result = parse_review_output(output, allowed_category="bugs")
+    result = parse_review_output(payload, allowed_category="bugs")
 
     assert [i.category for i in result.issues] == ["bugs"]
     assert {index for index, _ in result.rejected} == {2}
-
-
-def test_parse_review_output_with_verilog_bitselect_in_spec_clause() -> None:
-    """Regression: spec_clause quoting Verilog bit-selects must not confuse wrapper extraction.
-
-    The old regex-based extractor terminated early on the first ``]}`` substring it
-    found, which appears inside spec_clause values like ``{{20{instr[31]}}, instr[31:20]}``
-    -- causing c-static-branch-predict-0001 to block on a "no JSON wrapper" false
-    negative even though the agent emitted a perfectly valid ``{"issues": [...]}``.
-    """
-    agent_output = (
-        "### [MAJOR] JALR target uses uncited ambiguity reading\n"
-        "**File:** `rtl/static_branch_predict.sv:67`\n"
-        '**Spec clause:** "rd <-pc + {{20{instr[31]}}, '
-        'instr[31:20]} + rs1"\n\n'
-        "```json\n"
-        "{\n"
-        '  "issues": [\n'
-        "    {\n"
-        '      "severity": "MAJOR",\n'
-        '      "confidence": "HIGH",\n'
-        '      "category": "spec",\n'
-        '      "kind": "spec_ambiguity",\n'
-        '      "disposition": "current",\n'
-        '      "ticket_clause": "JALR target uses rs1",\n'
-        '      "file": "rtl/static_branch_predict.sv",\n'
-        '      "line": 67,\n'
-        '      "summary": "JALR target omits rs1",\n'
-        '      "fix_suggestion": "Add SPEC-INTERPRETATION cite.",\n'
-        '      "spec_clause": "rd <-pc + '
-        '{{20{instr[31]}}, instr[31:20]} + rs1"\n'
-        "    },\n"
-        "    {\n"
-        '      "severity": "MAJOR",\n'
-        '      "confidence": "HIGH",\n'
-        '      "category": "spec",\n'
-        '      "kind": "spec_ambiguity",\n'
-        '      "disposition": "current",\n'
-        '      "ticket_clause": "predict_branch_pc_o is the target.",\n'
-        '      "file": "rtl/static_branch_predict.sv",\n'
-        '      "line": 58,\n'
-        '      "summary": "Inactive PC forced to zero",\n'
-        '      "fix_suggestion": "Cite the ambiguity.",\n'
-        '      "spec_clause": "predict_branch_pc_o is the target."\n'
-        "    }\n"
-        "  ]\n"
-        "}\n"
-        "```\n\n"
-        "SPEC COMPLIANCE SUMMARY: 0 CRITICAL, 2 MAJOR, 0 MINOR"
-    )
-
-    result = parse_review_output(agent_output)
-
-    assert result.json_present is True
-    assert [i.line for i in result.issues] == [67, 58]
-    assert all(i.severity == "MAJOR" for i in result.issues)
 
 
 def test_issue_to_dict_omits_empty_fix() -> None:
@@ -384,54 +290,20 @@ def test_finding_ids_distinguish_defects_on_the_same_ticket_clause(agent: Script
     assert len(ids) == 2
 
 
-class TestReportFindingsMapper:
-    """Unit tests for the ReportFindings -> MirrorFinding mapping."""
-
-    def test_keeps_sent_severity_and_ignores_verdict(self) -> None:
-        mirror = report_findings_to_mirror(
-            [
-                {"file": "./rtl/a.sv", "line": 7, "summary": "x", "severity": "critical"},
-                {"file": "rtl/a.sv", "line": 8, "summary": "y", "verdict": "CONFIRMED"},
-            ]
-        )
-        assert mirror == [
-            MirrorFinding(file="rtl/a.sv", line=7, severity=SEVERITY_CRITICAL),
-            MirrorFinding(file="rtl/a.sv", line=8, severity=None),
-        ]
-
-    def test_bad_line_defaults_to_zero(self) -> None:
-        mirror = report_findings_to_mirror([{"file": "rtl/a.sv", "line": "nope", "summary": "x"}])
-        assert mirror[0].line == 0
-
-
 # ---------------------------------------------------------------------------
-# Channel verdicts: text JSON versus the native ReportFindings mirror
+# Verdicts: the structured issues payload of the single review call
 # ---------------------------------------------------------------------------
-
-
-def _mirror(line: int, summary: str, **extra: Any) -> dict[str, Any]:
-    """One ReportFindings entry on ``rtl/mod_a.sv``."""
-    return {"file": "rtl/mod_a.sv", "line": line, "summary": summary, **extra}
-
-
-def _canonical(*rows: dict[str, Any]) -> str:
-    return json.dumps({"issues": list(rows)})
 
 
 class Verdict(NamedTuple):
     """One agent answer and the run outcome it must produce."""
 
-    output: str  # the agent's final text
-    reports: list[list[dict[str, Any]]] | None  # one list per ReportFindings call; None = none
+    output: dict[str, Any] | str | AgentResult  # dict: the structured issues payload
     exit_code: int
     detail: dict[str, Any] = {}  # noqa: RUF012 - read-only expectation
     report_any: tuple[str, ...] = ()  # the report text carries at least one of these
 
 
-_CRITICAL_TEXT = _canonical(
-    finding(severity="CRITICAL", summary="FMAX polarity inverted — returns the minimum")
-)
-_LATCH = [_mirror(3, "latch", verdict="CONFIRMED")]
 _STRING_LINE = {
     "severity": "CRITICAL",
     "confidence": "HIGH",
@@ -451,119 +323,44 @@ _MINOR_ADVISORY = finding(
 )
 
 _VERDICTS: dict[str, Verdict] = {
-    # --- native ReportFindings capture ---
-    "confirmed_finding_needs_canonical_metadata": Verdict(
-        "", [[_mirror(42, "latch inferred", verdict="CONFIRMED")]], 2
-    ),
-    # SETUP-F-33: zero findings in BOTH channels is a clean pass; an empty
-    # capability call on its own is no evidence of anything.
-    "empty_report_is_clean_pass": Verdict(json.dumps(CLEAN), [[]], 0, {"issues": 0}),
-    "plausible_finding_needs_canonical_metadata": Verdict(
-        "", [[_mirror(3, "style nit", verdict="PLAUSIBLE")]], 2
-    ),
-    # --- SETUP-F-33: an empty ReportFindings call must never mask a text CRITICAL ---
-    "empty_endpoint_call_does_not_mask_text_critical": Verdict(
-        "The diff introduces a clear correctness bug.\n" + _CRITICAL_TEXT,
-        [[]],
+    "empty_issues_is_clean_pass": Verdict(CLEAN, 0, {"issues": 0}),
+    # A backend's structured payload is the findings channel; the final text is not read.
+    "structured_payload_is_read_not_output_text": Verdict(
+        AgentResult(
+            output="I reviewed the files; see the structured result.",
+            structured={"issues": [finding(severity="CRITICAL")]},
+        ),
         0,
         {"issues": 1, "CRITICAL": 1},
-    ),
-    "empty_endpoint_call_and_prose_only_is_endpoint_error": Verdict(
-        "I looked at the files. Nothing jumped out at me.", [[]], 2
-    ),
-    # ReportFindings cannot replace the canonical Ticket-bound JSON.
-    "endpoint_findings_without_metadata_mirror_are_rejected": Verdict(
-        "see the agent-capability call", [_LATCH], 2
-    ),
-    # PLAUSIBLE via endpoint + CRITICAL in text: the blocking channel wins whole, no merge.
-    "more_severe_text_channel_wins_over_advisory_endpoint_channel": Verdict(
-        _CRITICAL_TEXT,
-        [[_mirror(42, "nit", verdict="PLAUSIBLE")]],
-        0,
-        {"issues": 1, "CRITICAL": 1},
-    ),
-    "endpoint_finding_missing_from_text_is_contract_error": Verdict(
-        json.dumps(CLEAN), [_LATCH], 2
     ),
     # Every reported issue failing the schema is a Specialist error, not "0 issues".
     "all_issues_rejected_is_not_a_clean_pass": Verdict(
-        _canonical({**_STRING_LINE, "category": "wrong_focus"}), None, 2
+        {"issues": [{**_STRING_LINE, "category": "wrong_focus"}]}, 2
     ),
-    # The residual F-33 false PASS: a MINOR nit burying a rejected CRITICAL. The text
-    # channel's verdict is unknown, so the nit must not outvote it into a clean pass.
-    "advisory_endpoint_call_cannot_outvote_a_rejected_text_channel": Verdict(
-        _canonical({**_STRING_LINE, "summary": "FMAX polarity inverted"}),
-        [[_mirror(3, "naming nit", verdict="PLAUSIBLE")]],
-        2,
-    ),
-    "rejected_text_channel_cannot_be_replaced_by_endpoint_findings": Verdict(
-        _canonical(_STRING_LINE), [_LATCH], 2
-    ),
-    "rejected_text_channel_with_empty_endpoint_call_is_a_endpoint_error": Verdict(
-        _canonical(_NOPE), [[]], 2
-    ),
-    # One survivor means the text channel is usable: only a WARN, no error.
+    # One survivor means the answer is usable: only a WARN, no error.
     "partial_rejection_still_reviews_normally": Verdict(
-        _canonical(_NOPE, _MINOR_ADVISORY),
-        [[]],
+        {"issues": [_NOPE, _MINOR_ADVISORY]},
         0,
         {"issues": 0, "observation_count": 1, "gate_passed": True},
     ),
-    # --- Upstream rejection: prose is never a clean pass ---
-    "no_json_wrapper_returns_endpoint_error": Verdict(
+    # --- Upstream rejection: an answer without structured output is never a clean pass ---
+    "no_structured_output_returns_endpoint_error": Verdict(
         "I reviewed the files and everything looks fine.",
-        None,
         2,
-        report_any=("no parseable", "invocation failed"),
+        report_any=("no structured", "invocation failed"),
+    ),
+    "issues_json_in_text_alone_is_not_read": Verdict(
+        '{"issues": []}', 2, report_any=("no structured", "invocation failed")
     ),
     "malformed_entries_dropped_but_review_still_completes": Verdict(
-        _canonical(
-            finding(severity="CRITICAL"),
-            {**_STRING_LINE, "severity": "BOGUS", "line": 1, "category": "x"},
-        ),
-        None,
+        {
+            "issues": [
+                finding(severity="CRITICAL"),
+                {**_STRING_LINE, "severity": "BOGUS", "line": 1, "category": "x"},
+            ]
+        },
         0,
         {"issues": 1, "CRITICAL": 1},
-    ),
-    # --- #1963: the mirror must match canonical findings, not out-count them ---
-    # Replay of a recorded run: the same 3 findings reported twice, no severity sent; the
-    # canonical JSON rates the first CONFIRMED finding MINOR and the PLAUSIBLE one MAJOR.
-    "repeated_report_agrees_with_canonical_listed_once": Verdict(
-        _canonical(
-            finding(severity="MAJOR", line=316, summary="no timeout"),
-            finding(severity="MAJOR", line=1156, summary="no edge vectors"),
-            finding(severity="MINOR", line=384, summary="no stall injection"),
-        ),
-        [
-            [
-                _mirror(316, "no timeout", verdict="CONFIRMED"),
-                _mirror(1156, "no edges", verdict="PLAUSIBLE"),
-                _mirror(384, "no stalls", verdict="CONFIRMED"),
-            ]
-        ]
-        * 2,
-        0,
-    ),
-    "confirmed_finding_rated_minor_agrees": Verdict(
-        _canonical(finding(severity="MINOR")), [[_mirror(42, "x", verdict="CONFIRMED")]], 0
-    ),
-    "split_report_that_resends_a_finding_agrees": Verdict(
-        _canonical(
-            finding(severity="MAJOR", line=5, summary="a"),
-            finding(severity="MINOR", line=9, summary="b"),
-        ),
-        [
-            [_mirror(5, "a", severity="MAJOR")],
-            [_mirror(5, "a", severity="MAJOR"), _mirror(9, "b", severity="MINOR")],
-        ],
-        0,
-    ),
-    "mirror_severity_above_canonical_still_fails": Verdict(
-        _canonical(finding(severity="MAJOR")), [[_mirror(42, "x", severity="CRITICAL")]], 2
-    ),
-    # A severe canonical issue elsewhere in the file must not hide an omitted finding.
-    "mirror_finding_missing_beside_a_more_severe_canonical_issue_fails": Verdict(
-        _canonical(finding(severity="CRITICAL")), [[_mirror(7, "x", verdict="PLAUSIBLE")]], 2
     ),
 }
 
@@ -572,12 +369,7 @@ _VERDICTS: dict[str, Verdict] = {
 def test_channel_verdict(
     case: Verdict, agent: ScriptedAgent, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    if case.reports is None:
-        agent.answer(case.output)
-    else:
-        agent.answer(
-            agent.reported(*({"findings": rows} for rows in case.reports), output=case.output)
-        )
+    agent.answer(case.output if not isinstance(case.output, AgentResult) else [case.output])
 
     outcome, _ = run_review(BUGS)
 
@@ -593,39 +385,21 @@ def test_channel_verdict(
         assert "gate_passed: true" not in shown
 
 
-def test_tied_channels_preserve_canonical_ticket_metadata(agent: ScriptedAgent) -> None:
-    canonical = finding(summary="latch")
-    agent.answer(
-        agent.reported(
-            {"findings": [_mirror(42, "latch", verdict="CONFIRMED")]}, output=_canonical(canonical)
-        )
-    )
-
-    outcome, _ = run_review(BUGS)
-
-    assert outcome.exit_code == 0
-    row = outcome.detail["issue_list"][0]
-    assert row["kind"] == "code_defect"
-    assert row["disposition"] == "current"
-    assert row["ticket_clause"] == canonical["ticket_clause"]
-
-
-def test_output_instructions_teach_the_endpoint_contract(agent: ScriptedAgent) -> None:
-    """The prompt must name ReportFindings -- the contract mismatch behind F-33."""
-    system, _ = prompts(agent, BUGS)
-
-    assert "ReportFindings" in system
-    assert "mirror" in system.lower()
-
-
 def test_review_denies_mutating_tools(agent: ScriptedAgent) -> None:
     """SETUP-F-35: allowed_agent_capabilities is advisory under bypassPermissions."""
     run_review(BUGS)
 
     params = agent.calls[0]
-    assert {"Bash", "Write", "Edit"} <= set(params.disallowed_agent_capabilities or [])
-    # The read-only allowlist is unchanged.
-    assert params.allowed_agent_capabilities == ["Read", "Grep", "Glob", "ReportFindings"]
+    denied = set(params.disallowed_agent_capabilities or [])
+    assert {"Bash", "Write", "Edit", "ReportFindings"} <= denied
+    assert params.allowed_agent_capabilities == ["Read", "Grep", "Glob"]
+    # The findings channel is the native structured output, pinned to the focus.
+    assert params.output_format is not None
+    item = params.output_format["properties"]["issues"]["items"]
+    assert item["properties"]["category"]["enum"] == ["bugs"]
+    assert "origin" not in item["properties"]
+    assert item["required"] == list(item["properties"])
+    assert item["additionalProperties"] is False
 
 
 @pytest.mark.parametrize("with_report_dir", [False, True], ids=["no_report_dir", "report_dir"])
@@ -793,10 +567,9 @@ def test_each_focus_loads_its_declared_guides(
     system, _ = prompts(agent, _argv(category, focus, scope, "--spec", str(ticket_md)))
 
     headings = re.findall(r"^## Review guide — .*$", system, flags=re.MULTILINE)
-    # Guide calls run concurrently, so compare as sets of headings (one call per guide).
-    assert sorted(headings) == sorted(f"## Review guide — {focus} ({name})" for name in names)
-    # A mixed-language TB scope folds its checklists into one call (``a+b``).
-    assert sorted("+".join(guide_of(call) for call in agent.calls).split("+")) == sorted(names)
+    assert headings == [f"## Review guide — {focus} ({name})" for name in names]
+    (call,) = agent.calls
+    assert guide_of(call) == "+".join(names)
     if focus == "spec":
         assert "## Trace targets" in system
         assert "## Checklist" not in system
@@ -825,7 +598,6 @@ def test_security_hunt_prompt_names_scenario_categories_and_scope_boundaries(
     run_review(_argv("rtl", "security"))
 
     system = system_of(agent, "security-hunt")
-    assert "(security-checklist)" not in system
     boundaries = system.split("## Scope Boundaries", 1)[1].split("\n## ", 1)[0]
     assert "`bugs`" in boundaries
     assert "`protocol`" in boundaries
@@ -1433,9 +1205,7 @@ class _Rerun(NamedTuple):
     ids=["replay", "steering_does_not_hide_open_correction", "completed_done_names_clean_mode"],
 )
 def test_second_review_after_a_corrective_done(agent: ScriptedAgent, case: _Rerun) -> None:
-    agent.answer(
-        [{"issues": [finding(severity="CRITICAL")]}] * 2 + [{"issues": case.second_issues}]
-    )
+    agent.answer([{"issues": [finding(severity="CRITICAL")]}, {"issues": case.second_issues}])
     first, _ = run_review(BUGS)
     assert first.exit_code == 0
 
@@ -1449,8 +1219,7 @@ def test_second_review_after_a_corrective_done(agent: ScriptedAgent, case: _Reru
     if not case.second_issues:
         assert rerun.detail["issues"] == 0
         assert rerun.detail["issue_list"] == []
-    # Each bugs review makes two calls (checklist and hunt guides).
-    assert len(agent.calls) == 4
+    assert len(agent.calls) == 2  # one call per review
 
 
 def test_current_minor_findings_remain_corrective(agent: ScriptedAgent) -> None:
@@ -1460,14 +1229,6 @@ def test_current_minor_findings_remain_corrective(agent: ScriptedAgent) -> None:
 
     assert outcome.exit_code == 0
     assert outcome.detail["gate_passed"] is True
-
-
-def test_single_focus_security(agent: ScriptedAgent) -> None:
-    """Single focus runs one agent call per guide kind, one run per focus."""
-    outcome, _ = run_review(_argv("rtl", "security"))
-
-    assert outcome.exit_code == 0
-    assert len(agent.calls) == 2  # security declares a checklist and a hunt guide
 
 
 def test_agent_failure_is_a_reviewer_error_with_persisted_traceback(
@@ -1716,16 +1477,6 @@ def _parsed(*argv: str) -> ReviewerSpecialist:
     endpoint = adapter_call(ReviewerSpecialist())
     endpoint.parse_args(list(argv))
     return endpoint
-
-
-def test_system_prompt_defaults_to_every_guide_of_the_focus() -> None:
-    # Private seam: a run always passes one call's guides, so only a direct call shows the default.
-    endpoint = _parsed(*BUGS)
-
-    system = endpoint._build_system_prompt("bugs")
-
-    for guide in REVIEW_GUIDES[("rtl", "bugs")]:
-        assert f"({guide.name})" in system
 
 
 def test_tb_guides_resolve_the_scope_contract_on_first_use() -> None:

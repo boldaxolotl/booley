@@ -16,7 +16,6 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
-    guide_of,
     install_agent,
     issue,
     open_findings,
@@ -228,8 +227,7 @@ def test_unchanged_users_are_context_not_reviewed(repo: Path, agent: ScriptedAge
     assert "rtl/c.sv" not in prompt
     assert result.detail["issues"] == 0
     assert result.detail["issue_list"] == []
-    # The bugs review's two guide calls each report the out-of-scope finding.
-    assert [row["reason"] for row in result.detail["filtered"]] == ["source_scope"] * 2
+    assert [row["reason"] for row in result.detail["filtered"]] == ["source_scope"]
 
 
 def test_commit_messages_and_diff_are_in_prompt(repo: Path, agent: ScriptedAgent) -> None:
@@ -342,30 +340,32 @@ def test_dry_run_with_base_previews_only_changed_files(repo: Path, agent: Script
     assert agent.calls == []
 
 
-def test_base_gives_every_guide_call_the_same_change_section(
+def test_base_review_prompt_carries_change_section_and_origin_schema(
     repo: Path, agent: ScriptedAgent
 ) -> None:
-    """The bugs review's checklist and hunt calls share one change section and origin rule."""
+    """The one review call gets the change section, the origin rule and ``origin`` in its schema."""
     commit_edit(repo, "a.sv", A_SV + "// feature edit\n", "Feature edit")
     agent.answer(
         {
-            "bugs-checklist": {"issues": [finding(line=3, summary="Introduced bug")]},
-            "bugs-hunt": {"issues": [finding(line=1, summary="Old bug", origin="pre_existing")]},
+            "issues": [
+                finding(line=3, summary="Introduced bug"),
+                finding(line=1, summary="Old bug", origin="pre_existing"),
+            ]
         }
     )
 
     result = run_review(base_argv(repo, "--scope", "rtl/a.sv", "--base", "main"))[0]
 
     assert result.exit_code == 0, result.report_text
-    assert {guide_of(call) for call in agent.calls} == {"bugs-checklist", "bugs-hunt"}
-    (prompt,) = {call.prompt for call in agent.calls}
-    assert "## Change under review" in prompt
-    assert "Feature edit" in prompt
-    for call in agent.calls:
-        assert '"origin"' in call.system_prompt  # the origin rule reaches every call
-    # A hunt finding that predates the change stays a non-blocking observation.
+    assert len(agent.calls) == 1
+    (call,) = agent.calls
+    assert "## Change under review" in call.prompt
+    assert "Feature edit" in call.prompt
+    assert '"origin"' in (call.system_prompt or "")
+    assert call.output_format is not None
+    assert "origin" in call.output_format["properties"]["issues"]["items"]["required"]
+    # A finding that predates the change stays a non-blocking observation.
     rows = {row["summary"]: row for row in result.detail["issue_list"]}
     assert rows["Old bug"]["status"] == "reported"
-    assert rows["Old bug"]["guide_kinds"] == ["hunt"]
     assert result.detail["issues"] == 1
     assert [row["summary"] for row in open_findings(result.detail)] == ["Introduced bug"]

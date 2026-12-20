@@ -29,8 +29,9 @@ class ScriptedAgent:
 
     ``answer`` takes one answer for every call, a list consumed one per call (the last
     repeats) or a callable (sync or async) of the call's params that returns an answer or
-    raises. An answer is a payload dict (the JSON the agent prints), raw output text, an
-    ``AgentResult`` or an exception.
+    raises. An answer is a payload dict (the JSON the agent prints; also its
+    ``structured`` output when the call asks for an ``output_format``), raw output text
+    (no structured output), an ``AgentResult`` or an exception.
     """
 
     def __init__(self, script: Script = "") -> None:
@@ -42,12 +43,6 @@ class ScriptedAgent:
 
     def answer(self, script: Script) -> None:
         self._script = script
-
-    def reported(self, *calls: dict[str, Any], output: str = "") -> AgentResult:
-        """An agent result whose ``ReportFindings`` capability was called once per dict."""
-        return AgentResult(
-            output=output, captured_agent_capability_calls={"ReportFindings": list(calls)}
-        )
 
     async def __call__(self, params: AgentCallParams, on_event: Any = None) -> AgentResult:
         with self._lock:
@@ -64,7 +59,12 @@ class ScriptedAgent:
             raise answer
         if isinstance(answer, AgentResult):
             return answer
-        return AgentResult(output=answer if isinstance(answer, str) else json.dumps(answer))
+        if isinstance(answer, str):
+            return AgentResult(output=answer)
+        return AgentResult(
+            output=json.dumps(answer),
+            structured=answer if params.output_format is not None else None,
+        )
 
 
 def install_agent(

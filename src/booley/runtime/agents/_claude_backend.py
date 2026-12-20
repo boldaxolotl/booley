@@ -161,7 +161,6 @@ class ClaudeSDKBackend:
                 transcript_path=transcript_path_for_attempt(params.transcript_path, launch),
                 artifact_paths=params.artifact_paths,
                 output_format=params.output_format,
-                capture_agent_capability_calls=params.capture_agent_capability_calls,
                 attempt=launch,
                 label=params.label,
                 on_event=on_event,
@@ -226,7 +225,6 @@ class ClaudeSDKBackend:
         transcript_path: Path | None,
         output_format: dict[str, Any] | None,
         artifact_paths: ArtifactPathResolver | None = None,
-        capture_agent_capability_calls: list[str] | None = None,
         attempt: int = 1,
         label: str | None = None,
         on_event: Any = None,
@@ -242,7 +240,6 @@ class ClaudeSDKBackend:
             attempt=attempt,
             paths=paths,
             label=label,
-            capture_agent_capability_calls=capture_agent_capability_calls,
         )
         # Stream progress lives outside the try so it is always bound even if
         # _process_stream raises before yielding anything.
@@ -315,7 +312,6 @@ class ClaudeSDKBackend:
         transcript_path: Path | None,
         attempt: int,
         label: str | None,
-        capture_agent_capability_calls: list[str] | None = None,
         paths: AgentArtifactPaths | None = None,
     ) -> tuple[Path | None, _UsageCounters, deque[str]]:
         """Set up prompt artifacts, usage counters, and stderr capture.
@@ -337,7 +333,7 @@ class ClaudeSDKBackend:
             },
         )
 
-        counters = _UsageCounters(frozenset(capture_agent_capability_calls or ()))
+        counters = _UsageCounters()
         stderr_buffer: deque[str] = deque(maxlen=STDERR_RING_SIZE)
 
         def _stderr_callback(line: str) -> None:
@@ -533,7 +529,7 @@ def _apply_mcp_servers(options: ClaudeAgentOptions, params: AgentCallParams) -> 
 class _UsageCounters:
     """Mutable token/cost counters accumulated during streaming."""
 
-    def __init__(self, capture_names: frozenset[str] = frozenset()) -> None:
+    def __init__(self) -> None:
         self.total_input = 0
         self.total_output = 0
         self.total_cached = 0
@@ -547,8 +543,6 @@ class _UsageCounters:
         self.total_cost = 0.0
         self.got_result = False
         # MCP-tool-call inputs to collect (by MCP tool name) and the collected results.
-        self._capture_names = capture_names
-        self.captured_agent_capability_calls: dict[str, list[dict]] = {}
         # Totals already handed to the live-usage callback. Deltas are emitted
         # rather than absolutes so a consumer can simply accumulate, and so a
         # fresh counter for the next agent call starts from zero without the
@@ -569,23 +563,6 @@ class _UsageCounters:
             self.total_cached += message.usage.get("cache_read_input_tokens", 0)
             self.total_cache_create += message.usage.get("cache_creation_input_tokens", 0)
             self.total_output += message.usage.get("output_tokens", 0)
-
-    def capture_mcp_tool_uses(self, message: AssistantMessage) -> None:
-        """Record ``input`` dicts of MCP-tool-use blocks named in ``_capture_names``.
-
-        The agent may split its report across several calls, so inputs are
-        appended in arrival order rather than overwriting. No-op unless the
-        caller asked to capture at least one MCP tool name.
-        """
-        if not self._capture_names:
-            return
-        for block in message.content or []:
-            name = getattr(block, "name", None)
-            if name not in self._capture_names:
-                continue
-            inp = getattr(block, "input", None)
-            if isinstance(inp, dict):
-                self.captured_agent_capability_calls.setdefault(name, []).append(dict(inp))
 
     def apply_result(self, message: ResultMessage) -> None:
         """Finalize counters from the ResultMessage."""
@@ -692,7 +669,6 @@ async def _consume_claude_stream(
                 _record_activity(state.last_activity, message)
                 _dispatch_on_event(on_event, message)
                 counters.update_from_assistant(message)
-                counters.capture_mcp_tool_uses(message)
                 _dispatch_usage(on_event, counters, _options_model(options))
                 if transcript_file is not None:
                     _write_transcript_turn(transcript_file, message)
@@ -919,7 +895,6 @@ def _finalize_result(
         cost_usd=cost,
         structured_fallback=structured_fallback,
         session_id=session_id,
-        captured_agent_capability_calls=c.captured_agent_capability_calls,
     )
 
     tag = f"{label} " if label else ""
