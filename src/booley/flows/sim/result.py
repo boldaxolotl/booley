@@ -51,9 +51,12 @@ def format_infra_error(reason: str) -> str:
     return f"{SIM_INFRA_ERROR_PREFIX} {reason}"
 
 
-def has_infra_error(output: str) -> bool:
-    """True when *output* carries a run-half infra-failure marker."""
-    return SIM_INFRA_ERROR_PREFIX in output
+def infra_error_reason(output: str) -> str | None:
+    """The reason the first ``[SIM_INFRA_ERROR]`` line of *output* gives; ``None`` without one."""
+    for line in output.splitlines():
+        if SIM_INFRA_ERROR_PREFIX in line:
+            return line.split(SIM_INFRA_ERROR_PREFIX, 1)[1].strip()
+    return None
 
 
 def has_simulation_timeout(output: str) -> bool:
