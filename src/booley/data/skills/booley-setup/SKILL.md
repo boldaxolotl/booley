@@ -76,8 +76,8 @@ refers to its parts:
 Read `$ARGUMENTS`, then `.booley/common/SETUP-PLAN.md` (if present) to find
 where setup stands. `$ARGUMENTS` may carry `--report`, alone or with `new`;
 strip it first, then read what is left. `--report` sets `Report: true` (Step 0
-writes it, or update the existing plan); empty `$ARGUMENTS` keeps the recorded
-value, so the in-container resume stays in report mode.
+writes it, or update the existing plan); without `--report` the recorded value
+stays, so the in-container resume stays in report mode.
 
 - **Empty `$ARGUMENTS`** → phase-detect from the plan's `status`:
   - **No plan file, or `draft`** → run **Step 0 (plan)** — `steps/0-plan.md`.
@@ -304,9 +304,10 @@ plain-English reason it matters.
 5. After the Step 4 gate is green, set `status: complete` and give the final
    summary in chat: what was configured, the Doctor counts, every waiver, the
    §3 deviation log, the `review`-flagged decisions the user should audit
-   (including synthesis left disabled), and host findings. In report mode, Flow
-   claims follow the Delivered Flow results contract below and appear after
-   Step 6 renders the report.
+   (including synthesis left disabled), and host findings. State only Flow
+   results that a run showed, never success inferred from config. In report
+   mode, Flow claims follow the Delivered Flow results contract below and
+   appear after Step 6 renders the report.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate to diff Booley against the
    repo's native flow where the EDA tools match. It produces

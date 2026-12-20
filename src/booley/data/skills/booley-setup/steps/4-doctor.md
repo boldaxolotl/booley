@@ -31,6 +31,13 @@ over that severity bug with a project waiver.
 
 ## Workflow
 
+Recreating the Sandbox ends the session running this step. Before asking the
+user for it (item 5, or during calibration), record in plan §3
+`Step 4 status: pending, resume at item <N>` with the initial plain Doctor
+counts. A resume starts at that item: it never repeats the plain Doctor run or
+a completed calibration run, and it asks for the output of any host command the
+user already ran.
+
 1. Run `booley doctor` once, from the repository root. It is a diagnostic run
    that lists the work, not the gate.
    When delegating this command to Codex non-interactively, use
@@ -51,15 +58,17 @@ over that severity bug with a project waiver.
    `guidance.links-unhealthy` after Step 2 wrote `AGENTS.md` (the host visit
    creates the links) and, with synthesis enabled, `sandbox.memory-unset`
    (calibration sets it). With synthesis disabled, fix `sandbox.memory-unset`
-   now.
+   now, from the Job peaks `booley resources` shows, as its `→` hint says.
 3. With synthesis enabled, run the
    [memory calibration](#heaviest-synthesis-and-memory-calibration) below.
-4. **Commit `.booley/`** — see below. It precedes the final evidence runs, so
-   Doctor sees the committed state. Commit again if a later item changes it.
+4. **Commit `.booley/`** — see below, after recording the item 5 resume point.
+   It precedes the final evidence runs, so Doctor sees the committed state.
+   Commit again if a later item changes it.
 5. **The host visit**, from the Project Root on the host. Run `booley init`
-   when Step 2 authored or changed `AGENTS.md` (it creates the root links),
-   recreate the Sandbox with `booley session up --rebuild` if
-   `[sandbox].memory` changed the container limit, then run
+   when Step 2 authored or changed `AGENTS.md` (it creates the root links) or
+   `[sandbox].memory` changed (it reissues the Sandbox specification, without
+   which a rebuild is refused). If the memory limit changed, then recreate the
+   Sandbox with `booley session up --rebuild`. Run
    `booley host doctor` once. It
    checks what the container cannot see: the install, Docker, the Sandbox Image
    and the Sandbox's setup. The host-session reminder is a PASS: Project Setup
@@ -122,11 +131,12 @@ Run each marked Target once with
 `booley flow synth --target <target> --quiet`. Each run must reach a terminal,
 completed PPA report. Then read the largest synthesis peak memory from
 `booley resources`, add 15% rounded-up headroom, and set `[sandbox].memory` to
-cover it plus the agents. Recreate the Sandbox if the container limit changed
-(the host visit). The deep gate then runs over the calibrated config.
+cover it plus the agents. The host visit applies a changed limit. The deep
+gate then runs over the calibrated config.
 
 - `termination = "oom"`: increase the container limit
-  when the host has capacity, recreate the Sandbox, and rerun. If the
+  when the host has capacity, recreate the Sandbox (`booley init`, then
+  `booley session up --rebuild`, both on the host), and rerun. If the
   host cannot provide the required memory, stop and report setup blocked; do
   not waive a target that the project claims to support.
 - `termination = "resource_killed"`: rc137/SIGKILL was observed without a

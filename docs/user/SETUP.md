@@ -250,8 +250,8 @@ invoke it again in a thread on the main checkout to finish.
 
 Steps 0–4 set the project up, and you're done when Doctor passes in Step 4.
 An optional cross-check (Step 5) follows, and with `--report` a report (Step
-6). The numbers skip 3 because Step 2 writes `AGENTS.md`. The skill cleans up
-its scratch files itself, and stops for your approval only once, after Step 0.
+6). The skill cleans up its scratch files itself, and stops for your approval
+only once, after Step 0.
 
 - **0 · Plan · host.** The agent reads your repository and checks, for each
   Flow (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it:
@@ -288,7 +288,7 @@ during project config.
 Each step is also a standalone how-to file in the skill's `steps/` directory if
 you'd rather write it by hand.
 
-Once `booley doctor` (and `--deep`) is green, you're set up: start
+Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
 
 ### A new IP: greenfield mode
@@ -307,9 +307,10 @@ recorded answers and does not re-ask. Because the scaffold already wrote the
 config (Step 2) and the project adopts the built-in Booley Flows, it skips
 config authoring and runs:
 
-- **The Doctor check (Step 4).** Run `booley doctor`, then `booley doctor
-  --deep`, and fix until both are clean with no warnings. Record a deliberate
-  project constraint in [`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
+- **The Doctor check (Step 4).** Run `booley doctor` and fix what it lists, run
+  `booley host doctor` on the host, then `booley doctor --deep`, until the last
+  two are clean with no warnings. Record a deliberate project constraint in
+  [`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
   instead of ignoring the warning. Don't stop at a green plain `doctor`: the
   deep smokes prove the wiring.
 - **AGENTS.md (Step 2), optional.** The Project-level guidance file from the

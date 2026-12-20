@@ -1,4 +1,4 @@
-# Step 2 — Project config (.core, tests.toml, booley.toml)
+# Step 2 — Project config (.core, tests.toml, booley.toml, AGENTS.md)
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
 > with `booley-setup 2`. Most of this step runs inside the Sandbox. When
@@ -11,7 +11,7 @@
 > ([2e](#2e-agentsmd-row-15)); it does not re-open them. When reality
 > contradicts the plan, follow the deviation rule in `SKILL.md`.
 
-## The three artifacts
+## The three config artifacts
 
 Booley's canonical Project config is split across **three** artifacts on two
 sides of one line — **FuseSoC owns design-description (how to build); Booley

@@ -164,7 +164,8 @@
 <!-- One status per execution Step, `pending | done | skipped`. A Step records
      `done` when it finishes; Step 1 records `skipped` when the plan keeps the
      base image, and Step 5 when row 18 is `none`. A resume starts at the first
-     `pending` Step. Report mode (`Report: true`) adds these lines:
+     `pending` Step; a pending Step 4 may add `resume at item <N>`.
+     Report mode (`Report: true`) adds these lines:
      `- **Step 6 status:** pending`, `- **Run ID:** <id>`,
      `- **Scratch root:** <path>`, `- **Final disposition:** <unset>`. -->
 

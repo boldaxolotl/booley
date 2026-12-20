@@ -19,9 +19,11 @@ Read the run's scratch notes under `.booley/build/setup/<run-id>/notes.md` (and
 any step notes left in that run root). If the plan has no run ID or no scratch
 notes file exists, continue cleanly and record that in `.booley/common/SETUP-REPORT.md`.
 
-If no observations or wins were recorded, something went wrong earlier: a setup
-run that hit **zero** friction and recorded **zero** wins means nobody was
-taking notes, not that the run was flawless. Say so plainly in the final report
+Steps that ran before report mode was on have no notes: say that in the report
+and do not call it a fault. If Steps that ran in report mode recorded no
+observations or wins, something went wrong: a setup run that hit **zero**
+friction and recorded **zero** wins means nobody was taking notes, not that the
+run was flawless. Say so plainly in the final report
 rather than presenting empty notes as a clean bill of health.
 
 ## 1. Triage every observation
