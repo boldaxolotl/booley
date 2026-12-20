@@ -29,9 +29,7 @@ graded "ungraded" (exit 2), hiding real findings.
 - **Same compiler means a finding.** A same-compiler parse error is a design
   finding (exit 1), never "ungraded".
 - **Only the Targets' own compilers.** The sim Flow selects only Icarus and
-  Verilator Targets, so every probe runs a covering Target's compiler and every
-  parse error is a finding. Probing for another simulator arrives with sim Flow
-  support for it.
+  Verilator Targets, so every probe runs a covering Target's compiler.
 - **Per-probe prerequisites.** A probe compiles only the shared package and
   interface files of the Targets that contribute its frontend.
 - **Retired key.** `[flows.<flow>].standalone_frontend` is a hard migration

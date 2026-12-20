@@ -618,6 +618,22 @@ def test_elaboration_plan_discloses_build_budget_as_its_timeout(
     assert unit["recipe"]["build_timeout_ms"] == 7000
 
 
+def test_elaboration_plan_names_environment_without_its_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elab_cli(
+        tmp_path,
+        monkeypatch,
+        {"sim_dut": _PASS},
+        "--dry-run",
+        files={".booley/config/tests.toml": '[sim_dut]\nenv = { FLAVOR = "s3cret" }\n'},
+    )
+
+    plan = (tmp_path / "reports/sim/flow_plan.json").read_text(encoding="utf-8")
+    assert "export FLAVOR=<configured>" in plan
+    assert "s3cret" not in plan
+
+
 def test_setup_failure_archives_current_error_without_reusing_old_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
