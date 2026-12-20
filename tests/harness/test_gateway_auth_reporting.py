@@ -311,12 +311,12 @@ def _deep_probe_failure(project, monkeypatch):
     """Run the developer probe with a provider call that fails on the gateway configuration."""
     from booley.harness import developer_probe
 
-    def fail(_root):
+    def fail(_root, _model, **_kw):
         raise developer_probe.ProbeError(
             "probe agent failed: BOOLEY_GATEWAY_URL is not set", agent_failure=True
         )
 
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", fail)
+    monkeypatch.setattr(developer_probe, "probe_model_access", fail)
     events: list[tuple[str, str, str | None]] = []
 
     def record(kind):

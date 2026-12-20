@@ -620,13 +620,10 @@ def _run_core_resolution(
 def _track_developer_probe(
     project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
-    """Measure the agent before EDA children can contaminate its RSS observation.
-
-    Then probe every other resolved model for provider access (``model-access``).
-    """
+    """Probe provider authorization, then every other resolved model for access (``model-access``)."""
     tracker.require("developer-probe")
     tracker.require("model-access")
-    if reporter.agent_check_enabled("Specialist provider authorization and memory probe"):
+    if reporter.agent_check_enabled("Specialist provider authorization probe"):
         record = _run_developer_probe(
             project, reporter.pass_, reporter.skip_, reporter.fail_, completeness=tracker
         )
@@ -1020,7 +1017,7 @@ def _report_developer_probe_error(
                 check_id=_DEVELOPER_PROBE_CHECK_ID,
             )
         return record
-    _skip(f"Specialist provider memory probe skipped - {exc}")
+    _skip(f"Specialist provider authorization probe skipped - {exc}")
     return record
 
 
@@ -1032,12 +1029,12 @@ def _run_developer_probe(
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> AgentCallRecord | None:
-    """Measure the provider CLI's peak RSS.
+    """Check that the Specialist provider is reachable and authorized.
 
-    ``--deep``-only and in-container-only: the number that matters is the
-    agent CLI's footprint *inside* the Sandbox. Fail-soft for probe LIMITATIONS (no process accounting, no RSS
-    reading, hit usage cap) — those degrade to a SKIP. But a failure of the agent CALL itself (auth, dead
-    backend) is a real project defect — other agent calls would fail
+    ``--deep``-only and in-container-only, where Specialists run. Fail-soft for
+    probe LIMITATIONS (unreadable config, unusable temp directory, hit usage cap,
+    timeout) — those degrade to a SKIP. But a failure of the agent CALL itself
+    (auth, dead backend) is a real project defect — other agent calls would fail
     for the same reason — and is reported as a FAIL, not hidden in a SKIP
     (the 2026-07-23 expired-creds incident sailed through a green doctor
     exactly this way). Doctor must never crash on the probe.
@@ -1050,28 +1047,25 @@ def _run_developer_probe(
 
     if not runtime_context.inside_session_runtime():
         _skip(
-            "Specialist provider memory probe: runs in-container (it measures the provider CLI footprint)"
+            "Specialist provider authorization probe: runs in-container "
+            "(Specialists run in the Sandbox)"
         )
         return None
     _announce_long_check(
-        "provider-backed check: Specialist provider memory and authorization probe",
+        "provider-backed check: Specialist provider authorization probe",
         "one internal-model provider turn; usually seconds, times out after "
         f"{format_duration(developer_probe.PROBE_TIMEOUT_S)}",
     )
     try:
-        measurement = developer_probe.measure_developer_rss(project.project_root)
+        usage = developer_probe.probe_model_access(
+            project.project_root, None, booley_dir=project.booley_dir
+        )
     except Exception as exc:  # noqa: BLE001 — fail-soft by contract (Decision 12); SKIP, never crash
         return _report_developer_probe_error(project, exc, _skip, _fail)
-    record = AgentCallRecord("agent probe", measurement.usage)
-    bound = "" if measurement.exact else " (upper bound)"
-    _pass(
-        "provider CLI peak RSS measured: "
-        f"{resource_policy.format_memory(measurement.peak_rss_bytes)}{bound}"
-    )
     _pass("Specialist provider live authorization check completed successfully")
     if completeness is not None:
-        completeness.completed("developer-probe", measurement.peak_rss_bytes > 0)
-    return record
+        completeness.completed("developer-probe", True)
+    return AgentCallRecord("agent probe", usage)
 
 
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
@@ -1090,7 +1084,7 @@ def _run_model_access_probes(
 ) -> None:
     """Probe every model the ``[models]`` table resolves, so a refusal fails Doctor, not a later Specialist run.
 
-    The memory probe already exercised the internal model. Each distinct Specialist model
+    The provider probe already exercised the internal model. Each distinct Specialist model
     gets one trivial provider turn on the Agent CLI it implies. A gateway fixes the model
     server-side, so gateway-routed Codex models add no probe. Without a working internal
     call (host run, auth failure, usage cap) the extra spend is pointless and the check
@@ -1222,7 +1216,7 @@ def _probe_model_list(
             continue
         cli = settings.cli_for_model_id(model)
         if model == settings.internal_model() and internal_record is not None:
-            # The memory probe already called it: reuse its verdict.
+            # The provider probe already called it: reuse its verdict.
             refused = isinstance(internal_record.error, ModelUnavailableError)
             probe = _ModelProbe("refused" if refused else "accepted")
         elif settings.auth_for(cli) == GATEWAY_AUTH:
@@ -2890,11 +2884,6 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_dis
         return (
             f"fix the bad overlay under {overlay_display} "
             "(non-empty regular files only, no symlinks, staying inside the build tree)"
-        )
-    if error_kind == "runtime":
-        return (
-            "fix the Doctor runtime view or [flows.sim].run_cwd permissions, symlinks, "
-            "or directory layout shown above so the bad run can stage and clean up"
         )
     cause = _selftest_error_cause(result)
     if cause:

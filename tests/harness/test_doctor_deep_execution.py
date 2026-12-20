@@ -30,11 +30,7 @@ from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.harness.doctor_environment_support import use_real_developer_probes
-from tests.harness.doctor_host_support import (
-    answer_doctor_commands,
-    raise_child_peak_rss,
-    serve_healthy_doctor_host,
-)
+from tests.harness.doctor_host_support import answer_doctor_commands, serve_healthy_doctor_host
 from tests.harness.doctor_run_support import (
     git_init,
     run_doctor,
@@ -323,9 +319,9 @@ def _model_probe_run(
     """A whole deep Doctor run in the Sandbox whose Specialists run on the models in *config*.
 
     reviewer on Codex (gpt-6-astra) and coverage_analyst on Claude (claude-opus-5-5); the
-    internal model (claude-sonnet-5-5) is the memory probe's own. The provider *refuses* the
+    internal model (claude-sonnet-5-5) runs the provider probe first. The provider *refuses* the
     models in *refused* as the backends do and fails the calls on those in *failing*. With
-    *scratch_gone* the temp directory vanishes after the memory probe, before any model probe.
+    *scratch_gone* the temp directory vanishes after the provider probe, before any other probe.
     Returns the result, the model probes' models, every agent call and the deep record.
     """
     git_init(tmp_path)
@@ -353,8 +349,11 @@ def _model_probe_run(
     agent_config.set_agent_settings(None)
     request.addfinalizer(lambda: agent_config.set_agent_settings(None))
 
+    answered: list[str] = []
+
     def answer(params):
-        if scratch_gone and params.label == "doctor-developer-probe":
+        answered.append(params.model)
+        if scratch_gone and len(answered) == 1:
             monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
         if params.model in refused:
             raise model_unavailable_error(params.model, params.agent_cli, "raw provider body")
@@ -364,7 +363,6 @@ def _model_probe_run(
 
     use_real_developer_probes(monkeypatch)
     calls = install_agent(monkeypatch, answer).calls
-    raise_child_peak_rss(monkeypatch)
     result, record = _deep_run(SimpleNamespace(project_root=tmp_path, booley_dir=booley_dir))
     probed = [call.model for call in calls if call.label == "doctor-model-probe"]
     return result, probed, calls, record
@@ -377,10 +375,10 @@ def _messages(result, severity, text):
 @pytest.mark.parametrize(
     ("row", "probed", "failures", "incomplete"),
     [
-        ("accepted", ["claude-opus-5-5", "gpt-6-astra"], [], ()),
+        ("accepted", ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"], [], ()),
         (
             "refused",
-            ["claude-opus-5-5", "gpt-6-astra"],
+            ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"],
             [
                 (
                     "codex provider refused model 'gpt-6-astra'",
@@ -392,19 +390,19 @@ def _messages(result, severity, text):
         ),
         (
             "internal-refused",
-            ["gpt-6-astra"],
+            ["claude-sonnet-5-5", "gpt-6-astra"],
             [(_INTERNAL, "[models] coverage_analyst")],
             ("developer-probe",),
         ),
-        ("provider-probe-failed", [], [], ("developer-probe", "model-access")),
+        ("provider-probe-failed", ["claude-sonnet-5-5"], [], ("developer-probe", "model-access")),
         (
             "model-probe-failed",
             None,
             [("probe could not complete a trivial call: model probe failed: boom",)],
             ("model-access",),
         ),
-        ("gateway", ["claude-opus-5-5"], [], ()),
-        ("scratch-unusable", [], [], ("model-access",)),
+        ("gateway", ["claude-opus-5-5", "claude-sonnet-5-5"], [], ()),
+        ("scratch-unusable", ["claude-sonnet-5-5"], [], ("model-access",)),
     ],
     ids=[
         "accepted",
@@ -444,12 +442,13 @@ def test_deep_probes_each_specialist_model(
         scratch_gone=row == "scratch-unusable",
     )
 
-    # The internal model is covered by the memory probe; every other model gets one call.
+    # The provider probe runs the internal model; every other model gets one call.
     if probed is None:
-        assert len(seen) == 1, "a failed model probe spends nothing more"
+        assert len(seen) == 2, "a failed model probe spends nothing more"
     else:
         assert sorted(seen) == probed
-    assert len(calls) == 1 + len(seen)
+    assert len(calls) == len(seen)
+    assert not [f for f in result.findings if "peak RSS" in f.message]
     assert {"developer-probe", "model-access"} & set(record.reasons) == set(incomplete)
     found = [f for f in result.findings if f.severity is Severity.FAIL and "model" in f.message]
     assert len(found) == len(failures)
@@ -468,7 +467,7 @@ def test_deep_probes_each_specialist_model(
         assert "agent.developer-probe" in record.reasons
         assert "unidentified-failure" not in record.reasons
     if row in {"refused", "model-probe-failed"}:
-        expected_subject = "gpt-6-astra" if row == "refused" else seen[0]
+        expected_subject = "gpt-6-astra" if row == "refused" else seen[1]
         assert [(f.check_id, f.subject) for f in found] == [
             ("agent.model-access", expected_subject)
         ]
@@ -526,7 +525,9 @@ def test_deep_probes_each_model_list_entry(
         failing=("claude-opus-5-5",) if row == "probe-failed" else (),
     )
 
-    assert seen == probed  # one probe serves both lists
+    # The provider probe's internal model, then one probe per entry serving both lists.
+    internal = "gpt-6-luna" if logged_in == ("codex",) else _INTERNAL
+    assert seen == [internal, *probed]
     assert ("model-access" in record.reasons) is (row == "probe-failed")
     names = ("reviewer", "coverage_analyst")
     warnings = _messages(result, Severity.WARN, "Specialist model list for")
@@ -659,7 +660,6 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
         return AgentResult(input_tokens=1, output_tokens=1)
 
     install_agent(monkeypatch, answer_call)
-    raise_child_peak_rss(monkeypatch)
     return audit
 
 

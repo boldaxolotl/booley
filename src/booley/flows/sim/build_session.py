@@ -74,7 +74,7 @@ class CacheDecision(StrEnum):
 logger = logging.getLogger(__name__)
 
 _GENERATION_DIR = "g"
-# The names ``new_generation`` allocates; Doctor's run views share ``g/``.
+# The names ``new_generation`` allocates.
 _GENERATION_NAME = re.compile(r"[0-9a-f]{16}")
 # How long one lease attempt blocks before the wait rechecks cancellation.
 _LEASE_SLICE_S = 0.5
