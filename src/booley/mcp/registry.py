@@ -9,13 +9,17 @@ from __future__ import annotations
 
 import ast
 import logging
+import sys
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.mcp.endpoint_config import endpoint_is_enabled, parse_specialist_config
+
+if TYPE_CHECKING:
+    from pydantic import BaseModel
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +35,9 @@ class McpToolInfo:
     # Canonical endpoint family: deterministic Flow, Specialist, or a direct
     # non-Flow MCP endpoint.
     kind: str = "mcp_tool"
+    # "module:Class" of the Pydantic input model behind the MCP schema. A string,
+    # so listing endpoints imports neither pydantic nor the Specialist.
+    input_model: str = ""
 
 
 # Modules in the Project MCP tools folder that must be excluded from discovery even
@@ -122,6 +129,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "Explain one exact coverage.json Coverage Record and propose advisory next steps"
         ),
         kind="specialist",
+        input_model="booley.specialists.coverage_analyst:CoverageAnalystInput",
     ),
     McpToolInfo(
         name="reviewer",
@@ -133,8 +141,22 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "with waive, [finding ID, reason] pairs; the Reviewer accepts or refuses each."
         ),
         kind="specialist",
+        input_model="booley.specialists.reviewer:ReviewerInput",
     ),
 )
+
+
+def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:
+    """Return the input model of a built-in endpoint class, or None for any other class.
+
+    A subclass defined outside the built-in's module keeps its own schema.
+    """
+    name = getattr(endpoint_class, "name", None)
+    for entry in BUILTIN_ENDPOINTS:
+        module, _, class_name = entry.input_model.partition(":")
+        if entry.name == name and module == endpoint_class.__module__:
+            return getattr(sys.modules[module], class_name)
+    return None
 
 
 def selected_directory() -> Path | None:
