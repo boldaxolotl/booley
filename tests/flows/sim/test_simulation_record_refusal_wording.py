@@ -238,5 +238,5 @@ def test_flow_refusals(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
         sim_flow.SimulateFlow, "_mode", property(lambda _self: SimpleNamespace(value="run"))
     )
-    with pytest.raises(ValueError, match="Simulation Record progress complete and phase"):
+    with pytest.raises(ValueError, match="sim progress complete and phase"):
         flow._write_simulation_record_progress([], [], phase="running", complete=False)
