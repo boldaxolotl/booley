@@ -170,16 +170,15 @@ async def test_codex_structured_output_prefers_the_last_message(
         prompt="p", model="gpt-5", cwd=tmp_path, output_format={"type": "object"}
     )
 
-    with caplog.at_level(logging.INFO, logger="booley.runtime.agents._codex_backend"):
+    with caplog.at_level(logging.INFO, logger="booley.runtime.agents._backend_shared"):
         result = await CodexBackend(auth_mode="visitor").call(params)
 
     assert (result.structured, result.structured_fallback) == (structured, fallback)
-    # A supported last-segment recovery is not a warning (f9a2875a7).
-    assert not [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and "last-segment" in record.getMessage()
-    ]
+    if structured is not None:
+        # A supported recovery from agent text is not a warning (f9a2875a7).
+        recovery = [r for r in caplog.records if r.name == "booley.runtime.agents._backend_shared"]
+        assert [r.levelno for r in recovery] == ([logging.INFO] if fallback else [])
+        assert all(r.getMessage().startswith("Codex ") for r in recovery)
 
 
 class TestCodexBackend:

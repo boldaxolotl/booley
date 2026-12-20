@@ -127,7 +127,7 @@ def credential_problem(app: str, auth_mode: str, *, api_key_message: str) -> str
 
 
 def recover_structured_output(
-    texts: Iterable[str], *, whole_json_first: bool = False
+    texts: Iterable[str], *, provider: str, whole_json_first: bool = False
 ) -> tuple[dict | None, bool]:
     """Recover structured output from agent text, trying *texts* in order.
 
@@ -137,9 +137,9 @@ def recover_structured_output(
     """
     structured = _first_json(texts, whole_json_first=whole_json_first)
     if structured is None:
-        logger.warning("Structured output missing and JSON extraction failed")
+        logger.warning("%s structured output missing and JSON extraction failed", provider)
     else:
-        logger.info("Structured output recovered from agent text")
+        logger.info("%s structured output recovered from agent text", provider)
     return structured, True
 
 

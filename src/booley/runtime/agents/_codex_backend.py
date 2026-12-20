@@ -894,7 +894,9 @@ def _codex_resolve_structured(
         pass
     segments = [s.strip() for s in output.split("\n\n") if s.strip()]
     candidates = segments[::-1] if len(segments) > 1 else []
-    return recover_structured_output([*candidates, output], whole_json_first=True)
+    return recover_structured_output(
+        [*candidates, output], provider="Codex", whole_json_first=True
+    )
 
 
 # ----------------------------------------------------------------------------

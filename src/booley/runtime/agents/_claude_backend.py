@@ -892,7 +892,7 @@ def _try_structured_fallback(
         return structured, False
 
     logger.warning("SDK structured_output missing/empty")
-    return recover_structured_output([final_text])
+    return recover_structured_output([final_text], provider="Claude")
 
 
 def _finalize_result(
