@@ -100,8 +100,9 @@ Then, in the container, run **Step 2's
 [`AGENTS.md` section](2-project-config.md#2e-agentsmd-row-15) (optional — offer
 it) and Step 4 (the doctor gate)**. Follow Step 4's one plain and one deep
 Doctor run over the settled files; this summary does not schedule an additional
-run. Do **not** declare the project ready until the final deep and host Doctor
-exit 0 with zero active warnings.
+run. Do **not** declare the project ready until the final
+`booley doctor --deep` and `booley host doctor` exit 0 with zero active
+warnings.
 For a scaffolded project
 the sim/lint/synth smokes should pass before a line of design is written; that
 green gate is the whole point of the mode. Confirm deep Doctor ran both the good

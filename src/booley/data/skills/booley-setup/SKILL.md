@@ -183,7 +183,7 @@ A resume reuses the root. A Step that finds none prepares it the same way.
 
 `Report: true` runs every default Step and adds only these:
 
-- observation notes in the scratch root's `notes.md` (below);
+- observation notes in the scratch root (below);
 - the evidence snapshot under [Delivered Flow results](#delivered-flow-results);
 - Step 6, which writes `SETUP-REPORT.md`;
 - the run-ID record for `booley cleanup` in §3: Run ID, Scratch root, and Final
