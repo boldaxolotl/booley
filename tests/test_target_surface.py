@@ -286,19 +286,6 @@ class TestTargetInterface:
         with pytest.raises(FuseSocError, match="could not inspect Target"):
             inspect_target(tmp_path, select_target(tmp_path, "lint"))
 
-    def test_inspection_keeps_a_foreign_root_file(self, tmp_path: Path):
-        authored = tmp_path / "demo.core"
-        authored.write_text(_lint_core("demo"), encoding="utf-8")
-        foreign = tmp_path / ".booley-projected-demo.core"
-        foreign_content = "CAPI=2:\nname: foreign::core:0\n"
-        foreign.write_text(foreign_content, encoding="utf-8")
-
-        inspection = inspect_target(tmp_path, select_target(tmp_path, "lint"))
-
-        assert inspection.handle.core_file == authored
-        assert inspection.toplevel == "demo"
-        assert foreign.read_text(encoding="utf-8") == foreign_content
-
     def test_inspection_resolves_conditional_files_with_fusesoc_semantics(self, tmp_path: Path):
         (tmp_path / "conditional.core").write_text(
             textwrap.dedent(

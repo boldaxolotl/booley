@@ -40,7 +40,6 @@ from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
 from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
 from booley.flows.request import FlowRequest
-from booley.fusesoc.projected_core_cleanup import sweep_leftovers
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -946,16 +945,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             self._timeout_ms()
         except BoundaryError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"ERROR: {exc}")
-        if not self.args.dry_run:  # a dry run persists nothing; Doctor's plain checks are dry runs
-            self._sweep_leftovers()
         return None
-
-    def _sweep_leftovers(self) -> None:
-        """Delete what older Booley versions left in the Project; a failure only warns."""
-        try:
-            sweep_leftovers(Path(self.args.work_dir))
-        except OSError as exc:
-            logger.warning("Could not remove files older Booley versions left: %s", exc)
 
     def _get_timeout(self) -> int:
         """Return the active work-unit budget in whole seconds."""
