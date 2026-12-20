@@ -54,6 +54,8 @@ from booley.flows.sim.record.codec import (
     encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
+    ACCEPTANCE_FACTS_SCHEMA,
+    AcceptanceFacts,
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordOutcome,
@@ -62,7 +64,6 @@ from booley.flows.sim.record.coordinator import (
     WorkExecutionRequest,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-from booley.flows.sim.record.facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import (
     SimulationAttempt,
@@ -1058,17 +1059,17 @@ def _forge_firing_identity(firing) -> None:
 def _observe_pre_sim_reads(monkeypatch):
     from collections import Counter
 
-    from booley.flows.sim.record import pre_sim_collection
+    from booley.flows.sim.record import pre_sim_evidence
 
     accesses = Counter()
-    read_sidecar = pre_sim_collection.read_bounded
+    read_sidecar = pre_sim_evidence.read_bounded
 
     def count_sidecar(path, **kwargs):
         accesses[path] += 1
         return read_sidecar(path, **kwargs)
 
     # No public result exposes how many times a recorded firing is read.
-    monkeypatch.setattr(pre_sim_collection, "read_bounded", count_sidecar)
+    monkeypatch.setattr(pre_sim_evidence, "read_bounded", count_sidecar)
     return accesses
 
 

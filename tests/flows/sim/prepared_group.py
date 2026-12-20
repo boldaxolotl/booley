@@ -17,7 +17,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 from booley.flows.sim.config import configured_run_cwd
-from booley.flows.sim.execution import SimulationExecution, SimulationTargetOutcome
+from booley.flows.sim.execution import SimulationExecution
+from booley.flows.sim.execution.contract import SimulationTargetOutcome
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.runtime_inputs import materialize_simulation_record_runtime_inputs
 from booley.targets.domain import TargetHandle

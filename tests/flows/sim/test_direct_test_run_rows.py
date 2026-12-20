@@ -131,7 +131,7 @@ def _coverage_run(test_run, verdict: str, **attributes):
 
 
 def test_coverage_rows_and_rerun_commands():
-    from booley.flows.sim.coverage_acceptance import coverage_test_run_rows
+    from booley.flows.sim.coverage_transaction import coverage_test_run_rows
 
     runs = [
         _coverage_run(_SHORT, "pass"),
@@ -148,7 +148,7 @@ def test_coverage_rows_and_rerun_commands():
 
 
 def test_coverage_rows_come_from_the_planned_test_runs_only():
-    from booley.flows.sim.coverage_acceptance import coverage_test_run_rows
+    from booley.flows.sim.coverage_transaction import coverage_test_run_rows
 
     bare = build_test_run("smoke")
     # A run collected without planned Test Runs is the bare Test.
