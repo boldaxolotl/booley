@@ -66,7 +66,7 @@ LINT_EDA_TOOLS = ("verilator", "verible")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
-# The packaged starter-file templates under the package data directory.
+# Named so the installed-artifact validator can require each template in the wheel.
 SCAFFOLD_TEMPLATE_DIR = "scaffold"
 SCAFFOLD_TEMPLATES = (
     "counter.sv.j2",

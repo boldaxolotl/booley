@@ -53,6 +53,7 @@ targets:
       iverilog_options: [-g2012]
 {% endif %}
 {% elif c.sim_eda_tool == "verilator" %}
+{# The SV TB owns timing; the authored main owns tracing and cleanup. #}
         coverage:
           custom_main_hooks: [write_hook]
       # The x-assign/x-initial options serve `xinit` in tests.toml.
@@ -61,10 +62,13 @@ targets:
       iverilog_options: [-g2012]
 {% endif %}
     filesets: [rtl, tb{% if owns_sim_main %}, tb_cpp{% endif %}]
+{# cocotb drives the DUT directly (no HDL wrapper); otherwise the toplevel is the TB top. #}
     toplevel: {{ c.name if c.tb_style == "cocotb" else "tb_" ~ c.name }}
     parameters: [WIDTH]
   lint_{{ c.name }}:
     flow: lint
+{# Edalize's lint flow adds only --lint-only, so Verilator needs -Wall here. The Icarus branch
+   keeps SystemVerilog mode explicit for any future Icarus lint Target. #}
     flow_options: {tool: {{ c.lint_eda_tool }}{% if c.lint_eda_tool == "verilator" %}, verilator_options: [-Wall]{% elif c.lint_eda_tool == "icarus" %}, iverilog_options: [-g2012]{% endif %}, booley: {doctor: [lint]}}
     filesets: [rtl]
     toplevel: {{ c.name }}
