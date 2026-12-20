@@ -4,10 +4,11 @@ use rayon::prelude::*;
 
 use crate::ExtractConfig;
 
-use super::super::config::query_config;
-use super::super::diagnostics::limit_warning;
-use super::super::streams::{build_radix_map, fmt_val};
-use super::super::{exit_no_signal_match, ColumnCache, SyncGrid};
+use super::super::config::resolve_query_config;
+use super::super::diagnostics::{limit_warning, no_signal_match, Diagnostics, QueryError};
+use super::super::render::{print_text_or_exit, write_line_or_panic, TextResult};
+use super::super::streams::{fmt_val, resolve_radix_map};
+use super::super::{ColumnCache, SyncGrid};
 
 /// Convert a user-facing time value to a simulation tick.
 /// In sync mode (is_cycle=true, clock present): time is a cycle number.
@@ -37,17 +38,68 @@ pub(in crate::cache) fn resolve_time_to_tick(
     (tick <= cache.sim_end_tick).then_some((tick, read))
 }
 
-pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let (t1, t2) = match cfg.diff_points {
-        Some(p) => p,
-        None => return,
-    };
+/// A `diff` query's result.
+pub(in crate::cache) struct DiffResult {
+    /// `cycle` in sync mode, else `time`.
+    label: &'static str,
+    points: (i64, i64),
+    /// Differing signals in selection order, at most `limit`: display name
+    /// (common scope stripped) and the formatted value at each point.
+    rows: Vec<(String, String, String)>,
+    /// More signals differ than `rows` holds.
+    truncated: bool,
+    limit: usize,
+    /// The common scope without its trailing `.`; empty for none.
+    scope: String,
+    /// The radix collision lines; they follow the scope line on stderr.
+    radix_lines: Vec<String>,
+}
 
-    let matched = cache.match_signals(&cfg.patterns);
+impl TextResult for DiffResult {
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        // The scope line and the count are buffered and their failures
+        // ignored. The radix lines (failures ignored) and the limit warning
+        // (must be written) go around the buffer, so a scope that overflows it
+        // reaches the stream before them.
+        let mut quiet = BufWriter::new(err);
+        if !self.scope.is_empty() {
+            let _ = writeln!(quiet, "# scope: {}", self.scope);
+        }
+        for line in &self.radix_lines {
+            let _ = writeln!(quiet.get_mut(), "{line}");
+        }
+        let (t1, t2) = self.points;
+        let mut written = writeln!(out, "# diff {} {} vs {}", self.label, t1, t2);
+        for (name, v1, v2) in &self.rows {
+            written = written.and(writeln!(out, "{name:<40} @{t1}={v1:<12} @{t2}={v2}"));
+        }
+        if self.truncated {
+            write_line_or_panic(quiet.get_mut(), &limit_warning(self.limit));
+        }
+        if self.rows.is_empty() {
+            written = written.and(writeln!(out, "# no differences found"));
+        } else {
+            let _ = writeln!(quiet, "# {} signal(s) differ", self.rows.len());
+        }
+        written = written.and(out.flush());
+        let _ = quiet.flush();
+        written
+    }
+}
+
+/// The signals whose values differ between the two `points`.
+pub(in crate::cache) fn diff_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    points: (i64, i64),
+    diagnostics: &mut Diagnostics,
+) -> Result<DiffResult, QueryError> {
+    let cfg = &resolve_query_config(cache, original, diagnostics)?;
+    let matched = cache
+        .select_signals(&cfg.patterns, &[], diagnostics)?
+        .stored;
     if matched.is_empty() {
-        exit_no_signal_match(&cfg.patterns, cache);
+        return Err(no_signal_match(&cfg.patterns, cache));
     }
 
     let sync_mode = !cfg.async_mode && cache.clock_period_ticks > 0;
@@ -59,20 +111,14 @@ pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     };
     let effective_start = reset_deassert_tick.unwrap_or(0);
 
-    let tick1 = match resolve_time_to_tick(cache, cfg, t1, effective_start) {
-        Some(t) => t,
-        None => {
-            eprintln!("ERROR: --diff: time {} is beyond simulation range", t1);
-            std::process::exit(2);
-        }
+    let resolve = |time: i64| {
+        resolve_time_to_tick(cache, cfg, time, effective_start).ok_or_else(|| {
+            QueryError::InvalidInput(format!("--diff: time {time} is beyond simulation range"))
+        })
     };
-    let tick2 = match resolve_time_to_tick(cache, cfg, t2, effective_start) {
-        Some(t) => t,
-        None => {
-            eprintln!("ERROR: --diff: time {} is beyond simulation range", t2);
-            std::process::exit(2);
-        }
-    };
+    let (t1, t2) = points;
+    let tick1 = resolve(t1)?;
+    let tick2 = resolve(t2)?;
 
     let all_names: Vec<String> = matched
         .iter()
@@ -80,19 +126,9 @@ pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         .collect();
     let prefix = crate::signal::common_scope_prefix(&all_names);
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
-
-    if !prefix.is_empty() {
-        let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
-    }
-
-    let label = if sync_mode { "cycle" } else { "time" };
-    let _ = writeln!(out, "# diff {} {} vs {}", label, t1, t2);
-
-    let (radix_map, _) = build_radix_map(cache, &matched, cfg);
+    // Not `diagnostics`: these lines print after the scope line.
+    let mut radix = Diagnostics::default();
+    let (radix_map, _) = resolve_radix_map(cache, &matched, cfg, &mut radix);
     cache.prefetch_window(&matched, tick1.0.max(tick2.0));
     let values: Vec<(String, String)> = matched
         .par_iter()
@@ -107,12 +143,13 @@ pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         })
         .collect();
 
-    let mut diff_count = 0usize;
+    let mut rows = Vec::new();
+    let mut truncated = false;
     for (idx, &sig_idx) in matched.iter().enumerate() {
         let (ref v1, ref v2) = values[idx];
         if v1 != v2 {
-            if diff_count >= cfg.max_lines {
-                eprintln!("{}", limit_warning(cfg.max_lines));
+            if rows.len() >= cfg.max_lines {
+                truncated = true;
                 break;
             }
             let sig = &cache.signals[sig_idx];
@@ -123,16 +160,26 @@ pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             };
             let dv1 = fmt_val(v1, sig_idx, sig.width, &radix_map);
             let dv2 = fmt_val(v2, sig_idx, sig.width, &radix_map);
-            let _ = writeln!(out, "{:<40} @{}={:<12} @{}={}", dname, t1, dv1, t2, dv2);
-            diff_count += 1;
+            rows.push((dname.to_string(), dv1, dv2));
         }
     }
 
-    if diff_count == 0 {
-        let _ = writeln!(out, "# no differences found");
-    } else {
-        let _ = writeln!(err, "# {} signal(s) differ", diff_count);
-    }
-    let _ = out.flush();
-    let _ = err.flush();
+    Ok(DiffResult {
+        label: if sync_mode { "cycle" } else { "time" },
+        points,
+        rows,
+        truncated,
+        limit: cfg.max_lines,
+        scope: prefix.strip_suffix('.').unwrap_or(&prefix).to_string(),
+        radix_lines: radix.lines(false).into_iter().map(String::from).collect(),
+    })
+}
+
+pub fn diff_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
+    let Some(points) = cfg.diff_points else {
+        return;
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = diff_result(cache, cfg, points, &mut diagnostics);
+    print_text_or_exit(&diagnostics, result);
 }
