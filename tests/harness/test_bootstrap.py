@@ -86,6 +86,7 @@ def _wire_current(
     nangate = bootstrap.nangate_pdk
     monkeypatch.setattr(nangate, "cache_root", lambda: Path("nangate-cache"))
     monkeypatch.setattr(nangate, "secure_config_dir_for_cache", lambda _root: False)
+    # A current cache needs the pinned upstream files, which the public entry cannot supply.
     monkeypatch.setattr(
         nangate,
         "inspect_cache",
@@ -875,7 +876,7 @@ _FAILURE = _skill_event("error", "broken")
             Intent.ENSURE,
             OSError("denied"),
             _ERROR,
-            "cannot read skills at {source}: denied",
+            "cannot reconcile skills from {source}: denied",
             id="ensure-unreadable-source",
         ),
     ],
@@ -887,6 +888,8 @@ def test_skill_finding(monkeypatch, tmp_path, intent, reconciliation, state, det
         source.mkdir()
     monkeypatch.setattr(bootstrap, "skills_dir", lambda: source)
 
+    # The public entry cannot portably reach an OSError here: permission bits do not deny
+    # reads to root or on Windows.
     def reconcile(*_args: object, **_kwargs: object):
         if isinstance(reconciliation, OSError):
             raise reconciliation
@@ -994,6 +997,7 @@ def test_nangate_finding(monkeypatch, intent, pending, fetch_error, config_error
         if isinstance(pending, _Errors)
         else nangate.CacheInspection(pending, ())
     )
+    # An unreadable cache member cannot be produced portably through the public entry.
     monkeypatch.setattr(nangate, "inspect_cache", lambda _root: inspection)
     monkeypatch.setattr(nangate, "fetch", fetch)
 

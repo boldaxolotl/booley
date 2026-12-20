@@ -413,9 +413,9 @@ def _reconcile_skills(intent: Intent) -> BootstrapFinding:
             source, dry_run=intent is Intent.CHECK, allow_retarget=True
         )
     except OSError as exc:
-        return BootstrapFinding(
-            "skills", BootstrapState.ERROR, f"cannot read skills at {source}: {exc}"
-        )
+        # Converging also writes the agent directories, so the failure may not be a read.
+        failed = "read skills at" if intent is Intent.CHECK else "reconcile skills from"
+        return BootstrapFinding("skills", BootstrapState.ERROR, f"cannot {failed} {source}: {exc}")
     return _skill_reconciliation_finding(intent, reconciliations, qa=False)
 
 
