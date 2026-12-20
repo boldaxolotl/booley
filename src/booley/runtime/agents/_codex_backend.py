@@ -495,8 +495,6 @@ def _populate_private_codex_home(
     auth_mode: str = "subscription",
 ) -> None:
     """Regenerate one destination config and link the existing native credential."""
-    from booley.runtime.mcp_config import generate_codex_config
-
     config_path = codex_dir / "config.toml"
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
     gateway_url = None
@@ -957,7 +955,7 @@ def _codex_resolve_structured(
 #
 # ``codex exec --json`` reports usage only when the whole turn completes.  Codex
 # also persists the richer event stream used by its TUI, including cumulative
-# ``token_count`` snapshots after each model response.  This module tails that
+# ``token_count`` snapshots after each model response.  The bridge below tails that
 # stream when available and degrades to the public ``turn.completed`` event.
 # ----------------------------------------------------------------------------
 

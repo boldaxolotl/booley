@@ -171,8 +171,8 @@ def transcript_path_for_attempt(base_path: Path | None, attempt: int) -> Path | 
     return base_path.with_name(f"{base_path.stem}-retry{attempt}{base_path.suffix}")
 
 
-# Run-indexed transcript stems produced by developer crash-recovery rotation
-# (developer.py::_detect_crash_recovery): run_NNN, optionally with -retryN.
+# Run-indexed transcript stems produced by developer crash-recovery rotation:
+# run_NNN, optionally with -retryN.
 _RUN_INDEXED_STEM_RE = re.compile(r"^(?P<run>run_\d+)(?P<retry>-retry\d+)?$")
 
 

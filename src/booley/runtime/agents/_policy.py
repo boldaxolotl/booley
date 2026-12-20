@@ -17,7 +17,7 @@ from booley.config.gateway import GATEWAY_MODEL_ENV
 logger = logging.getLogger(__name__)
 
 
-# --- API resilience constants (owned here, re-exported by config.py) ---
+# --- API resilience constants ---
 # Exponential backoff with jitter: base 30s → 60s → 120s → 240s → 300s,
 # each randomized by ±JITTER_FRACTION to avoid lockstep retries.
 MAX_API_RETRIES = 5
