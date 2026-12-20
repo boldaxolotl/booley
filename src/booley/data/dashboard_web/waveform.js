@@ -860,7 +860,7 @@ function boot() {
     applySelection(res.selection);
   }
   function applySelection(next) {
-    selection = next; selSeq += 1; rowNotice = ''; menuEl.hidden = true;
+    selection = next; selSeq += 1; rowNotice = ''; clearRows();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     picker.refresh();

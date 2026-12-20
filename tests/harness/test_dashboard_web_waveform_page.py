@@ -1614,10 +1614,11 @@ def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp
 
 def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):
     windows = [
-        _ok(_picker_window([(f"tb.{n}", 8, "00") for n in names])) for names in ("aecd", "ae", "a")
+        _ok(_picker_window([(f"tb.{n}", 8, "00") for n in names]))
+        for names in ("aecd", "ae", "a", "ab")
     ]
     link = _ok({"url": "/waveform?worktree=w", "record": None})
-    scenario = _row_scenario(world, windows=windows, **{"/api/waveform/link": [link] * 3})
+    scenario = _row_scenario(world, windows=windows, **{"/api/waveform/link": [link] * 4})
     scenario["steps"] = [
         {"clickRow": {"index": 1}},
         {"key": "Delete"},  # 2
@@ -1630,11 +1631,14 @@ def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row
         {"key": "Backspace"},  # 9: every row picked
         {"clickRow": {"index": 0}},
         {"key": "Delete"},  # 11: the sole row
+        {"clickRow": {"index": 0}},
+        {"contextRow": 0},
+        {"clickSignal": "tb.b"},  # 14: a picker edit drops the pick, the menu and the notice
     ]
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "remove")
         bodies = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
-        reopened = [wf._link(client, world.wt, body) for body in bodies[-1:]]
+        reopened = [wf._link(client, world.wt, body) for body in bodies[2:3]]
 
     views = out["views"]
     titles = [[x["title"] for x in views[i]["labels"]] for i in (2, 6, 9, 11)]
@@ -1648,6 +1652,9 @@ def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row
     assert views[6]["rowMenuHidden"] is True
     assert views[9]["notices"] == ['Kept "tb.a": at least one signal row must remain in the view.']
     assert views[11]["notices"] == ["At least one signal row must remain in the view."]
+    assert views[13]["rowMenuHidden"] is False and _picked(views[13]) == "1"
+    assert views[14]["notices"] == [] and _picked(views[14]) == "00"
+    assert views[14]["rowMenuHidden"] is True
     windows_sent = [
         parse_qs(urlsplit(f["url"]).query)["row"]
         for f in out["fetches"]
@@ -1655,9 +1662,10 @@ def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row
     ]
     assert windows_sent[1:] == [
         ["tb.a%h", "tb.e%h", "tb.c%h", "tb.d%h"], ["tb.a%h", "tb.e%h"], ["tb.a%h"],
+        ["tb.a%h", "tb.b%h"],
     ]  # fmt: skip
     assert [[r["name"] for r in b["rows"]] for b in bodies] == [
-        ["tb.a", "tb.e"], ["tb.a", "tb.e"], ["tb.a"],
+        ["tb.a", "tb.e"], ["tb.a", "tb.e"], ["tb.a"], ["tb.a", "tb.b"],
     ]  # fmt: skip
     assert [g["name"] for g in bodies[0]["groups"]] == ["G"] and bodies[1]["groups"] == []
     assert [r.status_code for r in reopened] == [200]
