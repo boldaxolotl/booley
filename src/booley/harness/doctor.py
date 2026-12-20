@@ -50,7 +50,11 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.doctor_selftest import BAD_KIND, INTERNAL_KIND_ENV
+from booley.core.doctor_selftest import (
+    INTERNAL_KIND_ENV,
+    LINT_FIXTURE_KIND,
+    LINT_FIXTURE_SELECTORS,
+)
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -158,10 +162,11 @@ _REQUIRED_FLOW_TABLES = ("sim", "lint", "synth")
 _PLAIN_DOCTOR_FLOWS = (*_REQUIRED_FLOW_TABLES, "fpga")
 _DEEP_DOCTOR_FLOWS = _PLAIN_DOCTOR_FLOWS
 # --deep fail-path self-test conventions. Simulation runs its normal smoke test
-# against a project-owned bad overlay; lint uses a conventional known-bad
-# ``.core`` Target. See _run_selftest_checks (QA-4/QA-5).
+# against a project-owned bad overlay; lint runs Booley's packaged known-bad
+# fixture. See _run_selftest_checks (QA-4/QA-5).
 _SELFTEST_FLOWS = ("sim", "lint")
-_LINT_SELFTEST_BAD_TARGET = "lint_selftest_bad"
+# A Project-committed known-bad Target that Doctor no longer runs.
+_LEGACY_LINT_SELFTEST_TARGET = "lint_selftest_bad"
 
 
 _PROJECT_CONTEXT_ENV = frozenset(
@@ -178,30 +183,6 @@ _PROJECT_CONTEXT_ENV = frozenset(
         "BOOLEY_WORKTREE",
     }
 )
-#: Per-Flow footprint note appended to the "fail-path unvalidated" advisory.
-#: Adding a selftest is a *project-footprint* decision — a known-bad fixture
-#: is a broken artifact living in someone's repo — and no doc said so, which is
-#: why the fpu port hand-proved its fail paths instead (F-20). Name the cost and
-#: the cheaper alternative where one exists.
-_SELFTEST_FOOTPRINT_NOTE = {
-    # Simulation overlays are project-owned fixtures but framework-owned
-    # behavior: no Doctor-only shell belongs in booley.toml.
-    "sim": (
-        "Footprint: mirror only the broken staged file(s) beneath "
-        ".booley/config/selftest/sim/bad-overlay/; Doctor applies that overlay "
-        "only to its bad run."
-    ),
-    # lint has no pre_run_commands hook, so its bad Target resolves through a
-    # dedicated tracked .core. ``doctor_selftest`` metadata keeps the broken
-    # Target out of the public Target surface while Doctor can still resolve it.
-    "lint": (
-        "Footprint: lint's conventional 'lint_selftest_bad' must live in a "
-        "dedicated tracked .core with booley.doctor_selftest metadata, alongside "
-        "a small known-bad source file. Booley hides it from ordinary Target "
-        "listings and selection. If that footprint is unacceptable, prove the "
-        "fail path by hand and record the decision; this stays a WARN, never a FAIL."
-    ),
-}
 # Flow exit-code contract:
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
@@ -605,6 +586,7 @@ def _run_deep_phase(
         reporter.warn_,
         reporter.skip_,
         reporter.fail_,
+        _note=reporter.note_,
         _diagnostics=reporter.diagnostics,
         completeness=tracker,
     )
@@ -2536,6 +2518,7 @@ def _run_deep_checks(
     _skip: Check,
     _fail: FailWithId,
     *,
+    _note: Check,
     _diagnostics: Diagnostics,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> None:
@@ -2570,7 +2553,7 @@ def _run_deep_checks(
             )
             _diagnostics(outcome.report)
             tracker.completed(identifier, outcome.completed)
-    _run_selftest_checks(project, folders, _pass, _warn, _fail, completeness=tracker)
+    _run_selftest_checks(project, folders, _pass, _warn, _fail, _note=_note, completeness=tracker)
 
 
 @dataclass(frozen=True)
@@ -2590,59 +2573,62 @@ class _SelftestPlan:
     bad: _SelftestCase
 
 
-def _warn_unvalidated_selftest(flow_name: str, _warn: Check) -> None:
-    """Explain the missing conventional fixture for one enabled Flow."""
-    if flow_name == "sim":
-        requirement = "add at least one file beneath .booley/config/selftest/sim/bad-overlay/"
-    else:
-        requirement = (
-            f"add a known-bad Target named {_LINT_SELFTEST_BAD_TARGET!r} in a dedicated "
-            ".core with booley.doctor_selftest metadata"
-        )
-    warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
-        f"{flow_name} fail-path unvalidated - {requirement} so --deep proves a "
-        "known-bad grades as a failure (not a false pass). The setup agent authors "
-        f"the known-bad fixture. {_SELFTEST_FOOTPRINT_NOTE[flow_name]} "
-        "A waiver stops this warning counting as a problem but doesn't make deep "
-        f"checks current: deep Doctor stays due until {flow_name} has its known-bad "
+def _warn_unvalidated_selftest(_warn: Check) -> None:
+    """Explain the missing sim known-bad fixture."""
+    # A known-bad fixture is a broken artifact in someone's repository, so the
+    # warning names that footprint (F-20).
+    warning_sink(_warn, "flow.fail-path-unvalidated", subject="sim")(
+        "sim fail-path unvalidated - add at least one file beneath "
+        ".booley/config/selftest/sim/bad-overlay/ so --deep proves a known-bad grades "
+        "as a failure (not a false pass). The setup agent authors the known-bad "
+        "fixture. Footprint: mirror only the broken staged file(s) beneath "
+        ".booley/config/selftest/sim/bad-overlay/; Doctor applies that overlay only to "
+        "its bad run. A waiver stops this warning counting as a problem but doesn't "
+        "make deep checks current: deep Doctor stays due until sim has its known-bad "
         "fixture, so both its good and bad self-tests run."
     )
 
 
-def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _SelftestPlan | None:
-    """Resolve conventional good/bad cases, or warn when the fixture is absent."""
+def _selftest_plan(
+    project: ProjectAudit, flow_name: str, _warn: Check, _note: Check
+) -> _SelftestPlan | None:
+    """Resolve the good/bad cases, or warn when the sim fixture is absent."""
     targets = _doctor_targets(project, flow_name)
     if not targets:
         return None  # The ordinary Flow target check owns this configuration failure.
     target = targets[0]
-    if flow_name == "sim":
-        if not selftest_overlay.has_bad_overlay(project.booley_dir, flow_name):
-            _warn_unvalidated_selftest(flow_name, _warn)
-            return None
-        test = _first_smoke_test(project, target)
-        display = test or target
-        return _SelftestPlan(
-            good=_SelftestCase(target, test, display),
-            bad=_SelftestCase(target, test, f"{display} + bad overlay"),
-        )
-    previous_kind = os.environ.get(INTERNAL_KIND_ENV)
-    os.environ[INTERNAL_KIND_ENV] = BAD_KIND
+    if flow_name == "lint":
+        return _lint_selftest_plan(project, target, _note)
+    if not selftest_overlay.has_bad_overlay(project.booley_dir, flow_name):
+        _warn_unvalidated_selftest(_warn)
+        return None
+    test = _first_smoke_test(project, target)
+    display = test or target
+    return _SelftestPlan(
+        good=_SelftestCase(target, test, display),
+        bad=_SelftestCase(target, test, f"{display} + bad overlay"),
+    )
+
+
+def _lint_selftest_plan(project: ProjectAudit, target: str, _note: Check) -> _SelftestPlan | None:
+    """Pair *target* with the packaged known-bad Target of its lint tool family."""
     try:
-        bad_handle = TargetCatalog.build(project.project_root).select(_LINT_SELFTEST_BAD_TARGET)
+        catalog = TargetCatalog.build(project.project_root)
+        eda_tool = catalog.select(target, include_rejected=True).eda_tool
     except FuseSocError:
-        _warn_unvalidated_selftest(flow_name, _warn)
-        return None
-    finally:
-        if previous_kind is None:
-            os.environ.pop(INTERNAL_KIND_ENV, None)
-        else:
-            os.environ[INTERNAL_KIND_ENV] = previous_kind
-    if not bad_handle.doctor_private:
-        _warn_unvalidated_selftest(flow_name, _warn)
-        return None
+        return None  # The deep lint check fails this Target.
+    family = LINT_EDA_TOOL_FAMILIES.get(eda_tool or "")
+    if family is None:
+        return None  # The Target compatibility check fails this Target.
+    name = _LEGACY_LINT_SELFTEST_TARGET
+    if catalog.declaration_count(name, include_private=True) > catalog.declaration_count(name):
+        _note(
+            "lint self-test uses Booley's built-in known-bad fixture; the committed "
+            f"{name!r} Target is unused - remove it, its .core and its known-bad source"
+        )
     return _SelftestPlan(
         good=_SelftestCase(target, None, target),
-        bad=_SelftestCase(_LINT_SELFTEST_BAD_TARGET, None, _LINT_SELFTEST_BAD_TARGET),
+        bad=_SelftestCase(LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"),
     )
 
 
@@ -2653,12 +2639,14 @@ def _run_selftest_checks(
     _warn: Check,
     _fail: FailWithId,
     *,
+    _note: Check,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> None:
     """Prove enabled verification Flows pass good and reject known-bad fixtures.
 
-    The project supplies conventional fixtures. Exit 0 is required for the good
-    case and graded-design-failure exit 1 for the bad case; absent fixtures WARN.
+    The project supplies the sim fixture and Booley the lint one. Exit 0 is
+    required for the good case and graded-design-failure exit 1 for the bad
+    case; an absent sim fixture WARNs.
     """
     tracker = completeness or doctor_deep.DeepCheckTracker()
     for flow_name in _SELFTEST_FLOWS:
@@ -2669,7 +2657,7 @@ def _run_selftest_checks(
         # adapters' (the C910 re-port gate found this check silently skipping builtin).
         tracker.require(f"{flow_name}.selftest.good")
         tracker.require(f"{flow_name}.selftest.bad")
-        plan = _selftest_plan(project, flow_name, _warn)
+        plan = _selftest_plan(project, flow_name, _warn, _note)
         if plan is None:
             continue
         completed = _run_one_selftest(
@@ -2710,7 +2698,8 @@ def _prepare_selftest_invocation(
         test_override=case.test,
     )
     env = _doctor_subprocess_env(project)
-    env[INTERNAL_KIND_ENV] = kind
+    lint_bad = flow_name == "lint" and kind == "bad"
+    env[INTERNAL_KIND_ENV] = LINT_FIXTURE_KIND if lint_bad else kind
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 

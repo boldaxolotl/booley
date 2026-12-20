@@ -182,11 +182,11 @@ def _earlier_report_path(booley_dir):
     return folder / "flow-reports" / "sim.json"
 
 
-def _deep_run(booley_dir, monkeypatch, on_bad=None):
+def _deep_run(booley_dir, monkeypatch, on_bad=None, *, lint_bad_exit=1):
     """Run a whole deep Doctor, answering each self-test launch by kind.
 
-    A good case exits 0; a bad case exits 1 after ``on_bad(argv, report_path)`` (by default
-    the accepted failure report). Returns the result and one ``(flow, kind, argv, prior)`` per
+    A good case exits 0; the lint bad case exits *lint_bad_exit*; the sim bad case exits 1
+    after ``on_bad(argv, report_path)`` (by default the accepted failure report). Returns the result and one ``(flow, kind, argv, prior)`` per
     launch, *prior* being whether an earlier run's sim report existed when it started.
     """
     earlier = _earlier_report_path(booley_dir)
@@ -202,7 +202,11 @@ def _deep_run(booley_dir, monkeypatch, on_bad=None):
             report = doctor_report_dir(booley_dir, argv) / "sim.json"
             report.parent.mkdir(parents=True, exist_ok=True)
             (on_bad or _accepted_report)(argv, report)
-        return subprocess.CompletedProcess(argv, 1 if kind == "bad" else 0, "", "")
+        if kind == "good":
+            code = 0
+        else:
+            code = lint_bad_exit if flow == "lint" else 1
+        return subprocess.CompletedProcess(argv, code, "", "")
 
     def _accepted_report(argv, _report):
         _write_sim_bad_report(argv, project=SimpleNamespace(booley_dir=booley_dir))
@@ -288,6 +292,7 @@ def test_sim_bad_case_requires_its_own_behavioral_failure(tmp_path, monkeypatch,
         path.write_text(text)
 
     result, launches = _deep_run(booley_dir, monkeypatch, on_bad)
+    launches = [launch for launch in launches if launch[0] == "sim"]
 
     good = ("pass", None)
     bad = {
@@ -329,6 +334,7 @@ def test_sim_bad_case_accepts_the_unselected_test_identity(tmp_path, monkeypatch
         path.write_text(json.dumps(_simulation_failure_report(test=test)))
 
     result, launches = _deep_run(booley_dir, monkeypatch, on_bad)
+    launches = [launch for launch in launches if launch[0] == "sim"]
 
     assert _sim_rows(result) == [("pass", None), ("pass", None)]
     assert all("--test" not in argv for _flow, _kind, argv, _prior in launches)
@@ -358,81 +364,135 @@ def test_sim_bad_case_grades_the_selected_test_and_variant(
         path.write_text(json.dumps(_simulation_failure_report(test=declared, variant=variant)))
 
     result, launches = _deep_run(booley_dir, monkeypatch, on_bad)
+    launches = [launch for launch in launches if launch[0] == "sim"]
 
     assert [argv[argv.index("--test") + 1] for _f, _k, argv, _p in launches] == [selector] * 2
     assert _sim_rows(result)[1:] == [("pass", None) if accepted else _UNVALIDATED]
     assert ("sim.selftest.bad" in _reasons(booley_dir)) is not accepted
 
 
-@pytest.mark.parametrize(
-    ("case", "hints"),
-    [
-        ("sim", (".booley/config/selftest/sim/bad-overlay/", "Footprint:")),
-        ("sim-waived", (".booley/config/selftest/sim/bad-overlay/",)),
-        ("lint", ("lint_selftest_bad", "dedicated tracked .core")),
-        ("lint-waived", ("lint_selftest_bad",)),
-        ("lint-unmarked", ("booley.doctor_selftest metadata",)),
-        ("sim-disabled", ()),
-    ],
-)
-def test_missing_fail_path_fixture_warns_and_keeps_deep_due(tmp_path, monkeypatch, case, hints):
+_SIM_FIXTURE_HINTS = {
+    "sim": (".booley/config/selftest/sim/bad-overlay/", "Footprint:"),
+    "sim-waived": (".booley/config/selftest/sim/bad-overlay/",),
+    "sim-disabled": (),
+}
+
+
+@pytest.mark.parametrize("case", list(_SIM_FIXTURE_HINTS))
+def test_missing_fail_path_fixture_warns_and_keeps_deep_due(tmp_path, monkeypatch, case):
     """A waiver stops the warning counting, but the self-tests still cannot run (#4248)."""
-    flow = case.split("-")[0]
     booley_dir = _setup(tmp_path, monkeypatch, overlay=False, sim_enabled=case != "sim-disabled")
     if case.endswith("waived"):
         (booley_dir / "config" / "doctor-waivers.toml").write_text(
             'version=1\n[[waiver]]\ncheck="flow.fail-path-unvalidated"\n'
             'reason="Reviewed exclusion"\npermanent=true\n'
         )
-    if case == "lint-unmarked":
-        (tmp_path / "unmarked.core").write_text(
-            "CAPI=2:\nname: booley::unmarked:0\ntargets:\n  lint_selftest_bad:\n"
-            "    flow: lint\n    flow_options: {tool: verilator}\n",
-            encoding="utf-8",
-        )
 
     result, launches = _deep_run(booley_dir, monkeypatch)
 
-    assert launches == []
+    assert not [launch for launch in launches if launch[0] == "sim"]
     reasons = _reasons(booley_dir)
     warnings = [f for f in result.findings if f.check_id == "flow.fail-path-unvalidated"]
     if case == "sim-disabled":
-        assert [f.message.split()[0] for f in warnings] == ["lint"]
+        assert warnings == []
         assert not _sim_rows(result)
         assert not [reason for reason in reasons if reason.startswith("sim.selftest")]
         return
-    (warning,) = [f for f in warnings if f.message.startswith(f"{flow} fail-path unvalidated")]
+    (warning,) = warnings
+    assert warning.message.startswith("sim fail-path unvalidated")
     assert warning.severity.value == ("waived" if case.endswith("waived") else "warn")
     for text in (
         "The setup agent authors the known-bad fixture.",
-        f"deep Doctor stays due until {flow} has its known-bad fixture",
-        *hints,
+        "deep Doctor stays due until sim has its known-bad fixture",
+        *_SIM_FIXTURE_HINTS[case],
     ):
         assert text in warning.message
-    assert {f"{flow}.selftest.good", f"{flow}.selftest.bad"} <= set(reasons)
+    assert {"sim.selftest.good", "sim.selftest.bad"} <= set(reasons)
 
 
-def test_lint_selftest_runs_the_conventional_bad_target(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("tool", "legacy", "bad_exit"),
+    [
+        ("verilator", False, 1),
+        ("verible", False, 1),
+        ("verilator", True, 1),
+        ("verilator", False, 0),
+    ],
+    ids=["verilator", "verible", "legacy-target", "false-pass"],
+)
+def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, legacy, bad_exit):
+    """Lint needs no Project fixture: the bad case is Booley's, in the Target's tool family."""
     booley_dir = _setup(tmp_path, monkeypatch)
-    (tmp_path / "doctor-selftest.core").write_text(
-        "CAPI=2:\nname: booley::doctor-selftest:0\ntargets:\n  lint_selftest_bad:\n"
-        "    flow: lint\n    flow_options: {tool: verilator, booley: {doctor_selftest: true}}\n",
-        encoding="utf-8",
-    )
+    core = tmp_path / "unit.core"
+    text = core.read_text(encoding="utf-8")
+    assert "tool: verilator" in text
+    if tool == "verible":
+        head, lint = text.split("  lint_fast:", 1)
+        core.write_text(
+            head + "  lint_fast:" + lint.replace("tool: verilator", "tool: verible", 1),
+            encoding="utf-8",
+        )
+    if legacy:
+        (tmp_path / "doctor-selftest.core").write_text(
+            "CAPI=2:\nname: booley::doctor-selftest:0\ntargets:\n  lint_selftest_bad:\n"
+            "    flow: lint\n"
+            "    flow_options: {tool: verilator, booley: {doctor_selftest: true}}\n",
+            encoding="utf-8",
+        )
 
-    result, launches = _deep_run(booley_dir, monkeypatch)
+    result, launches = _deep_run(booley_dir, monkeypatch, lint_bad_exit=bad_exit)
 
     lint = [
         (kind, argv[argv.index("--target") + 1])
         for flow, kind, argv, _ in launches
         if flow == "lint"
     ]
-    assert lint == [("good", "lint_fast"), ("bad", "lint_selftest_bad")]
+    assert lint == [
+        ("good", "lint_fast"),
+        (doctor_selftest.LINT_FIXTURE_KIND, doctor_selftest.LINT_FIXTURE_SELECTORS[tool]),
+    ]
+    notes = [
+        f.message
+        for f in result.findings
+        if f.severity.value == "note" and "lint_selftest_bad" in f.message
+    ]
+    assert len(notes) == int(legacy)
+    assert all("remove" in note for note in notes)
+    assert not [
+        f
+        for f in result.findings
+        if f.check_id == "flow.fail-path-unvalidated" and f.subject == "lint"
+    ]
+    if bad_exit == 0:
+        (failure,) = [f for f in result.findings if f.check_id == "flow.selftest"]
+        assert (failure.severity.value, failure.subject) == ("fail", "lint:bad")
+        assert "FALSE-PASSED (exit 0)" in failure.message
+        assert "flow.selftest" in _reasons(booley_dir)
+        return
     rows = [
         (f.severity.value, f.message) for f in result.findings if "lint self-test" in f.message
     ]
-    assert rows == [
+    assert [row for row in rows if row[0] != "note"] == [
         ("pass", "lint self-test good case 'lint_fast' passes"),
-        ("pass", "lint self-test bad case 'lint_selftest_bad' correctly graded a failure"),
+        (
+            "pass",
+            f"lint self-test bad case 'built-in fixture ({tool})' correctly graded a failure",
+        ),
     ]
     assert not [reason for reason in _reasons(booley_dir) if reason.startswith("lint.selftest")]
+
+
+def test_lint_target_without_a_tool_family_skips_the_self_test(tmp_path, monkeypatch):
+    """No fixture matches the Target's tool, so nothing runs and deep checks stay due."""
+    booley_dir = _setup(tmp_path, monkeypatch)
+    core = tmp_path / "unit.core"
+    head, lint = core.read_text(encoding="utf-8").split("  lint_fast:", 1)
+    core.write_text(
+        head + "  lint_fast:" + lint.replace("tool: verilator", "tool: icarus", 1),
+        encoding="utf-8",
+    )
+
+    _result, launches = _deep_run(booley_dir, monkeypatch)
+
+    assert not [launch for launch in launches if launch[0] == "lint"]
+    assert {"lint.selftest.good", "lint.selftest.bad"} <= set(_reasons(booley_dir))

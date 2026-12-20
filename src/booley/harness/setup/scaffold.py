@@ -65,7 +65,6 @@ _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
 # The ``description:`` texts of the scaffold's cores.
 _DESIGN_DESCRIPTION = "{name} starter IP (scaffolded by booley init --scaffold)"
-_SELFTEST_DESCRIPTION = "Doctor-only fail-path fixture for {name}"
 
 
 @dataclass(frozen=True)
@@ -415,29 +414,6 @@ def _rtl_source(c: ScaffoldChoices) -> str:
 def _sim_bad_overlay(c: ScaffoldChoices) -> str:
     """A compiling RTL replacement whose reset behavior fails both scaffold tests."""
     return _counter_rtl(c, doctor_bad=True)
-
-
-def _lint_bad_source(c: ScaffoldChoices) -> str:
-    """A known-bad source graded as a design finding by either scaffold linter."""
-    return f"""\
-// Doctor-only known-bad source for the lint_selftest_bad Target.
-//
-// The untyped parameter is a default Verible finding; Verilator rejects the
-// undeclared RHS. Keeping both in one tiny file lets either supported scaffold
-// linter prove that its Lint Flow rejects a known-bad design.
-module {c.name}_lint_selftest_bad #(
-    parameter WIDTH = 1
-) (
-    input  logic clk,
-    output logic value
-);
-
-  always_ff @(posedge clk) begin
-    value <= undeclared_rhs;
-  end
-
-endmodule
-"""
 
 
 def _sv_testbench(c: ScaffoldChoices) -> str:
@@ -836,28 +812,6 @@ targets:
 {targets}"""
 
 
-def _lint_selftest_core(c: ScaffoldChoices) -> str:
-    """Render Doctor's tracked, non-public lint fail-path Target."""
-    language_option = _lint_language_option(c)
-    return f"""\
-CAPI=2:
-name: ::{c.name}_booley_doctor_selftest:0
-description: {_SELFTEST_DESCRIPTION.format(name=c.name)}
-
-filesets:
-  lint_selftest_bad:
-    files:
-      - booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
-
-targets:
-  lint_selftest_bad:
-    flow: lint
-    flow_options: {{tool: {c.lint_eda_tool}{language_option}, booley: {{doctor_selftest: true}}}}
-    filesets: [lint_selftest_bad]
-    toplevel: {c.name}_lint_selftest_bad
-"""
-
-
 def _booley_toml(c: ScaffoldChoices) -> str:
     # One builder (the built-in FuseSoC/Edalize flow), and every Flow
     # executes inside the Sandbox. ``enabled = false`` turns a Flow off.
@@ -1001,8 +955,6 @@ def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
     files = {
         f"rtl/{c.name}.sv": _rtl_source(c),
         f"{c.name}.core": _core_file(c),
-        "verif/booley_doctor_selftest.core": _lint_selftest_core(c),
-        "verif/booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
         f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}": _booley_toml(c),
         f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}": _tests_toml(c),
         f"{BOOLEY_DIR_NAME}/{booley_dir_parts.SELFTEST.pattern}sim/bad-overlay/{c.name}.sv": (
