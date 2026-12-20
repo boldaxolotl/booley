@@ -724,3 +724,37 @@ fn unwritable_stderr_keeps_each_exit_code() {
         serde_json::from_str(&stdout_of(&["data", "rising", "--format", "json"])).unwrap();
     assert_eq!(empty["data"]["count"], 0);
 }
+
+#[test]
+fn sync_distance_reports_on_stderr_before_its_rows() {
+    let (_dir, fst) = store(
+        &[("data", 1)],
+        &[
+            (0, "0 data"),
+            (10, "1 data"),
+            (20, "0 data"),
+            (30, "1 data"),
+            (40, "0 data"),
+            (50, "1 data"),
+        ],
+        60,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("combined.txt");
+    let combined = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["distance", &fst, "data", "rising", "--limit", "1"])
+        .stdout(combined.try_clone().unwrap())
+        .stderr(combined)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# reset: none detected; no cycles skipped\n\
+         # WARNING: limit (1) reached, output truncated\n\
+         # 2 pairs, unit: cycles\n\
+         # same-signal: data rising\n\
+         @ 2 -> @ 4  d=2\n"
+    );
+}

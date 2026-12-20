@@ -1525,6 +1525,34 @@ fn distance_envelope(out: &str) -> serde_json::Value {
     json
 }
 
+/// A stderr whose reader is gone.
+struct Closed;
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn distance_footer_failure_ends_only_a_sync_run() {
+    let cache = build_cache(DISTANCE_VCD);
+    let mut cfg = distance_cfg(("pulse", "rising"), None);
+    for async_mode in [false, true] {
+        cfg.async_mode = async_mode;
+        let result =
+            distance_result(&cache, &cfg, &mut Diagnostics::default()).expect("valid query");
+        let rendering = std::panic::AssertUnwindSafe(|| {
+            render(result, false, &mut Vec::new(), &mut Closed).expect("stdout is writable");
+        });
+        assert_eq!(std::panic::catch_unwind(rendering).is_err(), !async_mode);
+    }
+}
+
 #[test]
 fn distance_result_renders_text_and_json() {
     let cache = build_cache(DISTANCE_VCD);
@@ -1657,8 +1685,13 @@ fn distance_result_renders_text_and_json() {
         (&json["data"]["count"], &json["data"]["unit"]),
         (&0.into(), &"ticks".into())
     );
-    let note = super::grid::multi_bit_edge_note("distance", "bus", "rising");
-    assert_eq!(json["warnings"], serde_json::json!([note]));
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "distance: signal(s) matched 'bus' but edge keyword 'rising' only fires on 1-bit \
+             signals; use a Verilog literal value ('hN / 'dN / 'bN) for multi-bit signals."
+        ])
+    );
 
     // Errors.
     let cfg = distance_cfg(("pulse", "rising"), Some(("nomatch", "1")));
