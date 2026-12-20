@@ -57,7 +57,7 @@ booley bootstrap --update
 <!-- /booley-smoke:upgrade -->
 
 Then recreate each Project's Sandbox and run the upgrade review; see
-[After upgrading Booley](SANDBOX.md#after-upgrading-booley).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 ## Host Bootstrap
 

@@ -14,9 +14,8 @@ skill configure the Sandbox, and `booley session up` starts it with Booley UI,
 the web interface it serves. Come here to enter the Sandbox from a terminal,
 see what Booley UI keeps and what the Sandbox turns off in it, add Python
 packages or EDA tools to the image, use a licensed EDA tool from the host,
-change host-wide network or session limits, remove or accept a Git credential
-helper Doctor warns about, or
-apply a settings change or a Booley upgrade.
+change host-wide network or session limits, or apply a settings change or a
+Booley upgrade.
 
 ## Known Sandbox escape through shared Git metadata
 
@@ -46,34 +45,27 @@ Until it is fixed, after untrusted agent work:
 
 ## Entering the Sandbox
 
-The `booley session` commands start, enter and stop the Sandbox. Run them on the
-host, after `booley init`:
+Run the `booley session` commands on the host, after `booley init`:
 
-```bash
-booley session up                       # create or start the Sandbox and print a Booley UI pairing link
-booley session up --no-ui               # the same without Booley UI, the Dashboard and the link
-booley session pair                     # print a new pairing link, for a second browser
-booley session enter                    # open a shell inside it (starts it if needed)
-booley session enter -- booley doctor   # or run one command and exit
-booley session status                   # running, stopped, absent, or a pending recovery; whether Booley UI and the Dashboard run
-booley session refresh                  # rebuild the image if needed and recreate the Sandbox
-booley session down                     # stop and remove the Sandbox
-```
-
-`session up` and `session pair` print a link to Booley UI, the web interface
-the Sandbox serves. Open it in a browser on the host within 5 minutes to pair
-that browser; each command prints a new link. Treat the link like a password:
-it holds a one-time token.
-
-If Booley UI's pairing page shows "Invalid pairing token", the link was already
-used or is older than 5 minutes. Run `booley session pair` in a host terminal
-and open the new link within 5 minutes.
-
-`up --no-ui` is for scripted Sandboxes and starts no UI, but it doesn't stop
-one that already runs: run `session down` first. `session status` reports
-whether Booley UI and the [Dashboard](USAGE.md#the-dashboard) run.
-[What survives `session down`](#what-survives-session-down) lists what Booley
-UI keeps for the next `up`.
+- `booley session up` creates or starts the Sandbox and prints a pairing link
+  to Booley UI. Open it in a browser on the host within 5 minutes to pair that
+  browser. The link holds a one-time token, so treat it like a password.
+- `booley session pair` prints a new link, for a second browser or after
+  Booley UI's pairing page shows "Invalid pairing token" (the link was already
+  used or is older than 5 minutes).
+- `booley session up --no-ui` starts no Booley UI, for scripted Sandboxes. It
+  doesn't stop one that already runs: run `session down` first.
+- `booley session status` reports whether the Sandbox is running, stopped, or
+  absent, or has a pending recovery, and whether Booley UI and the
+  [Dashboard](USAGE.md#the-dashboard) run.
+- `booley session enter` opens a shell inside the Sandbox, starting it if
+  needed; `booley session enter -- <command>` runs one command and exits.
+- `booley session down` stops and removes the Sandbox.
+  [What survives `session down`](#what-survives-session-down) lists what Booley
+  UI keeps for the next `up`.
+- `booley session refresh` rebuilds only what changed and recreates the
+  Sandbox. It is safe to rerun after a failure and doesn't touch tracked
+  files; when it reports pending file changes, run `booley init`.
 
 Booley UI lists the Project under its `[project].name` from
 [`booley.toml`](CONFIG.md#booleytoml). Booley sets that name again each time
@@ -82,20 +74,14 @@ until then.
 
 A Booley UI thread's terminal is a
 [container terminal](USAGE.md#read-this-first): it runs inside the Sandbox, so
-type in-Sandbox commands there. From a host terminal, `session enter` gets you
-in too, for example without a browser or in a script. Ending a `session enter`
-command, with `Ctrl-C` or by closing the shell, stops everything it started,
-background processes included, except a Flow or Specialist started from the
-Dashboard: that Standalone Job keeps running until it finishes or the Sandbox
-stops. `up` and `enter` reuse a running Sandbox. `session down`,
-`session up --rebuild`, and a `session refresh` that replaces
+type in-Sandbox commands there. Ending a `session enter` command, with
+`Ctrl-C` or by closing the shell, stops everything it started, background
+processes included, except a Flow or Specialist started from the Dashboard:
+that Standalone Job keeps running until it finishes or the Sandbox stops.
+`session down`, `session up --rebuild`, and a `session refresh` that replaces
 the Sandbox also stop any `booley flow` or `booley specialist` run typed in a
 container terminal; each first prints a warning naming every Standalone Job it
 stops.
-
-`session refresh` rebuilds only what changed and is safe to rerun after a
-failure. It doesn't touch tracked files; when it reports pending file changes,
-run `booley init`.
 
 ## Project settings (`[sandbox]`)
 
@@ -113,18 +99,17 @@ memory = "8g"                                  # container memory limit; unset =
 ```
 
 `memory` sets the [Memory Budget](CONFIG.md#jobs--concurrency-jobs) that
-admits Jobs; `booley doctor` warns while it is unset.
+admits Jobs.
 
 `swap` is the swap the Sandbox may use beyond `memory`. Unset, it is a quarter
 of `memory`, but no more than the swap your Docker host has: `memory = "12g"`
 allows 3 GiB of swap. `swap = "0"` gives a Sandbox no swap, and `swap` has no
-effect without `memory`. `booley doctor` warns when the host cannot back the
-setting. The debug shell uses the same limits, with 4 GB of memory when
-`memory` is unset. Without swap the Memory Budget is smaller; see
+effect without `memory`. The debug shell uses the same limits, with 4 GB of
+memory when `memory` is unset. Without swap the Memory Budget is smaller; see
 [CONFIG.md](CONFIG.md#jobs--concurrency-jobs).
 
 Every `[sandbox]` change takes effect when you
-[apply it](#after-changing-sandbox-settings).
+[apply it](#applying-sandbox-changes).
 
 ### Hiding directories (`[sandbox].mask_paths`)
 
@@ -166,7 +151,7 @@ packages (cocotb BFMs, test helpers) are baked into its image:
     pip_requirements = ["sim-requirements.txt", "python/tb/requirements.txt"]
     ```
 
-3. [Apply the change](#after-changing-sandbox-settings). Booley builds a
+3. [Apply the change](#applying-sandbox-changes). Booley builds a
    Project image on top of the selected base and switches to it; you don't set
    `image`. The file is read only at build time, so apply again after each
    edit.
@@ -185,29 +170,25 @@ a notice for each version it changes.
 <details markdown>
 <summary>With a cocotb testbench</summary>
 
-The base image ships cocotb 2.x with `cocotbext-axi` and `cocotbext-uart`.
-Testbenches that need cocotb 1.x (for example for `TestFactory` or
-`cocotb.utils.get_time_from_sim_steps`) or other BFMs bake their own stack:
+The base image ships cocotb 2.x with `cocotbext-axi` and `cocotbext-uart`. A
+testbench that needs cocotb 1.x or other BFMs bakes its own stack:
 
-- **Copy the project's full pinned test stack**, not just what the testbench
-  seems to use. Module-level imports such as `cocotb_test.simulator` or
-  `pytest` run when cocotb loads the testbench, so one missing package stops
-  it loading at all.
-- **Add `setuptools`** if anything fails on a missing `distutils`. The Sandbox
-  runs Python 3.14, which has no `distutils`, and cocotb-1.x-era
-  packages such as `cocotb-test` 0.2.0 still import it.
-- **Check the exact import the testbench uses.** `import cocotb_test` can
-  succeed while `import cocotb_test.simulator` fails. Check it in a container
-  terminal:
+- **Copy the project's full pinned test stack.** Module-level imports such as
+  `cocotb_test.simulator` run when cocotb loads the testbench, so one missing
+  package stops it loading at all.
+- **Add `setuptools`** if anything fails on a missing `distutils`: the Sandbox
+  runs Python 3.14, which has none, and packages such as `cocotb-test` 0.2.0
+  still import it.
+- **Check the exact import** the testbench uses in a container terminal, since
+  `import cocotb_test` can succeed while `import cocotb_test.simulator` fails:
 
     ```bash
     python -c "import cocotb_test.simulator, cocotb; print(cocotb.__version__)"
     ```
 
-The base image checks its own cocotb at build time, not yours, so the first
-`booley flow sim` after the rebuild is your test of the combination. A pin
-can't fix a cocotb version that doesn't work with the image's Verilator: the
-imports succeed but simulation hangs. See
+The first `booley flow sim` after the rebuild is your test of the combination:
+a pin can't fix a cocotb that doesn't work with the image's Verilator (imports
+succeed but simulation hangs). See
 [Cocotb Targets](FLOW-SIM.md#cocotb-targets-python-testbenches).
 
 </details>
@@ -216,7 +197,7 @@ imports succeed but simulation hangs. See
 
 To add tools that must exist in every container before anything runs, such
 as an extra EDA tool, write a Dockerfile at `.booley/common/docker/Dockerfile`
-in the main checkout and [apply the change](#after-changing-sandbox-settings).
+in the main checkout and [apply the change](#applying-sandbox-changes).
 Every worktree uses that one copy, and it is not committed:
 
 ```dockerfile
@@ -319,7 +300,7 @@ Run these commands on the host, outside the Sandbox:
     provisioning = "host"   # default "image"
     ```
 
-5. [Apply the change](#after-changing-sandbox-settings).
+5. [Apply the change](#applying-sandbox-changes).
 
 `booley projects` lists every Project on this machine with its Grants. If
 Vivado will not start, run `booley host doctor`.
@@ -365,9 +346,8 @@ unknown key or an invalid value.
   non-empty `egress_allowlist`.
 
 After editing the file, run `booley bootstrap`. A changed `egress` also needs
-[each Project's Sandbox recreated](#after-changing-sandbox-settings); until
-then a running Sandbox keeps its previous mode. `booley host doctor` warns
-about this Project's own Sandbox and notes other Projects' Sandboxes.
+[each Project's Sandbox recreated](#applying-sandbox-changes); until
+then a running Sandbox keeps its previous mode.
 
 To switch `egress` without editing the file, run
 `booley bootstrap --egress unproxied` (or `proxy`). It records the mode,
@@ -385,14 +365,14 @@ Sandbox inside Booley UI with **Sign in to Claude** or **Sign in to Codex**
 across restarts and rebuilds. Under `api_key`, keys come from your shell
 environment or, for Codex, from `booley auth --cli codex`. After you export a
 different set of credential variables or first run `booley auth --cli codex`,
-[apply the change](#after-changing-sandbox-settings) before the Sandbox starts
+[apply the change](#applying-sandbox-changes) before the Sandbox starts
 again.
 
 Booley's tools and skills work in both CLIs, so a plain `claude` or `codex` in
 a container terminal has them.
 
 After changing `auth`,
-[apply the change](#after-changing-sandbox-settings). Changing `auth` changes
+[apply the change](#applying-sandbox-changes). Changing `auth` changes
 which API keys the Sandbox receives and which sign-in actions Booley UI offers,
 and the agent inside can edit `booley.toml`, so review `[agent]` edits before
 you apply them.
@@ -400,14 +380,9 @@ you apply them.
 ## Git credential helpers in the Sandbox
 
 Any process in the Sandbox, the Developer Agent included, can ask a Git
-credential helper for your Git logins. `booley doctor`, run inside the Sandbox,
-warns `sandbox.git-credential-helper` for each helper in the system or global
-gitconfig. The warning's subject is the helper's `<key>=<value>`, such as
-`credential.helper=store`, with logins and passwords masked as `***`. Its fix
-says how to remove the helper, or gives the
-[waiver](DOCTOR.md#doctor-waivers-doctor-waiverstoml) that accepts it, such as
-`check = "sandbox.git-credential-helper"` with
-`subject = "credential.helper=store"`.
+credential helper in the Sandbox's gitconfig for your Git logins. Doctor names
+each helper and how to remove or
+[waive](DOCTOR.md#doctor-waivers-doctor-waiverstoml) it.
 
 ## Booley UI in the Sandbox
 
@@ -484,22 +459,12 @@ Booley UI gives every agent thread a set of tools of its own: starting threads,
 delegating, rendering HTML, the preview browser, and more. In the Sandbox,
 Claude and Codex threads that Booley UI starts cannot use the following tools.
 If Claude reports `No such tool available` for one of them, or Codex reports
-`The Booley Sandbox turns off the T3 Code tool`, this is why:
-
-- **Scheduled tasks:** `schedule_task`, `delete_scheduled_task`,
-  `list_scheduled_tasks`, `run_scheduled_task_now`.
-- **Linking machines:** `t3_environment_link`, `t3_environment_links`,
-  `t3_environment_unlink`.
-- **Moving a thread:** `t3_thread_transfer`, `t3_thread_handoff`.
-- **Managing UI projects:** `t3_project_create`, `t3_project_delete`,
-  `t3_project_clone`.
-- **Devices:** `device_open`, `device_close`, `device_list`,
-  `device_screenshot`.
-- **Secrets:** `request_secret`. Booley
-  [handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
-  itself.
-- **External tool servers:** `t3_mcp_servers_read`, `t3_mcp_server_update`.
-- **Booley UI feedback:** `t3_feedback`.
+`The Booley Sandbox turns off the T3 Code tool`, this is why. The tools are
+those for scheduled tasks, linking machines, moving a thread, managing UI
+projects, devices, secrets, external tool servers, and Booley UI feedback.
+Booley
+[handles Agent CLI sign-in and API keys](#agent-cli-logins-in-the-sandbox)
+itself, so the secrets tool is off.
 
 ### Opening files in a host editor
 
@@ -511,88 +476,32 @@ work, first read the advice on the
 
 ## Applying Sandbox changes
 
-A Sandbox keeps the settings, Booley version, and list of Flows, Specialists,
-and custom MCP (Model Context Protocol) tools it started with until you recreate
-or restart it. Sandbox settings and upgrades use `booley session refresh`; Flow
-and Specialist `enabled` changes and custom MCP tool changes use
-`booley session down` followed by `booley session up`.
+A Sandbox keeps the settings, Booley version, and the Flows, Specialists, and
+custom MCP (Model Context Protocol) tools it started with. After a change, run
+these on the host:
 
-### After changing Sandbox settings
+| Change | Image Booley builds | Image you manage |
+|---|---|---|
+| Sandbox settings: `[sandbox]` or `[agent]` in `booley.toml`, a [custom Dockerfile](#custom-sandbox-image), `egress` in [`config.toml`](#host-configuration-configtoml), an [EDA Grant](#commercial-eda-provisioning) | `booley session refresh` | `booley session down`, `booley init --seed`, `booley session up` |
+| Booley upgrade, after you [upgrade on the host](INSTALL.md#upgrade) | `booley session refresh` | Rebuild your image with the new Booley wheel, then `booley session down`, `booley init --seed`, `booley session up` |
+| `[flows.<name>].enabled`, `[specialists.<name>].enabled`, or [custom MCP tools](CONFIG.md#custom-mcp-tools) | `booley session down`, then `booley session up` | The same |
+| `[flows.fpga].enabled` with `[eda.vivado]` and a Vivado Grant | As a Sandbox settings change | As a Sandbox settings change |
+| Other `config.toml` keys | `booley bootstrap` | `booley bootstrap` |
 
-This covers `[sandbox]` and `[agent]` in `booley.toml`, a
-[custom Dockerfile](#custom-sandbox-image), `egress` in
-[`config.toml`](#host-configuration-configtoml), and
-[EDA Grants](#commercial-eda-provisioning). The other `config.toml` keys need
-only `booley bootstrap`.
-
-Run `booley session refresh` on the host.
-
-Until you do, Doctor reports that the Sandbox differs from the settings. A
-running Sandbox keeps working, but `booley session up` and
-`booley session enter` do not start a stopped one; after an image change they
-start it from the old image.
-
-<details markdown>
-<summary>On Windows</summary>
-
-Run `booley session refresh` after each daylight-saving change. See
-[Windows support](INSTALL.md#windows-support).
-
-</details>
-
-### After upgrading Booley
-
-1. [Upgrade Booley on the host](INSTALL.md#upgrade).
-2. In each Project, recreate the Sandbox
-   [as for a settings change](#after-changing-sandbox-settings). Until you do,
-   Doctor in the Sandbox warns `upgrade.runtime-stale`.
-3. In the new Sandbox, type `/booley-heal` in a Claude Code or Codex chat. It
-   runs the [upgrade review](DOCTOR.md#upgrade-review) and applies what the
-   new release changes for this Project.
-
-<details markdown>
-<summary>With your own image</summary>
-
-These steps apply when `[sandbox].image` names an image Booley doesn't build.
-`booley session refresh` refuses such an image.
-
-After upgrading Booley, first rebuild your image with the new Booley wheel
-installed.
-
-Then recreate the Sandbox after each upgrade or settings change. Run
-`booley session down`, `booley init --seed`, and `booley session up` on the
-host.
-
-`--seed` rewrites the Sandbox's container settings without building any image.
-See [Custom sandbox image](#custom-sandbox-image).
-
-</details>
-
-### After changing Flows, Specialists, or custom MCP tools
-
-The Sandbox loads the enabled Flows, Specialists, and custom MCP tools available
-to the Developer Agent once when it starts. Toggling `[flows.<name>].enabled` or
-`[specialists.<name>].enabled` in
-[`booley.toml`](CONFIG.md#flow-and-specialist-availability-enabled), or adding,
-editing, or switching off [custom MCP tools](CONFIG.md#custom-mcp-tools) under
-`.booley/config/mcp_tools/`, does not update a running Sandbox.
-
-Run `booley session down` then `booley session up` on the host to restart the
-Sandbox and refresh what the Developer Agent can run. When Sandbox settings and
-the image have not changed, `booley session refresh` prints
-`kept: already current` and leaves the running Sandbox's available Flows,
-Specialists, and custom MCP tools unchanged.
-
-<details markdown>
-<summary>With host-installed licensed tools</summary>
-
-When `[eda.vivado]` is configured for a Project with a Vivado Grant, toggling
-`[flows.fpga].enabled` changes the Sandbox's Vivado mount or license setup:
-apply it as a [Sandbox settings change](#after-changing-sandbox-settings)
-instead of `booley session down` and `booley session up`. See
-[Commercial EDA provisioning](#commercial-eda-provisioning).
-
-</details>
+- After an upgrade, type `/booley-heal` in a Claude Code or Codex chat in the
+  new Sandbox; it runs the [upgrade review](DOCTOR.md#upgrade-review).
+- `booley session refresh` leaves the running Sandbox's Flows, Specialists, and
+  custom MCP tools unchanged when nothing else changed (it prints
+  `kept: already current`); that is why they need `down` then `up`.
+- An image you manage is one `[sandbox].image` names but Booley doesn't build;
+  `booley session refresh` refuses it, and `booley init --seed` rewrites the
+  container settings without building an image. See
+  [Custom sandbox image](#custom-sandbox-image).
+- Until you apply a settings change, a running Sandbox keeps working, but
+  `booley session up` and `booley session enter` don't start a stopped one;
+  after an image change they start it from the old image. On Windows, also run
+  `booley session refresh` after each daylight-saving change (see
+  [Windows support](INSTALL.md#windows-support)).
 
 ---
 
