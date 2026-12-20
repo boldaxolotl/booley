@@ -1,7 +1,7 @@
-"""MCP schemas of the built-in Specialists' Pydantic input models.
+"""MCP schemas of the built-in endpoints' Pydantic input models.
 
-Each model sits beside the CLI options it mirrors and declares what both surfaces
-share; tests/mcp_tools/test_specialist_cli_contract.py keeps the two in step.
+Each model declares what the MCP and CLI surfaces share;
+tests/mcp_tools/test_builtin_input_contract.py keeps the two in step.
 """
 
 from __future__ import annotations
@@ -47,3 +47,16 @@ def input_schema(model: type[BaseModel]) -> dict[str, Any]:
     schema["properties"]["wait_seconds"] = dict(JOB_WAIT_SECONDS_PROPERTY)
     schema["additionalProperties"] = False
     return schema
+
+
+def model_negative_flags(model: type[BaseModel]) -> dict[str, str]:
+    """Return the ``--no-x`` option of each tri-state boolean field of *model*.
+
+    MCP sends ``false`` for these as the negative flag, so a per-call value can override
+    a Target default instead of being dropped.
+    """
+    return {
+        name: "--no-" + name.replace("_", "-")
+        for name, field in model.model_fields.items()
+        if field.annotation == (bool | None) and field.default is None
+    }

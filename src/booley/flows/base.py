@@ -31,10 +31,10 @@ from booley.core.directories import make_directories
 from booley.core.sharing_retry import replace_file
 from booley.flows import builtin_cli, endpoint_cli, endpoint_reporting, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
-from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_context import EndpointContext
 from booley.flows.endpoint_state import EndpointState
+from booley.flows.flow_inputs import TARGET_HELP
 from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
@@ -657,17 +657,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     conventional_families: ClassVar[frozenset[str]] = frozenset()
 
     target_required: bool = False
-    target_help: str = SurfaceHelp(
-        "FuseSoC .core Target name(s) this run applies to. The CLI flag may be "
-        "repeated or its value comma-separated; MCP accepts one comma-separated string. "
-        "List available Targets with `booley targets`. When omitted, exactly one "
-        "eligible Target is selected and announced; zero or multiple eligible Targets "
-        "fail and list the eligible Targets.",
-        cli=(
-            "FuseSoC .core Target name(s) to run. Repeat the flag or separate names "
-            "with commas. List available Targets with `booley targets`."
-        ),
-    )
+    target_help: str = TARGET_HELP
 
     def __init__(self) -> None:
         self._start_invocation()

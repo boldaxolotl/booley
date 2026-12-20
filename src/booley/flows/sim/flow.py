@@ -26,7 +26,7 @@ from booley.core.boundary import BoundaryError
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
-from booley.flows import state_retention
+from booley.flows import flow_inputs, state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -237,6 +237,8 @@ class SimulateFlow(
     BuiltinFlow[SimRequest],
 ):
     """Run RTL simulation for one or more Targets."""
+
+    target_help: str = flow_inputs.SIM_TARGET_HELP
 
     def __init__(
         self,

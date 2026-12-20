@@ -49,9 +49,9 @@ from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.core.sharing_retry import replace_file
 from booley.flows import artifacts as _artifacts
-from booley.flows import tool_runs
+from booley.flows import flow_inputs, tool_runs
 from booley.flows.base import BuiltinFlow, SubprocessResult
-from booley.flows.cli_help import CliHelp, SurfaceHelp
+from booley.flows.cli_help import CliHelp
 from booley.flows.flow_config import tb_top_for_target
 from booley.flows.job_estimates import JobRequest, sim_job_request
 from booley.flows.job_resources import ResourceLabel, judged_commands
@@ -1044,14 +1044,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     target_required: bool = True
     target_selection_flow: ClassVar[str | None] = "sim"
     target_metavar: str = "TARGET"
-    target_help: str = SurfaceHelp(
-        "Exactly one Simulation Target. The CLI accepts one --target value; "
-        "MCP accepts one Target selector string.",
-        cli=(
-            "The one Simulation Target whose tests judge each mutation. "
-            "List available Targets with `booley targets --for sim`."
-        ),
-    )
+    target_help: str = flow_inputs.MUTATION_TARGET_HELP
     cli_help: ClassVar[CliHelp | None] = CliHelp(
         summary=(
             "Measure how well the testbench catches bugs. Small deliberate faults "

@@ -209,9 +209,9 @@ it cost about 40 times the tokens. The MCP surface also gives Booley:
 
 - **Schemas with no drift.** An MCP tool's input schema is derived from its
   command-line parser, so the agent never needs a `--help` round-trip and no
-  prompt doc can fall out of date. A built-in Specialist's schema comes from a
-  Pydantic input model that a contract test keeps in step with its CLI options.
-  `bwave` is the exception: its schema is written by hand.
+  prompt doc can fall out of date. A built-in Flow's or Specialist's schema
+  comes from a Pydantic input model that a contract test keeps in step with its
+  CLI options. `bwave` is the exception: its schema is written by hand.
 - **Curated results.** The server returns the exit code, the tail of stdout
   (12,000 characters by default) and stderr, and the main report fields; the
   full report travels as structured content. Through a shell the agent gets raw
