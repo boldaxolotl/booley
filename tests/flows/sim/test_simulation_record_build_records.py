@@ -5,6 +5,8 @@ The digests below were recorded from the serial executor at base commit
 builder. They must not change: records are durable record evidence. The bundle and
 build-result digests were re-pinned once, for `booley.simulator-bundle/v3` (#4161):
 the bundle document dropped `snapshot_inventory_sha256`. The attempt digests are unchanged.
+The build-result digest was re-pinned once more (#8099): a ready build result now names its
+pinned generation in the optional `build_generation` field. The other bytes are unchanged.
 It also checks that no builder decodes the record it just built.
 """
 
@@ -42,6 +44,7 @@ from booley.runtime.supervised_execution import (
     supervised_execution_scope,
 )
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_test_support import (
     _executor,
     _failed_shared_outcome,
@@ -57,7 +60,7 @@ _PINNED_RECORDS = {
         "shared_variant",
         "sha256:08f435e8c2e6054a037bf2069b304643161e1d6a62119a54bd30399d99155380",
         "sha256:5f108d25020edcede86f68c8707b5754adc6b62f743e3b2d17a5408413b57d85",
-        "sha256:6c0c0bdf6af126d57fe22787359c361be11d836a3362370616794452f66047e3",
+        "sha256:8968e9d92f8b08085a3206666051f43ecb75c2e95784c86dfd9018aa28727788",
     )
 }
 
@@ -250,5 +253,7 @@ def test_forwarding_wrappers_between_executors_and_store_records_are_gone(tmp_pa
     build_dir, attempt = store_records.publish_shared_build_attempt(req)
     seen: list[str] = []
     with inject_faults(seen.append):
-        store_records.publish_ready_build_result(req, build_dir, attempt, [], None, 0.1)
+        store_records.publish_ready_build_result(
+            req, build_dir, attempt, [], None, 0.1, generation=FAKE_GENERATION
+        )
     assert seen == ["before:build_result", "after:build_result"]

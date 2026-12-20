@@ -6,7 +6,7 @@ use crate::format::{format_value_with_radix, Radix};
 use crate::signal::{compile_patterns, match_signal};
 use crate::ExtractConfig;
 
-use super::diagnostics::{exit_with, explicit_glob, Diagnostics, QueryError, Shown};
+use super::diagnostics::{explicit_glob, Diagnostics, QueryError, Shown};
 use super::ColumnCache;
 
 use std::borrow::Cow;
@@ -85,12 +85,7 @@ pub(crate) struct VirtualBank {
 }
 
 impl VirtualBank {
-    /// `try_new`, exiting 2 on a bad definition.
-    pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
-        Self::try_new(cache, cfg).unwrap_or_else(|error| exit_with(&error))
-    }
-
-    /// `new` without exiting: a bad definition is returned.
+    /// A bad definition is returned.
     pub(super) fn try_new(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
         if cfg.virtual_defs.is_empty() {
             return Ok(Self {
@@ -267,22 +262,7 @@ pub(crate) struct StreamSelection<'a> {
     pub(crate) warnings: Vec<String>,
 }
 
-pub(crate) fn select_streams<'a>(
-    cache: &'a ColumnCache,
-    bank: &'a VirtualBank,
-    patterns: &[String],
-    report: bool,
-) -> StreamSelection<'a> {
-    let mut diagnostics = Diagnostics::default();
-    let result = resolve_streams(cache, bank, patterns, &mut diagnostics);
-    if report {
-        // Selection lines are all shown in both modes.
-        diagnostics.print(false);
-    }
-    result.unwrap_or_else(|error| exit_with(&error))
-}
-
-/// `select_streams` without I/O: its lines go to `diagnostics`.
+/// The streams `patterns` select; the selection lines go to `diagnostics`.
 pub(super) fn resolve_streams<'a>(
     cache: &'a ColumnCache,
     bank: &'a VirtualBank,
@@ -309,18 +289,15 @@ pub(super) fn resolve_streams<'a>(
     })
 }
 
-pub(crate) fn select_target_streams<'a>(
+/// Every stored and virtual stream one event pattern matches; a bad glob is
+/// returned.
+pub(super) fn resolve_target_streams<'a>(
     cache: &'a ColumnCache,
     bank: &'a VirtualBank,
     pattern: &str,
-) -> Vec<SignalStream<'a>> {
-    let matchers = match compile_patterns(&[pattern.to_string()], cache.scope_prefix()) {
-        Ok(m) => m,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            std::process::exit(2);
-        }
-    };
+) -> Result<Vec<SignalStream<'a>>, QueryError> {
+    let matchers = compile_patterns(&[pattern.to_string()], cache.scope_prefix())
+        .map_err(QueryError::BadPattern)?;
     let mut seen = std::collections::HashSet::new();
     let mut streams: Vec<SignalStream<'a>> = cache
         .signals
@@ -337,7 +314,7 @@ pub(crate) fn select_target_streams<'a>(
             .filter(|(_, name)| match_signal(name, &matchers))
             .map(|(idx, _)| SignalStream::virtual_signal(cache, bank, idx)),
     );
-    streams
+    Ok(streams)
 }
 
 pub(super) fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {
@@ -347,17 +324,6 @@ pub(super) fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {
         .map(|stream| stream.name().to_string())
         .collect();
     crate::signal::common_scope_prefix(&all_names)
-}
-
-pub(super) fn build_radix_map_for_streams(
-    cache: &ColumnCache,
-    streams: &[SignalStream<'_>],
-    cfg: &ExtractConfig,
-) -> (HashMap<usize, Radix>, Vec<String>) {
-    let mut diagnostics = Diagnostics::default();
-    let resolved = resolve_stream_radix_map(cache, streams, cfg, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    resolved
 }
 
 /// `resolve_radix_map` over the stored signals among `streams`.

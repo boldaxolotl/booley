@@ -11,10 +11,11 @@ no Reviewer and prints nothing.
 from __future__ import annotations
 
 import json
+import re
 import secrets
 from collections.abc import Collection, Mapping
 from dataclasses import asdict, dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from booley.core import booley_dir_parts
@@ -35,6 +36,14 @@ PASS = "pass"
 OPEN = "open"
 ERROR = "error"
 NOTHING_TO_REVIEW = "nothing-to-review"
+UNREVIEWED_CHANGES = "unreviewed-changes"  # a verify run's outcome
+# How a verify run read a file changed since its discovery commit.
+RECHECKED = "re-checked"
+UNREVIEWED = "unreviewed"
+UNCOVERED = "uncovered"
+# The temporary roots a Reviewer may spell in an absolute finding path: the exported
+# commit, and the Specialist's snapshot of it.
+_EXPORT_ROOT = re.compile(r"^.*?/booley-(?:review-[^/]+/checkout|specialist-ro-[^/]+/workspace)/")
 
 
 @dataclass(frozen=True)
@@ -86,7 +95,7 @@ class RunFacts:
     finished_at: str
     commit: str
     base: Base
-    changed_files: tuple[str, ...]
+    changed_files: tuple[str, ...]  # paths changed since the Base, deleted files included
     reviews: tuple[tuple[PlannedReview, ReviewResult], ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
@@ -148,8 +157,54 @@ def run_outcome(results: Collection[ReviewResult]) -> str:
 
 
 def exit_code_of(outcome: str) -> int:
-    """0 when nothing is open, 1 when a finding is open, 2 when a review errored."""
-    return {ERROR: 2, OPEN: 1}.get(outcome, 0)
+    """0 when nothing is open, 2 when a review errored.
+
+    1 when a finding is open or a fix commit changed a covered file no review read.
+    """
+    return {ERROR: 2, OPEN: 1, UNREVIEWED_CHANGES: 1}.get(outcome, 0)
+
+
+def _since_discovery(
+    changed: Collection[str], findings: Collection[str], covered: Collection[str]
+) -> list[dict[str, str]]:
+    """Each path of *changed*, sorted, with how the verify run read it.
+
+    *findings* holds the files of the re-checked findings as the Reviewer wrote them: with
+    ``./``, backslashes, or absolute inside an export that no longer exists. An absolute
+    path outside such an export names no changed file. Any other file of *covered* (the
+    Declared Reviews' files) is unreviewed.
+    """
+    rechecked = {
+        _EXPORT_ROOT.sub("", str(PurePosixPath(written.replace("\\", "/"))))
+        for written in findings
+    }
+
+    def mark(path: str) -> str:
+        if path in rechecked:
+            return RECHECKED
+        return UNREVIEWED if path in covered else UNCOVERED
+
+    return [{"path": path, "read": mark(path)} for path in sorted(changed)]
+
+
+def unread_reason(run: Mapping[str, Any]) -> str:
+    """Why unread changes keep a verify *run* from making a Reviewed Commit; else empty.
+
+    Either its fix commits changed a covered file no review read, or it passed without
+    recording what they changed (stored by an earlier release, #7925). A failed run says
+    so itself.
+    """
+    if run.get("kind") != VERIFY_KIND or run.get("outcome") == ERROR:
+        return ""
+    if "since_discovery" not in run:
+        if run.get("outcome") != PASS:
+            return ""
+        return (
+            f"verify Review Run {run.get('run_id', '?')} does not record what its fix commits "
+            "changed; run booley review --verify again"
+        )
+    files = [e["path"] for e in run["since_discovery"] if e["read"] == UNREVIEWED]
+    return f"fix commits changed files no review read: {', '.join(files)}" if files else ""
 
 
 def review_document(facts: RunFacts) -> dict[str, Any]:
@@ -274,10 +329,23 @@ class VerifyFacts:
     reviews: tuple[VerifiedReview, ...]
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
+    changed_files: tuple[str, ...]  # paths changed since the Base, up to ``commit``
+    since_discovery: tuple[str, ...]  # paths changed since the discovery commit
+    covered: frozenset[str]  # every file of the Declared Reviews at ``commit``
 
 
 def verify_document(facts: VerifyFacts) -> dict[str, Any]:
     """The verify Review Run document of *facts*: it adds no finding to the discovery run's."""
+    rechecked = [  # the findings verify was asked about: every open one
+        row["file"]
+        for review in facts.discovery["reviews"]
+        for row in review["introduced"]
+        if row["status"] in OPEN_STATUSES
+    ]
+    since = _since_discovery(facts.since_discovery, rechecked, facts.covered)
+    outcome = run_outcome([item.result for item in facts.reviews])
+    if outcome != ERROR and any(entry["read"] == UNREVIEWED for entry in since):
+        outcome = UNREVIEWED_CHANGES
     return {
         "schema_version": SCHEMA_VERSION,
         "kind": VERIFY_KIND,
@@ -287,9 +355,11 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
         "commit": facts.commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
+        "changed_files": list(facts.changed_files),
         "base": asdict(facts.base),
         "discovery": {"commit": facts.discovery["commit"], "run_id": facts.discovery["run_id"]},
         "commits": list(facts.commits),
+        "since_discovery": since,
         "reviews": [
             {
                 **{k: item.review[k] for k in ("role", "focus", "spec", "resolve", "targets")},
@@ -300,7 +370,7 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
             }
             for item in facts.reviews
         ],
-        "outcome": run_outcome([item.result for item in facts.reviews]),
+        "outcome": outcome,
     }
 
 
@@ -339,7 +409,9 @@ def deciding_run(
     its Base is a scope choice (ADR 0091). A run is stored as it finishes; the run id (its
     start) breaks a tie. With *of_requested_base* it picks among the requested-Base runs
     instead, only so that the caller can name one: such a run is never a Reviewed verdict.
-    Returns its file, its document, and whether the commit is Reviewed: it left nothing open.
+    Returns its file, its document, and whether the commit is Reviewed: a review ran and left
+    nothing open. A verify run must also record what its fix commits changed (#7925); one
+    stored by an earlier release does not.
     """
     eligible = [
         item for item in runs if (requested_base(item[1]) is not None) == of_requested_base
@@ -347,5 +419,5 @@ def deciding_run(
     if not eligible:
         return None
     path, run = max(eligible, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
-    reviewed = not of_requested_base and run["outcome"] in (PASS, NOTHING_TO_REVIEW)
+    reviewed = not of_requested_base and run["outcome"] == PASS and not unread_reason(run)
     return path, run, reviewed

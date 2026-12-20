@@ -7,7 +7,7 @@ use serde::Serialize;
 use crate::output::{merge_warnings, write_json, EnvelopeMeta};
 use crate::ExtractConfig;
 
-use super::diagnostics::{exit_with, report_or_exit, Diagnostics, QueryError};
+use super::diagnostics::{Diagnostics, QueryError, Shown};
 
 /// A typed query result the shared renderers write.
 pub(super) trait QueryResult {
@@ -18,13 +18,15 @@ pub(super) trait QueryResult {
     /// Whether a failed stderr write in text mode panics, as `eprintln!`
     /// does, or is ignored.
     const TEXT_STDERR_PANICS: bool = true;
+    /// Whether a failed stderr write in JSON mode panics or is ignored.
+    const JSON_STDERR_PANICS: bool = true;
     /// Text mode: the rows to `out`, the stderr lines that belong to them to `err`.
     fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()>;
     /// JSON mode: the stderr lines written before the envelope.
     fn write_json_err(&self, _err: &mut dyn Write) -> io::Result<()> {
         Ok(())
     }
-    /// JSON mode: a stderr line written after the envelope.
+    /// JSON mode: the stderr text written after the envelope, one or more lines.
     fn json_trailer(&self) -> Option<String> {
         None
     }
@@ -47,7 +49,8 @@ pub(super) fn print_text_or_exit<R: TextResult>(
     diagnostics: &Diagnostics,
     result: Result<R, QueryError>,
 ) {
-    let result = report_or_exit(diagnostics, false, result);
+    print_diagnostics(diagnostics, false);
+    let result = result.unwrap_or_else(|error| exit_with(&error));
     let mut out = BufWriter::new(io::stdout().lock());
     // A failed stdout write is ignored.
     let _ = result.write_text(&mut out, &mut io::stderr());
@@ -118,7 +121,7 @@ pub(super) fn print_or_exit<R: QueryResult, E: Into<Failed<R>>>(
     json_format: bool,
     result: Result<R, E>,
 ) {
-    diagnostics.print(json_format);
+    print_diagnostics(diagnostics, json_format);
     let Failed { error, json } = match result {
         Ok(result) => return print(result, json_format),
         Err(failed) => failed.into(),
@@ -133,12 +136,17 @@ pub(super) fn print_or_exit<R: QueryResult, E: Into<Failed<R>>>(
 fn print<R: QueryResult>(result: R, json_format: bool) {
     let stdout = io::stdout();
     let mut out = BufWriter::new(stdout.lock());
-    // A failed stdout write is ignored; a failed stderr write panics, except
-    // in the text mode of a result that opts out.
-    let mut err: Box<dyn Write> = if !json_format && !R::TEXT_STDERR_PANICS {
-        Box::new(io::stderr())
+    // A failed stdout write is ignored; a failed stderr write panics, unless
+    // the result opts out for the mode.
+    let panics = if json_format {
+        R::JSON_STDERR_PANICS
     } else {
+        R::TEXT_STDERR_PANICS
+    };
+    let mut err: Box<dyn Write> = if panics {
         Box::new(PanickingStderr)
+    } else {
+        Box::new(io::stderr())
     };
     let _ = render(result, json_format, &mut out, &mut err);
     let _ = out.flush();
@@ -159,4 +167,43 @@ impl Write for PanickingStderr {
     fn flush(&mut self) -> io::Result<()> {
         io::stderr().flush()
     }
+}
+
+/// Write `diagnostics.lines(json_format)` to stderr.
+///
+/// A failed write panics on a `Text` line and is ignored on a `TextUnchecked`
+/// or `Both` line, so a query with an unwritable stderr keeps its exit code.
+fn print_diagnostics(diagnostics: &Diagnostics, json_format: bool) {
+    if json_format {
+        return print_lines(&diagnostics.lines(json_format));
+    }
+    for (shown, line) in &diagnostics.0 {
+        match shown {
+            Shown::Text => eprintln!("{line}"),
+            Shown::TextUnchecked | Shown::Both => print_lines(&[line]),
+        }
+    }
+}
+
+fn print_lines<S: AsRef<str>>(lines: &[S]) {
+    let mut err = BufWriter::new(io::stderr().lock());
+    for line in lines {
+        let _ = writeln!(err, "{}", line.as_ref());
+    }
+    let _ = err.flush();
+}
+
+/// Print the error's lines and exit 2.
+///
+/// A failed write is ignored on a total miss and panics on every other error.
+fn exit_with(error: &QueryError) -> ! {
+    let lines = error.lines();
+    match error {
+        QueryError::NoSignalMatch { .. } => print_lines(&lines),
+        QueryError::BadPattern(_)
+        | QueryError::InvalidInput(_)
+        | QueryError::TimeOutOfRange { .. }
+        | QueryError::BadVirtual { .. } => lines.iter().for_each(|line| eprintln!("{line}")),
+    }
+    std::process::exit(2);
 }

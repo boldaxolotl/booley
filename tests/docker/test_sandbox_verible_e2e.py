@@ -20,6 +20,7 @@ from tests.fake_docker_executable import install_fake_docker
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
+from booley.core import doctor_selftest
 from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 
 _IMAGE = "booley-sandbox"
@@ -56,7 +57,10 @@ targets:
 
 
 def _run_in_sandbox(
-    args: list[str], mounts: list[str] | None = None, timeout: int = SUBPROCESS_TIMEOUT_S
+    args: list[str],
+    mounts: list[str] | None = None,
+    timeout: int = SUBPROCESS_TIMEOUT_S,
+    env: dict[str, str] | None = None,
 ):
     cmd = [shutil.which("docker"), "run", "--rm"]
     container_name = next_ci_container_name()
@@ -64,6 +68,8 @@ def _run_in_sandbox(
         cmd += ["--name", container_name]
     for m in mounts or []:
         cmd += ["-v", m]
+    for key, value in (env or {}).items():
+        cmd += ["-e", f"{key}={value}"]
     cmd += [_IMAGE, *args]
     return run_bounded_child(cmd, timeout=timeout)
 
@@ -107,8 +113,7 @@ def _write_fixture(root: Path, *, waived: bool) -> None:
     )
 
 
-def _lint(project: Path, target: str, exit_code: int) -> dict:
-    """Lint *target* in the image, expect *exit_code* (0 PASS, 1 WARN); return the report."""
+def _open_to_image_user(project: Path) -> None:
     # The image runs as UID 1000; CI may own pytest's temporary directory with another UID.
     # Open every directory of this disposable project to it (scaffolds nest `.booley/`);
     # directories an earlier run created already belong to the image user.
@@ -117,6 +122,11 @@ def _lint(project: Path, target: str, exit_code: int) -> dict:
             directory.chmod(directory.stat().st_mode | stat.S_IRWXO)
         except PermissionError:
             continue
+
+
+def _lint(project: Path, target: str, exit_code: int) -> dict:
+    """Lint *target* in the image, expect *exit_code* (0 PASS, 1 WARN); return the report."""
+    _open_to_image_user(project)
     run = _run_in_sandbox(
         [
             "python3",
@@ -185,6 +195,54 @@ def test_default_scaffold_lint_targets_pass_and_wall_reports_unused(tmp_path: Pa
     report = _lint(project, "lint_my_ip,lint_my_ip_style", 1)
     unused = [w for w in report["warnings"] if w["rule"] == "UNUSEDSIGNAL"]
     assert [w["targets"] for w in unused] == [["lint_my_ip"]]
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize("tool", ["verilator", "verible"])
+def test_builtin_lint_fixture_fails_under_both_linters(tmp_path: Path, tool: str) -> None:
+    """The packaged fixture fails even when the Project tolerates warnings."""
+    files = scaffold_files(
+        ScaffoldChoices("my_ip", "verilator", "sv", "verilator", True, None, style_lint=True)
+    )
+    _require_verible_sandbox()
+    project = tmp_path / "proj"
+    for rel, content in files.items():
+        path = project / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content.encode())
+    config = project / ".booley" / "config" / "booley.toml"
+    text = config.read_bytes().decode()
+    assert "[flows.lint]\n" in text
+    config.write_bytes(
+        text.replace("[flows.lint]\n", "[flows.lint]\nwarnings_as_errors = false\n").encode()
+    )
+    _open_to_image_user(project)
+
+    # This checkout's Booley, which owns the fixture, not the image's installed one.
+    source = Path(__file__).resolve().parents[2] / "src"
+    run = _run_in_sandbox(
+        [
+            "python3",
+            "-m",
+            "booley.flows.lint",
+            "--target",
+            doctor_selftest.LINT_FIXTURE_SELECTORS[tool],
+            "-C",
+            "/work",
+            "--report-dir",
+            "/work/rep",
+        ],
+        mounts=[f"{project.as_posix()}:/work", f"{source.as_posix()}:/bsrc:ro"],
+        env={
+            "PYTHONPATH": "/bsrc",
+            doctor_selftest.INTERNAL_KIND_ENV: doctor_selftest.LINT_FIXTURE_KIND,
+        },
+    )
+
+    combined = run.stdout + run.stderr
+    assert run.returncode == 1, combined
+    assert "RESULT: FAIL" in combined
+    assert "syntax error" in combined
 
 
 def test_sandbox_runs_use_unique_ci_container_names(

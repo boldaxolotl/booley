@@ -523,7 +523,13 @@ def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     result = run_doctor(tmp_path, deep=True)
 
     assert result.exit_code == 0
-    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 6
+    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 8
+    lint_selftest = [
+        call[call.index("--target") + 1]
+        for call in calls
+        if "booley.flows.lint" in call and "--dry-run" not in call
+    ][-2:]
+    assert lint_selftest == ["lint_fast", doctor_selftest.LINT_FIXTURE_SELECTORS["verilator"]]
     dry, deep = [call for call in calls if "booley.flows.sim" in call]
     for argv in (dry, deep):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
@@ -1170,11 +1176,9 @@ class TestKnownTablesMatchLiveConfig:
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
     def test_scaffolded_booley_toml_is_fully_recognized(self, asic, fpga_part):
         """`booley init --scaffold` must not write a table its own doctor warns about."""
-        # Private on purpose: the scaffold's TOML text is also read by name from production
-        # source (the repository-text scan of #4359).
-        from booley.harness.setup.scaffold import ScaffoldChoices, _booley_toml
+        from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 
-        body = _booley_toml(
+        body = scaffold_files(
             ScaffoldChoices(
                 name="my_ip",
                 sim_eda_tool="verilator",
@@ -1183,7 +1187,7 @@ class TestKnownTablesMatchLiveConfig:
                 asic=asic,
                 fpga_part=fpga_part,
             )
-        )
+        )[".booley/config/booley.toml"]
 
         emitted = set(tomllib.loads(body))
         assert emitted <= project_schema.KNOWN_BOOLEY_TOML_TABLES, (

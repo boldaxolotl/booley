@@ -65,7 +65,7 @@ def _one_probe_recipe():
     private: the recipe types are built by standalone planning, which needs the
     Project's sources and a frontend tool.
     """
-    probe = _StandaloneProbe("top", "top.sv", "verilator", (), False, ())
+    probe = _StandaloneProbe("top", "top.sv", "verilator", (), ())
     return StandalonePlanRecipe(
         probes=(probe,), shared=(), commands=(("verilator", "--lint-only", "top.sv"),)
     )
@@ -97,7 +97,7 @@ def _protected_outputs(root, monkeypatch):
     standalone = object.__new__(StandaloneMixin)
     standalone._mode = SimpleNamespace(value="elab-only")
     standalone.set_criterion = lambda *_a, **_k: None
-    outcome = standalone._standalone_verdict(_one_probe_recipe(), [], [], None, 3661)
+    outcome = standalone._standalone_verdict(_one_probe_recipe(), [], None, 3661)
     assert outcome.display.endswith("1h 01m")  # the human line adapts; the record does not
     outputs.append(outcome.lines)
     report = {"report_text": "RESULT: PASS\n  elapsed 3661.0s", "elapsed_s": 3661, "passed": True}

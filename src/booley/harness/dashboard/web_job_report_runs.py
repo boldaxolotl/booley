@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import html
 import re
 from collections.abc import Mapping, Sequence
@@ -19,14 +20,15 @@ from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.measurement.report import report_sections as measurement_report_sections
 from booley.presentation.report_blocks import Block, Code, Rows, Section, Text, Tone
 from booley.review.review_report import report_sections as review_report_sections
+from booley.review.review_report import since_discovery_lines
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
     NOT_NEEDED,
-    NOTHING_TO_REVIEW,
     OPEN,
     PASS,
     VERIFY_KIND,
+    unread_reason,
 )
 from booley.specialists.reviewer import at_or_above
 
@@ -318,6 +320,8 @@ def _verify_run_section(report: Mapping[str, Any]) -> Section:
         if d_run or d_commit:
             ref = f"verifies discovery Review Run {d_run}".strip()
             blocks.append(Text(f"{ref} of `{d_commit[:_SHORT]}`" if d_commit else ref))
+    with contextlib.suppress(*_PARSE_ERRORS):  # another release's shape: see Raw JSON
+        blocks.extend(since_discovery_lines(report))
     if isinstance(raw_commits := report.get("commits"), list):
         shas = [c.strip() for c in raw_commits if isinstance(c, str) and c.strip()]
         if shas:
@@ -506,10 +510,17 @@ def _collect_verify_buckets(reviews: Sequence[Mapping[str, Any]]) -> _VerifyBuck
 
 
 def _verify_state(
-    outcome: str, buckets: _VerifyBuckets, *, stored: bool, requested: str
+    report: Mapping[str, Any], buckets: _VerifyBuckets, *, stored: bool, requested: str
 ) -> tuple[str, str, str]:
+    outcome, unread = _s(report, "outcome"), ""
+    try:
+        unread = unread_reason(report)
+    except _PARSE_ERRORS:
+        buckets.had_malformed = True
     if buckets.errored or outcome == ERROR:
         state = ("NOT REVIEWED", "fail", "Not Reviewed: a verification failed")
+    elif unread and outcome != PASS:
+        state = ("NOT REVIEWED", "fail", f"Not Reviewed: {unread}")
     elif buckets.blocking_count:
         n = buckets.blocking_count
         state = (
@@ -525,8 +536,8 @@ def _verify_state(
         state = ("NOT REVIEWED", "warn", "Not Reviewed: not stored (--target)")
     elif requested:
         state = ("NOT REVIEWED", "warn", f"Not Reviewed: requested Base {requested[:_SHORT]}")
-    elif outcome == NOTHING_TO_REVIEW:
-        state = ("REVIEWED", "pass", "Reviewed: nothing to review")
+    elif unread:
+        state = ("NOT REVIEWED", "warn", f"Not Reviewed: {unread}")
     elif outcome == PASS:
         state = ("REVIEWED", "pass", "Reviewed")
     elif not outcome:
@@ -547,9 +558,7 @@ def _render_review_verify(report: Mapping[str, Any], *, stored: bool) -> RootRep
     buckets = _collect_verify_buckets(reviews)
     base = as_dict(report.get("base")) or {}
     requested = "" if base.get("requested") is None else _s(base, "commit")
-    pill, tone, state_text = _verify_state(
-        _s(report, "outcome"), buckets, stored=stored, requested=requested
-    )
+    pill, tone, state_text = _verify_state(report, buckets, stored=stored, requested=requested)
     sections: list[Section] = [
         _verify_run_section(report),
         ("Errored verifications", buckets.errored),

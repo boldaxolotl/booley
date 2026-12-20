@@ -2,15 +2,19 @@ use std::io::{self, BufWriter, Write};
 
 use rayon::prelude::*;
 
+use crate::output::{EnvelopeMeta, WaveData};
 use crate::ExtractConfig;
 
-use super::super::config::query_config;
-use super::super::diagnostics::{emit_query_json, record_limit};
-use super::super::grid::wave_bound_tick;
-use super::super::streams::{build_radix_map_for_streams, prefetch_streams, stored_scope_prefix};
-use super::super::{
-    exit_no_signal_match, select_streams, value_in_window, ColumnCache, SyncGrid, VirtualBank,
+use super::super::config::resolve_query_config;
+use super::super::diagnostics::{
+    limit_warning, limit_warnings, no_signal_match, Diagnostics, QueryError, Shown,
 };
+use super::super::grid::wave_bound_tick;
+use super::super::render::{print_or_exit, query_meta, QueryResult};
+use super::super::streams::{
+    prefetch_streams, resolve_stream_radix_map, resolve_streams, stored_scope_prefix,
+};
+use super::super::{value_in_window, ColumnCache, SyncGrid, VirtualBank};
 
 /// Widest value cell `wave` renders before eliding. 24 chars keeps every
 /// signal up to 96 bits intact; beyond that one 1920-bit bus (480 hex chars)
@@ -24,11 +28,7 @@ const WAVE_CELL_KEEP: usize = (WAVE_CELL_MAX - 2) / 2;
 /// Elide over-wide value cells in place: `0011..99AA`. The RLE `×N` suffix,
 /// when present, is preserved — it carries the run length, not the value.
 /// ASCII ".." (not "…") so byte length still equals column width.
-fn elide_wide_cells(
-    display_names: &[String],
-    grid: &mut [Vec<String>],
-    err: &mut BufWriter<io::StderrLock>,
-) {
+fn elide_wide_cells(display_names: &[String], grid: &mut [Vec<String>], err: &mut dyn Write) {
     let mut elided: Vec<&str> = Vec::new();
     for (ri, row) in grid.iter_mut().enumerate() {
         let mut row_elided = false;
@@ -63,6 +63,10 @@ fn elide_wide_cells(
     }
 }
 
+fn long_wave_hint(columns: usize) -> String {
+    format!("# hint: {columns} columns — pass --rle to collapse identical runs")
+}
+
 fn wave_column_position(sync_mode: bool, header: &str, tick: u64) -> Option<i64> {
     if sync_mode {
         header.parse::<i64>().ok()
@@ -71,16 +75,20 @@ fn wave_column_position(sync_mode: bool, header: &str, tick: u64) -> Option<i64>
     }
 }
 
+/// Write the grid rows to `out`, with the elision note and the footer to
+/// `err`. A failed `out` write does not stop the later writes and is returned.
 fn render_wave_grid(
-    display_names: &[String],
-    col_headers: &[String],
-    col_ticks: &[u64],
-    grid: &[Vec<String>],
-    sync_mode: bool,
+    data: &WaveData,
     markers: &[(String, i64)],
     rle: bool,
-    err: &mut BufWriter<io::StderrLock>,
-) {
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> io::Result<()> {
+    let sync_mode = data.mode == "sync";
+    let display_names = data.names.as_slice();
+    let col_headers = data.columns.as_slice();
+    let col_ticks = data.ticks.as_slice();
+    let grid = data.values.as_slice();
     let label = if sync_mode { "cycle" } else { "time" };
     let name_width = display_names
         .iter()
@@ -187,30 +195,29 @@ fn render_wave_grid(
         }
     }
 
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
+    let mut written = Ok(());
 
     // Marker row (above cycle header)
     if has_markers {
-        let _ = write!(out, "{:>width$}", "", width = name_width);
+        written = written.and(write!(out, "{:>width$}", "", width = name_width));
         for (j, lbl) in marker_labels.iter().enumerate() {
-            let _ = write!(out, "  {:>width$}", lbl, width = col_widths[j]);
+            written = written.and(write!(out, "  {:>width$}", lbl, width = col_widths[j]));
         }
-        let _ = writeln!(out);
+        written = written.and(writeln!(out));
     }
 
-    let _ = write!(out, "{:>width$}", label, width = name_width);
+    written = written.and(write!(out, "{:>width$}", label, width = name_width));
     for (j, hdr) in col_headers.iter().enumerate() {
-        let _ = write!(out, "  {:>width$}", hdr, width = col_widths[j]);
+        written = written.and(write!(out, "  {:>width$}", hdr, width = col_widths[j]));
     }
-    let _ = writeln!(out);
+    written = written.and(writeln!(out));
 
     for (i, name) in display_names.iter().enumerate() {
-        let _ = write!(out, "{:>width$}", name, width = name_width);
+        written = written.and(write!(out, "{:>width$}", name, width = name_width));
         for (j, val) in grid[i].iter().enumerate() {
-            let _ = write!(out, "  {:>width$}", val, width = col_widths[j]);
+            written = written.and(write!(out, "  {:>width$}", val, width = col_widths[j]));
         }
-        let _ = writeln!(out);
+        written = written.and(writeln!(out));
     }
 
     let _ = writeln!(
@@ -219,60 +226,128 @@ fn render_wave_grid(
         display_names.len(),
         col_ticks.len()
     );
-    let _ = out.flush();
-    let _ = err.flush();
+    written
 }
 
-/// Report an empty wave window: the stderr note, plus an empty envelope in JSON
-/// mode so `warnings[]` still reaches the caller.
-fn no_wave_data(cfg: &ExtractConfig, mode: &str, err: &mut impl Write) {
-    let _ = writeln!(err, "# No data in range");
-    let _ = err.flush();
-    if cfg.json_format {
-        emit_query_json(
-            cfg,
-            "wave",
-            crate::output::WaveData {
+/// The `wave` query's typed result.
+pub(in crate::cache) struct WaveResult {
+    /// Raw-formatted values, neither run-length encoded nor elided; every
+    /// vector is empty when the window holds no data.
+    data: WaveData,
+    /// The stderr lines that belong to the grid: scope, async limit, hint.
+    notes: Diagnostics,
+    /// No column in the window.
+    empty: bool,
+    markers: Vec<(String, i64)>,
+    rle: bool,
+    meta: EnvelopeMeta,
+}
+
+impl WaveResult {
+    fn no_data(cfg: &ExtractConfig, mode: &str, notes: Diagnostics) -> Self {
+        Self {
+            data: WaveData {
                 mode: mode.into(),
-                columns: &[],
-                ticks: &[],
-                names: &[],
-                values: &[],
+                columns: Vec::new(),
+                ticks: Vec::new(),
+                names: Vec::new(),
+                values: Vec::new(),
             },
-            Vec::new(),
-        );
+            notes,
+            empty: true,
+            markers: Vec::new(),
+            rle: false,
+            meta: query_meta(cfg, Vec::new()),
+        }
+    }
+
+    fn write_notes(&self, json_format: bool, err: &mut dyn Write) -> io::Result<()> {
+        for line in self.notes.lines(json_format) {
+            writeln!(err, "{line}")?;
+        }
+        if self.empty {
+            writeln!(err, "# No data in range")?;
+        }
+        Ok(())
+    }
+}
+
+impl QueryResult for WaveResult {
+    const COMMAND: &'static str = "wave";
+    type Data = WaveData;
+    const TEXT_STDERR_PANICS: bool = false;
+    const JSON_STDERR_PANICS: bool = false;
+
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        // Buffered, so the stderr lines follow the grid in a combined stream
+        // unless they overflow the buffer. Failed stderr writes are ignored.
+        let mut err = BufWriter::new(err);
+        let _ = self.write_notes(false, &mut err);
+        let written = if self.empty {
+            Ok(())
+        } else {
+            let grid = render_wave_grid(&self.data, &self.markers, self.rle, out, &mut err);
+            let flushed = out.flush();
+            grid.and(flushed)
+        };
+        let _ = err.flush();
+        written
+    }
+
+    fn write_json_err(&self, err: &mut dyn Write) -> io::Result<()> {
+        if self.empty {
+            self.write_notes(true, err)
+        } else {
+            Ok(())
+        }
+    }
+
+    fn json_trailer(&self) -> Option<String> {
+        let lines = self.notes.lines(true);
+        (!self.empty && !lines.is_empty()).then(|| lines.join("\n"))
+    }
+
+    fn into_json(self) -> (WaveData, EnvelopeMeta) {
+        (self.data, self.meta)
     }
 }
 
 pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    if !cfg.wave_mode {
-        return;
-    }
+    let mut diagnostics = Diagnostics::default();
+    let result = wave_result(cache, cfg, &mut diagnostics);
+    print_or_exit(&diagnostics, cfg.json_format, result);
+}
+
+/// The `wave` query without terminal I/O: the lines that precede the result
+/// go to `diagnostics`, the lines that belong to it stay in the result.
+pub(in crate::cache) fn wave_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<WaveResult, QueryError> {
+    let cfg = &resolve_query_config(cache, original, diagnostics)?;
     let range_start = cfg.time_min;
     let range_end_opt = cfg.time_max;
 
     // Resolve every virtual so later definitions can depend on unselected
     // helpers, then apply the same row-selection rule as value and sample.
-    let bank = VirtualBank::new(cache, cfg);
-    let selection = select_streams(cache, &bank, &cfg.patterns, true);
+    let bank = VirtualBank::try_new(cache, cfg)?;
+    let selection = resolve_streams(cache, &bank, &cfg.patterns, diagnostics)?;
     let streams = selection.streams;
     if streams.is_empty() {
-        exit_no_signal_match(&cfg.patterns, cache);
+        return Err(no_signal_match(&cfg.patterns, cache));
     }
     let selection_warnings = selection.warnings;
-    let (radix_map, _) = build_radix_map_for_streams(cache, &streams, cfg);
+    let (radix_map, _) = resolve_stream_radix_map(cache, &streams, cfg, diagnostics);
 
     let sync_mode = !cfg.async_mode && cache.clock_period_ticks > 0;
 
     let prefix = stored_scope_prefix(&streams);
 
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
-
+    let mut notes = Diagnostics::default();
     if !prefix.is_empty() {
-        let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
+        let scope = format!("# scope: {}", &prefix[..prefix.len() - 1]);
+        notes.push(Shown::Both, scope);
     }
 
     let reset_deassert_tick = if !cfg.with_reset && sync_mode {
@@ -283,7 +358,7 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     let effective_start = reset_deassert_tick.unwrap_or(0);
 
     // Build column headers and target ticks (BEFORE reading transitions for range decode)
-    if sync_mode {
+    let (mode, columns, ticks, names, values) = if sync_mode {
         // Sync: compute tick range, then range-decode only what's needed
         let grid = SyncGrid::new(cache, cfg, effective_start);
         let cb = grid.base;
@@ -298,10 +373,6 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             Some(e) => (e as u64).min(total_cycles),
             None => total_cycles,
         };
-
-        if cycle_start >= cycle_end && range_start != range_end_opt.unwrap_or(-1) as i64 {
-            // Range but no valid cycles
-        }
 
         let mut col_headers = Vec::new();
         let mut col_ticks = Vec::new();
@@ -339,11 +410,11 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                 c += 1;
             }
         }
-        record_limit(cfg, col_headers.len() + usize::from(c <= cycle_end));
+        let count = col_headers.len() + usize::from(c <= cycle_end);
+        limit_warnings(cfg, count, diagnostics);
 
         if col_ticks.is_empty() {
-            no_wave_data(cfg, "sync", &mut err);
-            return;
+            return Ok(WaveResult::no_data(cfg, "sync", notes));
         }
 
         let tick_min = col_reads[0].unwrap_or(0);
@@ -394,58 +465,27 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                 }
             }
         }
-        if cfg.json_format {
-            emit_query_json(
-                cfg,
-                "wave",
-                crate::output::WaveData {
-                    mode: "sync".into(),
-                    columns: &col_headers,
-                    ticks: &col_ticks,
-                    names: &display_names,
-                    values: &grid,
-                },
-                selection_warnings,
-            );
-            return;
-        }
         // Hint when the wave is long and the user didn't ask for compression
         // — agents and humans both get blasted by 1000-column rows otherwise.
         if !cfg.wave_rle && col_headers.len() > 200 {
-            let _ = writeln!(
-                err,
-                "# hint: {} columns — pass --rle to collapse identical runs",
-                col_headers.len()
-            );
+            notes.push(Shown::TextUnchecked, long_wave_hint(col_headers.len()));
         }
-        render_wave_grid(
-            &display_names,
-            &col_headers,
-            &col_ticks,
-            &grid,
-            sync_mode,
-            &cfg.markers,
-            cfg.wave_rle,
-            &mut err,
-        );
+        ("sync", col_headers, col_ticks, display_names, grid)
     } else {
         // Async: need range-bounded decode, then collect tick set from results
         if range_end_opt.is_some_and(|end| end < 0) {
-            no_wave_data(cfg, "async", &mut err);
-            return;
+            return Ok(WaveResult::no_data(cfg, "async", notes));
         }
         let bound_tick = |value: i64| wave_bound_tick(cache, cfg, value);
-        let range_start_tick = bound_tick(range_start).unwrap_or_else(|error| {
-            eprintln!("ERROR: cannot convert wave start: {error}");
-            std::process::exit(2);
-        });
+        let bad_bound = |bound: &str, error: String| {
+            QueryError::InvalidInput(format!("cannot convert wave {bound}: {error}"))
+        };
+        let range_start_tick =
+            bound_tick(range_start).map_err(|error| bad_bound("start", error))?;
         let range_end_tick = range_end_opt
             .map(bound_tick)
             .transpose()
-            .unwrap_or_else(|error| {
-                eprintln!("ERROR: cannot convert wave end: {error}");
-                std::process::exit(2);
-            })
+            .map_err(|error| bad_bound("end", error))?
             .unwrap_or(cache.sim_end_tick);
 
         prefetch_streams(cache, &streams, range_end_tick);
@@ -480,11 +520,7 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         let mut col_ticks = Vec::new();
         for (i, &t) in tick_set.iter().enumerate() {
             if i >= cfg.max_lines {
-                let _ = writeln!(
-                    err,
-                    "# WARNING: limit ({}) reached, output truncated",
-                    cfg.max_lines
-                );
+                notes.push(Shown::Both, limit_warning(cfg.max_lines));
                 break;
             }
             col_headers.push(t.to_string());
@@ -492,8 +528,7 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }
 
         if col_ticks.is_empty() {
-            no_wave_data(cfg, "async", &mut err);
-            return;
+            return Ok(WaveResult::no_data(cfg, "async", notes));
         }
 
         let display_names: Vec<String> = streams
@@ -523,36 +558,23 @@ pub fn wave_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         // Hint when the wave is long and the user didn't ask for compression
         // — agents and humans both get blasted by 1000-column rows otherwise.
         if !cfg.wave_rle && col_headers.len() > 200 {
-            let _ = writeln!(
-                err,
-                "# hint: {} columns — pass --rle to collapse identical runs",
-                col_headers.len()
-            );
+            notes.push(Shown::Both, long_wave_hint(col_headers.len()));
         }
-        if cfg.json_format {
-            emit_query_json(
-                cfg,
-                "wave",
-                crate::output::WaveData {
-                    mode: "async".into(),
-                    columns: &col_headers,
-                    ticks: &col_ticks,
-                    names: &display_names,
-                    values: &grid,
-                },
-                selection_warnings,
-            );
-            return;
-        }
-        render_wave_grid(
-            &display_names,
-            &col_headers,
-            &col_ticks,
-            &grid,
-            sync_mode,
-            &cfg.markers,
-            cfg.wave_rle,
-            &mut err,
-        );
-    }
+        ("async", col_headers, col_ticks, display_names, grid)
+    };
+
+    Ok(WaveResult {
+        data: WaveData {
+            mode: mode.into(),
+            columns,
+            ticks,
+            names,
+            values,
+        },
+        notes,
+        empty: false,
+        markers: cfg.markers.clone(),
+        rle: cfg.wave_rle,
+        meta: query_meta(cfg, selection_warnings),
+    })
 }

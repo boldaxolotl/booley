@@ -144,7 +144,7 @@ files"), and don't describe what a good answer looks like.
 
 ### 31. Order docs along the user's journey, and end with a way out
 
-Features, install, setup, usage, then deep dives. End with how to report a
+Install, setup, usage, then deep dives. End with how to report a
 bug, with an email and an issue link.
 
 ### 32. Render the same on GitHub and the website

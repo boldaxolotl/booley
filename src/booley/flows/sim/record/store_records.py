@@ -708,12 +708,15 @@ def publish_ready_build_result(
     artifacts: list[dict[str, object]],
     execution_ref: dict[str, object] | None,
     elapsed: float,
+    *,
+    generation: Mapping[str, str],
 ) -> tuple[BundleBuildResult, SimulatorBundle]:
     """Publish the Simulator Bundle and ready build result of *build_attempt*.
 
     The sharing scope, owner and build-attempt id come from *build_attempt*.
     *execution_ref* is the build-execution record; native coverage captures
     its image without a recorded compiler process, so it passes ``None``.
+    *generation* names the pinned build generation and its build identity key.
     """
     faults.fault_point("before:build_result")
     bundle = _simulator_bundle(request, build_attempt, artifacts)
@@ -722,6 +725,7 @@ def publish_ready_build_result(
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
+    document["build_generation"] = dict(generation)
     # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.bundle_store.publish_build_result(build_directory, result)
@@ -1148,6 +1152,8 @@ def simulation_result(
             *request.bundle_store.pre_sim_references(request.attempt_directory),
         ],
     }
+    if "build_generation" in build_result.document:
+        document["build_generation"] = build_result.document["build_generation"]
     return SimulationResult(document)
 
 

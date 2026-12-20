@@ -119,6 +119,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_nangate_pdk.py",
     "tests/harness/test_refresh_project_initialization.py",
     "tests/harness/test_runtime_attachment.py",
+    "tests/harness/test_runtime_attachment_host.py",
     "tests/harness/test_sandbox.py",
     "tests/harness/test_sandbox_init.py",
     "tests/harness/test_sandbox_stop_warning_host.py",

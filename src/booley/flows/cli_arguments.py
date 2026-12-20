@@ -7,10 +7,11 @@ from booley.core.boundary import parse_positive_int_arg
 from booley.flows.cli_help import HelpGroup
 from booley.flows.cli_selection import EndpointProjectAction, TimeoutAction, parse_duration
 
-_TIMEOUT_HELP = (
+TIMEOUT_HELP = (
     "Active-time budget in milliseconds for each Flow work unit. "
     "Overrides [flows.<name>].timeout_ms."
 )
+DRY_RUN_HELP = "Resolve and validate the requested work without executing EDA tools"
 
 
 class HumanParser(argparse.ArgumentParser):
@@ -43,7 +44,7 @@ def add_timeout_args(
     *,
     human: bool = False,
     default: int | None = None,
-    help_text: str = _TIMEOUT_HELP,
+    help_text: str = TIMEOUT_HELP,
 ) -> None:
     if human:
         parser.set_defaults(timeout_ms=default)
@@ -71,7 +72,7 @@ def add_duration_option(parser: argparse.ArgumentParser, milliseconds_help: str)
 def add_human_options(parser: argparse.ArgumentParser) -> None:
     """Append canonical controls after the adapter's options, preserving help order."""
     add_canonical_project_args(parser)
-    add_duration_option(parser, _TIMEOUT_HELP)
+    add_duration_option(parser, TIMEOUT_HELP)
 
 
 class BuiltinArguments:
@@ -83,9 +84,5 @@ class BuiltinArguments:
 
     @staticmethod
     def add_common_args(parser: argparse.ArgumentParser, *, human: bool = False) -> None:
-        parser.add_argument(
-            "--dry-run",
-            action="store_true",
-            help="Resolve and validate the requested work without executing EDA tools",
-        )
+        parser.add_argument("--dry-run", action="store_true", help=DRY_RUN_HELP)
         add_timeout_args(parser, human=human)

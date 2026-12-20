@@ -93,6 +93,9 @@ Without `--test`, Booley runs the default Variant of every Test at the Default
 Seed, minus the Tests in [`skip`](TESTS.md#skipping-known-bad-tests-skip).
 Naming Tests runs exactly those, skipped or not.
 
+Each run stands alone: Booley does not name or schedule regressions, compare
+results across runs, or group related failures.
+
 Booley refuses a request before anything builds when a named Test or Variant
 doesn't exist, two selectors mean the same Test Run, it asks for more than 1000
 Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
@@ -100,7 +103,10 @@ Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
 with a `--test` that already names a seed, with an elaboration check, or with
 `--resume-from`.
 
-Tests run in the order you name them; with `--coverage`, in order of Test name.
+The report lists Tests in the order you name them; with `--coverage`, by Test
+name. When Tests run in parallel, those whose recent runs took longest (median
+wall-clock time in the [Job resource history](CONFIG.md#job-resource-history))
+start first, which can shorten a run that names a long Test last.
 By default each attempt runs in its own
 [Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
 in parallel, up to one per CPU core, while their memory reservations fit the
@@ -729,7 +735,7 @@ such as `.gitkeep`.
 If symlinks cannot be created in the Booley Directory, Booley warns and falls
 back to running attempts one at a time in the shared directory (the Project
 Root or the literal `run_cwd`); see
-[Windows support](FEATURES.md#windows-support).
+[Windows support](INSTALL.md#windows-support).
 
 </details>
 

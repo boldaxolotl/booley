@@ -8,7 +8,7 @@ those layers do not import upward into ``booley.harness``.
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -50,15 +50,6 @@ class AgentCallParams:
     session_id: str | None = None
     resume_session: bool = False
 
-    # Names of sub-agent capability calls whose ``input`` dicts should be captured
-    # and surfaced on ``AgentResult.captured_agent_capability_calls``. Used when a
-    # Specialist's contract is a native agent capability instead of
-    # printing structured text — e.g. the reviewer capturing ``ReportFindings``
-    # findings that never land in the agent's final text (see reviewer.py).
-    # None/[] -> capture nothing (default). Backends that cannot observe capability
-    # calls (e.g. Codex) simply leave ``captured_agent_capability_calls`` empty.
-    capture_agent_capability_calls: list[str] | None = None
-
     # MCP tools exposed to a nested agent.
     # None  -> developer-level call (no filtering, full MCP).
     # []    -> nested call with zero MCP servers visible.
@@ -92,11 +83,3 @@ class AgentResult:
     )
     timed_out: bool = False
     session_id: str | None = None
-
-    # Captured sub-agent capability-call inputs, keyed by capability name, for the capabilities
-    # named in ``AgentCallParams.capture_agent_capability_calls``. Each value is the list
-    # of ``input`` dicts from every call the agent made to that capability (in
-    # arrival order). A key is present iff the agent invoked that capability at
-    # least once — so ``"ReportFindings" in captured_agent_capability_calls`` distinguishes
-    # "agent reported zero findings via the capability" from "agent never used it".
-    captured_agent_capability_calls: dict[str, list[dict[str, Any]]] = field(default_factory=dict)

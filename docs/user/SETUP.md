@@ -82,7 +82,7 @@ turns off Git's line-ending conversion for the repository
 (`core.autocrlf=false`, `core.eol=lf`); it refuses to convert on a dirty tree
 or on files with custom Git filters, and prints the Git commands to run. Don't
 use `git checkout -- .` instead: it keeps the CRLF endings. See
-[Windows support](FEATURES.md#windows-support).
+[Windows support](INSTALL.md#windows-support).
 
 </details>
 
@@ -360,7 +360,7 @@ example:
 
 Replace `<target>` with one of your simulation Targets.
 
-[Worktrees](WORKTREES.md) says what a new worktree gets, and
+[Worktrees](USAGE.md#worktrees) says what a new worktree gets, and
 [Usage](USAGE.md#what-you-can-ask-for) what else to ask for.
 
 ## Projects on this machine · host
