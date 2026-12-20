@@ -1,99 +1,72 @@
 # Run each Specialist on the Agent CLI its model implies
 
-Status: accepted. The `mutation_tester` model key is superseded by
-[ADR 0088](0088-generate-mutants-deterministically-in-a-mutation-flow.md).
-Which Agent CLIs a Sandbox offers, how each bills, and where an unpinned
+Status: accepted
+
+Mutation testing has no model
+([ADR 0088](0088-generate-mutants-deterministically-in-a-mutation-flow.md)).
+Which Agent CLIs a Sandbox offers, how each bills and where an unpinned
 Specialist runs are decided in
 [ADR 0110](0110-offer-every-agent-cli-in-every-sandbox.md).
 
 ## Context
 
-A Project configured one provider, Claude or Codex, and every agent call ran on
-it: the Developer Agent, each Specialist and Booley's own calls. `[models]`
-chose models by tier (`heavy`, `standard`, `light`), `[models.roles]` pinned
-one Specialist to a tier or a model, each Specialist declared a minimum tier
-(`min_model`), and `booley specialist <name> --model` picked a tier per run.
-In practice every Specialist resolved to the `standard` tier, so the tier layer
-added indirection without choice. It also could not express the case users
-asked for: a reviewer on Codex next to a mutation tester on Claude Code, each
-billed its own way. A Codex model pinned on a Claude Project was passed to the
-wrong CLI.
-
-[#2753](https://github.com/boldaxolotl/booley/issues/2753) is the first slice
-of the multi-CLI epic.
+One provider per Project, with models chosen by tier, added indirection without
+choice: every Specialist resolved to the same tier. It could not put a reviewer
+on Codex next to another Specialist on Claude Code, and a Codex model pinned on
+a Claude Project went to the wrong CLI.
 
 ## Decision
 
-- **The model implies the CLI.** `[models]` has one key per Specialist
-  (`reviewer`, `mutation_tester`, `coverage_analyst`). `claude-*` models run on
-  Claude Code and `gpt-*` models on Codex. An unknown key or a model with
-  neither prefix fails loading, naming the key. A Specialist without an entry
-  runs on the CLI ADR 0110 picks, with that CLI's built-in Specialist model
-  (`claude-opus-5-5` / `gpt-6.1-sol`); Booley's internal calls use
-  `claude-sonnet-5-5` / `gpt-6-luna`.
-- **Tiers retired with a migration error.** The tier keys, `[models.roles]`,
-  `min_model` and the Specialist `--model` flag are removed. A config that
-  still has a tier key or `[models.roles]` fails loading with the equivalent
-  `[models]` lines; `heavy` and `light` overrides have no equivalent and are
-  dropped.
-- **Strict selection.** A Specialist runs its one resolved model. A model the
-  CLI refuses fails the call naming the `[models]` key; no other model is
-  tried. Deep Doctor probes each resolved model through its own CLI. The
-  opt-in list form that does fall back is the amendment below
-  ([#2836](https://github.com/boldaxolotl/booley/issues/2836)).
-- **One backend per CLI.** An agent call names its CLI; the runtime builds
-  each CLI's backend once, with that CLI's auth policy.
+- **The model implies the CLI.** `[models]` has one key per Specialist;
+  `claude-*` runs on Claude Code and `gpt-*` on Codex. An unknown key or prefix
+  fails loading, naming the key. A Specialist without an entry runs on the CLI
+  ADR 0110 picks, with that CLI's built-in model.
+- **Tiers are retired with a migration error.** Tier keys, `[models.roles]`,
+  per-Specialist minimum tiers and the Specialist `--model` flag are gone. A
+  config still using tier keys or `[models.roles]` fails loading with the
+  equivalent `[models]` lines; `heavy` and `light` overrides have none.
+- **Strict selection.** A string value runs that one model. A refused model
+  fails the call, naming the key. Deep Doctor probes each resolved model
+  through its own CLI.
+- **One backend per CLI.** An agent call names its CLI; the runtime builds each
+  backend once, with that CLI's auth policy.
+
+### List fallback
+
+A Specialist value may also be a non-empty list of model IDs. The form is
+hidden from user docs; it serves Projects whose visitors have different logins,
+such as the Codespaces demo.
+
+- Each entry follows the string rules. An empty list or non-string entry fails
+  loading, naming the key.
+- Entries are tried in order. One without a login, or whose CLI the Sandbox
+  does not offer, is skipped without a model call. Only a model refusal moves
+  to the next entry; other errors and timeouts propagate.
+- Refusals are remembered for the life of the calling process, so each
+  Specialist launch learns them again.
+- With no usable entry, the error names the key and every entry with its
+  reason.
+- Every result carries the model that ran; a fallback adds the passed-over
+  entries and reasons to the result detail and report.
+- Deep Doctor walks the list: PASS when the first entry works, WARN naming
+  skipped or refused entries and the model chosen, FAIL when none works.
 
 ## Rejected alternatives
 
-**Keep tiers and add a CLI per tier.** Every Specialist uses the same tier, so
-a CLI per tier would still pin all Specialists together.
-**A separate `cli` key per Specialist.** It can disagree with the model; the
-model prefix already names the CLI.
-**Fall back to another model on refusal.** It silently changes what a review
-measured and what it bills, so a string value never does; only the user's
-opt-in list form (amendment below) falls back, and it records every fallback.
-**Keep `[models.roles]` as an alias.** Two spellings for one setting, one of
-them accepting tier names that no longer exist.
+- **Tiers with a CLI per tier:** Specialists share a tier, so they would stay
+  pinned together.
+- **A separate `cli` key per Specialist:** it can disagree with the model.
+- **Falling back from a string value:** it silently changes what a review
+  measured and billed; only the opt-in list falls back, and records it.
+- **`[models.roles]` as an alias:** two spellings for one setting, one naming
+  tiers that no longer exist.
+- **Remembering refusals across launches:** needs server-to-subprocess plumbing
+  and a staleness rule, since a new login can make the model usable.
 
 ## Consequences
 
-- `[agent.auth] codex = "gateway"` is valid and honored inside a Sandbox.
-  URL and token still come only from the environment.
-- Projects with tier keys or `[models.roles]` must migrate before Booley loads
-  their config; the error message gives the replacement.
-- `booley init` keeps an `[agent.auth]` table it finds. (It recorded `provider`
-  when this was written; see the 2026-11-11 amendment.)
-
-## Amendments (2026-11-06): list fallback (#2836)
-
-A `[models]` Specialist value may also be a non-empty list of model IDs. The
-form is hidden on purpose: user docs do not mention it. It exists for a Project
-that must work for visitors with different logins, such as the Codespaces demo
-(Claude visitors get Opus; ChatGPT-login Codex visitors, whose accounts refuse
-the larger Codex models, get Luna). A string value is unchanged and never falls
-back.
-
-- **Shape.** Every entry follows the string rules for its prefix: the CLI is
-  inferred from the model ID and an ID with no known CLI fails loading. An
-  empty list or a non-string entry fails loading, naming the key.
-- **Launch.** Entries are tried in order. An entry is skipped, with no model
-  call, when its Agent CLI has no login (the same rule the Codespaces
-  registrar uses) or the Sandbox does not offer it. The first remaining
-  entry runs. Only the model-refusal error moves to the next entry; auth
-  failures, usage limits, transient errors and timeouts propagate as for a
-  string value.
-- **Memory.** A refused entry is remembered for the life of the Python process
-  making the call. Each Specialist launch is its own subprocess, so the memory
-  spans that launch's model calls (mutation rounds, a retried resume), not
-  separate launches; a refused first entry costs one token-free refusal per
-  launch. Carrying it across launches would need server-to-subprocess plumbing
-  and a staleness rule, since a new login can make the model usable.
-- **No usable entry.** The model-refusal error names the key and every entry
-  with its reason (not logged in, not offered, refused by the provider).
-- **Recording.** Every Specialist result carries the model that ran. A
-  fallback adds the first choice and each passed-over entry with its reason to
-  the result detail, a line to the report, so the Review Package shows it.
-- **Deep Doctor.** It walks each list with the launch rules: PASS when the
-  first entry works, WARN naming the skipped or refused entries and the model
-  chosen, FAIL when none works.
+- `[agent.auth] codex = "gateway"` is valid and honored inside a Sandbox; URL
+  and token come only from the environment.
+- Projects with tier keys or `[models.roles]` must migrate before their config
+  loads.
+- `booley init` keeps an `[agent.auth]` table it finds.
