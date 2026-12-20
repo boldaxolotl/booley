@@ -43,7 +43,7 @@ class McpTool(EndpointContext):
     endpoint edits sources: the base then sets ``lines_added`` and
     ``lines_removed`` on the returned ``McpToolResult``, counted from the
     commits the run made. Temporary: Booley does not yet persist or show these
-    counts.
+    counts (#8122).
     ``target_required`` defaults to ``False`` here and on ``Specialist``
     (``BooleyFlow`` sets it).
 
