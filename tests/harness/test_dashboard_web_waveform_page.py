@@ -1833,7 +1833,7 @@ def test_time_ruler_spaces_ticks_by_label_width_and_drops_colliding_labels(world
         ops = out["renders"]["light"]
         drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
         boxes = [(x, x + len(text) * char_w) for text, x in drawn]
-        assert all(left >= 2 and right <= width - 2 for left, right in boxes[1:])
+        assert all(left >= 2 and right <= width - 2 for left, right in boxes)
         assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
         # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
         lines = {
