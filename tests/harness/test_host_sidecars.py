@@ -392,8 +392,14 @@ def test_plan_image_builds_selects_missing_and_refresh_requested_images(
         (
             "network-foreign-attachment",
             "network",
-            "attached foreign containers were not modified: someone-else",
+            "detach them after checking ownership: someone-else",
         ),
+    ],
+    ids=[
+        "proxy-image-unlabelled",
+        "reaper-image-kind",
+        "proxy-container-role",
+        "network-foreign-attachment",
     ],
 )
 def test_foreign_resources_are_never_mutated(
@@ -412,11 +418,13 @@ def test_foreign_resources_are_never_mutated(
         _damage(docker, "stale-network")
         _add_container(docker, "someone-else", networks=(_NETWORK,))
 
+    inspected = _row(sidecars.inspect_sidecars(_POLICY), resource)
     result = sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE)
 
     assert result.findings[-1].resource == resource, "reconciliation stops at the foreign resource"
     assert result.findings[-1].state is _ERROR
     assert fragment in result.findings[-1].detail
+    assert inspected.detail == result.findings[-1].detail
     assert _mutations(docker) == []
 
 
@@ -667,6 +675,21 @@ _FAILURES = {
         installed=False,
         intent=Intent.CHECK,
     ),
+    "check-foreign-proxy-without-image": _Failure(
+        "proxy",
+        "foreign name collision",
+        answers=(
+            _answer(
+                "container",
+                "inspect",
+                _PROXY,
+                code=0,
+                stdout=_BAD_MOUNTS.replace('"Mounts":{}', '"Mounts":[]'),
+            ),
+        ),
+        installed=False,
+        intent=Intent.CHECK,
+    ),
     "start-fails": _Failure(
         "proxy",
         "failed to start",
@@ -898,8 +921,23 @@ def test_complete_inspection_foreign_container_with_missing_image_remains_error(
     assert "+  reaper:" in output
 
 
-def test_complete_inspection_checks_network_and_containers_after_recipe_failure(
-    monkeypatch: pytest.MonkeyPatch, docker: FakeDocker
+@pytest.mark.parametrize(
+    ("entry", "resources"),
+    [
+        pytest.param(
+            sidecars.inspect_sidecars,
+            ["sidecar-images", "network", "proxy", "reaper"],
+            id="inspect",
+        ),
+        pytest.param(
+            lambda policy: sidecars.reconcile_sidecars(policy, Intent.CHECK),
+            ["sidecar-images"],
+            id="reconcile",
+        ),
+    ],
+)
+def test_recipe_failure_is_reported_on_its_row(
+    monkeypatch: pytest.MonkeyPatch, docker: FakeDocker, entry, resources: list[str]
 ) -> None:
     def unavailable(_root):
         raise PermissionError("packaged recipes unavailable")
@@ -907,13 +945,8 @@ def test_complete_inspection_checks_network_and_containers_after_recipe_failure(
     # private: on Python 3.11 `Path.is_dir` raises PermissionError for an unreadable layout;
     # 3.12+ swallows it, so no recipe tree reaches this from the public entry.
     monkeypatch.setattr(sidecars, "_image_specs", unavailable)
-    result = sidecars.inspect_sidecars(SandboxHostPolicy())
-    assert [finding.resource for finding in result.findings] == [
-        "sidecar-images",
-        "network",
-        "proxy",
-        "reaper",
-    ]
+    result = entry(SandboxHostPolicy())
+    assert [finding.resource for finding in result.findings] == resources
     assert result.findings[0].state is _ERROR
 
 
