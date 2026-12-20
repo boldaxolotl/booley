@@ -137,18 +137,16 @@ p { margin: 0 0 14px; }
 .front .desc p { max-width: 62ch; }
 .front .order { margin-top: 70px; }
 
-/* ---- Features: three rows, text left, its diagram right ----
-   Two equal columns: about 500px for the diagram at full page width, and the
-   text keeps half the row on narrower screens. Diagram styles: features.css.
-   Below 860px the diagram stacks under the text. */
-.feat__card { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 48px; align-items: center;
-  padding: 26px 0; border-top: 1px solid var(--rule-soft); }
-.feat__card:first-child { border-top: 0; padding-top: 4px; }
-.feat__card:last-child { padding-bottom: 0; }
-.feat h3 { margin: 0 0 10px; padding-left: 18px; position: relative; }
-.feat h3::before { content: ""; position: absolute; left: 2px; top: 0.4em; width: 7px; height: 7px; background: var(--mask); }
-.feat p { font-size: 16.5px; margin: 0 0 12px; }
-.feat p:last-child { margin-bottom: 0; }
+/* ---- Features: one row per feature, its name left, what and why right ----
+   The names line up in one column for scanning. Below 860px each name stacks
+   above its text. */
+.feat { margin: 0; border-bottom: 1px solid var(--rule); }
+.feat > div { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 0 32px; align-items: baseline;
+  border-top: 1px solid var(--rule-soft); padding: 13px 0 14px; }
+.feat > div:first-child { border-top-color: var(--rule); }
+/* the masthead's heavy condensed cut */
+.feat dt { font: 800 19px/1.3 var(--sans); font-stretch: 68%; letter-spacing: 0.005em; word-spacing: 0.14em; }
+.feat dd { margin: 0; font-size: 16.5px; line-height: 1.55; }
 
 /* ordering information box */
 .order { border: 1px solid var(--rule); margin: 18px 0 0; font-family: var(--sans); }
@@ -256,10 +254,9 @@ td.st { white-space: nowrap; }
   .theme { order: 1; margin-left: auto; width: 44px; height: 44px; }
   .hdr nav { order: 2; }
   .mast { grid-template-columns: 1fr; padding-top: 28px; }
-  .front, .feat__card, .an { grid-template-columns: 1fr; }
+  .front, .feat > div, .an { grid-template-columns: 1fr; }
+  .feat > div { gap: 4px 0; }
   .front .order { margin-top: 18px; }
-  .feat__card { gap: 20px 0; }
-  .feat__fig { max-width: 500px; }
     .an__fig { border-left: 0; border-top: 1px solid var(--rule); }
   .foot__in { grid-template-columns: 1fr 1fr; gap: 12px 24px; }
   h2.sec { margin-top: 40px; }
