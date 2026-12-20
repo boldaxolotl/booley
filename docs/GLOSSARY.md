@@ -357,7 +357,9 @@ _Avoid_: review kind, review type, Review Goal
 A commit whose latest **Review Run** (one stored run of its Declared Reviews,
 discovery or verify) against the default **Base** left no finding open at or
 above their threshold and had no failed review; a run that reviewed nothing
-never makes one ([ADR 0091](adr/0091-review-commits-outside-measurement.md)).
+never makes one, nor does a verify run that did not re-check a covered file
+changed since discovery, or does not record those changes
+([ADR 0091](adr/0091-review-commits-outside-measurement.md)).
 It is independent of being a **Measured Commit**.
 _Avoid_: approved commit, signed-off commit, clean review; review session, review receipt (for a Review Run)
 
