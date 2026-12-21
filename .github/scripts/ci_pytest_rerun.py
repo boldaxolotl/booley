@@ -13,10 +13,14 @@ import os
 import runpy
 from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 from xml.etree import ElementTree
 
 import pytest
-from _pytest.junitxml import xml_key
+from _pytest.junitxml import bin_xml_escape, xml_key
+
+if TYPE_CHECKING:
+    from xdist.workermanage import WorkerController
 
 #: The one list of quarantined tests, relative to the checkout root.
 QUARANTINE_REGISTRY = Path("tests/flaky_quarantine.py")
@@ -61,8 +65,8 @@ def _element(report: pytest.TestReport, kind: str) -> ElementTree.Element:
     lines = report.longreprtext.splitlines()
     message: str = crash.message if crash is not None else (lines[-1] if lines else "")
     element = ElementTree.Element(kind + ("Failure" if report.when == "call" else "Error"))
-    element.set("message", message)
-    element.text = report.longreprtext
+    element.set("message", bin_xml_escape(message))  # a NUL in the text would break the XML
+    element.text = bin_xml_escape(report.longreprtext)
     return element
 
 
@@ -109,9 +113,10 @@ class _Rerun:
         if report.outcome == "rerun":
             self.reruns[node].append(report)
             self.failed.add(node)
-        elif report.failed and node in self.owners and node in self.reruns:
+        elif report.failed and node in self.owners and (node in self.reruns or node in self.held):
             report.outcome = "quarantined"  # no failure for the run or the JUnit writer
-            self._hold(node, report, report, count=True)
+            if node not in self.held:  # a failing teardown after a held call adds nothing
+                self._hold(node, report, report, count=report.when != "teardown")
         elif report.failed:
             self.failed.add(node)
         elif report.skipped:
@@ -131,10 +136,10 @@ class _Rerun:
             self.skipped_again.append(node)
 
     @pytest.hookimpl(optionalhook=True)
-    def pytest_testnodedown(self, node: object, error: object) -> None:
+    def pytest_testnodedown(self, node: WorkerController, error: object) -> None:
         # xdist: a worker that died, even after its last test, lost its coverage data.
         if self.coverage and error is not None:
-            self.dead_workers.append(str(getattr(getattr(node, "gateway", None), "id", node)))
+            self.dead_workers.append(str(node.gateway.id))
 
     def pytest_report_teststatus(self, report: pytest.TestReport) -> tuple[str, str, str] | None:
         if report.outcome == "quarantined":

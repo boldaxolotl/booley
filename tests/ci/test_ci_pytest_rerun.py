@@ -223,6 +223,32 @@ def test_a_crashed_coverage_worker_fails_the_job(tmp_path: Path, when: str) -> N
     assert "its coverage data is lost" in summary
 
 
+def test_a_control_character_in_a_failure_keeps_the_junit_parseable(tmp_path: Path) -> None:
+    source = "def test_nul():\n    assert not attempt('test_nul')[0], 'bad\\x00value'\n"
+    work = tmp_path / "w"
+    code, output, _ = _run(work, source, [])
+
+    assert code == 0, output
+    assert _children(work, "test_nul") == ["flakyFailure"]
+
+
+def test_a_quarantined_teardown_failing_again_is_held_once(tmp_path: Path) -> None:
+    source = (
+        "@pytest.fixture\n"
+        "def broken():\n"
+        "    yield\n"
+        "    attempt('teardown')\n"
+        "    raise RuntimeError('teardown')\n\n\n"
+        "def test_teardown(broken):\n"
+        "    attempt('test_teardown')\n"
+    )
+    work = tmp_path / "w"
+    code, output, _ = _run(work, source, [], quarantine=("pkg/test_case.py::test_teardown",))
+
+    assert code == 0, output
+    assert _children(work, "test_teardown") == ["quarantinedError"]
+
+
 @pytest.mark.parametrize("dist", ["load", "loadscope"])
 def test_a_quarantined_crash_is_held_only_after_its_rerun(tmp_path: Path, dist: str) -> None:
     test_id = "pkg/test_case.py::test_always_crash"

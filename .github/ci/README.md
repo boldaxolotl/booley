@@ -204,11 +204,12 @@ rerun. The job passes when every failed test passes again, or when only
   `quarantinedError`, and the failure counts leave it out.
 - A test that fails and then skips on the rerun fails the job ("Skipped on
   rerun" in the step summary), unless it is quarantined.
-- There is no cap on the number of reruns, so a deterministic break fails its
-  rerun as well. A collection error is never rerun.
+- A deterministic break fails its rerun as well, whatever the number of failed
+  tests. A collection error is never rerun.
 - A crashed worker's test is rerun in a replacement worker only under the
   `load` and `worksteal` schedulers. Under `loadscope` (the `docs-check` job,
-  the default of the Linux test shards, and the coverage shards) xdist cannot
+  the default of the Linux test shards, the focused Windows compatibility suite,
+  and the coverage shards) xdist cannot
   reschedule a test, so a crash fails the test without a rerun, and a
   quarantined test that crashes is not held.
 - A coverage shard fails after any crashed worker, even when its test passes
