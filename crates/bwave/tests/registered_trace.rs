@@ -447,14 +447,54 @@ fn register_survives_a_store_it_cannot_rewrite() {
     assert!(err.contains("cannot rewrite; left it untouched"), "{err}");
     assert_eq!(fs::read_to_string(&sessions).unwrap(), locked);
 
-    // A store the reader cannot load still registers, with a warning.
+    // A structurally usable store whose header the reader panics on still registers.
     fs::write(&sessions, "{}").unwrap();
-    let mut bytes = fs::read(&world.store).unwrap();
-    bytes.truncate(bytes.len() / 2);
+    let mut bytes = vec![0u8];
+    bytes.extend(329u64.to_be_bytes());
+    bytes.extend([0u8; 321]);
+    bytes.push(1);
+    bytes.extend(16u64.to_be_bytes());
+    bytes.extend([0u8; 8]);
     fs::write(world.cwd.path().join("cut.fst"), bytes).unwrap();
-    let (_, err, _) = world.run(&["register", "cut.fst", "--as", "cut"]);
-    assert!(
-        err.contains("could not read a top scope") || err.contains("not a queryable"),
-        "{err}"
-    );
+    let (out, err, code) = world.run(&["register", "cut.fst", "--as", "cut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("@cut -> "), "{out}");
+    assert!(err.contains("the reader failed"), "{err}");
+    assert!(fs::read_to_string(&sessions).unwrap().contains("\"cut\""));
+}
+
+#[test]
+fn register_keeps_a_store_with_invalid_utf8_aside() {
+    let world = World::new();
+    let sessions = sessions_path(&world);
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    fs::write(&sessions, b"{\"a\": {\"trace\": \"/x/\xff.fst\"}}").unwrap();
+
+    let (_, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("was unreadable; kept it as"), "{err}");
+    let text = fs::read_to_string(&sessions).unwrap();
+    assert!(text.contains("\"dut\""), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn register_replaces_a_linked_gitignore() {
+    let world = World::new();
+    let root = world.cwd.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let build = root.join(".booley/build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(root.join("star"), "*\n").unwrap();
+    std::os::unix::fs::symlink(root.join("star"), build.join(".gitignore")).unwrap();
+
+    let (_, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    let ignore = build.join(".gitignore");
+    assert!(!fs::symlink_metadata(&ignore)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
 }

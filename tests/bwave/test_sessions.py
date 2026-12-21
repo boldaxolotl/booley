@@ -648,10 +648,11 @@ def test_register_raw_vcd_build(tmp_path, capsys, session_file, fake_native, out
     store = vcd.with_suffix(".fst")
     args = argparse.Namespace(sim_dir=str(vcd), alias="dut", build=True)
     if outcome.endswith("built"):
-        fake_native.answer("build", output=MINIMAL_FST_BYTES)
-        fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
         if outcome == "native-built":
             vcd.write_bytes((FIXTURE_DIR / "test_distance.vcd").read_bytes())
+        else:
+            fake_native.answer("build", output=MINIMAL_FST_BYTES)
+            fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
 
         registrar = "native" if outcome == "native-built" else "wrapper"
         code, out, err = _register_file(capsys, registrar, vcd, "--build")

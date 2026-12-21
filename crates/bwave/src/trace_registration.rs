@@ -37,7 +37,7 @@ fn exit_with(code: i32, message: &str) -> ! {
 
 /// `shlex.quote`.
 fn shell_quote(text: &str) -> String {
-    let safe = |c: char| c.is_alphanumeric() || "_@%+=:,./-".contains(c);
+    let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !text.is_empty() && text.chars().all(safe) {
         return text.to_string();
     }
@@ -322,7 +322,9 @@ fn entries_for_update(store: &Path) -> Result<Fields, String> {
     }
     // An alias name holding a lone surrogate escape is a valid object here but
     // cannot be a Rust string: leave that store alone.
-    let is_object = bytes.trim_ascii_start().starts_with(b"{");
+    // Invalid UTF-8 is unreadable, as to Python; `IgnoredAny` skips strings unchecked.
+    let is_object =
+        bytes.trim_ascii_start().starts_with(b"{") && std::str::from_utf8(&bytes).is_ok();
     if is_object && serde_json::from_slice::<IgnoredAny>(&bytes).is_ok() {
         return Err(format!(
             "session file {} has an alias name this bwave cannot rewrite; left it untouched",
@@ -433,7 +435,10 @@ fn register(trace: &Path, alias: &str) -> Result<(), String> {
     }
     if let Some(build) = checkout.is_some().then(|| folder.parent()).flatten() {
         let ignore = build.join(".gitignore");
-        if !matches!(fs::read(&ignore).as_deref(), Ok(b"*" | b"*\n")) {
+        // Git reads no in-tree .gitignore through a link and a pipe would block the read,
+        // so only a regular file counts; the replace swaps a link itself.
+        let regular = fs::symlink_metadata(&ignore).is_ok_and(|meta| meta.is_file());
+        if !(regular && matches!(fs::read(&ignore).as_deref(), Ok(b"*" | b"*\n"))) {
             write_atomically(&ignore, b"*\n")?;
         }
     }
@@ -576,5 +581,6 @@ mod tests {
         assert_eq!(shell_quote("a/b.vcd"), "a/b.vcd");
         assert_eq!(shell_quote("it's"), "'it'\"'\"'s'");
         assert_eq!(shell_quote(""), "''");
+        assert_eq!(shell_quote("caf\u{e9}.vcd"), "'caf\u{e9}.vcd'");
     }
 }

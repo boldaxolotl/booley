@@ -45,13 +45,15 @@ from booley.bwave import sessions
 for index in range(20):
     sessions.register_trace(Path(f"/traces/{sys.argv[1]}{index}.fst"), alias=f"{sys.argv[1]}{index}")
 """
-# The same, through the native binary (argv[2]) registering one real store (argv[3]).
+# The same, through the native `register FILE` command in argv[3:] (argv[2] is the time bound).
 _REGISTER_MANY_NATIVE = """
 import subprocess
 import sys
 
 for index in range(20):
-    subprocess.run([*sys.argv[2:], "--as", f"{sys.argv[1]}{index}"], check=True)
+    subprocess.run(
+        [*sys.argv[3:], "--as", f"{sys.argv[1]}{index}"], check=True, timeout=int(sys.argv[2])
+    )
 """
 # A committed simulator-written store, for the native registrar (it reads the store).
 _COUNTER_FST = (
@@ -266,7 +268,7 @@ def test_concurrent_registrations_keep_every_alias(tmp_path: Path, registrar: st
     if registrar == "native":
         trace = _trace(project, "dut.fst", _COUNTER_FST.read_bytes())
         native = [str(require_native_binary()), "register", str(trace)]
-        second = [sys.executable, "-c", _REGISTER_MANY_NATIVE, "b", *native]
+        second = [sys.executable, "-c", _REGISTER_MANY_NATIVE, "b", str(hang_guard_s()), *native]
     children = [
         subprocess.Popen(
             argv,
