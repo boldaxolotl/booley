@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import builtins
-import gc
 import html
 import json
 import os
@@ -2169,21 +2168,7 @@ def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
     assert "rtl/alu.sv" in page.split("Changed files no Declared Review covers", 1)[1]
 
 
-@pytest.fixture
-def gc_paused():
-    """Pause the cyclic collector so no finalizer runs while a test forbids filesystem access.
-
-    A finalizer's unraisable report formats a traceback, which stats source files; under the
-    forbidding patches that failure crashed the xdist worker. Listed before ``monkeypatch`` it is
-    torn down after the patches are undone.
-    """
-    gc.collect()
-    gc.disable()
-    yield
-    gc.enable()
-
-
-def test_report_page_renders_review_reports(world, gc_paused, monkeypatch):
+def test_report_page_renders_review_reports(world, monkeypatch):
     sentinel = world.booley / "common" / "reviews" / ("a" * 40) / "20261008T100000-rev1.json"
     sentinel.parent.mkdir(parents=True, exist_ok=True)
     sentinel.write_text('{"sentinel": "DISCOVERY-SENTINEL-DO-NOT-READ"}', encoding="utf-8")
