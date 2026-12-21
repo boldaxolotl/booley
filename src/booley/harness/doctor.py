@@ -2519,6 +2519,7 @@ def _run_deep_checks(
 ) -> None:
     """Run the real EDA smoke matrix selected by ``.core`` metadata."""
     tracker = completeness or doctor_deep.DeepCheckTracker()
+    lint_smoke: tuple[str, _FlowCheckOutcome] | None = None
     for flow_name in _DEEP_DOCTOR_FLOWS:
         if not _flow_enabled(project, flow_name):
             _skip(f"{flow_name} deep check skipped - disabled")
@@ -2531,7 +2532,7 @@ def _run_deep_checks(
             _skip(f"{flow_name} deep check skipped - no Doctor Target selected")
             continue
         timeout_s = _deep_timeout_s(project, flow_name)
-        for target in targets:
+        for index, target in enumerate(targets):
             _announce_long_check(
                 f"{flow_name} deep check [{target}]",
                 f"real EDA run; timeout {format_duration(timeout_s)}",
@@ -2545,10 +2546,24 @@ def _run_deep_checks(
                 dry_run=False,
                 folders=folders,
                 timeout_s=timeout_s,
+                # The lint self-test's good case grades the first Target's run, so a
+                # run that will FAIL that proof keeps the folder its hint names.
+                keep_unless_exit_0=flow_name == "lint" and index == 0,
             )
             _diagnostics(outcome.report)
             tracker.completed(identifier, outcome.completed)
-    _run_selftest_checks(project, folders, _pass, _warn, _fail, _note=_note, completeness=tracker)
+            if flow_name == "lint" and index == 0 and outcome.process is not None:
+                lint_smoke = (target, outcome)
+    _run_selftest_checks(
+        project,
+        folders,
+        _pass,
+        _warn,
+        _fail,
+        _note=_note,
+        completeness=tracker,
+        lint_smoke=lint_smoke,
+    )
 
 
 @dataclass(frozen=True)
@@ -2638,12 +2653,18 @@ def _run_selftest_checks(
     *,
     _note: Check,
     completeness: doctor_deep.DeepCheckTracker | None = None,
+    lint_smoke: tuple[str, _FlowCheckOutcome] | None = None,
 ) -> None:
     """Prove enabled verification Flows pass good and reject known-bad fixtures.
 
     The project supplies the sim fixture and Booley the lint one. Exit 0 is
     required for the good case and graded-design-failure exit 1 for the bad
     case; an absent sim fixture WARNs.
+
+    *lint_smoke* is the deep check's completed lint run, as ``(Target, outcome)``.
+    The lint good case is that same invocation (no test, same Target), so when
+    the plan's Target matches, that run is graded instead of launching lint
+    again; otherwise the good case runs separately.
     """
     tracker = completeness or doctor_deep.DeepCheckTracker()
     for flow_name in _SELFTEST_FLOWS:
@@ -2657,16 +2678,21 @@ def _run_selftest_checks(
         plan = _selftest_plan(project, flow_name, _warn, _note)
         if plan is None:
             continue
-        completed = _run_one_selftest(
-            project,
-            flow_name,
-            plan.good,
-            expect_pass=True,
-            folders=folders,
-            _pass=_pass,
-            _warn=_warn,
-            _fail=_fail,
-        )
+        if flow_name == "lint" and lint_smoke is not None and lint_smoke[0] == plan.good.target:
+            completed = _grade_reused_good_selftest(
+                project, plan.good, lint_smoke[1], _pass=_pass, _fail=_fail
+            )
+        else:
+            completed = _run_one_selftest(
+                project,
+                flow_name,
+                plan.good,
+                expect_pass=True,
+                folders=folders,
+                _pass=_pass,
+                _warn=_warn,
+                _fail=_fail,
+            )
         tracker.completed(f"{flow_name}.selftest.good", completed)
         completed = _run_one_selftest(
             project,
@@ -2972,6 +2998,55 @@ def _grade_selftest_result(
         _print_output_excerpt(result)
 
 
+def _selftest_fail_sink(
+    project: ProjectAudit,
+    flow_name: str,
+    kind: str,
+    report_root: Path,
+    _fail: FailWithId,
+    failures: list[str],
+) -> Fail:
+    """Return the FAIL sink of one self-test case: it records and names *report_root*."""
+
+    def fail(message: str, fix: str) -> None:
+        failures.append(message)
+        _fail(
+            message,
+            f"{fix}; see {_display_report_dir(project, report_root)}",
+            check_id=_SELFTEST_CHECK_ID,
+            subject=f"{flow_name}:{kind}",
+        )
+
+    return fail
+
+
+def _grade_reused_good_selftest(
+    project: ProjectAudit,
+    case: _SelftestCase,
+    smoke: _FlowCheckOutcome,
+    *,
+    _pass: Check,
+    _fail: FailWithId,
+) -> bool:
+    """Grade the lint deep check's run as the good case, which launches nothing.
+
+    Same verdict as a separate run: exit 0 passes; any other exit FAILs, so a
+    lint exit 1 that the deep check accepts as findings still fails this proof.
+    """
+    process = smoke.process
+    assert process is not None  # The caller reuses only a run that completed.
+    _grade_selftest_result(
+        process,
+        f"lint self-test good case '{case.display}'",
+        flow_name="lint",
+        overlay_display="",
+        expect_pass=True,
+        _pass=_pass,
+        _fail=_selftest_fail_sink(project, "lint", "good", smoke.report_root, _fail, []),
+    )
+    return True
+
+
 def _run_one_selftest(
     project: ProjectAudit,
     flow_name: str,
@@ -2991,15 +3066,7 @@ def _run_one_selftest(
     )
     check = folders.begin(key, flow_name)
     failures: list[str] = []
-
-    def fail(message: str, fix: str) -> None:
-        failures.append(message)
-        _fail(
-            message,
-            f"{fix}; see {_display_report_dir(project, check.root)}",
-            check_id=_SELFTEST_CHECK_ID,
-            subject=f"{flow_name}:{kind}",
-        )
+    fail = _selftest_fail_sink(project, flow_name, kind, check.root, _fail, failures)
 
     _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
     result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
@@ -3305,6 +3372,8 @@ class _FlowCheckOutcome:
     process: subprocess.CompletedProcess[str] | None
     # The Flow ran and was not the stateless sim dry-run tb_top skip.
     completed: bool
+    # The check's report folder.
+    report_root: Path
 
 
 def _run_flow_check(
@@ -3315,8 +3384,13 @@ def _run_flow_check(
     dry_run: bool,
     folders: DoctorReportFolders,
     timeout_s: int,
+    keep_unless_exit_0: bool = False,
 ) -> _FlowCheckOutcome:
-    """Run one Flow smoke check and return its graded report."""
+    """Run one Flow smoke check and return its graded report.
+
+    *keep_unless_exit_0* keeps the report folder of any run that did not exit 0,
+    for a later check that grades this run and names the folder in its FAIL hint.
+    """
     findings = Findings()
     label = f"{flow_name} {'dry-run' if dry_run else 'deep check'} [{target}]"
     cmd = _flow_command(
@@ -3339,7 +3413,9 @@ def _run_flow_check(
     )
     if result is None:
         reports.finish(failed=True)
-        return _FlowCheckOutcome(findings.report(), None, completed=False)
+        return _FlowCheckOutcome(
+            findings.report(), None, completed=False, report_root=reports.root
+        )
     _grade_flow_check_result(
         project,
         flow_name,
@@ -3352,8 +3428,10 @@ def _run_flow_check(
     )
     completed = not _is_simulate_tb_top_skip(reports.root, flow_name, dry_run, result)
     report = findings.report()
-    reports.finish(failed=report.health.fail_count > 0)
-    return _FlowCheckOutcome(report, result, completed=completed)
+    reports.finish(
+        failed=report.health.fail_count > 0 or (keep_unless_exit_0 and result.returncode != 0)
+    )
+    return _FlowCheckOutcome(report, result, completed=completed, report_root=reports.root)
 
 
 def _is_simulate_tb_top_skip(
