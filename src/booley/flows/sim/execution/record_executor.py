@@ -13,12 +13,20 @@ from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.sim.build_session import SimulationBuildSlotError, project_compile_surface
 from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.flows.sim.live_progress import end_phase
+from booley.flows.sim.record.bundle import (
+    recorded_generation,
+    verify_build_record,
+    verify_pinned_image,
+)
+from booley.flows.sim.record.bundle_store import SharedBuildRecovery, SimulatorBundleStore
+from booley.flows.sim.record.checkpoint import CheckpointRecovery
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
 from booley.flows.sim.record.manifest_view import SimulationRecordManifestView
 from booley.flows.sim.record.model import (
     BundleBuildAttempt,
     BundleBuildResult,
+    SimulationRecordManifest,
     SimulationResult,
     SimulatorBundle,
     frozen_pre_sim_commands,
@@ -27,6 +35,7 @@ from booley.flows.sim.record.model import (
 from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
     RecordWorkExecutor,
+    ResumedBuildVerificationError,
     SharedBuildFailure,
     SharedBuildMemo,
     SharedReadyBundle,
@@ -147,7 +156,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
                     request, base, inputs.execution, inputs.handle, inputs.names
                 )
             ),
-            cross_invocation=False,
         )
         if settled.failure is not None:
             return blocked_shared_result(request, settled.failure, time.monotonic() - started)
@@ -248,6 +256,20 @@ class SimulationRecordExecutor(RecordWorkExecutor):
                 raise SimulationRecordIntegrityError(str(exc)) from exc
         return group
 
+    def _execution(
+        self, options: SimulationOptions, invoke: ProcessInvoker
+    ) -> SimulationExecution:
+        if self._execution_factory:
+            return self._execution_factory(options)
+        return SimulationExecution(invoke=invoke, options=options)
+
+    def pinned_build_root(
+        self, handle: TargetHandle, generation: Mapping[str, str], *, trace: bool
+    ) -> Path:
+        """Return the build root of *generation* as this executor would launch it."""
+        execution = self._execution(SimulationOptions(trace=trace), self._invoke)
+        return execution.pinned_build_root(handle, generation)
+
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
         target = SimulationRecordManifestView(request.manifest).target
         handle = request.target_handle or TargetCatalog.build(request.project_root).select(
@@ -260,15 +282,11 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         selection = cast(Mapping[str, object], request.work_item["selection"])
         names = cast(tuple[str, ...], selection["names"])
         workload = request_workload(request)
-        options = self.simulation_options(request)
         # Build and launch commands name paths relative to the record's Project Root,
         # so they run there.
-        execution = (
-            self._execution_factory(options)
-            if self._execution_factory
-            else SimulationExecution(
-                invoke=functools.partial(self._invoke, cwd=request.project_root), options=options
-            )
+        execution = self._execution(
+            self.simulation_options(request),
+            functools.partial(self._invoke, cwd=request.project_root),
         )
         return _GroupInputs(
             handle, names, work_item_test_runs(request.work_item), execution, workload
@@ -380,4 +398,95 @@ def launch_bundle_attempt(
     )
 
 
-__all__ = ["SimulationRecordExecutor", "compile_surface_guard", "launch_bundle_attempt"]
+def _resume_refusal(variant_id: str, reason: str) -> ResumedBuildVerificationError:
+    label = f" of variant {variant_id!r}" if variant_id else ""
+    return ResumedBuildVerificationError(f"original build{label} cannot be reused: {reason}")
+
+
+def _check_generations(
+    variant_id: str,
+    recovered: SharedBuildRecovery,
+    recovery: CheckpointRecovery,
+    ran: tuple[Mapping[str, object], ...],
+) -> tuple[str, str]:
+    """Return the generation *recovered* pinned once the record agrees on it."""
+    pinned = recorded_generation(recovered.result.document)
+    if pinned is None:
+        raise _resume_refusal(variant_id, "the build records no build generation")
+    if any(recorded_generation(result) is None for result in ran):
+        raise _resume_refusal(variant_id, "finished results record no build generation")
+    if any(recorded_generation(result) != pinned for result in ran):
+        raise _resume_refusal(variant_id, "finished results ran on a different build generation")
+    kept = cast(Mapping[str, object], recovery.document.get("build_generations", {}))
+    if (
+        variant_id in kept
+        and recorded_generation({"build_generation": kept[variant_id]}) != pinned
+    ):
+        raise _resume_refusal(variant_id, "the checkpoint records a different build generation")
+    return pinned
+
+
+def _verify_variant(
+    store: SimulatorBundleStore,
+    variant_id: str,
+    recovery: CheckpointRecovery,
+    ran: tuple[Mapping[str, object], ...],
+    pinned_root: Callable[[Mapping[str, str]], Path],
+) -> None:
+    recovered = store.recover_shared_build(variant_id, None)
+    if recovered is None:
+        if ran:
+            raise _resume_refusal(variant_id, "the record no longer holds its build")
+        return  # Never built: the resume builds it once.
+    if recovered.bundle is None:
+        return  # A design failure launches nothing.
+    verify_build_record(recovered.result, recovered.directory)
+    generation, key = _check_generations(variant_id, recovered, recovery, ran)
+    try:
+        root = pinned_root({"generation": generation, "build_identity_key": key})
+    except SimulationBuildSlotError as exc:
+        raise SimulationRecordIntegrityError(str(exc)) from exc
+    verify_pinned_image(recovered.bundle, root)
+
+
+def verify_resumed_builds(
+    store: SimulatorBundleStore,
+    manifest: SimulationRecordManifest,
+    recovery: CheckpointRecovery,
+    *,
+    pinned_root: Callable[[Mapping[str, str]], Path],
+) -> None:
+    """Refuse a resume that cannot launch every remaining work item on its original build.
+
+    Each build variant with unfinished work must hold one ready build whose pinned generation
+    still holds the recorded launch image, and every finished result must have run on it. A
+    variant the record never built passes: the resume builds it once. *pinned_root* finds the
+    build root of a recorded generation.
+    """
+    states = {item.work_item_id: item for item in recovery.items}
+    unfinished: dict[str, None] = {}
+    ran: dict[str, list[Mapping[str, object]]] = {}
+    for work_item in cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]):
+        variant_id = cast(str, work_item["build_variant_id"])
+        item = states[cast(str, work_item["work_item_id"])]
+        if item.state != "complete":
+            unfinished[variant_id] = None
+        elif item.result is not None and item.result.get("bundle_id") is not None:
+            ran.setdefault(variant_id, []).append(item.result)
+    for variant_id in unfinished:
+        try:
+            _verify_variant(
+                store, variant_id, recovery, tuple(ran.get(variant_id, ())), pinned_root
+            )
+        except (SimulationRecordIntegrityError, SimulationBuildSlotError) as exc:
+            if isinstance(exc, ResumedBuildVerificationError):
+                raise
+            raise _resume_refusal(variant_id, str(exc)) from exc
+
+
+__all__ = [
+    "SimulationRecordExecutor",
+    "compile_surface_guard",
+    "launch_bundle_attempt",
+    "verify_resumed_builds",
+]

@@ -560,7 +560,7 @@ def test_authenticated_bundle_rejects_timed_out_compiler_process() -> None:
     assert group._build is None
 
 
-def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation(
+def test_shared_build_is_recovered_by_a_fresh_executor_and_by_a_resuming_invocation(
     tmp_path: Path,
 ) -> None:
     manifest = _manifest_for(("alpha", "beta"))
@@ -578,17 +578,18 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
     second = _executor(
         build_root, counters, launched_bundles=launched, bound_generations=bound
     ).execute(_request(store, manifest, items[1], project, invocation=1))
-    third = _executor(build_root, counters, launched_bundles=launched).execute(
-        _request(store, manifest, items[0], project, invocation=2)
-    )
+    # A resuming invocation adopts the origin's build instead of compiling its own.
+    third = _executor(
+        build_root, counters, launched_bundles=launched, bound_generations=bound
+    ).execute(_request(store, manifest, items[0], project, invocation=2))
 
-    assert counters == {"compile": 2, "durable_reuse": 1, "launch": 3}
-    assert first.document["build_result"]["sha256"] == second.document["build_result"]["sha256"]
-    assert third.document["build_result"]["sha256"] != first.document["build_result"]["sha256"]
-    assert len(tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))) == 2
-    # The recovering executor launches the recorded generation of the first build, not a rebuild.
+    assert counters == {"compile": 1, "durable_reuse": 2, "launch": 3}
+    shas = {r.document["build_result"]["sha256"] for r in (first, second, third)}
+    assert len(shas) == 1
+    assert len(tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))) == 1
+    # The recovering executors launch the recorded generation of the first build, not a rebuild.
     assert launched == [build_root] * 3
-    assert bound == [FAKE_GENERATION]
+    assert bound == [FAKE_GENERATION, FAKE_GENERATION]
     for result in (first, second, third):
         assert result.document["build_result"]["path"].endswith("build-result.json")
         assert result.document["bundle_verification"] is None
@@ -1213,8 +1214,8 @@ def _run_concurrent_hdl_lanes(tmp_path: Path):
         and len(launches) == 2
         and results[0].document["bundle_id"] == results[1].document["bundle_id"]
     ), errors
-    _run_lane(0, 2)
-    assert not errors and compile_count == [2]
+    _run_lane(0, 2)  # a resuming invocation adopts the build instead of compiling its own
+    assert not errors and compile_count == [1]
     return base_exec
 
 

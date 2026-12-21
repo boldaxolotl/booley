@@ -1311,6 +1311,11 @@ class SimulateFlow(
         result.report_text = "\n".join(lines)
         return result
 
+    def _ordinary_simulation_record_executor(self) -> SimulationRecordExecutor:
+        return SimulationRecordExecutor(
+            invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
+        )
+
     def _ordinary_simulation_record_run(
         self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
     ) -> SimulationRecordRun:
@@ -1324,9 +1329,7 @@ class SimulateFlow(
             manifest_published: Callable[[Path], None],
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
-                SimulationRecordExecutor(
-                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
-                ),
+                self._ordinary_simulation_record_executor(),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
             )
@@ -1422,6 +1425,11 @@ class SimulateFlow(
                     admission,
                     pre_sim_firing_published=self._record_pre_sim_firing,
                     record_directory=record_directory,
+                    resumed_build_check=(
+                        None
+                        if record_directory is None
+                        else self._resumed_build_check(self._target_handle(planned.selector))
+                    ),
                 )
             )
         return requests

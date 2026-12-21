@@ -475,9 +475,14 @@ booley flow sim --resume-from <simulation.json>
   and output options may change.
 - One resume continues one Target. For a run of several Targets, resume each
   unfinished Target's `simulation.json`.
-- Only Test Runs without a result run again.
-- A `--coverage` run resumes per Test Run, reuses its instrumented build, and
-  finishes an interrupted merge without rerunning tests; see
+- Only Test Runs without a result run again. They run on the read-only build
+  the original run kept, and resume never rebuilds. It refuses (exit `2`) and
+  prints the command for a fresh run when that build was deleted or replaced,
+  its files changed, the run comes from a Booley version that kept no build,
+  or finished Test Runs ran on another build (a run an earlier Booley version
+  resumed). `--dry-run` refuses the same way.
+- A `--coverage` run resumes per Test Run and finishes an interrupted merge
+  without rerunning tests; see
   [Resuming a coverage run](COVERAGE.md#resuming-a-coverage-run).
 - A test with a recorded result is finished, even if it failed. Resume never
   re-runs failures; start a new run for that.

@@ -97,7 +97,11 @@ _StateT = TypeVar("_StateT")
 _NextStateT = TypeVar("_NextStateT")
 
 
-class CoverageBundleVerificationError(SimulationRecordIntegrityError):
+class ResumedBuildVerificationError(SimulationRecordIntegrityError):
+    """A resumed Simulation Record's original build failed its resume check."""
+
+
+class CoverageBundleVerificationError(ResumedBuildVerificationError):
     """A resumed coverage Simulation Record's original build failed its resume check."""
 
 
@@ -175,15 +179,13 @@ class SharedBuildMemo(Generic[_StateT]):
         build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
         recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
         validate_failure: Callable[[SharedBuildFailure], None] | None = None,
-        cross_invocation: bool = False,
     ) -> SettledSharedBuild[_StateT]:
-        """Settle the work item's shared build once per key under its variant lock."""
+        """Settle the work item's shared build once per key under its variant lock.
+
+        A resuming invocation adopts the build any earlier invocation of the record settled.
+        """
         variant_id = cast(str, request.work_item["build_variant_id"])
-        scope_id = (
-            SimulationRecordManifestView(request.manifest).origin_invocation_id
-            if cross_invocation
-            else request.producer_invocation_id
-        )
+        scope_id = SimulationRecordManifestView(request.manifest).origin_invocation_id
         key = (request.bundle_store.root, variant_id, scope_id)
         with self._lock(key):
             return self._settle_locked(
@@ -193,7 +195,6 @@ class SharedBuildMemo(Generic[_StateT]):
                 build=build,
                 recover=recover,
                 validate_failure=validate_failure,
-                cross_invocation=cross_invocation,
             )
 
     def _settle_locked(
@@ -205,15 +206,12 @@ class SharedBuildMemo(Generic[_StateT]):
         build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
         recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
         validate_failure: Callable[[SharedBuildFailure], None] | None,
-        cross_invocation: bool,
     ) -> SettledSharedBuild[_StateT]:
         if (failed := self._failure.get(key)) is not None:
             return SettledSharedBuild(failure=failed)
         if (cached := self._ready.get(key)) is not None:
             return SettledSharedBuild(ready=cached, fresh=False)
-        recovered = request.bundle_store.recover_shared_build(
-            variant_id, None if cross_invocation else request.producer_invocation_id
-        )
+        recovered = request.bundle_store.recover_shared_build(variant_id, None)
         if recovered is not None:
             return self._adopt_recovered(key, recovered, recover, validate_failure)
         built = build()

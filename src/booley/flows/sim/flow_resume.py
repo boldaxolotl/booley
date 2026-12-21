@@ -3,6 +3,8 @@
 The validated manifest, never ``progress.json``, decides what resume recovers.
 Per-Test-Run coverage Simulation Records resume from unfinished work items;
 pre-cutover single-work-item coverage records are refused with a fresh command.
+Every record resumes on the build it pinned and is refused, with a fresh command, when
+that build cannot be reused.
 """
 
 from __future__ import annotations
@@ -20,6 +22,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, Endpoint
 from booley.targets.domain import FuseSocError
 
 from .execution.contract import SimulationOptions
+from .execution.record_executor import verify_resumed_builds
 from .record import (
     NewSimulationRecordPreviewRequest,
     SimulationRecord,
@@ -41,7 +44,7 @@ from .record.planning import (
     WorkloadDiagnostic,
     workload_diagnostic,
 )
-from .record.store_records import CoverageBundleVerificationError
+from .record.store_records import CoverageBundleVerificationError, ResumedBuildVerificationError
 from .record_scaffold import SimulationRecordRun, SimulationRecordSteps
 from .test_selection import get_test_names
 
@@ -58,8 +61,12 @@ if TYPE_CHECKING:
     from booley.flows.target_test_plan import TargetTestPlan
     from booley.targets.domain import TargetHandle
 
+    from .execution.record_executor import SimulationRecordExecutor
     from .flow import OrdinarySimulationRecordPlanning, PlannedTarget, PreparedSimulationEndpoint
     from .record import SimulationRecordPolicy
+    from .record.bundle_store import SimulatorBundleStore
+    from .record.checkpoint import CheckpointRecovery
+    from .record.coordinator import ResumedBuildCheck
     from .test_run_invocation import TestRunInvocation
 
 
@@ -121,6 +128,8 @@ class SimulationRecordResumeMixin:
             self, targets: list[str], test_names_map: dict[str, list[str]]
         ) -> OrdinarySimulationRecordPlanning: ...
         def _coverage_simulation_record_planning(self) -> OrdinarySimulationRecordPlanning: ...
+        def _ordinary_simulation_record_executor(self) -> SimulationRecordExecutor: ...
+        def _target_handle(self, target: str) -> TargetHandle: ...
         def _coverage_resume_plan(
             self, planning: OrdinarySimulationRecordPlanning
         ) -> SimulationRecordPlan: ...
@@ -389,12 +398,42 @@ class SimulationRecordResumeMixin:
             self.args.report_dir,
             self._simulation_record_policy(),
             record_directory=validated.record_directory,
+            resumed_build_check=(
+                None
+                if view.is_coverage
+                else self._resumed_build_check(self._target_handle(view.target.selector))
+            ),
         )
-        if (refusal := _resume_run_cwd_refusal(request, status)) is not None:
-            return refusal
+        try:
+            SimulationRecord().preflight(request)
+        except ResumedBuildVerificationError as exc:
+            return self._simulation_record_resume_failure(validated, observed, exc)
+        except (OSError, ValueError) as exc:
+            return _resume_run_cwd_refusal(exc, status)
         if view.is_coverage:
             return self._verify_coverage_resume_bundle(validated, observed, view)
         return None
+
+    def _resumed_build_check(self, handle: TargetHandle) -> ResumedBuildCheck:
+        """The check that a continued ordinary record can launch on its pinned build."""
+        executor = self._ordinary_simulation_record_executor()
+
+        def check(
+            store: SimulatorBundleStore,
+            manifest: SimulationRecordManifest,
+            recovery: CheckpointRecovery,
+        ) -> None:
+            trace = SimulationRecordManifestView(manifest).trace
+            verify_resumed_builds(
+                store,
+                manifest,
+                recovery,
+                pinned_root=lambda generation: executor.pinned_build_root(
+                    handle, generation, trace=trace
+                ),
+            )
+
+        return check
 
     def _verify_coverage_resume_bundle(
         self,
@@ -518,7 +557,7 @@ class SimulationRecordResumeMixin:
         if isinstance(error, SimulationRecordWorkloadMismatchError):
             detail.update(error.diagnostic.detail)
             message = self._workload_mismatch_report(validated, error.diagnostic)
-        elif isinstance(error, CoverageBundleVerificationError):
+        elif isinstance(error, ResumedBuildVerificationError):
             command, note = self._new_run_command(
                 validated, SimulationRecordManifestView(validated.manifest)
             )
@@ -579,16 +618,10 @@ def _unfinished_test_run_lines(
     ]
 
 
-def _resume_run_cwd_refusal(
-    request: NewSimulationRecordPreviewRequest, status: dict[str, object]
-) -> EndpointOutcome | None:
-    """Return the real run's failure when a record with work left has an unusable run_cwd."""
-    try:
-        SimulationRecord().preflight(request)
-    except (OSError, ValueError) as exc:
-        return EndpointOutcome(
-            exit_code=EXIT_ERROR,
-            report_text=f"Simulation Record resume failed: {exc}",
-            detail=status,
-        )
-    return None
+def _resume_run_cwd_refusal(error: Exception, status: dict[str, object]) -> EndpointOutcome:
+    """Return the real run's failure for a record with work left and an unusable run_cwd."""
+    return EndpointOutcome(
+        exit_code=EXIT_ERROR,
+        report_text=f"Simulation Record resume failed: {error}",
+        detail=status,
+    )

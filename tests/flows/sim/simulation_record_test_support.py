@@ -942,6 +942,9 @@ class _Execution:
         self._bind_error = bind_error
         self._disclosures = disclosures or {}
 
+    def pinned_build_root(self, _handle: object, _generation: Mapping[str, str]) -> Path:
+        return self._build_root
+
     @contextmanager
     def ordinary_group(self, _handle: object, names: tuple[str, ...], _test_runs=None):
         yield _Group(

@@ -21,6 +21,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.sim.backends import cocotb_results as cr
 from booley.flows.sim.result import format_summary
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.flows.sim.simulation_record_boundary import (
     SimulationRecordSimRun,
     run_simulation_record_sim,
@@ -382,6 +383,41 @@ def test_cocotb_batch_launch_document(tmp_path: Path, monkeypatch: pytest.Monkey
     assert work.cocotb_module == "test_counter"
     assert work.adapter_result_path
     assert work.sim_time_grace_s == 42.0
+
+
+def test_cocotb_resume_runs_the_interrupted_batch_on_its_pinned_build(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The interrupted batch launches on the build the first run pinned; nothing rebuilds."""
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    passing = SubprocessResult(returncode=0, stdout=_cocotb_output(_PASSING), duration_s=2.0)
+
+    def interrupt(_launch: Any) -> SubprocessResult:
+        raise KeyboardInterrupt("stop at the batch launch")
+
+    flow = SimulateFlow()
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(
+            tmp_path, monkeypatch, _TESTS, interrupt, files=_CORE_FILES, flow=flow, target="ccfg"
+        )
+    (sim_json,) = (tmp_path / "reports").rglob("simulation.json")
+    record = sim_json.parent / "record"
+    (build_result,) = record.glob("build-variants/*/attempts/*/build-result.json")
+    pinned = json.loads(build_result.read_text(encoding="utf-8"))["build_generation"]
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, _TESTS, passing, files=_CORE_FILES, flow=flow, resume_from=sim_json
+    )
+
+    assert run.result.exit_code == EXIT_SUCCESS, run.result.outcome.report_text
+    assert run.launched == [("ccfg", tuple(_TESTS["ccfg"]))]
+    # One build in the record, and the resumed launch's result ran on its generation.
+    assert len(list(record.glob("build-variants/*/attempts/*/build-result.json"))) == 1
+    states = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]["work_item_states"]
+    assert [state["result"]["build_generation"] for state in states] == [pinned]
 
 
 def test_cocotb_trace_scope_reaches_the_launch(

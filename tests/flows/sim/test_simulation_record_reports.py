@@ -258,8 +258,8 @@ def test_resume_separates_historical_hooks_from_real_new_firings(
         assert original.producer_invocation_directory != invocation
     expected_runs = int(interrupted)
     assert counters["launch"] == expected_runs
-    if not external:  # an external invocation reuses the durable build instead
-        assert counters == {"compile": expected_runs, "durable_reuse": 0, "launch": expected_runs}
+    # A resume never rebuilds: it launches the build the original run kept.
+    assert counters == {"compile": 0, "durable_reuse": expected_runs, "launch": expected_runs}
     assert len(resumed.pre_sim_firings) == 1 + expected_runs
     result = simulation_record_report([resumed], invocation=invocation)
     assert len(result.detail["pre_sim_lines"]) == expected_runs
@@ -352,7 +352,7 @@ def _production_resume_flow(tmp_path, monkeypatch, original, invocation, counter
     monkeypatch.setattr(
         "booley.flows.sim.flow.SimulationRecordExecutor",
         lambda *, invoke, **kwargs: (
-            _executor(invocation / "build", counters)
+            _executor(tmp_path / "build", counters)
             if invoke.__self__ is flow
             else build(invoke=invoke, **kwargs)
         ),
