@@ -1386,6 +1386,100 @@ def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
     assert not any(urlsplit(f["url"]).path == "/api/waveform/link" for f in on_out["fetches"])
 
 
+_LINK_PATH = "/api/waveform/link"
+
+
+def _link_view(
+    world: Any, links: list[tuple[str, dict[str, Any]]], steps: list[Any]
+) -> dict[str, Any]:
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=200:400"
+    top = {"scope": None, "scopes": [], "signals": [{"name": "tb.extra", "width": 1}]}
+    routes = {
+        "/api/waveform/scope": [_ok(top)],
+        "/api/waveform/info": [_ok(info)],
+        "/api/waveform/window": [_ok(_win_range(0, 1), echoTicks=True)],
+        "/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "1")], tick=250))],
+        _LINK_PATH: [_ok({"url": f"{url}&x={tag}", "record": None}, **h) for tag, h in links],
+    }
+    return {"mode": "page", "url": url, "width": 400, "routes": routes, "steps": steps}
+
+
+def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
+    counts = [v["fetchCount"] for v in out["views"]]
+    return [
+        (next(i for i, n in enumerate(counts) if idx < n), json.loads(f["body"]))
+        for idx, f in enumerate(out["fetches"])
+        if urlsplit(f["url"]).path == _LINK_PATH
+    ]
+
+
+@pytest.mark.parametrize(
+    ("step", "ticks", "cursor"),
+    [
+        pytest.param({"wheel": {"x": 100, "deltaY": -100}}, "225:325", None, id="wheel"),
+        pytest.param({"clickButton": "wave-zoom-in"}, "250:350", None, id="zoom-in"),
+        pytest.param({"key": "-"}, "100:500", None, id="zoom-out-key"),
+        pytest.param({"drag": {"fromX": 200, "toX": 0}}, "300:500", None, id="drag-pan"),
+        pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
+        pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
+        pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),
+    ],
+)
+def test_each_view_change_offers_a_link_to_the_view_on_screen(
+    world, tmp_path, step, ticks, cursor
+):
+    scenario = _link_view(world, [("A", {})], [step, {"advance": 300}])
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+        posts = _link_posts(out)
+        assert len(posts) == 1, "a view change must request one updated link"
+        body = posts[0][1]
+        served = wf._link(client, world.wt, body).json()["url"]
+    assert (body["start"] + ":" + body["end"], body["cursor"]) == (ticks, cursor)
+    query = parse_qs(urlsplit(served).query)
+    assert query["ticks"] == [ticks] and query.get("cursor", [None]) == [cursor]
+    assert out["linkHref"].endswith("&x=A") and out["linkCopyDisabled"] is False
+
+
+def test_failed_signal_edit_keeps_the_pending_view_link_refresh(world, tmp_path):
+    wheel, fail = {"wheel": {"x": 100, "deltaY": -100}}, {"failNext": "/api/waveform/window"}
+    steps: list[Any] = [wheel, fail, {"clickSignal": "tb.extra"}, {"advance": 300}]
+    scenario = _link_view(world, [("A", {}), ("B", {})], steps)
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    posts = _link_posts(out)
+    assert len(posts) == 2 and [r["name"] for r in posts[-1][1]["rows"]] == ["tb.clk"]
+    assert out["linkHref"].endswith("&x=B") and out["linkBarHidden"] is False
+
+
+def test_view_change_bursts_refresh_the_link_once_and_drop_stale_responses(world, tmp_path):
+    slow, win, a3 = {"held": True, "ignoreAbort": True}, "/api/waveform/window", {"advance": 300}
+    wheel, rel = {"wheel": {"x": 100, "deltaY": -100}}, {"release": _LINK_PATH}
+    drag = {"drag": {"fromX": 300, "toX": 100, "moves": [250, 200, 100]}}
+    steps: list[dict[str, Any]] = [{"theme": "light"}, {"resize": 400}, {"advance": 1000}]  # 1-3
+    steps += [wheel, {"advance": 200}] * 3 + [{"advance": 100}]  # 4-10: three wheels, then A
+    steps += [drag, a3, {"clickButton": "wave-zoom-in"}, a3]  # 11-14: drag burst -> B, C held
+    steps += [{"key": "ArrowLeft"}, rel, a3, {"key": "-"}, a3]  # 15-19: C stale, D; E held
+    steps += [{"clickButton": "wave-fit"}, a3, rel]  # 20-22: F, E arrives late and is dropped
+    steps += [{"holdNext": win}, {"key": "+"}, a3, {"release": win}]  # 23-26: G after the window
+    links = [("A", {}), ("B", {}), ("C", slow), ("D", {}), ("E", slow), ("F", {}), ("G", {})]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), _link_view(world, links, steps), tmp_path / "p")
+    views, posts = out["views"], _link_posts(out)
+    assert [at for at, _ in posts] == [10, 12, 14, 17, 19, 21, 26], "each burst must request once"
+    assert all(views[i]["linkBarHidden"] for i in range(10))
+    offered = {i: views[i]["linkHref"][-1:] for i in (10, 12, 17, 21, 22, 26)}
+    assert offered == {10: "A", 12: "B", 17: "D", 21: "F", 22: "F", 26: "G"}
+    shown = [(v["linkHref"], v["linkStatus"], v["linkCopyDisabled"]) for v in views]
+    assert [shown[i] for i in (11, 13, 14, 15, 16, 18, 19, 20, 24, 25)] == [
+        ("", "Updating link…", True)
+    ] * 10
+    last = posts[-1][1]
+    assert f"{last['start']}:{last['end']}" == "250:750"
+    assert views[26]["range"] == out["range"] == "250 ns \u2013 750 ns"
+
+
 def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
     world, tmp_path, monkeypatch
 ):
@@ -1937,7 +2031,8 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
                 },  # 3: POST resolves -> window + fresh cursorWindow
                 {"clickSignal": "tb.extra2"},  # 4: 2nd spillover POST held
                 {"clickButton": "wave-zoom-in"},  # 5: queries committed fresh_rec
-                {"release": "/api/waveform/link"},  # 6: POST fails -> rolls back to fresh_rec
+                {"advance": 300},  # 6: the refresh waits for the held mint, no extra POST
+                {"release": "/api/waveform/link"},  # 7: POST fails -> rolls back to fresh_rec
             ],
         },
         tmp_path / "long_rec",
@@ -1959,8 +2054,8 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         and fresh_rec in (long_out["views"][3]["linkHref"])
     )
     assert (
-        long_out["views"][6]["errorHidden"] is False
-        and fresh_rec in (long_out["views"][6]["linkHref"])
+        long_out["views"][7]["errorHidden"] is False
+        and fresh_rec in (long_out["views"][7]["linkHref"])
     )
     assert long_out["url"] == long_rec.url and long_rec_path.read_bytes() == long_bytes_before
     _assert_inline_to_spillover(assets, world.wt, trace, fresh_rec, tmp_path)
