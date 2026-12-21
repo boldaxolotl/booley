@@ -7,10 +7,11 @@
 
 use std::fmt;
 use std::fs;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use serde::de::{Deserializer, MapAccess, Visitor};
+use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -129,38 +130,131 @@ fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     )
 }
 
-/// A JSON object's entries in file order, so `Available:` lists them as the wrapper does.
-struct Entries(Vec<(String, Value)>);
+/// A JSON object's entries in file order, so `Available:` lists them as the
+/// wrapper does. Any other JSON value reads as no entries.
+struct Ordered<V>(Vec<(String, V)>);
 
-impl<'de> Deserialize<'de> for Entries {
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Ordered<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Ordered;
-        impl<'de> Visitor<'de> for Ordered {
-            type Value = Entries;
+        struct Visit<V>(PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for Visit<V> {
+            type Value = Ordered<V>;
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a JSON object")
+                formatter.write_str("any JSON value")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
-                let mut entries = Vec::new();
-                while let Some((name, value)) = map.next_entry::<String, Value>()? {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Ordered<V>, A::Error> {
+                let mut entries: Vec<(String, V)> = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, V>()? {
                     // A repeated key keeps its first position and its last value, as in Python.
                     match entries.iter_mut().find(|(seen, _)| *seen == name) {
                         Some(seen) => seen.1 = value,
                         None => entries.push((name, value)),
                     }
                 }
-                Ok(Entries(entries))
+                Ok(Ordered(entries))
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Ordered<V>, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_unit<E>(self) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Ordered<V>, E> {
+                Ok(Ordered(Vec::new()))
             }
         }
-        deserializer.deserialize_map(Ordered)
+        deserializer.deserialize_any(Visit(PhantomData))
+    }
+}
+
+/// One registered session as stored: its trace and Markers; a `null` entry is
+/// not registered, and any other non-object is registered without a trace.
+#[derive(Default)]
+struct Entry {
+    is_null: bool,
+    trace: Option<String>,
+    markers: Vec<(String, i64)>,
+}
+
+impl<'de> Deserialize<'de> for Entry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Visit;
+        impl<'de> Visitor<'de> for Visit {
+            type Value = Entry;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entry, A::Error> {
+                let mut entry = Entry::default();
+                while let Some(key) = map.next_key::<String>()? {
+                    match key.as_str() {
+                        "trace" => {
+                            entry.trace = map.next_value::<Value>()?.as_str().map(str::to_string);
+                        }
+                        "markers" => {
+                            // A value that is not an integer is skipped, as if not stored.
+                            entry.markers = map
+                                .next_value::<Ordered<Value>>()?
+                                .0
+                                .into_iter()
+                                .filter_map(|(name, cycle)| Some((name, cycle.as_i64()?)))
+                                .collect();
+                        }
+                        _ => {
+                            map.next_value::<IgnoredAny>()?;
+                        }
+                    }
+                }
+                Ok(entry)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Entry, A::Error> {
+                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                Ok(Entry::default())
+            }
+            fn visit_unit<E>(self) -> Result<Entry, E> {
+                Ok(Entry {
+                    is_null: true,
+                    ..Entry::default()
+                })
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<Entry, E> {
+                Ok(Entry::default())
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<Entry, E> {
+                Ok(Entry::default())
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<Entry, E> {
+                Ok(Entry::default())
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<Entry, E> {
+                Ok(Entry::default())
+            }
+            fn visit_str<E>(self, _: &str) -> Result<Entry, E> {
+                Ok(Entry::default())
+            }
+        }
+        deserializer.deserialize_any(Visit)
     }
 }
 
 /// A missing or unreadable file, invalid JSON, or a non-object reads as empty.
-fn load_entries(store: &Path) -> Vec<(String, Value)> {
+fn load_entries(store: &Path) -> Vec<(String, Entry)> {
     fs::read(store)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Entries>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Ordered<Entry>>(&bytes).ok())
         .map_or_else(Vec::new, |entries| entries.0)
 }
 
@@ -168,7 +262,7 @@ fn re_register(key: &str) -> String {
     format!("Re-register with: bwave register SIM_DIR --as {key}")
 }
 
-fn unregistered(alias: Option<&str>, entries: &[(String, Value)]) -> String {
+fn unregistered(alias: Option<&str>, entries: &[(String, Entry)]) -> String {
     let Some(alias) = alias else {
         return "ERROR: No trace path given and no registered session.\n\
                 Either pass a trace path or register one:\n\
@@ -190,22 +284,31 @@ fn unregistered(alias: Option<&str>, entries: &[(String, Value)]) -> String {
     format!("ERROR: No registered alias '@{alias}'.\nAvailable: {available}")
 }
 
-/// The registered trace for `alias` (`None` is the default session), or the
+/// A registered session: its trace, the key it is stored under (the alias, or
+/// `_last` for the default), and its Markers in file order.
+pub struct Session {
+    pub trace: PathBuf,
+    pub key: String,
+    pub markers: Vec<(String, i64)>,
+}
+
+/// The registered session for `alias` (`None` is the default session), or the
 /// wrapper's error text. A trace older than 24 hours warns on stderr.
-pub fn resolve(alias: Option<&str>) -> Result<PathBuf, String> {
+pub fn resolve(alias: Option<&str>) -> Result<Session, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let (store, checkout) = session_store(&cwd);
-    let entries = load_entries(&store);
+    let mut entries = load_entries(&store);
     let key = alias.unwrap_or(DEFAULT_ALIAS);
-    let entry = entries
+    let Some(index) = entries
         .iter()
-        .find(|(name, _)| name == key)
-        .map(|(_, entry)| entry)
-        .filter(|entry| !entry.is_null())
-        .ok_or_else(|| unregistered(alias, &entries))?;
+        .position(|(name, entry)| name == key && !entry.is_null)
+    else {
+        return Err(unregistered(alias, &entries));
+    };
+    let entry = entries.swap_remove(index).1;
     let recorded = entry
-        .get("trace")
-        .and_then(Value::as_str)
+        .trace
+        .as_deref()
         .filter(|trace| !trace.is_empty())
         .ok_or_else(|| {
             format!(
@@ -236,5 +339,9 @@ pub fn resolve(alias: Option<&str>) -> Result<PathBuf, String> {
              (and re-register) before trusting it"
         );
     }
-    Ok(trace)
+    Ok(Session {
+        trace,
+        key: key.to_string(),
+        markers: entry.markers,
+    })
 }

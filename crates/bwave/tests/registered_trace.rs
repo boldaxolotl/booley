@@ -324,3 +324,80 @@ fn store_follows_the_checkout() {
         .unwrap();
     assert_eq!(out.status.code(), Some(0));
 }
+
+#[test]
+fn stored_markers_resolve_in_time_arguments() {
+    let world = World::new();
+    let sessions = world.tmp.path().join("bwave/bwave_sessions.json");
+    let trace = json!(world.store()).to_string();
+    // Written as text: labels list Markers in file order, a repeated key keeps
+    // its first position and last value, and a non-integer value is skipped.
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    fs::write(
+        &sessions,
+        format!(
+            r#"{{"dut": {{"trace": {trace}, "markers":
+                {{"b": 3, "a": 2, "dup": 1, "bad": "x", "dup": 4, "none": null, "frac": 2.5}}}},
+                "odd": {{"trace": {trace}, "markers": [1]}},
+                "num": {{"trace": {trace}, "markers": 5}}}}"#
+        ),
+    )
+    .unwrap();
+
+    let by_name = world.run(&["@dut", "wave", "-s", "*clk*", "-t", "a:b"]);
+    let by_cycle = world.run(&[
+        "wave",
+        world.store(),
+        "-s",
+        "*clk*",
+        "-t",
+        "2c:3c",
+        "--marker",
+        "b",
+        "3c",
+        "--marker",
+        "a",
+        "2c",
+        "--marker",
+        "dup",
+        "4c",
+    ]);
+    assert_eq!(by_name.2, 0, "{}", by_name.1);
+    assert_eq!(by_name, by_cycle);
+
+    let at = world.run(&["@dut", "value", "-t", "a", "-s", "*clk*"]);
+    assert_eq!(
+        at,
+        world.run(&["value", world.store(), "--at", "2", "-s", "*clk*"])
+    );
+
+    for (args, want) in [
+        (
+            vec!["@dut", "value", "--at", "bad", "-s", "*clk*"],
+            "unknown marker 'bad' on @dut (not a stored marker or valid time token).\n\
+             Available markers: a, b, dup\n",
+        ),
+        (
+            vec!["@odd", "value", "--at", "a", "-s", "*clk*"],
+            "No markers are set on @odd.\n",
+        ),
+        (
+            vec!["@num", "value", "--at", "a", "-s", "*clk*"],
+            "No markers are set on @num.\n",
+        ),
+    ] {
+        let (_, err, code) = world.run(&args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+
+    // A store path of its own resolves no Markers, with or without an alias.
+    for args in [
+        vec!["@dut", "value", world.store(), "--at", "a", "-s", "*clk*"],
+        vec!["value", world.store(), "--at", "a", "-s", "*clk*"],
+    ] {
+        let (_, err, code) = world.run(&args);
+        assert_eq!(code, 2, "{args:?}");
+        assert!(err.contains("invalid time token"), "{args:?}: {err}");
+    }
+}

@@ -20,6 +20,7 @@ use std::os::unix::fs::FileTypeExt;
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 mod registered_trace;
+mod time_args;
 
 use bwave::cache::{
     diff_from_cache, distance_from_cache, find_stuck_from_cache, find_value_from_cache,
@@ -1379,7 +1380,7 @@ impl MatchModifiers {
     }
 }
 
-fn run_find(args: FindArgs) {
+fn run_find(args: FindArgs, marker_bound: bool) {
     let g = args.global;
     require_bwave(&args.bwave, "bwave find");
     let modifiers = args.modifiers.resolve();
@@ -1409,6 +1410,7 @@ fn run_find(args: FindArgs) {
         time_min: modifiers.time_min,
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
+        marker_bound,
         time_str: modifiers.time_str,
         max_lines: g.limit,
         virtual_defs: args.virtuals.virtual_defs,
@@ -1419,7 +1421,7 @@ fn run_find(args: FindArgs) {
     query_bwave(&args.bwave, cfg);
 }
 
-fn run_sample(args: SampleArgs) {
+fn run_sample(args: SampleArgs, marker_bound: bool) {
     let g = args.global;
     text_format_only("sample", &g);
     require_bwave(&args.bwave, "bwave sample");
@@ -1451,6 +1453,7 @@ fn run_sample(args: SampleArgs) {
         time_min: modifiers.time_min,
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
+        marker_bound,
         time_str: modifiers.time_str,
         max_lines: g.limit,
         virtual_defs: args.virtuals.virtual_defs,
@@ -1694,18 +1697,21 @@ fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString], alias: bool
 /// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
 /// trace, and `bwave STORE <subcommand>` take its store first, as the wrapper
 /// does: the store lands right after the subcommand, where clap expects it.
-fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -> Vec<OsString> {
+fn with_registered_trace(
+    mut args: Vec<OsString>,
+    command: &mut clap::Command,
+) -> (Vec<OsString>, Option<time_args::StoredMarkers>) {
     let token = |args: &[OsString], index: usize| -> Option<String> {
         args.get(index)?.to_str().map(str::to_string)
     };
     let alias = token(&args, 1).and_then(|first| first.strip_prefix('@').map(str::to_string));
     let at = if alias.is_some() { 2 } else { 1 };
     let Some(subcommand) = token(&args, at) else {
-        return args;
+        return (args, None);
     };
     if alias.is_some() && META_SUBCOMMANDS.contains(&subcommand.as_str()) {
         args.remove(1);
-        return args;
+        return (args, None);
     }
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
         let first_is_store = names_a_store(&subcommand, false)
@@ -1716,10 +1722,10 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         {
             args.swap(1, 2);
         }
-        return args;
+        return (args, None);
     }
     if !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        return args;
+        return (args, None);
     }
     let help = args[at + 1..]
         .iter()
@@ -1736,7 +1742,7 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         .find_subcommand(&subcommand)
         .is_some_and(|sub| has_explicit_store(sub, &args[at + 1..], alias.is_some()));
     // Help needs no default session; an alias still resolves (and can fail) as in the wrapper.
-    let trace = if alias.is_none() && (help || explicit) {
+    let session = if alias.is_none() && (help || explicit) {
         None
     } else {
         Some(
@@ -1749,11 +1755,15 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
     if alias.is_some() {
         args.remove(1);
     }
-    match trace {
-        Some(trace) if !explicit => args.insert(2, trace.into_os_string()),
-        _ => {}
-    }
-    args
+    // Only a trace that came from the session brings its Markers.
+    let markers = match session {
+        Some(session) if !explicit => {
+            args.insert(2, session.trace.into_os_string());
+            Some(time_args::StoredMarkers::new(session.key, session.markers))
+        }
+        _ => None,
+    };
+    (args, markers)
 }
 
 fn main() {
@@ -1768,7 +1778,8 @@ fn main() {
             })
         });
     }
-    let args = with_registered_trace(std::env::args_os().collect(), &mut command);
+    let (mut args, markers) = with_registered_trace(std::env::args_os().collect(), &mut command);
+    let marker_bound = time_args::rewrite(&mut args, &command, markers);
     let cli =
         Cli::from_arg_matches(&command.get_matches_from(args)).unwrap_or_else(|error| error.exit());
     match cli.command {
@@ -1778,8 +1789,8 @@ fn main() {
         Command::Wave(a) => run_wave(a),
         Command::Window(a) => run_window(a),
         Command::Value(a) => run_value(a),
-        Command::Find(a) => run_find(a),
-        Command::Sample(a) => run_sample(a),
+        Command::Find(a) => run_find(a, marker_bound),
+        Command::Sample(a) => run_sample(a, marker_bound),
         Command::Diff(a) => run_diff(a),
         Command::Distance(a) => run_distance(a),
         Command::Stats(a) => run_stats(a),

@@ -77,6 +77,9 @@ pub struct ExtractConfig {
     /// The query window flag as typed (`-t 5:9`, `--after 100`); `None` when
     /// the query has no window.
     pub window_flag: Option<String>,
+    /// Whether the `--before`/`--after` bound is a stored Marker's cycle,
+    /// which an async query maps to that cycle's tick.
+    pub marker_bound: bool,
     /// Raw `--at` argument; e.g. `"100"` (sync), `"500ns"` (async). Parsed in
     /// `resolve_time_tokens()` to populate `at_time`.
     pub at_str: Option<String>,
@@ -127,6 +130,7 @@ impl Default for ExtractConfig {
             json_format: false,
             time_str: None,
             window_flag: None,
+            marker_bound: false,
             at_str: None,
             diff_strs: None,
         }
@@ -190,6 +194,24 @@ impl ExtractConfig {
                     return Err(format::reversed_range_message(&s, self.time_min, hi));
                 }
             }
+        }
+
+        if self.marker_bound && self.async_mode {
+            // A cycle past the end maps to one tick past it: `--before` then
+            // keeps every match and `--after` none.
+            let (option, cycle) = match self.time_max {
+                Some(cycle) => ("--before", cycle),
+                None => ("--after", self.time_min),
+            };
+            let past_end = i64::try_from(cache.sim_end_tick).map_or(i64::MAX, |end| end + 1);
+            let tick = resolve(&TimeToken::Cycle(cycle))
+                .map_err(|error| format!("{option} {cycle}c: {error}"))?
+                .min(past_end);
+            match self.time_max {
+                Some(_) => self.time_max = Some(tick),
+                None => self.time_min = tick,
+            }
+            self.window_flag = Some(format!("{option} {tick}"));
         }
 
         if let Some(s) = self.at_str.clone() {
