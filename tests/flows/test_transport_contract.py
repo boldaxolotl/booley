@@ -478,7 +478,7 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 def test_project_endpoint_constructor_schema_loader_and_execution(base, runtime):
     import sys
 
-    # Private seam: `load_mcp_tool_class` runs only inside `booley tool` dispatch.
+    # Loads a Project endpoint file the way `booley flow` dispatch does.
     from booley.harness.endpoint_cmd import load_mcp_tool_class
     from booley.mcp.catalog import find_mcp_tool_class_in_module
     from booley.mcp.registry import extract_mcp_tool_info

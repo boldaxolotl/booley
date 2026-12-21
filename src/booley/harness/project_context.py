@@ -92,8 +92,6 @@ def _resolve_cli_selection(args: argparse.Namespace) -> Path:
 
 def _checkout_root_at(start: Path) -> Path:
     """Nearest Git checkout root at or above *start*, else *start* resolved."""
-    from booley.core.booley_layout import BOOLEY_DIR_NAME
-
     current = start.resolve()
     for parent in (current, *current.parents):
         if (parent / ".git").exists() and not (
@@ -118,11 +116,7 @@ class ProjectRequiredError(RuntimeError):
 def _doctor_reports_layout_failure(project_root: Path) -> bool:
     """Whether ``run_doctor`` should report this checkout's layout failure as a FAIL."""
     from booley.core.booley_dir import require_supported_layout
-    from booley.core.booley_layout import (
-        BOOLEY_DIR_NAME,
-        BooleyLayoutError,
-        SymlinkedBooleyDirError,
-    )
+    from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 
     try:
         require_supported_layout(project_root)
@@ -137,11 +131,7 @@ def _doctor_reports_layout_failure(project_root: Path) -> bool:
 
 def _require_command_project(command: str, project_root: Path) -> None:
     """Validate required Project context before dispatch, allowing initialization."""
-    from booley.core.booley_layout import (
-        BOOLEY_DIR_NAME,
-        BooleyLayoutError,
-        SymlinkedBooleyDirError,
-    )
+    from booley.core.booley_layout import BooleyLayoutError, SymlinkedBooleyDirError
 
     # Initialization creates the context this guard requires, including in non-Git folders.
     if command == "init":
