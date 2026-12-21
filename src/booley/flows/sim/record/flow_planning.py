@@ -143,11 +143,19 @@ def plan_coarse_simulation_record(
     required_suite_catalog_backed: bool | None = None,
     no_waivers: bool = False,
     evaluation_sha256: str | None = None,
+    coverage_preflight_sha256: str | None = None,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> SimulationRecordPlan:
     """Plan coarse work (Cocotb batches or native coverage); only coverage freezes waivers."""
     _validate_coarse_inputs(
-        handle, inspection, preview, selected_tests, kind, no_waivers, evaluation_sha256
+        handle,
+        inspection,
+        preview,
+        selected_tests,
+        kind,
+        no_waivers,
+        evaluation_sha256,
+        coverage_preflight_sha256,
     )
     runs = _item_runs(kind, preview.run_groups)
     root = handle.project_root.resolve()
@@ -159,6 +167,7 @@ def plan_coarse_simulation_record(
         coverage=kind == _PER_TEST_RUN,
         no_waivers=no_waivers,
         evaluation_sha256=evaluation_sha256 if kind == _PER_TEST_RUN else None,
+        coverage_preflight_sha256=coverage_preflight_sha256,
         recorded_run_cwd=recorded_run_cwd,
     )
     target, variant, work_items = _coarse_variant_and_items(
@@ -188,6 +197,7 @@ def _validate_coarse_inputs(
     kind: str,
     no_waivers: bool,
     evaluation_sha256: str | None = None,
+    coverage_preflight_sha256: str | None = None,
 ) -> None:
     run_groups = preview.run_groups
     if kind not in {"cocotb_batch", _PER_TEST_RUN}:
@@ -196,6 +206,10 @@ def _validate_coarse_inputs(
         raise SimulationRecordIntegrityError("no_waivers requires a coverage record")
     if evaluation_sha256 is not None and kind != _PER_TEST_RUN:
         raise SimulationRecordIntegrityError("evaluation_sha256 requires a coverage record")
+    if coverage_preflight_sha256 is not None and kind != _PER_TEST_RUN:
+        raise SimulationRecordIntegrityError(
+            "coverage_preflight_sha256 requires a coverage record"
+        )
     if inspection.handle != handle or preview.target_identity != handle.identity:
         raise SimulationRecordIntegrityError("record planning Target facts disagree")
     is_cocotb = bool(inspection.flow_options.get("cocotb_module"))
@@ -244,6 +258,7 @@ def _recipes(
     inspection: TargetInspection,
     sources: list[dict[str, object]],
     trace: bool,
+    coverage_preflight_sha256: str | None = None,
 ) -> tuple[dict[str, object], dict[str, object]]:
     """Build the frozen source and build recipes of a Target workload."""
     if not inspection.toplevel:
@@ -263,6 +278,9 @@ def _recipes(
         "defines": [],
         "pre_sim_commands": list(resolve_pre_sim_commands(root)),
     }
+    if coverage_preflight_sha256 is not None:
+        # Binds a resume to the Preflight its original coverage build was checked against.
+        source_recipe["coverage_preflight_sha256"] = coverage_preflight_sha256
     command_model = {
         "target_identity": handle.identity,
         "toplevel": inspection.toplevel,
@@ -325,10 +343,13 @@ def _workload_document(
     coverage: bool,
     no_waivers: bool = False,
     evaluation_sha256: str | None = None,
+    coverage_preflight_sha256: str | None = None,
     recorded_run_cwd: Mapping[str, object] | None = None,
 ) -> tuple[dict[str, object], list[dict[str, object]], tuple[str, ...]]:
     root = handle.project_root.resolve()
-    source_recipe, build_recipe = _recipes(handle, inspection, sources, trace)
+    source_recipe, build_recipe = _recipes(
+        handle, inspection, sources, trace, coverage_preflight_sha256
+    )
     configured_cwd, run_kind, view_cwd, warning = _planned_run_cwd(root, recorded_run_cwd)
     placeholders = parse_run_cwd_template(configured_cwd)
     workload = {

@@ -28,8 +28,6 @@ from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.sim.build_session import (
     SimulationBuildSlotError,
-    project_compile_surface,
-    resolve_target_compile_surface,
     snapshot_build_inputs,
     verify_existing_build_inputs,
 )
@@ -66,7 +64,7 @@ from booley.flows.test_runs import TestRun
 from booley.fusesoc.core_schema import core_target_coverage_errors, coverage_target_metadata_errors
 from booley.fusesoc.target_sources import canonical_project_path
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.targets.catalog import TargetCatalog, TargetCompileSurface
+from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetInput, TargetInspection
 
 from .coverage_record import SimulationVerdict
@@ -103,8 +101,6 @@ class _PreSimStateChangedError(SimulationBuildSlotError):
 class _PreSimSnapshot:
     """Protected coverage state captured immediately before one Project hook."""
 
-    compile_surface: TargetCompileSurface
-    compile_hashes: Mapping[str, str]
     build_inputs: Mapping[str, str]
     image: tuple[tuple[str, int, int, str], ...]
     raw: ArtifactStamp | None
@@ -355,7 +351,7 @@ class VerilatorCoverageExecution:
             fire,
             publish=functools.partial(self._publish_pre_sim, fired),
             guard=functools.partial(
-                _coverage_pre_sim_guard, self._handle, prepared, request, self._artifact_paths
+                _coverage_pre_sim_guard, prepared, request, self._artifact_paths
             ),
         )
 
@@ -710,13 +706,12 @@ def _prepare_artifact_directories(request: SimulationRunRequest) -> None:
 
 
 def _coverage_pre_sim_guard(
-    handle: TargetHandle,
     prepared: PreparedSimulationBuild,
     request: SimulationRunRequest,
     artifact_paths: tuple[Path, ...],
 ) -> Callable[[], None]:
     """Snapshot the protected coverage state and return the check after the firing."""
-    before = _snapshot_pre_sim_state(handle, prepared, request, artifact_paths)
+    before = _snapshot_pre_sim_state(prepared, request, artifact_paths)
 
     def check() -> None:
         try:
@@ -728,15 +723,11 @@ def _coverage_pre_sim_guard(
 
 
 def _snapshot_pre_sim_state(
-    handle: TargetHandle,
     prepared: PreparedSimulationBuild,
     request: SimulationRunRequest,
     artifact_paths: tuple[Path, ...],
 ) -> _PreSimSnapshot:
-    surface = resolve_target_compile_surface(handle)
     return _PreSimSnapshot(
-        compile_surface=surface,
-        compile_hashes=project_compile_surface(surface),
         build_inputs=snapshot_build_inputs(prepared),
         image=_image_identity(prepared.build_root, artifact_paths),
         raw=snapshot_artifact(request.raw_path),
@@ -755,8 +746,6 @@ def _verify_pre_sim_state(
     before: _PreSimSnapshot,
 ) -> None:
     verify_existing_build_inputs(prepared, before.build_inputs)
-    if project_compile_surface(before.compile_surface) != before.compile_hashes:
-        raise SimulationBuildSlotError("Project compile inputs changed during Pre-Sim Commands")
     if _image_identity(prepared.build_root, artifact_paths) != before.image:
         raise SimulationBuildSlotError("coverage image changed during Pre-Sim Commands")
     if snapshot_artifact(request.raw_path) != before.raw:

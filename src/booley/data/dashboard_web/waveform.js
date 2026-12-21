@@ -212,15 +212,34 @@ function parseTimeUnit(timeUnit) {
   const match = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
   return match ? [BigInt(match[1]), match[2]] : [1n, 't'];
 }
-function buildTimeAxis(start, end, timeUnit, width, measure) {
-  const [factor, unit] = parseTimeUnit(timeUnit);
-  const label = (t) => `${t * factor}${unit}`;
-  // Labels only grow with the tick, so the end tick's label is the widest.
-  const maxTicks = Math.max(2, Math.floor(width / (measure(label(end)) + AXIS_LABEL_GAP)));
+// Powers of ten in femtoseconds: trace units, and the display units picked from the visible span.
+const UNIT_EXP = { s: 15, ms: 12, us: 9, ns: 6, ps: 3, fs: 0 };
+const DISPLAY_UNITS = [['s', 15], ['ms', 12], ['µs', 9], ['ns', 6], ['ps', 3]];
+function timeScale(timeUnit, span) {
+  const [factor, unit] = parseTimeUnit(timeUnit), exact = (t) => `${t * factor}${unit}`;
+  if (!Object.hasOwn(UNIT_EXP, unit)) return { format: exact, exact, decimals: () => 0, readout: 0 };
+  const tickFs = factor * 10n ** BigInt(UNIT_EXP[unit]);
+  const [name, exp] = DISPLAY_UNITS.find(([, e]) => span * tickFs >= 10n ** BigInt(e)) || DISPLAY_UNITS.at(-1);
+  const unitFs = 10n ** BigInt(exp);
+  // Decimals that show `ticks` exactly in the display unit (at most `exp`, since unitFs = 10^exp).
+  const decimals = (ticks) => { let d = 0; while ((ticks * tickFs * 10n ** BigInt(d)) % unitFs !== 0n) d += 1; return d; };
+  const format = (t, d) => {
+    const s = ((t * tickFs * 10n ** BigInt(d) + unitFs / 2n) / unitFs).toString().padStart(d + 1, '0');
+    return `${d ? `${s.slice(0, -d)}.${s.slice(-d)}` : s} ${name}`;
+  };
+  return { format, exact, decimals, readout: Math.min(3, decimals(1n)) };
+}
+function buildTimeAxis(start, end, scale, width, measure) {
+  // Labels only grow with the tick, so the end tick's label is the widest. A first pass without
+  // decimals finds the finest step; its decimals bound every coarser step's.
+  const ticksFor = (d) => Math.max(2, Math.floor(width / (measure(scale.format(end, d)) + AXIS_LABEL_GAP)));
+  const maxTicks = ticksFor(scale.decimals(niceStep(end - start, ticksFor(0))));
   const step = niceStep(end - start, maxTicks);
   const first = start % step === 0n ? start : start + (step - (start % step));
   const ticks = [];
   for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) ticks.push(t);
+  // With no round tick in the window, the window's end ticks get the readout's precision.
+  const digits = ticks.length === 0 ? scale.readout : scale.decimals(step), label = (t) => scale.format(t, digits);
   if (ticks.length === 0) ticks.push(start, end);
   let shownRight = -Infinity;
   return ticks.map((t, i) => {
@@ -289,7 +308,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
   const endTick = info?.end_tick != null ? BigInt(info.end_tick) : null;
-  const [factor, unit] = parseTimeUnit(info?.time_unit);
+  const scale = timeScale(info?.time_unit, end - start), readout = (t) => scale.format(t, scale.readout);
   const notices = [], markers = [], groups = [], meta = [];
   for (const m of selection?.markers || []) {
     const t = BigInt(m.tick);
@@ -299,7 +318,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   const markerHeight = markers.length ? MARKER_HEIGHT : 0, headerHeight = markerHeight + AXIS_HEIGHT;
   let bracket = null, cursor = null, y = headerHeight;
   if (selection?.bracket) { const [bS, bE] = [BigInt(selection.bracket.start), BigInt(selection.bracket.end)], vis = bE > start && bS < end; bracket = { start: bS.toString(), end: bE.toString(), visible: vis, x0: vis ? tickToX(bS < start ? start : bS, start, end, w) : null, x1: vis ? tickToX(bE > end ? end : bE, start, end, w) : null, leftEdge: vis && bS >= start, rightEdge: vis && bE <= end }; }
-  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: `${cT * factor}${unit}`, visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
+  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: readout(cT), exact: scale.exact(cT), visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
   for (const r of selection?.rows || []) { meta.push({ y, color: r.color || null, group: null }); y += ROW_HEIGHT; }
   for (const g of selection?.groups || []) { groups.push({ name: g.name, y, height: GROUP_HEIGHT, rowCount: g.rows.length }); y += GROUP_HEIGHT; for (const r of g.rows) { meta.push({ y, color: r.color || null, group: g.name }); y += ROW_HEIGHT; } }
   const rows = (windowData.rows || []).map((r, idx) => {
@@ -311,7 +330,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   return {
     width: w, height: headerHeight + groups.length * GROUP_HEIGHT + rows.length * ROW_HEIGHT,
     axisHeight: AXIS_HEIGHT, markerHeight, headerHeight, groupHeight: GROUP_HEIGHT, rowHeight: ROW_HEIGHT,
-    axis: buildTimeAxis(start, end, info && info.time_unit, w, measure), markers, bracket, cursor, groups, rows, notices,
+    range: `${readout(start)} – ${readout(end)}`, axis: buildTimeAxis(start, end, scale, w, measure), markers, bracket, cursor, groups, rows, notices,
   };
 }
 
@@ -452,11 +471,6 @@ function labelElements(sel, drawnRows) {
   for (const r of sel.rows || []) items.push(rowEl(r, drawnRows?.[i++]));
   for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) items.push(rowEl(r, drawnRows?.[i++])); }
   return items;
-}
-function formatCursorLabel(tick, timeUnit) {
-  const t = BigInt(tick);
-  const m = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
-  return m ? `Cursor: ${t}t (${t * BigInt(m[1])}${m[2]})` : `Cursor: ${t}t`;
 }
 function valueState(bits) {
   return bits == null ? 'known' : (/x/i.test(bits) ? 'x' : (/z/i.test(bits) ? 'z' : 'known'));
@@ -683,8 +697,9 @@ function boot() {
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
     populateValues(drawing.rows);
     traceEl.textContent = activeSel.trace;
-    rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
-    cursorEl.textContent = cursorTick !== null ? formatCursorLabel(cursorTick, latestInfo.time_unit) : (drawing.cursor ? `cursor: ${drawing.cursor.label}` : '');
+    rangeEl.textContent = drawing.range;
+    cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
+    cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';

@@ -425,7 +425,7 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_the_core_is_refused(coverage_env: Path) -> None:
+def test_pre_sim_change_to_the_core_still_launches(coverage_env: Path) -> None:
     core = coverage_env / "demo.core"
     invoker = _Invoker(coverage_env)
     command = f"echo '# changed' >> {shlex.quote(str(core))}"
@@ -435,9 +435,9 @@ def test_pre_sim_change_to_the_core_is_refused(coverage_env: Path) -> None:
         _build(execution, coverage_env)
         run = execution.run(_run_request(coverage_env))
 
-    assert (run.verdict, run.infrastructure_error) == ("inconclusive", True), run.output
-    assert "Project compile inputs changed during Pre-Sim Commands" in run.output
-    assert invoker.launches == []
+    assert not run.infrastructure_error, run.output
+    assert run.verdict != "inconclusive", run.output
+    assert len(invoker.launches) == 1
 
 
 @pytest.mark.parametrize(
