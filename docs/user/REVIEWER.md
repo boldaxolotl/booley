@@ -118,7 +118,8 @@ your rules and Booley's conflict, yours win.
 `reviews.toml` sits at `config/reviews.toml` in the Booley Directory
 (`.booley/config/reviews.toml` at the top of your Project). It lists, for each
 Target, the reviews Booley runs on it, so you write them once instead of in
-each request. No released version runs them yet. Without the file, a Project
+each request. They drive
+[Reviewed Commits](#ask-for-a-reviewed-commit). Without the file, a Project
 declares no reviews.
 
 A Target's reviews are a `[<target>.review]` table. Its keys:
@@ -169,6 +170,76 @@ is unknown or of the wrong kind, a table or entry names no focus, `spec` is
 not a file of the Project, or a glob in `exclude` or `paths` matches no file
 of the Target or reaches a file outside it. Write the file type
 (`rtl/*.sv`, not `rtl/**`) so a README in `rtl/` is not matched.
+
+## Ask for a Reviewed Commit
+
+A **Reviewed Commit** is a commit whose Declared Reviews ran on its change and
+left nothing you set out to resolve open. Ask the agent: *"Give me a Reviewed
+Commit."* The agent follows its `booley-reviewed-commit` skill and runs every
+review through its `booley_review` MCP tool, which runs `booley review`.
+
+1. The agent commits the work. A review never sees uncommitted changes.
+2. Discovery reviews the files the commit changed since its Base with the
+   Declared Reviews. Only findings the change introduced block the commit.
+3. When nothing is open at or above `resolve`, the commit is Reviewed and the
+   agent reports at once. When no Declared Review covers the change, or a file
+   lost a review it had at the Base, the agent tells you and stops.
+4. Otherwise the agent fixes each finding at or above `resolve`, or proposes a
+   waiver when the finding is wrong, commits, and runs one verify. Verify
+   re-checks only those findings and adds none.
+5. The agent gives you the path of the Review Report and summarizes the
+   waivers first. Anything still open is yours to decide; a new loop on the fix
+   commit is your call.
+
+### What makes a commit Reviewed
+
+The commit's latest Review Run against the default Base, discovery or verify,
+left no finding open at or above `resolve` and had no failed review. These
+never make one:
+
+- a run that reviewed nothing, because no Declared Review covers a changed file;
+- a run in which a changed file lost a Declared Review it had at the Base;
+- a verify run that did not re-check a covered file changed since discovery;
+- a run with a requested `--base`.
+
+### The Review Report
+
+Each Review Run writes a Review Report to `common/reviews/<commit>/<run id>.md`
+in the Main Booley Directory (`.booley/common/reviews/` of the main checkout).
+It lists waivers first, every fix made for a finding, and the changed files no
+Declared Review covers. A verify report also lists every file changed since
+discovery and whether a review read it.
+
+### On the Dashboard
+
+A worktree's header shows `Reviewed <commit> (<kind> Review Run <id>)` for the
+newest Reviewed Commit between HEAD and its Base, and links to its Review
+Report. A Reviewed Commit before the Base is not shown.
+
+### Limits
+
+Review Runs are stored in the clone that ran them, shared by its linked
+worktrees. A Reviewed Commit is local to one clone: another clone, a pull
+request reviewer and CI cannot check it. A rewritten commit (amend, rebase,
+squash) has a new SHA and needs a new review. The verdict is advisory because
+the agent may waive findings, so read the waivers first. It is independent of a
+Measured Commit.
+
+### Running `booley review` yourself
+
+In a container terminal:
+
+```bash
+booley review                                  # discovery on HEAD
+booley review --verify --waive <finding-id> "<reason>"   # re-check once
+booley review --status                         # is HEAD a Reviewed Commit?
+booley review <sha> --base <sha>               # another commit, another Base
+```
+
+It exits 0 when no finding is open (with `--status`, when the commit is
+Reviewed), 1 when a finding is open, and 2 when a review failed or the options
+were refused. Every option is in the
+[CLI reference](CLI-REFERENCE.md#booley-review).
 
 ## Running it yourself
 

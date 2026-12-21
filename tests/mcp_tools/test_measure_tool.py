@@ -14,7 +14,6 @@ import os
 import shutil
 import sys
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -82,8 +81,6 @@ def test_the_tool_is_offered_to_the_developer_agent_only(name: str) -> None:
         }
     )
     named = catalog.Exposure.from_mapping({"BOOLEY_MCP_TOOLS": name})
-    on = frozenset({"reviewed-commits"})
-    developer, nested, named = (replace(e, features=on) for e in (developer, nested, named))
 
     assert visible(developer) and visible(named)
     assert not visible(nested)

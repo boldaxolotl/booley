@@ -323,7 +323,7 @@ _Avoid_: check, gate, acceptance test
 [ADR 0092](adr/0092-measure-commits-against-target-metrics.md) measures commits
 against Target Metrics, and [ADR
 0091](adr/0091-review-commits-outside-measurement.md) reviews them outside that
-measurement (`booley review`, behind the `reviewed-commits` Feature Flag).
+measurement (`booley review`).
 
 **Metric-Driven Development**:
 Accepting work by measuring a commit against its Project's **Target Metrics**

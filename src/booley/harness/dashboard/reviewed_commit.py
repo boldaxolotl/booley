@@ -1,17 +1,14 @@
-"""Per-worktree Reviewed Commit status for the Dashboard, gated by ``reviewed-commits``."""
+"""Per-worktree Reviewed Commit status for the Dashboard."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
 
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.booley_dir import BooleyPaths
 from booley.harness.dashboard.measurement import SHORT, first_parent_history
 from booley.review.review_run import deciding_run, load_review_runs
 from booley.runtime.pinned_history import FileCommitError, raw_git
-
-FLAG = "reviewed-commits"
 
 
 @dataclass(frozen=True)
@@ -25,9 +22,7 @@ class ReviewStatus:
 def read_review_status(
     worktree: Path, *, main_booley_dir: Path | None = None
 ) -> ReviewStatus | None:
-    """Newest Reviewed Commit in first-parent history when ``reviewed-commits`` is enabled."""
-    if not feature_enabled(FLAG, readable_features(worktree)):
-        return None
+    """Newest Reviewed Commit in first-parent history."""
     try:
         head = (
             raw_git(worktree, "rev-parse", "--verify", "HEAD^{commit}")

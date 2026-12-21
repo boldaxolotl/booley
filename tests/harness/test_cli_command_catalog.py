@@ -22,6 +22,7 @@ PUBLIC_COMMANDS: list[str] = [
     "doctor",
     "flow",
     "measure",
+    "review",
     "specialist",
     "worktree",
     "cheat",
@@ -39,9 +40,9 @@ PUBLIC_COMMANDS: list[str] = [
 
 
 GROUPS = {
-    "Sandbox": PUBLIC_COMMANDS[:6],
-    "Host or Sandbox": PUBLIC_COMMANDS[6:12],
-    "Host": PUBLIC_COMMANDS[12:],
+    "Sandbox": PUBLIC_COMMANDS[:7],
+    "Host or Sandbox": PUBLIC_COMMANDS[7:13],
+    "Host": PUBLIC_COMMANDS[13:],
 }
 
 

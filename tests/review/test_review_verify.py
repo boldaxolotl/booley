@@ -16,7 +16,6 @@ import pytest
 from booley.harness.dashboard.reviewed_commit import read_review_status
 from booley.measurement.base import Base
 from booley.review.review_run import VerifyFacts, verify_document
-from tests.conftest import FeatureFlagHelper
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.review.test_review_command import (
     A_V2,
@@ -56,13 +55,12 @@ def verdict(finding_id: str, status: str, ruling: str | None = None) -> dict[str
 def discovered(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     answer: Any,
     reviews: str = BUGS.format(resolve="major"),
 ) -> tuple[Path, str, dict[str, Any]]:
     """A Project with one discovery run of its commit ``A``: ``(root, A, run)``."""
-    root = project_on_main(tmp_path, flags, reviews)
+    root = project_on_main(tmp_path, reviews)
     write(root / "rtl" / "a.sv", A_V2)
     first = commit_all(root, "Edit a")
     agent.answer(answer)
@@ -156,7 +154,6 @@ def assert_sections(
 def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
     scenario: str,
@@ -166,9 +163,7 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     status_exit: int,
 ) -> None:
     """AC1, AC3, AC4, AC5, AC6: each prior finding is fixed, waived or open; none is added."""
-    root, first, run = discovered(
-        tmp_path, monkeypatch, feature_flags, agent, {"issues": DISCOVERED}
-    )
+    root, first, run = discovered(tmp_path, monkeypatch, agent, {"issues": DISCOVERED})
     ids = ids_of(with_older_field(root, first, run))
     write(root / "rtl" / "a.sv", FIX_1)
     first_fix = commit_all(root, "Fix 1")
@@ -264,7 +259,6 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
 def test_verify_refusals_exit_two_and_store_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
     scenario: str,
@@ -275,9 +269,9 @@ def test_verify_refusals_exit_two_and_store_nothing(
     answer: Any = {"issues": [] if scenario == "nothing-open" else DISCOVERED}
     if scenario == "errored-discovery":
         answer = RuntimeError("model unavailable")
-    root, _first, run = discovered(tmp_path, monkeypatch, feature_flags, agent, answer, reviews)
+    root, _first, run = discovered(tmp_path, monkeypatch, agent, answer, reviews)
     if scenario == "no-discovery":
-        root = project_on_main(tmp_path / "other", feature_flags, reviews)
+        root = project_on_main(tmp_path / "other", reviews)
     ids = ids_of(run) if run and run["reviews"][0]["introduced"] else {RESET: "x"}
     first_id = ids.get(RESET, "x")
     write(root / "rtl" / "a.sv", FIX_1)
@@ -326,7 +320,6 @@ def test_verify_refusals_exit_two_and_store_nothing(
 def test_status_follows_the_stored_runs(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
@@ -339,12 +332,7 @@ def test_status_follows_the_stored_runs(
     }
     for index, (name, (answer, expected, line)) in enumerate(cases.items()):
         root, commit, _ = discovered(
-            tmp_path / name,
-            monkeypatch,
-            feature_flags,
-            agent,
-            answer,
-            BUGS.format(resolve="major"),
+            tmp_path / name, monkeypatch, agent, answer, BUGS.format(resolve="major")
         )
         capsys.readouterr()
         assert review(monkeypatch, root, "--status", commit) == expected, name
@@ -360,13 +348,12 @@ def test_status_follows_the_stored_runs(
 def test_the_latest_verify_run_decides_and_a_bad_run_is_an_error(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """AC4, AC5: a waive-only verify on the discovery commit clears it; a later one reopens."""
     root, first, run = discovered(
-        tmp_path, monkeypatch, feature_flags, agent, {"issues": [finding(summary=RESET)]}
+        tmp_path, monkeypatch, agent, {"issues": [finding(summary=RESET)]}
     )
     (finding_id,) = ids_of(run).values()
     cleared = {"verdicts": [verdict(finding_id, "fixed")]}
@@ -401,12 +388,11 @@ def test_the_latest_verify_run_decides_and_a_bad_run_is_an_error(
 def test_the_latest_review_run_of_a_commit_decides(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7928: open, clean, open is not Reviewed; a later passing run of either kind is."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     commit = commit_source(root, A_V2, "Edit a")
     store = root / ".booley" / "common" / "reviews" / commit
     statuses: list[tuple[int, list[str], dict[str, Any], str]] = []
@@ -447,12 +433,11 @@ def test_the_latest_review_run_of_a_commit_decides(
 def test_a_requested_base_never_makes_a_reviewed_commit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7927: a `--base` that empties the change is stored but never decides the commit."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     write(root / "rtl" / "a.sv", A_V2)
     risky = commit_all(root, "Edit a")
     write(root / "docs" / "notes.md", "notes\n")
@@ -489,12 +474,11 @@ def test_a_requested_base_never_makes_a_reviewed_commit(
 def test_verify_pairs_only_runs_of_the_same_kind_of_base(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7927: requested and default Base chains stay separate, even at the same sha."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     answer: Any = {"issues": [finding(summary=RESET, line=2)]}
@@ -525,13 +509,12 @@ def test_verify_pairs_only_runs_of_the_same_kind_of_base(
 def test_a_requested_base_verify_stays_apart_from_the_default_base(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7927: a requested verify skips default runs, and a clean one is not Reviewed."""
     answer: Any = {"issues": [finding(summary=RESET, line=2)]}
-    root, commit, default = discovered(tmp_path, monkeypatch, feature_flags, agent, [answer])
+    root, commit, default = discovered(tmp_path, monkeypatch, agent, [answer])
     capsys.readouterr()
 
     assert review(monkeypatch, root, "--verify", "--base", "main") == 2
@@ -576,12 +559,11 @@ def test_the_run_stored_last_decides_when_runs_overlap() -> None:
 def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
 ) -> None:
     """AC4: the report of a fix lists the waivers of its ancestors' verify runs, not a sibling's."""
     root, _first, run = discovered(
-        tmp_path, monkeypatch, feature_flags, agent, {"issues": [finding(summary=RESET, line=2)]}
+        tmp_path, monkeypatch, agent, {"issues": [finding(summary=RESET, line=2)]}
     )
     finding_id = ids_of(run)[RESET]
     refused: Any = {"verdicts": [verdict(finding_id, "still_open", "weak")]}
@@ -608,7 +590,6 @@ def test_the_report_chains_earlier_verify_runs_of_ancestors_only(
 def test_review_and_verify_store_in_main(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
 ) -> None:
     import shutil
@@ -616,7 +597,7 @@ def test_review_and_verify_store_in_main(
     from booley.harness.review_command import ReviewRequest, run_review
     from booley.harness.review_support import load_live_settings
 
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     linked = tmp_path / "linked"
     git(root, "worktree", "add", "-q", "-b", "wt-feature", str(linked), "main")
     write(linked / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="minor"))
@@ -660,7 +641,6 @@ def test_review_and_verify_store_in_main(
 def test_verify_regrade_updates_blocking_and_reports(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811 - pytest fixture parameter shadows imported fixture
     capsys: pytest.CaptureFixture[str],
     resolve: str,
@@ -673,7 +653,6 @@ def test_verify_regrade_updates_blocking_and_reports(
     root, _first, run = discovered(
         tmp_path,
         monkeypatch,
-        feature_flags,
         agent,
         {"issues": [finding(summary=RESET, severity="MAJOR", line=2)]},
         BUGS.format(resolve=resolve),
@@ -745,7 +724,6 @@ def fixed_source(name: str, round_: int) -> str:
 def fix_after_discovery(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     case: str,
 ) -> tuple[Path, str, list[dict[str, Any]], list[str]]:
@@ -755,7 +733,7 @@ def fix_after_discovery(
     """
     waived = case == "waived-other-file"
     reviews = BUGS.format(resolve="major") + 'tb = ["quality"]\n'
-    root = project_on_main(tmp_path, flags, reviews)
+    root = project_on_main(tmp_path, reviews)
     write(root / "rtl" / "a.sv", A_V2)
     paths, answer = ["rtl/a.sv"], [finding(summary=RESET)]
     if waived:
@@ -809,15 +787,12 @@ def assert_reviewed_until_the_run_forgets_its_changes(
 def test_verify_names_the_files_fix_commits_changed_that_no_review_read(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
     case: str,
 ) -> None:
     """#7925: a covered file changed after discovery and not re-checked blocks Reviewed."""
-    root, fix, verdicts, waive = fix_after_discovery(
-        tmp_path, monkeypatch, feature_flags, agent, case
-    )
+    root, fix, verdicts, waive = fix_after_discovery(tmp_path, monkeypatch, agent, case)
     capsys.readouterr()
 
     exit_code = review(monkeypatch, root, "--verify", *waive)
@@ -890,12 +865,11 @@ def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
 def test_a_verify_run_keeps_lost_coverage_from_making_a_reviewed_commit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7936: a commit whose rules loosen the review of a changed file is not Reviewed."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     write(root / "rtl" / "a.sv", A_V2)
     write(root / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="critical"))
     first = commit_paths(root, "Edit", "rtl/a.sv", ".booley/config/reviews.toml")

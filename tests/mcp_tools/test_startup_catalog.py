@@ -363,7 +363,7 @@ async def _assert_server_two(
     await _settle_background_job(client, review_result)
     assert len(calls) > before and "review" in calls[-1].cmd
 
-    # Turning reviewed-commits off while running must not hide or break booley_review until restart.
+    # Turning test-flag off while running must not hide or break booley_review until restart.
     config.write_bytes(b"[flows.sim]\nenabled = false\n[specialists.reviewer]\nenabled = false\n")
     assert "booley_review" in await tools(client)
     before = len(calls)
@@ -381,8 +381,12 @@ async def _assert_server_three(client) -> None:
 
 
 def test_running_server_keeps_startup_catalog_until_restart(
-    project: Path, monkeypatch: pytest.MonkeyPatch
+    project: Path, monkeypatch: pytest.MonkeyPatch, feature_flags
 ) -> None:
+    from booley.mcp import catalog
+
+    monkeypatch.setitem(catalog.GATED_MCP_TOOLS, "booley_review", "test-flag")
+    feature_flags.register("test-flag")
     calls = mcp_runner_fake.install(monkeypatch)
     config = project / "config" / "booley.toml"
     config.parent.mkdir(parents=True, exist_ok=True)
@@ -402,7 +406,7 @@ def test_running_server_keeps_startup_catalog_until_restart(
             config.write_bytes(
                 b"[flows.sim]\nenabled = false\n"
                 b"[specialists.reviewer]\nenabled = false\n"
-                b'[features]\nenable = ["reviewed-commits"]\n'
+                b'[features]\nenable = ["test-flag"]\n'
             )
             await _assert_server_one(client1, calls)
 

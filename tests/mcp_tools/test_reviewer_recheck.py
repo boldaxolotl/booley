@@ -1117,7 +1117,7 @@ def test_developer_agent_supplied_severity_is_rejected() -> None:
     spec_val = Draft202012Validator(flow_schema(ReviewerSpecialist()))
     assert list(spec_val.iter_errors({"recheck": "e.json", "severity": "MINOR"}))
     assert list(spec_val.iter_errors({"recheck": "e.json", "waive": [["f1", "ok", "MINOR"]]}))
-    cli = _build_parser(frozenset({"reviewed-commits"}))
+    cli = _build_parser()
     for parser, argv in (
         (cli, ["review", "--verify", "--severity", "MINOR"]),
         (cli, ["review", "--verify", "--regrade", "MINOR"]),

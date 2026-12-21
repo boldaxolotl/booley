@@ -27,7 +27,6 @@ from booley.runtime import job_records as jobrec
 from booley.runtime.paths import skills_dir
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
-from tests.conftest import FeatureFlagHelper
 from tests.harness.test_measure_cli import dashboard_results, dashboard_session
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.mcp_tools.test_mcp_dispatch import _FakeLifetime, _run_id_from
@@ -208,11 +207,10 @@ def finalize(run_id: str, exit_code: int, second: int) -> None:
 def test_a_review_job_polls_progress_then_the_cli_result(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
+    root = project_on_main(tmp_path, TWO_REVIEWS)
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     agent.answer({"bugs-checklist+bugs-hunt": {"issues": [finding()]}, "*": {"issues": []}})
@@ -277,10 +275,9 @@ def test_a_bad_combination_is_refused_by_the_cli(
     message: str,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
+    root = project_on_main(tmp_path, TWO_REVIEWS)
 
     assert review(monkeypatch, root, *argv_of(arguments)) == 2
 
@@ -292,10 +289,9 @@ def test_a_bad_combination_is_refused_by_the_cli(
 def test_a_cancelled_review_stops_its_post_setup_hook(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,  # noqa: F811
 ) -> None:
-    root = project_on_main(tmp_path, feature_flags, TWO_REVIEWS)
+    root = project_on_main(tmp_path, TWO_REVIEWS)
     pid_file = tmp_path / "hook.pid"
     hook = root / ".booley" / "config" / "hooks" / "post-setup.py"
     write(hook, HOOK.format(pid=str(pid_file), seconds=2 * hang_guard_s()))

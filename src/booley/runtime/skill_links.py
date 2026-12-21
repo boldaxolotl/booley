@@ -102,7 +102,7 @@ class _Action:
 
 
 #: Packaged skill name -> the Feature Flag that withholds it (ADR 0095).
-GATED_SKILLS: dict[str, str] = {"booley-reviewed-commit": "reviewed-commits"}
+GATED_SKILLS: dict[str, str] = {}
 
 
 def withheld_skills(features: frozenset[str]) -> frozenset[str]:

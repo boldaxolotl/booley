@@ -144,7 +144,7 @@ def utility_tool_def(name: str) -> dict[str, Any]:
 
 
 # Canonical tool name -> the Feature Flag that hides it (ADR 0095).
-GATED_MCP_TOOLS: dict[str, str] = {"booley_review": "reviewed-commits"}
+GATED_MCP_TOOLS: dict[str, str] = {}
 
 
 def gated_off(name: str, features: frozenset[str]) -> bool:

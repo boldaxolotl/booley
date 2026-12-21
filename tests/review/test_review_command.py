@@ -21,17 +21,9 @@ from booley.measurement import base as base_module
 from booley.runtime import auth_token
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.review_change import ReviewChangeError
-from tests.conftest import FeatureFlagHelper
 from tests.mcp_tools.reviewer_support import ScriptedAgent, install_agent, issue
 from tests.review.test_declared_reviews import SIM_CORE_ID, write_project
-from tests.runtime.test_commit_export import (
-    add_gitlink,
-    commit_all,
-    git,
-    make_submodule,
-    new_repository,
-    write,
-)
+from tests.runtime.test_commit_export import add_gitlink, commit_all, git, make_submodule, write
 from tests.sandbox_venue_fake import place
 
 A_V1 = "module a(input logic x);\n  // v1\n  assign y = x;\nendmodule\n"
@@ -90,14 +82,12 @@ def review(monkeypatch: pytest.MonkeyPatch, project: Path, *arguments: str) -> i
         return int(exit_request.code or 0)
 
 
-def project_on_main(tmp_path: Path, flags: FeatureFlagHelper | None, reviews: str) -> Path:
+def project_on_main(tmp_path: Path, reviews: str) -> Path:
     """A committed Project (Targets ``sim_core``, ``sim_fifo``) on ``main``, then ``feature``."""
     root = write_project(tmp_path / "proj", reviews)
     write(root / ".gitignore", "rtl/gen/\n")
     write(root / "rtl" / "a.sv", A_V1)
     write(root / "docs" / "spec.md", SPEC)
-    if flags is not None:
-        flags.enable(root / ".booley", "reviewed-commits")
     git(root, "init", "-q", "-b", "main")
     commit_all(root, "baseline")
     git(root, "checkout", "-q", "-b", "feature")
@@ -138,12 +128,11 @@ def _capture_review_snapshot(params: Any) -> tuple[Path, str, str | None, bool]:
 def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """AC1, AC3, AC4, AC5, AC7: one call for two Targets, none for an unchanged role."""
-    root = project_on_main(tmp_path, feature_flags, TABLE)
+    root = project_on_main(tmp_path, TABLE)
     base = git(root, "rev-parse", "main")
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
@@ -205,14 +194,11 @@ def test_review_runs_needed_reviews_in_the_export_and_keeps_every_run(
 
 
 def test_review_older_commit_ignores_live_worktree_symlink_for_merge_base(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     from tests.conftest import symlink_or_skip
 
-    root = project_on_main(tmp_path, feature_flags, TABLE)
+    root = project_on_main(tmp_path, TABLE)
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     outside = tmp_path / "outside.sv"
@@ -243,7 +229,6 @@ def test_review_older_commit_ignores_live_worktree_symlink_for_merge_base(
 def test_exit_code_follows_open_introduced_findings(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
     answer: Any,
@@ -254,7 +239,7 @@ def test_exit_code_follows_open_introduced_findings(
     outcome: str,
 ) -> None:
     """AC6, AC7: exit 1 for an open introduced finding at or above resolve, 2 for an error."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve=resolve))
+    root = project_on_main(tmp_path, BUGS.format(resolve=resolve))
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
     agent.answer(answer if isinstance(answer, Exception) else {"issues": answer})
@@ -276,10 +261,7 @@ def test_exit_code_follows_open_introduced_findings(
 
 
 def test_a_submodule_pin_move_reviews_the_files_it_changed(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     """AC3 converse: a commit that only moves a pin reviews the Target's files inside it."""
     parent, _, _, _ = make_submodule(tmp_path)
@@ -291,7 +273,6 @@ def test_a_submodule_pin_move_reviews_the_files_it_changed(
     )
     write(parent / ".booley" / "config" / "booley.toml", "[project]\n")
     write(parent / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="major"))
-    feature_flags.enable(parent / ".booley", "reviewed-commits")
     commit_all(parent, "baseline")
     git(parent, "checkout", "-q", "-b", "feature")
     write(parent / "sub" / "lib.v", "module lib;\nendmodule\n")
@@ -316,15 +297,12 @@ SUB_CORE = (
 )
 
 
-def moved_submodule_project(
-    tmp_path: Path, feature_flags: FeatureFlagHelper, path: str, *, nested: bool
-) -> tuple[Path, str]:
+def moved_submodule_project(tmp_path: Path, path: str, *, nested: bool) -> tuple[Path, str]:
     """A project whose Target lists *path* inside a submodule, and a commit moving that pin."""
     parent, _, _, _ = make_submodule(tmp_path)
     write(parent / "sim.core", SUB_CORE.format(path=path))
     write(parent / ".booley" / "config" / "booley.toml", "[project]\n")
     write(parent / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="major"))
-    feature_flags.enable(parent / ".booley", "reviewed-commits")
     commit_all(parent, "baseline")
     git(parent, "checkout", "-q", "-b", "feature")
     if nested:
@@ -338,15 +316,10 @@ def moved_submodule_project(
 
 
 def test_a_nested_submodule_pin_move_reviews_the_files_beneath_it(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     """A nested pin is one changed path: every declared file under it counts as changed."""
-    parent, commit = moved_submodule_project(
-        tmp_path, feature_flags, "sub/inner/deep.v", nested=True
-    )
+    parent, commit = moved_submodule_project(tmp_path, "sub/inner/deep.v", nested=True)
     agent.answer({"issues": []})
 
     assert review(monkeypatch, parent) == 0
@@ -357,13 +330,10 @@ def test_a_nested_submodule_pin_move_reviews_the_files_beneath_it(
 
 
 def test_a_submodule_with_unknown_changes_reviews_every_declared_file_under_it(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     """The Base's pin missing from the submodule must not read as "nothing changed"."""
-    parent, commit = moved_submodule_project(tmp_path, feature_flags, "sub/lib.v", nested=False)
+    parent, commit = moved_submodule_project(tmp_path, "sub/lib.v", nested=False)
     # No public entry point leaves the old pin out of an exportable submodule.
     monkeypatch.setattr(base_module, "_submodule_files", lambda *_: None)
     agent.answer({"issues": []})
@@ -376,13 +346,10 @@ def test_a_submodule_with_unknown_changes_reviews_every_declared_file_under_it(
 
 
 def test_a_failure_before_the_model_call_is_an_error_result_and_the_run_is_stored(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     """AC6: a review that raises is an error result and the run is still stored."""
-    root = project_on_main(tmp_path, feature_flags, TABLE)
+    root = project_on_main(tmp_path, TABLE)
     write(root / "rtl" / "a.sv", A_V2)
     commit = commit_all(root, "Edit a")
 
@@ -437,7 +404,6 @@ BUGS_ONLY = '[sim_core.review]\nrtl = ["bugs"]\n'
 def test_refusals_exit_two_and_store_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
     reviews: str,
@@ -446,7 +412,7 @@ def test_refusals_exit_two_and_store_nothing(
     fragment: str,
 ) -> None:
     """AC6: a refusal before any Reviewer call exits 2 and leaves no Review Run."""
-    root = project_on_main(tmp_path, feature_flags, reviews)
+    root = project_on_main(tmp_path, reviews)
     if scenario == "main":
         git(root, "checkout", "-q", "main")
     else:
@@ -471,12 +437,11 @@ def test_refusals_exit_two_and_store_nothing(
 def test_an_unwritable_store_exits_two_without_a_misleading_summary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """A Review Run that cannot be written is a failure, not a pass."""
-    root = project_on_main(tmp_path, feature_flags, BUGS_ONLY)
+    root = project_on_main(tmp_path, BUGS_ONLY)
     write(root / "rtl" / "a.sv", A_V2)
     commit_all(root, "Edit a")
     write(root / ".booley" / "common" / "reviews", "a file where the folder belongs\n")
@@ -489,13 +454,10 @@ def test_an_unwritable_store_exits_two_without_a_misleading_summary(
 
 
 def test_base_is_normalized_like_measure(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
-    agent: ScriptedAgent,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, agent: ScriptedAgent
 ) -> None:
     """AC2: ``--base`` on another branch becomes its merge-base with the reviewed commit."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     main = git(root, "rev-parse", "main")
     git(root, "checkout", "-q", "-b", "side", "main")
     write(root / "rtl" / "b.sv", "module b;\nendmodule\n")
@@ -520,12 +482,11 @@ def test_base_is_normalized_like_measure(
 def test_target_run_is_not_stored_and_json_prints_the_run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """AC5, AC6: ``--target`` stores nothing; a commit no review covers exits 0."""
-    root = project_on_main(tmp_path, feature_flags, TABLE)
+    root = project_on_main(tmp_path, TABLE)
     write(root / "rtl" / "a.sv", A_V2)
     commit_all(root, "Edit a")
 
@@ -555,23 +516,6 @@ def test_target_run_is_not_stored_and_json_prints_the_run(
     )
 
 
-def test_review_is_absent_while_its_flag_is_off(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    agent: ScriptedAgent,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    """ADR 0095: without ``reviewed-commits`` enabled the command does not exist."""
-    root = new_repository(tmp_path / "proj")
-    write(root / ".booley" / "config" / "booley.toml", "[project]\n")
-    commit_all(root, "baseline")
-
-    assert review(monkeypatch, root) == 2
-
-    assert "invalid choice: 'review'" in capsys.readouterr().err
-    assert agent.calls == []
-
-
 _UNCOVERED = "Changed files no Declared Review covers"
 _NONE_DECLARED = "Not Reviewed: nothing to review: no Declared Review"
 _UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
@@ -595,7 +539,6 @@ _UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
 def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
     declared: bool,
@@ -604,7 +547,7 @@ def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     uncovered: list[str],
 ) -> None:
     """#7935: a run that called no Reviewer is not Reviewed; every report names uncovered files."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     if not declared:
         git(root, "rm", "-q", ".booley/config/reviews.toml")
         git(root, "branch", "-f", "main", commit_all(root, "No reviews", staged_only=True))
@@ -709,7 +652,6 @@ _REDUCED = "Not Reviewed: review coverage reduced"
 def test_a_commit_that_reduces_the_coverage_of_its_changed_files_is_not_reviewed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
     before: str,
@@ -719,7 +661,7 @@ def test_a_commit_that_reduces_the_coverage_of_its_changed_files_is_not_reviewed
     now: list[str | None],
 ) -> None:
     """#7936: a changed file that lost a Declared Review it had at the Base is never Reviewed."""
-    root = project_on_main(tmp_path, feature_flags, before)
+    root = project_on_main(tmp_path, before)
     write(root / "rtl" / "a.sv", A_V2)
     write(root / ".booley" / "config" / "reviews.toml", after)
     git(root, "add", "-f", "rtl/a.sv", ".booley/config/reviews.toml")
@@ -747,12 +689,11 @@ def test_a_commit_that_reduces_the_coverage_of_its_changed_files_is_not_reviewed
 def test_a_commit_that_drops_a_changed_file_from_its_fileset_is_not_reviewed(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    feature_flags: FeatureFlagHelper,
     agent: ScriptedAgent,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     """#7936: the Base resolves against its own export, so a core-file edit counts too."""
-    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    root = project_on_main(tmp_path, BUGS.format(resolve="major"))
     core = (root / "sim.core").read_bytes().replace(b"[rtl/a.sv, ", b"[")
     (root / "sim.core").write_bytes(core)
     write(root / "rtl" / "a.sv", A_V2)
