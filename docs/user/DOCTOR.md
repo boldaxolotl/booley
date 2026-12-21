@@ -44,9 +44,9 @@ Every option of both commands is in the CLI reference:
 Run `booley host doctor` in a host terminal, inside your Project, to check the
 host without changing anything: the Booley install, Docker, the Project
 configuration, the Sandbox Image, the Sandbox's setup, the credential setup of
-each Agent CLI, and Booley UI's relay. It never starts the Sandbox and saves no health record. It
-also runs before `booley bootstrap` and reports a missing or mismatched
-install.
+each Agent CLI, and Booley UI's relay. It never starts the Sandbox and saves
+no health record. It also runs before `booley bootstrap` and reports a missing
+or mismatched install.
 
 Results, [waivers](#doctor-waivers-doctor-waiverstoml), and the exit code work
 as [below](#read-the-result).
