@@ -18,7 +18,6 @@ from booley.flows.sim.record.bundle import (
     verify_build_record,
     verify_pinned_image,
 )
-from booley.flows.sim.record.bundle_store import SharedBuildRecovery, SimulatorBundleStore
 from booley.flows.sim.record.checkpoint import CheckpointRecovery
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
@@ -35,9 +34,11 @@ from booley.flows.sim.record.model import (
 from booley.flows.sim.record.run_directory import RunDirectory
 from booley.flows.sim.record.store_records import (
     RecordWorkExecutor,
+    RecoveredSharedBuild,
     ResumedBuildVerificationError,
     SharedBuildFailure,
     SharedBuildMemo,
+    SharedBuildRecoveryStore,
     SharedReadyBundle,
     authenticate_planning_disclosure,
     blocked_shared_result,
@@ -405,7 +406,7 @@ def _resume_refusal(variant_id: str, reason: str) -> ResumedBuildVerificationErr
 
 def _check_generations(
     variant_id: str,
-    recovered: SharedBuildRecovery,
+    recovered: RecoveredSharedBuild,
     recovery: CheckpointRecovery,
     ran: tuple[Mapping[str, object], ...],
 ) -> tuple[str, str]:
@@ -427,7 +428,7 @@ def _check_generations(
 
 
 def _verify_variant(
-    store: SimulatorBundleStore,
+    store: SharedBuildRecoveryStore,
     variant_id: str,
     recovery: CheckpointRecovery,
     ran: tuple[Mapping[str, object], ...],
@@ -450,7 +451,7 @@ def _verify_variant(
 
 
 def verify_resumed_builds(
-    store: SimulatorBundleStore,
+    store: SharedBuildRecoveryStore,
     manifest: SimulationRecordManifest,
     recovery: CheckpointRecovery,
     *,
@@ -463,12 +464,11 @@ def verify_resumed_builds(
     variant the record never built passes: the resume builds it once. *pinned_root* finds the
     build root of a recorded generation.
     """
-    states = {item.work_item_id: item for item in recovery.items}
+    variants = SimulationRecordManifestView(manifest).build_variant_ids
     unfinished: dict[str, None] = {}
     ran: dict[str, list[Mapping[str, object]]] = {}
-    for work_item in cast(tuple[Mapping[str, object], ...], manifest.document["work_items"]):
-        variant_id = cast(str, work_item["build_variant_id"])
-        item = states[cast(str, work_item["work_item_id"])]
+    for item in recovery.items:
+        variant_id = variants[item.work_item_id]
         if item.state != "complete":
             unfinished[variant_id] = None
         elif item.result is not None and item.result.get("bundle_id") is not None:

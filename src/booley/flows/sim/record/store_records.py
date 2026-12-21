@@ -159,6 +159,14 @@ class RecoveredSharedBuild(Protocol):
     def build_execution(self) -> Mapping[str, object] | None: ...
 
 
+class SharedBuildRecoveryStore(Protocol):
+    """Structural view of ``SimulatorBundleStore.recover_shared_build``."""
+
+    def recover_shared_build(
+        self, build_variant_id: str, producer_invocation_id: int | None
+    ) -> RecoveredSharedBuild | None: ...
+
+
 class SharedBuildMemo(Generic[_StateT]):
     """Single per-record, per-variant shared-build memo for all Simulation Record executors."""
 

@@ -64,9 +64,9 @@ if TYPE_CHECKING:
     from .execution.record_executor import SimulationRecordExecutor
     from .flow import OrdinarySimulationRecordPlanning, PlannedTarget, PreparedSimulationEndpoint
     from .record import SimulationRecordPolicy
-    from .record.bundle_store import SimulatorBundleStore
     from .record.checkpoint import CheckpointRecovery
     from .record.coordinator import ResumedBuildCheck
+    from .record.store_records import SharedBuildRecoveryStore
     from .test_run_invocation import TestRunInvocation
 
 
@@ -419,7 +419,7 @@ class SimulationRecordResumeMixin:
         executor = self._ordinary_simulation_record_executor()
 
         def check(
-            store: SimulatorBundleStore,
+            store: SharedBuildRecoveryStore,
             manifest: SimulationRecordManifest,
             recovery: CheckpointRecovery,
         ) -> None:

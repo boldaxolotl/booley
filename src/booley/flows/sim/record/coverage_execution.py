@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.directories import make_directories
@@ -98,10 +98,10 @@ from .store_records import (
     BuildFailureInfo,
     CoverageBundleVerificationError,
     RecordWorkExecutor,
-    RecoveredSharedBuild,
     SettledSharedBuild,
     SharedBuildFailure,
     SharedBuildMemo,
+    SharedBuildRecoveryStore,
     SharedReadyBundle,
     blocked_shared_result,
     capture_build_execution,
@@ -437,16 +437,8 @@ def _verify_pinned_build(
         raise CoverageBundleVerificationError(str(exc)) from exc
 
 
-class _SharedBuildRecoveryStore(Protocol):
-    """Structural view of ``SimulatorBundleStore.recover_shared_build``."""
-
-    def recover_shared_build(
-        self, build_variant_id: str, producer_invocation_id: int | None
-    ) -> RecoveredSharedBuild | None: ...
-
-
 def verify_resumed_coverage_bundle(
-    store: _SharedBuildRecoveryStore,
+    store: SharedBuildRecoveryStore,
     manifest: SimulationRecordManifest,
     recovery: CheckpointRecovery,
     *,
