@@ -834,10 +834,10 @@ def _check_sandbox_memory(
 
 def _implementation_flow_enabled(project: ProjectAudit) -> bool:
     """Whether ``booley.toml`` has a ``[flows.synth]`` or ``[flows.fpga]`` table not set ``enabled = false``."""
-    flows = project.booley_toml.get("flows")
-    return isinstance(flows, dict) and any(
-        name in flows and _flow_enabled(project, name) for name in ("synth", "fpga")
-    )
+    from booley.core.boundary import as_dict
+
+    flows = as_dict(project.booley_toml.get("flows"), default={}) or {}
+    return any(name in flows and _flow_enabled(project, name) for name in ("synth", "fpga"))
 
 
 _MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"

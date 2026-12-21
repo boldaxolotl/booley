@@ -1831,8 +1831,11 @@ def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
         patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
         _edit_booley_toml(booley_dir, "[flows.synth]\n", "[flows.synth]\nenabled = false\n")
-    if row == "unset-fpga-enabled":
-        _edit_booley_toml(booley_dir, "[flows.synth]\n", "[flows.fpga]\n\n[flows.synth]\n")
+    if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
+        fpga_enabled = "" if row == "unset-fpga-enabled" else "enabled = false\n"
+        _edit_booley_toml(
+            booley_dir, "[flows.synth]\n", f"[flows.fpga]\n{fpga_enabled}\n[flows.synth]\n"
+        )
     if row == "unset-synth-absent":
         _edit_booley_toml(booley_dir, "[flows.synth]\n", "")
     cgroup = tmp_path / "memory.max"
