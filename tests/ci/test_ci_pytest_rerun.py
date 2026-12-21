@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -81,15 +82,13 @@ _CASES = {
             "-n",
             "2",
             "-p",
-            "ci_pytest_shard",
-            "--ci-shard-group",
-            "g",
-            "--ci-shard-count",
-            "1",
-            "--ci-shard-index",
-            "3",
+            "ci_shard_manifest",
             "--ci-shard-manifest",
             "m.json",
+            "--splits",
+            "1",
+            "--group",
+            "3",
         ],
     ),
     "class-collection-error": (
@@ -156,7 +155,7 @@ def _run(
     }
     env.update(
         CASE_DIR=str(work),
-        PYTHONPATH=os.pathsep.join([str(_SCRIPTS), str(work)]),
+        PYTHONPATH=os.pathsep.join([str(_SCRIPTS), str(_ROOT / "src"), str(work)]),
         GITHUB_STEP_SUMMARY=str(work / "summary.md"),
         COVERAGE_FILE=str(work / ".coverage.1"),
     )
@@ -238,6 +237,39 @@ def test_rerun_absorbs_a_flake_and_reports_a_repeated_failure(
             assert _children(work, name) == ["failure", "rerunFailure"]
             assert f"Failed again: `{test_id}`" in summary
     assert "skipped on rerun" in (work / "junit.xml").read_text(encoding="utf-8")
+
+
+def test_a_later_shard_reruns_its_failed_test(tmp_path: Path) -> None:
+    durations = tmp_path / "durations.json"
+    recorded = {"pkg/test_case.py::test_steady": 2.0, "pkg/test_case.py::test_flaky": 1.0}
+    durations.write_bytes(json.dumps(recorded).encode())
+    source = """
+
+def test_steady():
+    attempt("test_steady")
+
+
+def test_flaky():
+    assert not attempt("test_flaky")[0], "flaked"
+"""
+    args = [
+        *("-n", "2", "-p", "ci_shard_manifest"),
+        f"--ci-shard-manifest={tmp_path / 'm.json'}",
+        *("--splits", "2", "--group=2"),
+        *("--splitting-algorithm", "least_duration"),
+        *("--durations-path", str(durations)),
+        *("--store-durations", "--clean-durations"),
+    ]
+    work = tmp_path / "w"
+    code, output, summary = _run(work, source, args)
+    seen = _log(work)
+
+    assert code == 0, output
+    assert set(seen) == {"test_flaky"}
+    assert seen["test_flaky"][0].startswith("gw")
+    assert seen["test_flaky"][1:] == ["serial"]
+    assert "Passed on rerun: `pkg/test_case.py::test_flaky`" in summary
+    assert list(json.loads(durations.read_bytes())) == ["pkg/test_case.py::test_flaky"]
 
 
 @pytest.mark.parametrize("case", list(_CASES))

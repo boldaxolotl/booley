@@ -2,12 +2,12 @@
 
 Why the `Tests` workflow (`.github/workflows/test.yml`) runs what it runs. The
 job selection itself is code: read `.github/scripts/ci_changes.py` (categories
-and `required_jobs`), `ci_flake_stress.py`, `ci_pytest_shard.py`,
-`ci_pytest_rerun.py`, `ci_flake_ledger.py`, and `ci_flaky_quarantine.py` for the
-mechanics. Local checks
-and the path from branch to `main` are in
-[CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md), the merge queue in
-[merge-queue.md](../../docs/internals/agents/merge-queue.md), Renovate in
+and `required_jobs`), `ci_flake_stress.py`, `ci_shard_manifest.py`,
+`ci_test_shards.py`, `ci_pytest_rerun.py`, `ci_flake_ledger.py`, and
+`ci_flaky_quarantine.py` for the mechanics. Local checks and the path from
+branch to `main` are in [CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md),
+the merge queue in [merge-queue.md](../../docs/internals/agents/merge-queue.md),
+Renovate in
 [dependency-updates.md](../../docs/internals/agents/dependency-updates.md),
 releases in [RELEASES.md](../../docs/internals/RELEASES.md), and the image
 checks in [session-runtime.toml](../contracts/session-runtime.toml).
@@ -66,10 +66,10 @@ which stays path-gated on every event. It catches what the queue cannot: a
 classifier that skipped a needed job, a manual incident merge, and drift in
 runners, toolchains, or unpinned dependencies. `main` evidence comes from it.
 It also refreshes the `main`-scoped pip and Rust caches and produces the
-complete-run artifacts the [timing models](#shard-safety-and-timing-models) are refreshed from.
-Until that night's run, a pull request's first run after a dependency merge
-restores an older pip entry by prefix, purges it, and reinstalls (see
-[pip cache](#pip-cache)).
+`pytest-durations` artifact that [later runs shard
+with](#shard-safety-and-durations). Until that night's run, a pull request's
+first run after a dependency merge restores an older pip entry by prefix, purges
+it, and reinstalls (see [pip cache](#pip-cache)).
 
 ## Sandbox-only tests
 
@@ -154,59 +154,25 @@ The guard watches `subprocess.Popen` in the test process. It does not see a
 `docker` started by a child process the test runs, a shell command line
 (`shell=True`), `os.system`, `os.posix_spawn`, or `os.exec*`.
 
-## Shard safety and timing models
+## Shard safety and durations
 
-`ci_pytest_shard.py` collects the eligible tests on every runner. Timings
-influence balance only: a new or unknown test always lands in a shard. Each
-verifier fails if a test is omitted, duplicated, or collected differently by two
-shards.
+The sharded pytest jobs split with `pytest-split` (`least_duration`: longest
+first into the lightest shard). `ci_shard_manifest.py` only records each shard's
+eligible tests, its selected tests, and the digest of the durations file it
+split with. Each leg's verifier (`ci_test_shards.py`) fails if a test is omitted
+or selected twice, a shard is missing, the shards collected different sets, or
+they split with different durations.
 
-`windows-test-timings.json` and `linux-test-timings.json` hold call-time weights
-(the median call time of an eligible test, kept only above the one-second
-default). Shard timing files are in the `shard-<group>-<index>` artifacts. The
-coverage run's files include tracing overhead, so refresh
-`linux-test-timings.json` from the Ubuntu 3.11 files (`shard-linux-3.11-<index>`),
-not the coverage ones. `windows-test-timings.json` holds only tests of
-[OS-specific](#os-specific-tests) modules and is refreshed from the
-`shard-windows-<index>` files. `flake-stress` estimates a changed module's run
-time from both models.
-
-`.github/scripts/ci_linux_timing_model.py` writes `linux-test-timings.json` from
-the runs it is given, with weights rounded to milliseconds. A test absent from
-all of those runs gets no entry. Build it from the 10 latest successful `Tests`
-runs of merge queue branches that ran the three default Ubuntu 3.11 shards. This
-command skips runs without all three shard artifacts, and builds only when it
-has 10:
-
-```bash
-timings="$(mktemp -d)"
-runs=()
-for run in $(gh run list --workflow test.yml --status success --limit 100 \
-  --json databaseId,headBranch --jq '.[]
-    | select(.headBranch | startswith("mergify/merge-queue/"))
-    | .databaseId'); do
-  gh run download "$run" --pattern 'shard-linux-3.11-*' --dir "$timings/$run" ||
-    continue
-  if [ -f "$timings/$run/shard-linux-3.11-0/test-timings.json" ] &&
-    [ -f "$timings/$run/shard-linux-3.11-1/test-timings.json" ] &&
-    [ -f "$timings/$run/shard-linux-3.11-2/test-timings.json" ]; then
-    runs+=("$timings/$run")
-    [ "${#runs[@]}" -eq 10 ] && break
-  fi
-done
-[ "${#runs[@]}" -eq 10 ] && python .github/scripts/ci_linux_timing_model.py \
-  --output .github/ci/linux-test-timings.json "${runs[@]}"
-```
-
-Each directory argument holds one run, as
-`shard-linux-3.11-<index>/test-timings.json` for every index below
-`--shard-count` (default: the default Ubuntu 3.11 shard count). The script
-exits 2 and leaves the output unchanged when one of those files is missing,
-unreadable, or not a schema-1 timing file.
-
-Refresh the model when, in a `Tests` run, the slowest Ubuntu 3.11 shard step
-takes more than 1.2 times as long as the fastest one, and after a change that
-adds or removes many slow tests.
+Durations come from CI runs, not from the repository. `test-verify` in a `main`
+run (the nightly or a manual run) merges the Windows and Ubuntu 3.11 shards'
+measured times into the `pytest-durations` artifact, unless that run picked one
+complete-suite Ubuntu job. Coverage shards record none: tracing would inflate
+them. Each run takes the newest such artifact of this repository's `main` once
+(`ci_durations.py`) and stages it for all its shards; `flake-stress` estimates
+a changed module's run time from the same files. With no artifact, or for a
+test it does not list, `pytest-split` weighs tests equally (an unlisted test
+gets the mean of the listed tests it collected), so every collected test still
+runs. `flake-stress` then charges one second per test function.
 
 ## Shard counts and benchmarks
 
@@ -225,8 +191,8 @@ The merge queue retries nothing, so one rare test failure would eject a PR or
 batch. The pytest steps of the `docs-check`, `test`, and `coverage-shards` jobs
 therefore run through `.github/scripts/ci_pytest_rerun.py`; other jobs do not
 rerun. When a run ends with test failures or errors, it reruns only the failed
-test ids once, in a separate serial pytest
-process (`-n 0`, no shard options). The rerun keeps the mark expression,
+test ids once, in a separate serial pytest process (`-n 0`, without the
+`pytest-split` and shard manifest options). The rerun keeps the mark expression,
 per-test timeout, and time scale. The job passes when every rerun passes, or
 when only [quarantined](#quarantine-of-flaky-tests) tests fail again.
 
@@ -359,9 +325,8 @@ in `Tests` runs 46577123543 and 46578790064 (2026-12-01). Their slowest Windows
 shard step, which shares the limit, took 9.9 minutes (595 s). The limit equals
 the coverage shards' limit. The 12-minute limit of the focused compatibility
 step stays: it is not a shard, and its slowest run among the 47 latest `Tests`
-runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive after a
-[model refresh](#shard-safety-and-timing-models), take `Tests` runs that used
-the new model, read each job's step times from
+runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive, take recent
+`Tests` runs, read each job's step times from
 `gh api 'repos/{owner}/{repo}/actions/runs/<id>/jobs?per_page=100'`, and take
 1.3 times the largest Ubuntu `completed_at - started_at` of
 `Run duration-balanced shard`, rounded up to a whole minute. The Windows shard

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.harness import booley as cli
+from booley.harness import endpoint_cmd
 from booley.mcp.registry import McpToolInfo
 
 
@@ -47,7 +48,7 @@ def routes(
 def endpoint_class(info: McpToolInfo) -> type:
     """The class of a discovered Flow or Specialist."""
     # Dispatch's loader is the only code that maps a discovered tool to its class.
-    loaded = cli._load_mcp_tool_class(info)
+    loaded = endpoint_cmd.load_mcp_tool_class(info)
     assert loaded is not None, info.name
     return loaded
 

@@ -400,8 +400,9 @@ bullet verbatim (omit it only when worktree guidance is irrelevant), the
 "If `booley_status` is absent…"); Doctor warns if the "Inside the Sandbox"
 bullet goes missing. Keep the RISC-V reference-docs bullet only when
 `booley.toml` selects `booley-sandbox-riscv`. Add the Metric-Driven Development
-bullet verbatim unless the file already contains `booley cheat --metrics`, for
-every row 15 fate that leaves a canonical file.
+bullet verbatim unless the file already contains `booley cheat --metrics`, and
+the Booley docs bullet verbatim unless it already contains
+`booley.dev/llms.txt`, for every row 15 fate that leaves a canonical file.
 
 **Content.** Only concrete, durable facts that change RTL work, in Booley's
 canonical terms. Gotchas come from an existing instruction file or the user's

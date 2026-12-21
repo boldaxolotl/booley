@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
@@ -167,6 +168,60 @@ def _effective_report_root(
     return str(parent / leaf)
 
 
+_COVERAGE_EDIT_WARNING = (
+    "Editing this Target's `.core`, RTL or testbench sources before its coverage build "
+    "has compiled invalidates the run; to be safe, wait until the simulation is running, "
+    "or, if you cannot tell, until the Job finishes."
+)
+_RESUME_PROBE_MAX_BYTES = 1024 * 1024
+# Whether each resumed Job's checkpoint is a coverage one, by run_id.
+_resumed_coverage: dict[str, bool] = {}
+
+
+def _resume_from_arg(argv: Sequence[str]) -> str | None:
+    """Return the last ``--resume-from`` value on *argv*, or ``None``."""
+    checkpoint: str | None = None
+    for index, arg in enumerate(argv):
+        if arg == "--resume-from" and index + 1 < len(argv):
+            checkpoint = argv[index + 1]
+        elif arg.startswith("--resume-from="):
+            checkpoint = arg.partition("=")[2]
+    return checkpoint
+
+
+def _checkpoint_is_coverage(path: Path) -> bool:
+    """Read a checkpoint for presentation only; an unreadable or oversized one is not coverage."""
+    try:
+        # A FIFO or device would block the render.
+        if not path.is_file() or path.stat().st_size > _RESUME_PROBE_MAX_BYTES:
+            return False
+        document: Any = json.loads(path.read_bytes())
+        return document["checkpoint"]["workload"]["coverage"] is True
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def _coverage_edit_warning(rec: jobrec.JobRecord) -> str | None:
+    """The source-edit warning for a coverage Job; ``None`` for any other Job."""
+    if rec.endpoint != "sim":
+        return None
+    argv = rec.argv[: rec.argv.index("--")] if "--" in rec.argv else rec.argv
+    if "--coverage" in argv or "--cov" in argv:
+        return _COVERAGE_EDIT_WARNING
+    call = jobrec.call_input(rec.argv)
+    if call.get("coverage") is True:
+        return _COVERAGE_EDIT_WARNING
+    # A resume takes its coverage policy from the record, not from a flag.
+    checkpoint = _resume_from_arg(argv)
+    if checkpoint is None and isinstance(call.get("resume_from"), str):
+        checkpoint = call["resume_from"]
+    if checkpoint is None:
+        return None
+    if rec.run_id not in _resumed_coverage:
+        _resumed_coverage[rec.run_id] = _checkpoint_is_coverage(Path(checkpoint))
+    return _COVERAGE_EDIT_WARNING if _resumed_coverage[rec.run_id] else None
+
+
 def _execution_context_lines(
     run_id: str, record: jobrec.JobRecord | None = None, *, is_flow: bool | None = None
 ) -> tuple[str, ...]:
@@ -182,6 +237,8 @@ def _execution_context_lines(
         lines.append(f"Target: {targets}")
     if report_root := _effective_report_root(rec, located, is_flow=is_flow):
         lines.append(f"report_root: {report_root}")
+    if warning := _coverage_edit_warning(rec):
+        lines.append(warning)
     return tuple(lines)
 
 
@@ -470,9 +527,10 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
         progress = (
             running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
         )
-        return (
-            text if progress is None else f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
-        )
+        if progress is not None:
+            text = f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
+        warning = _coverage_edit_warning(rec)
+        return text if warning is None else f"{text}. {warning}"
 
     sections: list[str] = []
     if outcome.running:

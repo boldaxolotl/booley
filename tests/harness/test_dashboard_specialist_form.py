@@ -32,7 +32,6 @@ FULLEST = {
     "scope": "fifo.v,ctl.v",
     "instruction": "mind resets",
     "more": "on",
-    "max_turns": "12",
     "timeout": "45m",
 }
 
@@ -40,7 +39,6 @@ COVERAGE_FULLEST = {
     "coverage_record": ".booley/build/flow-reports/sim/3/targets/sim_fifo/coverage.json",
     "instruction": "focus the FIFO",
     "more": "on",
-    "max_turns": "9",
     "timeout": "20m",
 }
 
@@ -109,9 +107,11 @@ def test_reviewer_form_writes_every_value_as_one_command_word():
     assert form.argv(FULLEST) == tuple(
         shlex.split(
             "--category rtl --focus spec --spec docs/spec.md --scope fifo.v,ctl.v"
-            " --instruction 'mind resets' --max-turns 12 --timeout 45m"
+            " --instruction 'mind resets' --timeout 45m"
         )
     )
+    # A stale value from an older form never becomes a removed option.
+    assert "--max-turns" not in form.argv({**FULLEST, "max_turns": "12"})
     # A value starting with a dash is one value, never an option.
     assert "--instruction=--dry-run" in form.argv({**FULLEST, "instruction": "--dry-run"})
 
@@ -134,16 +134,17 @@ def test_every_builtin_specialist_option_is_on_its_form_or_hidden():
 
 def test_coverage_form_writes_the_record_and_the_optional_words():
     form = CoverageAnalystForm()
-    assert [field.dest for field in form.fields({"more": "on"})][-2:] == ["max_turns", "timeout"]
+    assert [field.dest for field in form.fields({"more": "on"})][-2:] == ["more", "timeout"]
     assert form.refusal({"coverage_record": "  "}) == "Choose a Coverage Record"
     assert form.refusal(COVERAGE_FULLEST) == ""
     assert form.argv({"coverage_record": "a/coverage.json"}) == ("--record", "a/coverage.json")
     assert form.argv(COVERAGE_FULLEST) == tuple(
         shlex.split(
             f"--record {COVERAGE_FULLEST['coverage_record']} --instruction 'focus the FIFO'"
-            " --max-turns 9 --timeout 20m"
+            " --timeout 20m"
         )
     )
+    assert "--max-turns" not in form.argv({**COVERAGE_FULLEST, "max_turns": "9"})
     assert "--instruction=--x" in form.argv({**COVERAGE_FULLEST, "instruction": "--x"})
 
 
