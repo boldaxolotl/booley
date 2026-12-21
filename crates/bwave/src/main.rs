@@ -6,6 +6,7 @@
 //! `bwave wave foo.fst -t 100:200`, …). Narrative and per-command help
 //! moved to embedded docs (`bwave docs`) in Phase 3.
 
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{self, BufReader, Write};
 use std::path::Path;
@@ -17,6 +18,8 @@ use std::os::fd::AsRawFd;
 use std::os::unix::fs::FileTypeExt;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
+
+mod registered_trace;
 
 use bwave::cache::{
     diff_from_cache, distance_from_cache, find_stuck_from_cache, find_value_from_cache,
@@ -1638,6 +1641,121 @@ fn run_skill() {
     }
 }
 
+/// Subcommands that take a store and resolve `@ALIAS` or the default session.
+const QUERY_SUBCOMMANDS: [&str; 11] = [
+    "list", "signal", "wave", "value", "find", "sample", "diff", "distance", "stats", "overview",
+    "stuck",
+];
+/// Subcommands that take no store; a leading `@ALIAS` is ignored.
+const META_SUBCOMMANDS: [&str; 4] = ["build", "schema", "docs", "skill"];
+
+/// A store extension names a store; without an alias an existing path does too.
+fn names_a_store(token: &str, alias: bool) -> bool {
+    (!alias && Path::new(token).exists())
+        || [".fst", ".vcd", ".bwave"]
+            .iter()
+            .any(|extension| token.ends_with(extension))
+}
+
+/// Whether the first positional token of a subcommand names a store. Options
+/// before it skip the values their `Arg` takes.
+fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString], alias: bool) -> bool {
+    let mut index = 0;
+    while let Some(token) = rest.get(index) {
+        let token = token.to_string_lossy();
+        if token == "--" {
+            return rest
+                .get(index + 1)
+                .is_some_and(|next| names_a_store(&next.to_string_lossy(), alias));
+        }
+        if !token.starts_with('-') || token == "-" {
+            return names_a_store(&token, alias);
+        }
+        index += 1;
+        let option = match token.strip_prefix("--") {
+            Some(long) if !long.contains('=') => subcommand
+                .get_arguments()
+                .find(|arg| arg.get_long() == Some(long)),
+            Some(_) => None,
+            None if token.chars().count() == 2 => token.chars().nth(1).and_then(|short| {
+                subcommand
+                    .get_arguments()
+                    .find(|arg| arg.get_short() == Some(short))
+            }),
+            None => None,
+        };
+        if let Some(arg) = option.filter(|arg| arg.get_action().takes_values()) {
+            index += arg.get_num_args().map_or(1, |range| range.min_values());
+        }
+    }
+    false
+}
+
+/// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
+/// trace, and `bwave STORE <subcommand>` take its store first, as the wrapper
+/// does: the store lands right after the subcommand, where clap expects it.
+fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -> Vec<OsString> {
+    let token = |args: &[OsString], index: usize| -> Option<String> {
+        args.get(index)?.to_str().map(str::to_string)
+    };
+    let alias = token(&args, 1).and_then(|first| first.strip_prefix('@').map(str::to_string));
+    let at = if alias.is_some() { 2 } else { 1 };
+    let Some(subcommand) = token(&args, at) else {
+        return args;
+    };
+    if alias.is_some() && META_SUBCOMMANDS.contains(&subcommand.as_str()) {
+        args.remove(1);
+        return args;
+    }
+    if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
+        let first_is_store = names_a_store(&subcommand, false)
+            && !META_SUBCOMMANDS.contains(&subcommand.as_str())
+            && !["window", "help"].contains(&subcommand.as_str());
+        if first_is_store
+            && token(&args, 2).is_some_and(|next| QUERY_SUBCOMMANDS.contains(&next.as_str()))
+        {
+            args.swap(1, 2);
+        }
+        return args;
+    }
+    if !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
+        return args;
+    }
+    let help = args[at + 1..]
+        .iter()
+        .take_while(|arg| *arg != "--")
+        .any(|arg| arg == "-h" || arg == "--help");
+    if alias.as_deref() == Some("") {
+        eprintln!(
+            "ERROR: Empty alias '@'. Use @ALIAS, or omit the alias to use the last registered trace."
+        );
+        process::exit(1);
+    }
+    command.build();
+    let explicit = command
+        .find_subcommand(&subcommand)
+        .is_some_and(|sub| has_explicit_store(sub, &args[at + 1..], alias.is_some()));
+    // Help needs no default session; an alias still resolves (and can fail) as in the wrapper.
+    let trace = if alias.is_none() && (help || explicit) {
+        None
+    } else {
+        Some(
+            registered_trace::resolve(alias.as_deref()).unwrap_or_else(|message| {
+                eprintln!("{message}");
+                process::exit(1);
+            }),
+        )
+    };
+    if alias.is_some() {
+        args.remove(1);
+    }
+    match trace {
+        Some(trace) if !explicit => args.insert(2, trace.into_os_string()),
+        _ => {}
+    }
+    args
+}
+
 fn main() {
     let mut command = Cli::command();
     // Exactly the commands that call `text_format_only`; every other
@@ -1650,7 +1768,9 @@ fn main() {
             })
         });
     }
-    let cli = Cli::from_arg_matches(&command.get_matches()).unwrap_or_else(|error| error.exit());
+    let args = with_registered_trace(std::env::args_os().collect(), &mut command);
+    let cli =
+        Cli::from_arg_matches(&command.get_matches_from(args)).unwrap_or_else(|error| error.exit());
     match cli.command {
         Command::Build(a) => run_build(a),
         Command::List(a) => run_list(a),

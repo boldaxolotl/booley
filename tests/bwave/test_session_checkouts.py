@@ -2,21 +2,24 @@
 
 Registration and resolution run in child processes with an explicit working
 directory and a private temporary directory, the way an agent shell and a traced
-sim run reach the store. No native bwave binary is needed: registration calls
-``register_trace`` (what ``bwave register`` calls after its binary probe) and
-resolution calls ``_resolve_trace`` (what every query calls before the binary).
+sim run reach the store. Registration calls ``register_trace`` (what ``bwave
+register`` calls after its binary probe). Resolution calls ``_resolve_trace`` (what
+every query calls before the binary), and, in the ``native`` cases, runs the native
+binary, which resolves the same store itself.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 
 import pytest
 
 import booley
 from tests.booley_checkouts_support import RUNTIMES, isolate_git, linked_worktree, main_project
+from tests.bwave.native_binary import require_native_binary
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -30,6 +33,9 @@ _REGISTER_AFTER_TMPDIR_CHANGE = (
     "tempfile.tempdir = sys.argv[3]; cli.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
 )
 _RESOLVE = "import sys; from booley.bwave import cli; print(cli._resolve_trace(sys.argv[1:]))"
+# Both resolvers: the wrapper's `_resolve_trace` and the native binary, which loads the
+# fixture's fake waveform and names the trace it chose in its error.
+RESOLVERS = ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
 _REGISTER_MANY = """
 import sys
 from pathlib import Path
@@ -68,8 +74,14 @@ def _register(cwd: Path, env: dict[str, str], trace: Path, alias: str) -> None:
     assert code == 0, err
 
 
-def _resolve(cwd: Path, env: dict[str, str], *query: str) -> Path:
+def _resolve(cwd: Path, env: dict[str, str], *query: str, resolver: str = "wrapper") -> Path:
     """The trace a ``bwave`` query run from *cwd* resolves to."""
+    if resolver == "native":
+        child = run_bounded_child([str(require_native_binary()), *query], cwd=cwd, env=env)
+        assert child.returncode == 1, child.stderr
+        match = re.search(r"cannot load waveform store '([^']+)'", child.stderr)
+        assert match, child.stderr
+        return Path(match.group(1)).resolve()
     code, out, err = _python(_RESOLVE, cwd, env, *query)
     assert code == 0, err
     return Path(out.strip()).resolve()
@@ -94,8 +106,9 @@ def _plain_project(root: Path) -> Path:
 
 
 @pytest.mark.parametrize("runtime", RUNTIMES)
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_each_checkout_resolves_its_own_target_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, runtime: str, resolver: str
 ) -> None:
     main, worktree = linked_worktree(tmp_path, monkeypatch, layout="snapshot", runtime=runtime)
     # One temporary directory for every child: the shared state of one Sandbox.
@@ -108,10 +121,10 @@ def test_each_checkout_resolves_its_own_target_session(
     main_store = _store(main).read_bytes()
     _register(worktree, env, tree_trace, "dut")
 
-    assert _resolve(main, env, "@dut", "list") == main_trace
-    assert _resolve(main, env, "list") == main_trace
-    assert _resolve(worktree, env, "@dut", "list") == tree_trace
-    assert _resolve(worktree, env, "list") == tree_trace
+    assert _resolve(main, env, "@dut", "list", resolver=resolver) == main_trace
+    assert _resolve(main, env, "list", resolver=resolver) == main_trace
+    assert _resolve(worktree, env, "@dut", "list", resolver=resolver) == tree_trace
+    assert _resolve(worktree, env, "list", resolver=resolver) == tree_trace
     assert _store(main).read_bytes() == main_store
 
 
@@ -192,8 +205,9 @@ def test_nested_git_repository_without_a_booley_directory_reads_the_enclosing_st
     assert "No registered alias" in err
 
 
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_outside_a_project_uses_the_temporary_store(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolver: str
 ) -> None:
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     plain = tmp_path / "plain"
@@ -209,7 +223,7 @@ def test_outside_a_project_uses_the_temporary_store(
 
     assert code == 0, err
     assert (later_tmp / "bwave" / "bwave_sessions.json").is_file()
-    assert _resolve(plain, _env(later_tmp), "@dut", "list") == trace
+    assert _resolve(plain, _env(later_tmp), "@dut", "list", resolver=resolver) == trace
     assert not (plain / ".booley").exists()
 
 
