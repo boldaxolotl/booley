@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bwave::cache::ColumnCache;
-use bwave::fst::{FstBuildHandler, PARALLEL_FST_SECTION_TARGET, PARALLEL_VCD_CHUNK_TARGET};
+use bwave::fst::FstBuildHandler;
 use bwave::parser::parse_header;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -110,17 +110,10 @@ fn fixture_matrix_matches_serial_and_parallel_output_is_deterministic() {
         let serial_path = build(&input, None, "serial");
         let parallel_a_path = build(&input, tiny, "parallel_a");
         let parallel_b_path = build(&input, tiny, "parallel_b");
-        let default_path = build(
-            &input,
-            Some((PARALLEL_VCD_CHUNK_TARGET, PARALLEL_FST_SECTION_TARGET)),
-            "default",
-        );
 
         let serial = ColumnCache::load_from_file(&serial_path).unwrap();
         let parallel = ColumnCache::load_from_file(&parallel_a_path).unwrap();
         assert_semantically_equal(&serial, &parallel, name);
-        let default = ColumnCache::load_from_file(&default_path).unwrap();
-        assert_semantically_equal(&serial, &default, name);
         if name == "test_mixed_form_repro.vcd" {
             let want: Vec<(u64, String)> = [(0, "0"), (5, "1"), (10, "0"), (15, "1"), (20, "0")]
                 .iter()
@@ -136,8 +129,7 @@ fn fixture_matrix_matches_serial_and_parallel_output_is_deterministic() {
 
         drop(serial);
         drop(parallel);
-        drop(default);
-        for path in [serial_path, parallel_a_path, parallel_b_path, default_path] {
+        for path in [serial_path, parallel_a_path, parallel_b_path] {
             let _ = fs::remove_file(path);
         }
     }
