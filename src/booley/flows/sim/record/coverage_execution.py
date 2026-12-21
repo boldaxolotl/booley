@@ -631,6 +631,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         recovery: CheckpointRecovery,
         kept: _KeptBuildExpectations,
     ) -> SharedReadyBundle[_CoverageBuildState]:
+        cache = BundleVerificationCache()
+        verify_bundle_in_place(base.bundle, base.result, base.directory, cache)
+        base = replace(base, verification_cache=cache)
         _validate_recovered_ready_bundle(
             request.manifest, variant_id, base.bundle, base.result, kept
         )

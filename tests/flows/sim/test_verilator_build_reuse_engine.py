@@ -324,13 +324,14 @@ def _run(
     *,
     test: str = "smoke",
     options: SimulationOptions | None = None,
+    pin_to: Path | None = None,
 ) -> SimulationTargetOutcome:
-    """Launch one test through the prepared ordinary group path."""
+    """Launch one test through the prepared ordinary group path (pinned in place with *pin_to*)."""
     handle = _select(project)
     execution = SimulationExecution(
         invoke=recorder, options=options or SimulationOptions(timeout_ms=hang_guard_s() * 1000)
     )
-    return run_prepared_group(execution, handle, (test,))
+    return run_prepared_group(execution, handle, (test,), pin_to=pin_to)
 
 
 def _select(project: Path) -> TargetHandle:
@@ -346,6 +347,14 @@ def _current_manifest(project: Path) -> dict[str, object]:
     pointer = json.loads((slot / "current.json").read_text(encoding="utf-8"))
     build_root = slot / "g" / pointer["generation"] / pointer["build_root"]
     return json.loads((build_root / ".booley-build-manifest.json").read_text(encoding="utf-8"))
+
+
+def _tree_state(root: Path) -> dict[str, tuple[int, int]]:
+    """Every path under *root* with its size and modification time."""
+    return {
+        path.relative_to(root).as_posix(): (path.stat().st_size, path.stat().st_mtime_ns)
+        for path in sorted(root.rglob("*"))
+    }
 
 
 def _slot_build_root(project: Path, variant: str = "") -> Path:
@@ -371,11 +380,18 @@ def test_unchanged_verilator_target_reuses_verified_image(
 ) -> None:
     _write_core(verilator_env, options="--timing", make_options=authored)
     recorder = _Recorder(verilator_env)
+    holder = verilator_env.parent / "record"
+    holder.mkdir()
     # The Job's core share differs between runs; it must not change the reuse key.
     monkeypatch.setenv(JOB_THREADS_ENV, "24")
-    first = _run(verilator_env, recorder, test="first")
+    first = _run(verilator_env, recorder, test="first", pin_to=holder)
+    pointer = json.loads(
+        (simulation_build_slot(_select(verilator_env)) / "current.json").read_text()
+    )
+    pinned = simulation_build_slot(_select(verilator_env)) / "g" / pointer["generation"]
+    before = _tree_state(pinned)
     monkeypatch.setenv(JOB_THREADS_ENV, "8")
-    second = _run(verilator_env, recorder, test="second")
+    second = _run(verilator_env, recorder, test="second", pin_to=holder)
     _assert_passed(first)
     _assert_passed(second)
     assert recorder.builds == 1
@@ -383,6 +399,10 @@ def test_unchanged_verilator_target_reuses_verified_image(
     assert second.builds[0].ran is False
     assert second.builds[0].cache_decision.startswith("hit;")
     assert all("IMAGE=OLD" in stdout for stdout in recorder.launches)
+    # The reuse hit and the launch write nothing into the read-only pinned generation.
+    assert _tree_state(pinned) == before
+    if os.name != "nt":
+        assert not pinned.stat().st_mode & 0o222
     manifest = _current_manifest(verilator_env)
     assert manifest["reusable"] is True
     closure = manifest["read_closure"]

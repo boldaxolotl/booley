@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.boundary import BoundaryError, as_str
 from booley.core.directories import make_directories
+from booley.core.file_hash import file_sha256_and_size
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
@@ -252,15 +253,12 @@ class SharedBuildMemo(Generic[_StateT]):
             self._failure[key] = failure
             return SettledSharedBuild(failure=failure)
         assert recovered.bundle is not None and recovered.build_execution is not None
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
         base = SharedReadyBundle(
             recovered.directory,
             recovered.result,
             recovered.bundle,
             recovered.build_execution,
             None,
-            verification_cache=cache,
         )
         ready = recover(base)
         self._ready[key] = ready
@@ -430,13 +428,25 @@ def publish_shared_build_attempt(request: WorkExecutionRequest) -> tuple[Path, B
 def capture_bundle_evidence(
     paths: tuple[Path, ...], source_root: Path, directory: Path, workload: Mapping[str, object]
 ) -> list[dict[str, object]]:
-    """Capture a built image into *directory* between its publication boundaries."""
+    """Copy a built image into *directory* between its publication boundaries."""
     faults.fault_point("before:bundle_evidence")
     artifacts = capture_private_image(
         paths,
         source_root,
         directory,
         cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"]),
+    )
+    faults.fault_point("after:bundle_evidence")
+    return artifacts
+
+
+def hashed_bundle_evidence(
+    paths: tuple[Path, ...], source_root: Path, workload: Mapping[str, object]
+) -> list[dict[str, object]]:
+    """Hash a built image in place between its publication boundaries."""
+    faults.fault_point("before:bundle_evidence")
+    artifacts = hash_launch_image(
+        paths, source_root, cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"])
     )
     faults.fault_point("after:bundle_evidence")
     return artifacts
@@ -1033,7 +1043,7 @@ def bundle_result(
     build_directory: Path,
     build_result: BundleBuildResult,
     bundle: SimulatorBundle,
-    verification: dict[str, object],
+    verification: dict[str, object] | None,
     outcome: SimulationTargetOutcome,
     bindings: tuple[RuntimeInputBinding, ...],
     elapsed: float,
@@ -1425,17 +1435,12 @@ def settled_state(observations: list[dict[str, object]]) -> str:
     return "completed"
 
 
-def capture_private_image(
-    paths: tuple[Path, ...],
-    source_root: Path,
-    destination: Path,
-    runtime_declarations: tuple[Mapping[str, str], ...],
-) -> list[dict[str, object]]:
-    """Copy the build artifacts into *destination* and return their evidence records."""
+def _image_sources(
+    paths: tuple[Path, ...], source_root: Path, runtime_declarations: tuple[Mapping[str, str], ...]
+) -> list[tuple[Path, str]]:
+    """The launch artifacts and runtime inputs of an image, each with its kind."""
     if not paths:
         raise SimulationRecordIntegrityError("successful build has no authenticated image")
-    make_directories(destination.parent)
-    destination.mkdir(mode=0o700, exist_ok=True)
     sources: list[tuple[Path, str]] = []
     executable_assigned = False
     for source in paths:
@@ -1459,7 +1464,39 @@ def capture_private_image(
         sources.append((source_root / relative, "runtime_input"))
     if not executable_assigned:
         raise SimulationRecordIntegrityError("private image has no simulator executable")
-    records = []
+    return sources
+
+
+def hash_launch_image(
+    paths: tuple[Path, ...], source_root: Path, runtime_declarations: tuple[Mapping[str, str], ...]
+) -> list[dict[str, object]]:
+    """Return the evidence records of the build artifacts, hashed where they are."""
+    records: list[dict[str, object]] = []
+    for source, kind in _image_sources(paths, source_root, runtime_declarations):
+        authenticated = _regular_child(source_root, source.relative_to(source_root).as_posix())
+        digest, size = file_sha256_and_size(authenticated)
+        records.append(
+            {
+                "path": authenticated.relative_to(source_root).as_posix(),
+                "bytes": size,
+                "sha256": f"sha256:{digest}",
+                "kind": kind,
+            }
+        )
+    return records
+
+
+def capture_private_image(
+    paths: tuple[Path, ...],
+    source_root: Path,
+    destination: Path,
+    runtime_declarations: tuple[Mapping[str, str], ...],
+) -> list[dict[str, object]]:
+    """Copy the build artifacts into *destination* and return their evidence records."""
+    sources = _image_sources(paths, source_root, runtime_declarations)
+    make_directories(destination.parent)
+    destination.mkdir(mode=0o700, exist_ok=True)
+    records: list[dict[str, object]] = []
     for source, kind in sources:
         authenticated = _regular_child(source_root, source.relative_to(source_root).as_posix())
         target = destination / authenticated.relative_to(source_root)
@@ -1683,6 +1720,8 @@ __all__ = [
     "capture_private_image",
     "claimed_attempt_run_directory",
     "common_record_fields",
+    "hash_launch_image",
+    "hashed_bundle_evidence",
     "link_hook_entries",
     "observation_document",
     "publish_ready_build_result",

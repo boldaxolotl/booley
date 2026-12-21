@@ -8,6 +8,7 @@ are split into those two phases here.
 """
 
 import json
+import os
 import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
@@ -78,6 +79,12 @@ def pinned_generation(
         prepared: Any = SimpleNamespace(work_root=root, build_root=build_root)
         identity = session.pin_generation(prepared, holder)
     return root, identity
+
+
+def assert_read_only(path: Path) -> None:
+    """Assert the pin sealed *path* against writes; Windows has no POSIX permission bits."""
+    if os.name != "nt":
+        assert not path.stat().st_mode & 0o222
 
 
 def without_build_record(process: SubprocessResult) -> SubprocessResult:

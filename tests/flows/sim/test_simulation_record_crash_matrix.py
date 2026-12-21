@@ -155,6 +155,9 @@ class _CrashGroup:
     def bind_authenticated_bundle(self, evidence):
         assert evidence == _build_execution()
 
+    def bind_pinned_generation(self, _generation):
+        return None
+
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
         self.launches.append(1)
         assert (bundle_root / "simv").is_file()
@@ -282,7 +285,7 @@ def test_serial_publication_boundary_resume_matrix(
     full = {result.document["work_item_id"]: result.document for result in handed}
     for work_item_id, result in committed.items():
         assert full[work_item_id]["$schema"] == RESULT_SCHEMA
-        assert full[work_item_id]["bundle_verification"]["verified_after_exit"] is True
+        assert full[work_item_id]["bundle_verification"] is None
         assert all("test_run" in observation for observation in result["observations"])
         attempt = store.work_item_directory(work_item_id) / "attempts"
         attempt /= f"{result['attempt_ordinal']:04d}-{result['attempt_id']}"
