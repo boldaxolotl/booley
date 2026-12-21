@@ -303,6 +303,10 @@ Inside the Waveform Viewer:
 - **Add or remove signals:** click a signal in the **Signals** panel. **View
   changed** in the header opens the changed view; the copy button beside it
   copies its link to share.
+- **Remove rows:** click a row name to select it (`Shift`-click for a range,
+  `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
+  `Backspace`, or right-click and choose **Remove**. `Escape` clears the
+  selection. The view keeps at least one row.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.
