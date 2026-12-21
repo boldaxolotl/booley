@@ -81,7 +81,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import DRY_RUN_HELP, Specialist, UnsupportedAgentOptionError, steer_help
+from .specialist import DRY_RUN_HELP, Specialist, steer_help
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -822,7 +822,6 @@ class ReviewerSpecialist(Specialist):
     accepts_target: bool = False
     non_persisting_dry_run: bool = True
     announce_success_report: bool = True
-    default_max_turns: int = 30
     default_timeout: int = 1800  # 30 min
     min_timeout: int = 600  # 10 min — read-only, faster
 
@@ -1753,7 +1752,6 @@ LOW confidence — downgrade to MINOR or omit.
             disallowed_agent_capabilities=list(self.READ_ONLY_DENY),
             system_prompt=self._build_system_prompt(focus),
             output_format=self._output_format(),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=f"review-{self.args.category}-{focus}",
@@ -1795,9 +1793,6 @@ LOW confidence — downgrade to MINOR or omit.
             if issues is None:
                 return None, output_lines
             issues = self._filter_review_issues(issues, output_lines)
-        except UnsupportedAgentOptionError as exc:
-            output_lines.append(str(exc))
-            return None, output_lines
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             output_lines.append(
                 self._record_review_provider_failure(
@@ -2063,7 +2058,6 @@ LOW confidence — downgrade to MINOR or omit.
             system_prompt=recheck_system_prompt(
                 recheck.category, recheck.focus, waivers=bool(proposals)
             ),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=f"review-recheck-{recheck.category}-{recheck.focus}",
@@ -2080,8 +2074,6 @@ LOW confidence — downgrade to MINOR or omit.
         self.emit_progress(f"re-checking {recheck.category}/{recheck.focus}")
         try:
             output = self._invoke_agent(self._recheck_params(recheck, proposals)).output
-        except UnsupportedAgentOptionError as exc:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             return McpToolResult(
                 exit_code=EXIT_ERROR,

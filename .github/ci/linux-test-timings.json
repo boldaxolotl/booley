@@ -698,7 +698,7 @@
     "tests/harness/test_dashboard_web_run.py::test_run_form_opens_in_place_survives_polls_and_closes_without_side_effects[escape-reviewed]": 7.95,
     "tests/harness/test_dashboard_web_run.py::test_served_app_serves_run_routes_without_feature_flags[no-features]": 2.982,
     "tests/harness/test_dashboard_web_run.py::test_served_app_serves_run_routes_without_feature_flags[unparsable]": 2.566,
-    "tests/harness/test_dashboard_web_run.py::test_specialist_form_keeps_max_turns_and_timeout_under_more_and_shows_its_error": 8.521,
+    "tests/harness/test_dashboard_web_run.py::test_specialist_form_keeps_timeout_under_more_and_shows_its_error": 8.521,
     "tests/harness/test_dashboard_web_run.py::test_specialist_forms_follow_the_values_given": 1.731,
     "tests/harness/test_dashboard_web_run.py::test_submit_starts_a_standalone_job_listed_under_now_as_yours[busy-queue]": 1.95,
     "tests/harness/test_dashboard_web_run.py::test_submit_starts_a_standalone_job_listed_under_now_as_yours[no-handle]": 1.996,
