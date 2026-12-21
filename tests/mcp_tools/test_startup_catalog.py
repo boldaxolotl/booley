@@ -385,6 +385,7 @@ def test_running_server_keeps_startup_catalog_until_restart(
 ) -> None:
     from booley.mcp import catalog
 
+    # GATED_MCP_TOOLS is empty by design; no public entry point gates a tool, so register one.
     monkeypatch.setitem(catalog.GATED_MCP_TOOLS, "booley_review", "test-flag")
     feature_flags.register("test-flag")
     calls = mcp_runner_fake.install(monkeypatch)

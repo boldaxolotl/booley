@@ -9,6 +9,8 @@ tests that pass without checking anything. Each review covers one focus, so it
 looks hard at one kind of problem instead of skimming for everything at once.
 It reads code and never edits it. For a pass/fail verdict from an EDA tool, use
 a [Flow](FLOW_REFERENCE.md) instead.
+To have the agent run the Declared Reviews on a commit and report a verdict, see
+[Ask for a Reviewed Commit](#ask-for-a-reviewed-commit).
 
 ## Choosing a focus
 
@@ -225,7 +227,7 @@ squash) has a new SHA and needs a new review. The verdict is advisory because
 the agent may waive findings, so read the waivers first. It is independent of a
 Measured Commit.
 
-### Running `booley review` yourself
+### Checking a Reviewed Commit by hand
 
 In a container terminal:
 
@@ -236,9 +238,10 @@ booley review --status                         # is HEAD a Reviewed Commit?
 booley review <sha> --base <sha>               # another commit, another Base
 ```
 
-It exits 0 when no finding is open (with `--status`, when the commit is
-Reviewed), 1 when a finding is open, and 2 when a review failed or the options
-were refused. Every option is in the
+It exits 0 when no finding the change introduced is open at or above
+`resolve`, 1 when one is open or a fix changed a covered file no review read,
+and 2 when a review failed or the options were refused. With `--status` it
+exits 0 only when the commit is Reviewed and 1 otherwise. Every option is in the
 [CLI reference](CLI-REFERENCE.md#booley-review).
 
 ## Running it yourself

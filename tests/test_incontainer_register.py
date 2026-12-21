@@ -765,6 +765,7 @@ def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
     from booley.runtime import skill_links
 
     gated = "booley-gated"
+    # GATED_SKILLS is empty by design; no shipped flag gates a skill, so register one.
     monkeypatch.setitem(skill_links.GATED_SKILLS, gated, "test-flag")
     _skills(skill_sources["packaged"][1], "booley-a", "booley-reviewed-commit", gated)
     feature_flags.register("test-flag")
