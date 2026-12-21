@@ -74,8 +74,9 @@ Available on every query/introspect subcommand:
 - `--sample-mode post-edge|pre-edge`: read sync values after (default) or
   just before each clock edge. See `reference/sync-vs-async`.
 - `--limit N`: max records (rows, signal blocks, or pairs);
-  `wave` counts columns. Headers do not count. Default 2000; the Booley
-  wrapper caps it at 10000.
+  `wave` counts columns. Headers do not count. Default 2000, and 400 for
+  `list`. A query on a session (`@ALIAS` or the default session) caps it at
+  10000 with a warning; the Booley wrapper caps every query.
 
 ## Query-specific options
 

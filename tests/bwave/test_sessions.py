@@ -266,17 +266,6 @@ def test_query_forwards_to_the_native_binary(tmp_path, fake_native, extra, forwa
     assert _forwarded(fake_native, *filled(extra)) == filled(forwarded)
 
 
-def test_grep_propagates_inner_exit_code(tmp_path, fake_native):
-    """--grep must not swallow the inner `list` exit code (bad glob = rc 2)."""
-    _registered(tmp_path)
-    fake_native.answer("list", returncode=2)
-
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=["@dut", "--grep", "[oops"]))
-
-    assert exc.value.code == 2
-
-
 _RETIRED_V01_CASES: list[tuple[list[str], str, bool, bool]] = [
     (["@dut", "--list"], "list", True, False),
     (["@dut", "--wave"], "wave", True, False),
@@ -526,6 +515,111 @@ def test_stale_check_falls_back_to_the_registration_time(capsys, trace, register
     cli._warn_if_trace_stale(trace, registered_at)
 
     assert ("older than 24h" in capsys.readouterr().err) is warns
+
+
+_LIMIT_CAP = 10_000
+
+
+@pytest.fixture(scope="module")
+def wide_store(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """A store of 10,002 signals (``tb.clk`` and ``tb.s0``..``tb.s10000``): past every limit."""
+    directory = tmp_path_factory.mktemp("wide")
+    header = ["$timescale 1ns $end", "$scope module tb $end", "$var wire 1 ! clk $end"]
+    names = [f"$var wire 1 s{index} s{index} $end" for index in range(_LIMIT_CAP + 1)]
+    footer = ["$upscope $end", "$enddefinitions $end", "#0", "0!", "#5", "1!"]
+    vcd = directory / "wide.vcd"
+    vcd.write_bytes(("\n".join([*header, *names, *footer]) + "\n").encode("utf-8"))
+    store = directory / "wide.fst"
+    built = run_bounded_child(
+        [str(_native_bwave_binary()), "build", str(vcd), "-o", str(store)],
+        timeout=2 * hang_guard_s(),
+    )
+    assert built.returncode == 0, built.stderr
+    return store
+
+
+def _listing(child: subprocess.CompletedProcess[str]) -> tuple[int, list[str]]:
+    """The signal count and warnings of a ``list --format json`` run."""
+    assert child.returncode == 0, child.stderr
+    envelope = json.loads(child.stdout)
+    return len(envelope["data"]["signals"]), envelope["warnings"]
+
+
+@pytest.mark.native_bwave
+@pytest.mark.parametrize(
+    ("args", "shown", "capped"),
+    [
+        (["@dut", "list"], 400, False),
+        (["@dut", "list", "--limit", "10001"], _LIMIT_CAP, True),
+        (["list", "--limit=20000"], _LIMIT_CAP, True),
+        (["@dut", "list", "--limit", "99999999999999999999999"], _LIMIT_CAP, True),
+    ],
+    ids=["list-default", "alias-cap", "default-cap", "huge-cap"],
+)
+@pytest.mark.parametrize("resolver", RESOLVERS)
+def test_query_applies_the_list_default_and_the_registered_cap(
+    wide_store, args, shown, capped, resolver
+):
+    write_sessions({"dut": _make_entry(str(wide_store)), "_last": _make_entry(str(wide_store))})
+
+    run = _native if resolver == "native" else _query
+    child = run(*args, "--format", "json")
+
+    count, warnings = _listing(child)
+    assert count == shown
+    note = f"--limit capped at {_LIMIT_CAP}"
+    assert [w for w in warnings if note in w] == ([note] if capped else [])
+    assert child.stderr.count(note) == (1 if capped else 0)
+
+
+@pytest.mark.native_bwave
+def test_explicit_store_listing_keeps_a_larger_limit(wide_store):
+    """The Dashboard's command form: a store path names its own source, so no session cap."""
+    write_sessions({"_last": _make_entry(str(wide_store))})
+
+    child = _native("list", "--format", "json", "--limit", "1000000", "--", str(wide_store))
+
+    count, warnings = _listing(child)
+    assert count == _LIMIT_CAP + 2
+    assert warnings == []
+
+
+@pytest.mark.native_bwave
+@pytest.mark.parametrize(
+    ("args", "code", "stdout", "stderr"),
+    [
+        (["@dut", "--grep", "s999*"], 0, "s9999", ""),
+        (["--format", "json", "--grep", "s999*"], 0, '"s9999"', ""),
+        (["{store}", "--grep", "s999*"], 0, "s9999", ""),
+        (["@dut", "--grep", "*"], 0, "", "limit (400) reached"),
+        (["@dut", "--grep", "[oops"], 2, "", "invalid glob pattern"),
+        (["@dut", "--grep"], 2, "", "--grep requires a pattern argument"),
+        (["@nope", "--grep", "s1"], 1, "", "No registered alias '@nope'"),
+    ],
+    ids=[
+        "alias",
+        "default",
+        "explicit",
+        "list-default",
+        "bad-glob",
+        "no-pattern",
+        "unknown-alias",
+    ],
+)
+@pytest.mark.parametrize("resolver", RESOLVERS)
+def test_grep_lists_matching_signals(wide_store, args, code, stdout, stderr, resolver):
+    # An explicit store needs no session store, so only the session cases register one.
+    if "{store}" not in args:
+        write_sessions(
+            {"dut": _make_entry(str(wide_store)), "_last": _make_entry(str(wide_store))}
+        )
+
+    run = _native if resolver == "native" else _query
+    child = run(*(str(wide_store) if arg == "{store}" else arg for arg in args))
+
+    assert child.returncode == code, child.stderr
+    assert stdout in child.stdout
+    assert stderr in child.stderr
 
 
 @pytest.mark.native_bwave
