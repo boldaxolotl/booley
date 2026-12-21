@@ -59,14 +59,14 @@ know. Custom Flows and Specialists your Project adds use the same switch.
 After changing `[flows.<name>].enabled` or `[specialists.<name>].enabled`, run
 `booley session down` then `booley session up` on the host so the Developer
 Agent sees the updated list of Flows and Specialists. See
-[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 <details markdown>
 <summary>With host-installed licensed tools</summary>
 
 When a Project is configured to use a Vivado Grant, toggling the FPGA Flow's
 `enabled` setting changes the Sandbox's Vivado mount or license setup: apply
-it with [the Sandbox settings steps](SANDBOX.md#after-changing-sandbox-settings)
+it with [the Sandbox settings steps](SANDBOX.md#applying-sandbox-changes)
 instead. See
 [Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
 
@@ -243,7 +243,7 @@ email = "developer@example.com"
 Without it, commits use `Dev <dev@localhost>`. It overrides any gitconfig in the
 Sandbox and leaves your host checkout alone; `git -c`, `--author`, and
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` still win. After a change,
-[recreate the Sandbox](SANDBOX.md#after-changing-sandbox-settings). Doctor run
+[recreate the Sandbox](SANDBOX.md#applying-sandbox-changes). Doctor run
 in the Sandbox warns when Git would use another identity, and names the fix.
 
 ## Model selection (`[models]`)
@@ -384,7 +384,7 @@ one. To switch one off, prefix its filename with `_`, for example
 After adding, editing, or switching off a custom MCP tool, run
 `booley session down` then `booley session up` on the host so the Developer
 Agent sees the updated list of custom MCP tools. See
-[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 ## Something wrong here?
 

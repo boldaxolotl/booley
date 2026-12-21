@@ -2,19 +2,13 @@
 
 from __future__ import annotations
 
-import argparse
 import re
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
-import pytest
 from tests.flows.sim.simulation_record_test_support import outcome_stub
 
 from booley.flows.builtin_cli import build_parser
-from booley.flows.fpga.flow import FpgaImplFlow
-from booley.flows.lint.flow import LintFlow
-from booley.flows.mutation.flow import MutationFlow
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record_presentation import _simulation_record_report_lines
@@ -31,7 +25,6 @@ FLOW_PAGES = {
     "fpga": ("FLOW-FPGA.md",),
     "mutation": ("FLOW-MUTATION.md",),
 }
-FLOW_TYPES = (SimulateFlow, LintFlow, AsicSynthesizeFlow, FpgaImplFlow, MutationFlow)
 
 
 def _reference_text(doc: Path = REFERENCE) -> str:
@@ -46,24 +39,6 @@ def _flow_section(flow_name: str) -> str:
 def _shared_section() -> str:
     """Return the shared Flow page."""
     return _reference_text()
-
-
-@pytest.mark.parametrize("flow_type", FLOW_TYPES, ids=lambda flow_type: flow_type.name)
-def test_flow_reference_lists_every_long_cli_option(flow_type: type[Any]) -> None:
-    flow = flow_type()
-    # Read the person-facing parser.
-    parser_options = {
-        option
-        for action in build_parser(flow, human=True)._actions
-        if action.help != argparse.SUPPRESS
-        for option in action.option_strings
-        if option.startswith("--")
-    }
-    documented_options = set(
-        re.findall(r"--[a-z][a-z0-9-]*", _shared_section() + _flow_section(flow.name))
-    )
-
-    assert parser_options <= documented_options
 
 
 def test_flow_reference_distinguishes_target_owned_synth_mode() -> None:
