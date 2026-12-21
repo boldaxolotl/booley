@@ -206,6 +206,7 @@ def test_report_matches_its_golden_files(case: str, monkeypatch: pytest.MonkeyPa
         ("target", "Not Reviewed: not stored (--target)"),
         ("failed", "Not Reviewed: a review failed"),
         ("one-open", "Not Reviewed: 1 finding needs you"),
+        pytest.param("coverage", "Not Reviewed: review coverage reduced", id="coverage"),
     ],
 )
 def test_the_state_line_tells_whether_anything_needs_the_user(case: str, state: str) -> None:
@@ -218,15 +219,30 @@ def test_the_state_line_tells_whether_anything_needs_the_user(case: str, state: 
         "target": [review("bugs", "major", "pass", [])],
         "failed": [review("bugs", "major", "error", [], error="down")],
         "one-open": [review("bugs", "major", "open", [row(MAJOR_OPEN, "MAJOR")])],
+        "coverage": [review("bugs", "major", "open", [row(MAJOR_OPEN, "MAJOR")])],
     }[case]
     chain = [run("discovery", "20260101T000000-aaaaaa", DISCOVERED_AT, reviews)]
+    if case == "coverage":  # it comes before the open finding the run also has
+        chain[0]["lost_coverage"] = [
+            {
+                "path": "rtl/a.sv",
+                "role": "rtl",
+                "focus": "bugs",
+                "spec": "docs/spec.md",
+                "resolve": "major",
+                "now": "critical",
+            }
+        ]
 
     shown = terminal_report(chain, stored=case != "target")
 
     assert shown.splitlines()[1].startswith(state)
     if case != "target":  # the Markdown file exists only for a stored run
         assert f"**{state}" in markdown_report(chain)
-    assert "Needs you" in shown if case == "one-open" else "Needs you" not in shown
+    assert ("Needs you" in shown) == (case in ("one-open", "coverage"))
+    if case == "coverage":
+        line = "rtl/a.sv lost rtl bugs (spec docs/spec.md), resolve major; now resolve critical"
+        assert f"Review coverage\n  {line}" in shown
 
 
 def test_review_report_lists_regrades_next_to_waivers() -> None:

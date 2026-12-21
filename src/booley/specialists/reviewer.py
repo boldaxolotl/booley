@@ -22,10 +22,10 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
@@ -81,7 +81,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import DRY_RUN_HELP, Specialist, UnsupportedAgentOptionError, steer_help
+from .specialist import DRY_RUN_HELP, Specialist, steer_help
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -792,6 +792,12 @@ class ReviewerInput(BaseModel):
     waive: list[_WaivePair] | None = Field(None, description=str(_WAIVE_HELP))
     dry_run: bool = Field(False, description=DRY_RUN_HELP)
 
+    @model_validator(mode="after")
+    def _one_spec_source(self) -> Self:
+        if self.spec is not None and self.spec_text is not None:
+            raise ValueError("spec and spec_text are mutually exclusive")
+        return self
+
 
 class ReviewerSpecialist(Specialist):
     """Single-focus code review: reports issues by severity."""
@@ -816,7 +822,6 @@ class ReviewerSpecialist(Specialist):
     accepts_target: bool = False
     non_persisting_dry_run: bool = True
     announce_success_report: bool = True
-    default_max_turns: int = 30
     default_timeout: int = 1800  # 30 min
     min_timeout: int = 600  # 10 min — read-only, faster
 
@@ -1747,7 +1752,6 @@ LOW confidence — downgrade to MINOR or omit.
             disallowed_agent_capabilities=list(self.READ_ONLY_DENY),
             system_prompt=self._build_system_prompt(focus),
             output_format=self._output_format(),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=f"review-{self.args.category}-{focus}",
@@ -1789,9 +1793,6 @@ LOW confidence — downgrade to MINOR or omit.
             if issues is None:
                 return None, output_lines
             issues = self._filter_review_issues(issues, output_lines)
-        except UnsupportedAgentOptionError as exc:
-            output_lines.append(str(exc))
-            return None, output_lines
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             output_lines.append(
                 self._record_review_provider_failure(
@@ -2057,7 +2058,6 @@ LOW confidence — downgrade to MINOR or omit.
             system_prompt=recheck_system_prompt(
                 recheck.category, recheck.focus, waivers=bool(proposals)
             ),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=f"review-recheck-{recheck.category}-{recheck.focus}",
@@ -2074,8 +2074,6 @@ LOW confidence — downgrade to MINOR or omit.
         self.emit_progress(f"re-checking {recheck.category}/{recheck.focus}")
         try:
             output = self._invoke_agent(self._recheck_params(recheck, proposals)).output
-        except UnsupportedAgentOptionError as exc:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             return McpToolResult(
                 exit_code=EXIT_ERROR,

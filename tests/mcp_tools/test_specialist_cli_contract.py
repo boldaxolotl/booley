@@ -11,6 +11,7 @@ from mcp.types import CallToolResult
 from booley.core.models import AgentResult
 from booley.flows.mutation.flow import MutationFlow
 from booley.harness import booley as cli
+from booley.harness import endpoint_cmd
 from booley.mcp import _bootstrap
 from booley.mcp.base import McpToolResult
 from booley.mcp.flow_adapter import flow_schema
@@ -90,7 +91,7 @@ def test_dispatch_preserves_arguments_and_exit(tmp_path, monkeypatch, separator,
     endpoint = Mock()
     endpoint.main.return_value = verdict
     # The CLI imports Project Python by path; a stub endpoint stands in for that import.
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: lambda: endpoint)
+    monkeypatch.setattr(endpoint_cmd, "load_mcp_tool_class", lambda _info: lambda: endpoint)
     monkeypatch.setenv("BOOLEY_TICKET_FILE", str(tmp_path / "ticket.md"))
     assert (
         specialist_command(["project_review", *separator, "--instruction", "two words"], tmp_path)
@@ -135,7 +136,7 @@ def test_wrong_kind_suggests_canonical_command(
 def test_unknown_or_hidden_never_loads(tmp_path, monkeypatch, name, capsys):
     loader = Mock()
     # The loader is the import of Project Python: the test is that it is never reached.
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", loader)
+    monkeypatch.setattr(endpoint_cmd, "load_mcp_tool_class", loader)
     assert specialist_command([name], tmp_path) == 2
     assert "booley specialist" in capsys.readouterr().err
     loader.assert_not_called()
@@ -313,7 +314,7 @@ def test_real_public_and_module_execution_preserve_reports(
     )
     monkeypatch.setattr(registry, "discover_mcp_tools", lambda **_kwargs: [info])
     # The CLI imports Project Python by path; the fixture class stands in for that import.
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: ProjectSpecialist)
+    monkeypatch.setattr(endpoint_cmd, "load_mcp_tool_class", lambda _info: ProjectSpecialist)
     monkeypatch.setattr(ProjectSpecialist, "verdict", verdict)
     calls = []
 
@@ -350,24 +351,24 @@ def test_endpoint_help_is_allowed_on_host(tmp_path, capsys, name):
         specialist_command([name, "--help"], tmp_path)
     assert error.value.code == 0
     output = " ".join(capsys.readouterr().out.split())
-    for flag in ["--project", "--report-dir", "--max-turns", "--timeout"]:
+    for flag in ["--project", "--report-dir", "--timeout"]:
         assert flag in output
+    assert "--max-turns" not in output
     assert "minimum 10m (600s)" in output
-    assert "not supported on Codex" in output
     assert "--diagnostic" not in output
     assert "--work-dir" not in output
     assert "--timeout-ms" not in output
     assert "minimum " not in human_endpoint_parser(ProjectSpecialist()).format_help()
 
 
-def test_specialists_have_no_model_flag_or_schema_field():
-    """`[models]` alone picks a Specialist's model: no flag, no MCP field, no hidden dest."""
+def test_specialists_have_no_model_or_turn_flag_or_schema_field(capsys):
+    """`[models]` alone picks a Specialist's model, and no Specialist caps its turns."""
     from booley.mcp.registry import discover_mcp_inventory
     from booley.mcp.schema_extractor import SPECIALIST_CLI_ONLY_DESTS
 
     # Loading the class is what the CLI does after discovery; the loader is not public.
     specialists = [
-        cli._load_mcp_tool_class(info)
+        endpoint_cmd.load_mcp_tool_class(info)
         for info in discover_mcp_inventory()
         if info.kind == "specialist"
     ]
@@ -377,9 +378,12 @@ def test_specialists_have_no_model_flag_or_schema_field():
     assert "mutation_tester" not in {s.name for s in specialists}
     for specialist in specialists:
         endpoint = specialist()
-        with pytest.raises(SystemExit):
-            endpoint.parse_args(["--model", "heavy"])
-        assert "model" not in flow_schema(endpoint)["properties"], specialist.name
+        required = ["--record", "coverage.json"] if specialist.name == "coverage_analyst" else []
+        for flag, value in (("--model", "heavy"), ("--max-turns", "5")):
+            with pytest.raises(SystemExit):
+                endpoint.parse_args([*required, flag, value])
+            assert f"unrecognized arguments: {flag}" in capsys.readouterr().err, specialist.name
+        assert {"model", "max_turns"}.isdisjoint(flow_schema(endpoint)["properties"])
     assert "model" not in SPECIALIST_CLI_ONLY_DESTS
 
 
@@ -396,7 +400,7 @@ def test_empty_registry_and_load_failure(tmp_path, monkeypatch, capsys):
         raise ImportError("missing dependency")
 
     # Replaced to make the Project import fail the way a missing dependency does.
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", broken)
+    monkeypatch.setattr(endpoint_cmd, "load_mcp_tool_class", broken)
     assert specialist_command(["broken"], tmp_path) == 2
     assert "missing dependency" in capsys.readouterr().err
 
@@ -500,7 +504,7 @@ def invoke_mcp(tmp_path, verdict):
     )
 
 
-@pytest.mark.parametrize("alias", ["--work-dir", "--timeout-ms"])
+@pytest.mark.parametrize("alias", ["--work-dir", "--timeout-ms", "--max-turns"])
 def test_removed_specialist_aliases_are_usage_errors(tmp_path, capsys, alias):
     with pytest.raises(SystemExit) as error:
         ProjectSpecialist().parse_args([alias, str(tmp_path)])

@@ -301,8 +301,9 @@ Inside the Waveform Viewer:
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
 - **Add or remove signals:** click a signal in the **Signals** panel.
-- **Share the view:** **Copy link** copies a link that reopens the view as it
-  is now, after any zoom, pan, cursor, or signal change.
+- **Share the view:** after any zoom, pan, cursor, or signal change, **View
+  changed** in the header opens the view as it is now; the copy button beside
+  it copies its link to share.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.

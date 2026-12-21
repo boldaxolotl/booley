@@ -53,7 +53,6 @@ _SPEC = _text(
 _SCOPE = _text("scope", "Scope", "--scope", "Comma-separated files to review (required).")
 _INSTRUCTION = _text("instruction", "Instruction", "--instruction", "Extra instructions.")
 _MORE = Field("more", "more", "More", "", "", ())
-_MAX_TURNS = _text("max_turns", "Max turns", "--max-turns", "Most conversation turns.")
 _TIMEOUT = _text("timeout", "Timeout", "--timeout", "How long the review may run, e.g. 30m.")
 _ANALYSIS_TIMEOUT = _text(
     "timeout", "Timeout", "--timeout", "How long the analysis may run, e.g. 30m."
@@ -113,7 +112,7 @@ class ReviewerForm:
             rows.append(_SPEC)
         rows += [_SCOPE, _INSTRUCTION, _MORE]
         if values.get("more"):
-            rows += [_MAX_TURNS, _TIMEOUT]
+            rows.append(_TIMEOUT)
         return tuple(rows)
 
     def changed(self, values: Mapping[str, str]) -> dict[str, str]:
@@ -140,7 +139,7 @@ class ReviewerForm:
         words = [_CATEGORY.flag, values["category"], "--focus", values["focus"]]
         if values["focus"] == _SPEC_FOCUS:
             words += text_words(_SPEC.flag, values.get("spec", ""))
-        for field in (_SCOPE, _INSTRUCTION, _MAX_TURNS, _TIMEOUT):
+        for field in (_SCOPE, _INSTRUCTION, _TIMEOUT):
             words += text_words(field.flag, values.get(field.dest, ""))
         return tuple(words)
 
@@ -257,10 +256,10 @@ class CoverageAnalystForm:
         return {}
 
     def fields(self, values: Mapping[str, str]) -> tuple[Field, ...]:
-        """The rows to show for *values*: max turns and timeout only when More is open."""
+        """The rows to show for *values*: timeout only when More is open."""
         rows = [_COVERAGE_RECORD, _INSTRUCTION, _MORE]
         if values.get("more"):
-            rows += [_MAX_TURNS, _ANALYSIS_TIMEOUT]
+            rows.append(_ANALYSIS_TIMEOUT)
         return tuple(rows)
 
     def changed(self, values: Mapping[str, str]) -> dict[str, str]:
@@ -274,7 +273,7 @@ class CoverageAnalystForm:
     def argv(self, values: Mapping[str, str]) -> tuple[str, ...]:
         """The argument words: the Coverage Record, then the optional rows that hold a value."""
         words = text_words(_COVERAGE_RECORD.flag, values.get("coverage_record", ""))
-        for field in (_INSTRUCTION, _MAX_TURNS, _ANALYSIS_TIMEOUT):
+        for field in (_INSTRUCTION, _ANALYSIS_TIMEOUT):
             words += text_words(field.flag, values.get(field.dest, ""))
         return tuple(words)
 

@@ -768,10 +768,9 @@ def test_cli_analysis_writes_no_development_state(tmp_path, monkeypatch):
     assert not (tmp_path / "job_logs").exists()
 
 
-@pytest.mark.parametrize("failure", ["timed_out", "max_turns_exhausted"])
-def test_cli_reports_unfinished_model_as_analysis_error(tmp_path, failure):
+def test_cli_reports_unfinished_model_as_analysis_error(tmp_path):
     path = persist_coverage_record(tmp_path)
-    analyst = AdapterAnalyst(model=lambda params: AgentResult(**{failure: True}))
+    analyst = AdapterAnalyst(model=lambda params: AgentResult(timed_out=True))
     result = analyst.execute_cli(["--work-dir", str(tmp_path), "--record", str(path)])
     assert result.exit_code == 2
     assert "model did not finish" in result.outcome.report_text

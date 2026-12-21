@@ -27,6 +27,7 @@ from booley.evidence.review_vocabulary import OPEN_STATUSES
 from booley.measurement.base import Base
 from booley.review.review_resolution import DeclaredReview
 from booley.specialists.review_contract import reviewable
+from booley.specialists.reviewer import at_or_above
 
 SCHEMA_VERSION = 1
 DISCOVERY_KIND = "discovery"
@@ -100,6 +101,8 @@ class RunFacts:
     message: str  # the commit message
     rules_changed: tuple[str, ...]  # review rules changed since the Base, as declared
     earlier: tuple[tuple[str, str], ...]  # (run id, outcome) of earlier discovery runs
+    lost_coverage: tuple[dict[str, Any], ...]  # see ``lost_coverage``
+    base_error: str | None  # why the Base's Declared Reviews could not be compared
 
 
 def new_run_id() -> str:
@@ -145,6 +148,57 @@ def plan_reviews(
             groups.items(), key=lambda item: (item[0][0], item[0][1], item[0][2] or "", item[0][3])
         )
     ]
+
+
+_ReviewKey = tuple[str, str, str | None]  # role, focus, spec
+
+
+def _coverage(
+    declared: Mapping[str, Collection[DeclaredReview]], path: str
+) -> dict[_ReviewKey, str]:
+    """Per review of *declared* that covers *path*, its strictest ``resolve`` across Targets."""
+    covered: dict[_ReviewKey, str] = {}
+    for reviews in declared.values():
+        for review in reviews:
+            key = (review.role, review.focus, review.spec)
+            if path in review.files and reviewable(path, review.role):
+                kept = covered.get(key)
+                if kept is None or at_or_above(kept, review.resolve):
+                    covered[key] = review.resolve
+    return covered
+
+
+def lost_coverage(
+    base: Mapping[str, Collection[DeclaredReview]],
+    head: Mapping[str, Collection[DeclaredReview]],
+    changed: Collection[str],
+) -> tuple[dict[str, Any], ...]:
+    """The reviews a changed file had at the Base and no longer has at the same ``resolve``.
+
+    A review is its role, focus and spec; the head keeps it when it covers the file at the
+    Base's ``resolve`` or a stricter one. ``now`` is the laxer ``resolve`` the head still
+    covers the file at, null when no review of that kind covers it.
+    """
+    lost: list[dict[str, Any]] = []
+    for path in sorted(changed):
+        now = _coverage(head, path)
+        for key, resolve in sorted(
+            _coverage(base, path).items(),
+            key=lambda item: (item[0][0], item[0][1], item[0][2] or ""),
+        ):
+            if key not in now or not at_or_above(resolve, now[key]):
+                role, focus, spec = key
+                lost.append(
+                    {
+                        "path": path,
+                        "role": role,
+                        "focus": focus,
+                        "spec": spec,
+                        "resolve": resolve,
+                        "now": now.get(key),
+                    }
+                )
+    return tuple(lost)
 
 
 def run_outcome(results: Collection[ReviewResult]) -> str:
@@ -207,6 +261,23 @@ def unread_reason(run: Mapping[str, Any]) -> str:
     return f"fix commits changed files no review read: {', '.join(files)}" if files else ""
 
 
+def coverage_reason(run: Mapping[str, Any]) -> str:
+    """Why lost review coverage keeps *run* from making a Reviewed Commit; else empty.
+
+    Either it lost the coverage of a changed file, or it passed without recording coverage
+    (stored by an earlier release, #7936). A failed run says so itself.
+    """
+    if run.get("lost_coverage"):
+        return "review coverage reduced"
+    if "lost_coverage" in run or run.get("outcome") != PASS:
+        return ""
+    command = "booley review --verify" if run.get("kind") == VERIFY_KIND else "booley review"
+    return (
+        f"{run.get('kind', '?')} Review Run {run.get('run_id', '?')} does not record review "
+        f"coverage; run {command} again"
+    )
+
+
 def review_document(facts: RunFacts) -> dict[str, Any]:
     """The Review Run document of *facts*."""
     return {
@@ -218,6 +289,8 @@ def review_document(facts: RunFacts) -> dict[str, Any]:
         "commit": facts.commit,
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
+        "lost_coverage": list(facts.lost_coverage),
+        "coverage_base_error": facts.base_error,
         "base": asdict(facts.base),  # the choice is a StrEnum: JSON writes its wording
         "changed_files": list(facts.changed_files),
         "earlier_discovery": [{"run_id": i, "outcome": o} for i, o in facts.earlier],
@@ -332,6 +405,8 @@ class VerifyFacts:
     changed_files: tuple[str, ...]  # paths changed since the Base, up to ``commit``
     since_discovery: tuple[str, ...]  # paths changed since the discovery commit
     covered: frozenset[str]  # every file of the Declared Reviews at ``commit``
+    lost_coverage: tuple[dict[str, Any], ...]  # see ``lost_coverage``
+    base_error: str | None  # why the Base's Declared Reviews could not be compared
 
 
 def verify_document(facts: VerifyFacts) -> dict[str, Any]:
@@ -356,6 +431,8 @@ def verify_document(facts: VerifyFacts) -> dict[str, Any]:
         "message": facts.message,
         "rules_changed": list(facts.rules_changed),
         "changed_files": list(facts.changed_files),
+        "lost_coverage": list(facts.lost_coverage),
+        "coverage_base_error": facts.base_error,
         "base": asdict(facts.base),
         "discovery": {"commit": facts.discovery["commit"], "run_id": facts.discovery["run_id"]},
         "commits": list(facts.commits),
@@ -410,8 +487,8 @@ def deciding_run(
     start) breaks a tie. With *of_requested_base* it picks among the requested-Base runs
     instead, only so that the caller can name one: such a run is never a Reviewed verdict.
     Returns its file, its document, and whether the commit is Reviewed: a review ran and left
-    nothing open. A verify run must also record what its fix commits changed (#7925); one
-    stored by an earlier release does not.
+    nothing open. A verify run must also record what its fix commits changed (#7925), and
+    every run its review coverage (#7936); one stored by an earlier release does not.
     """
     eligible = [
         item for item in runs if (requested_base(item[1]) is not None) == of_requested_base
@@ -419,5 +496,10 @@ def deciding_run(
     if not eligible:
         return None
     path, run = max(eligible, key=lambda item: (item[1]["finished_at"], item[1]["run_id"]))
-    reviewed = not of_requested_base and run["outcome"] == PASS and not unread_reason(run)
+    reviewed = (
+        not of_requested_base
+        and run["outcome"] == PASS
+        and not unread_reason(run)
+        and not coverage_reason(run)
+    )
     return path, run, reviewed

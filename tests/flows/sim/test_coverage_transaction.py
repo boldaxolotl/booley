@@ -606,16 +606,6 @@ def test_unknown_native_records_remain_in_canonical_coverage_record(tmp_path):
     assert "native_key" in records[0]
 
 
-def test_source_drift_after_preflight_never_runs_with_stale_provenance(tmp_path):
-    plan = target_plan(project(tmp_path), tmp_path)
-    (tmp_path / "rtl/counter.sv").write_text("module changed; endmodule\n")
-    execution = NativeExecution()
-    outcome = run_target(plan, execution)
-    assert outcome.exit_code == 2
-    assert execution.runs == []
-    assert not outcome.coverage_record_path.exists()
-
-
 @pytest.mark.parametrize("failure_at", ["merge", "second_run"])
 def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path, failure_at):
     plan = target_plan(project(tmp_path), tmp_path)

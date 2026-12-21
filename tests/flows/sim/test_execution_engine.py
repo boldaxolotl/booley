@@ -1130,12 +1130,6 @@ def _run_real_icarus(
         )
 
 
-def _doctor_view_paths(state: Path) -> tuple[Path, ...]:
-    return tuple(
-        path for path in state.rglob("*") if path.name.startswith(selftest_overlay.BAD_RUN_CWD_DIR)
-    )
-
-
 def _configure_non_root_doctor_runtime(project: Path, state: Path) -> tuple[Path, Path]:
     (state / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "runtime-assets"\n', encoding="utf-8"
@@ -1410,7 +1404,7 @@ def test_preparation_rejects_missing_or_unknown_configured_simulator(
     assert "default_tool" in str(exc.value)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Run View requires symlinks")
 def test_non_root_runtime_bad_overlay_reaches_design_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1437,27 +1431,15 @@ def test_non_root_runtime_bad_overlay_reaches_design_failure(
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
 
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    previous_booley_dir = os.environ.get("BOOLEY_DIR")
-    try:
-        for outcome in _run_real_icarus(project, handle, runs=2):
-            assert outcome.verdict == "fail"
-            assert outcome.infrastructure_failure is None
-            assert any(test.verdict == "fail" for test in outcome.tests), outcome.tests
-            assert runtime_file.read_text(encoding="utf-8") == "good\n"
-            assert sibling.read_text(encoding="utf-8") == "unchanged\n"
-            assert not _doctor_view_paths(state)
-        result = _run_sim_cli(project)
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert not _doctor_view_paths(state)
-    finally:
-        if previous_booley_dir is None:
-            monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        else:
-            monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
+    result = _run_sim_cli(project)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "[SIM_RESULT] FAILED" in result.stdout + result.stderr
+    assert runtime_file.read_text(encoding="utf-8") == "good\n"
+    assert sibling.read_text(encoding="utf-8") == "unchanged\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Run View requires symlinks")
 def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1509,7 +1491,6 @@ def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
     )
     assert result.returncode == 1, summary
     assert rtl.read_text(encoding="utf-8") == "good RTL\n"
-    assert not _doctor_view_paths(state)
 
 
 @dataclass
@@ -2138,14 +2119,14 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
         return execution.preview(handle, selection)
 
 
-def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
+def test_doctor_bad_preview_uses_the_ordinary_run_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    good = _preview(_handle(tmp_path), NamedTests(("smoke",)))
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
-    preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
+    bad = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
-    assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
-    assert not tuple(tmp_path.rglob(".booley-doctor-run-cwd-*"))
+    assert launched_work(bad.commands[0]).run_cwd == launched_work(good.commands[0]).run_cwd
 
 
 @pytest.mark.parametrize(

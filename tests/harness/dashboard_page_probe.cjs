@@ -2,8 +2,10 @@
 // node dashboard_page_probe.cjs <page.js> <scenario.json>
 // Runs the page script (or the page's scripts joined) in a vm with stand-ins for the browser and prints what they did.
 // `scenario.steps` then drives the page: {click: id}, {change|input: id, target: {...}},
-// {key}, {poll: true}, {focus: dest, at} (a field in focus) and {release: path} (answer a route
-// answer marked `held`); `views[0]` is
+// {key} (on the document), {key, on: id, altKey} (on an element, then the document unless it stops
+// propagation; reported in `keys`), {wait: ms} (move `Date.now()` on), {pick: value} (a mouse choice
+// in the Run form's entry picker), {poll: true}, {focus: dest, at} (a field in focus) and
+// {release: path} (answer a route answer marked `held`); `views[0]` is
 // the page after loading and `views[i + 1]` after step `i`.
 const fs = require('fs');
 const vm = require('vm');
@@ -41,6 +43,8 @@ function byId(id) {
     el.hidden = hiddenIds.has(id);
     el.attributes = {};
     el.setAttribute = (name, value) => { el.attributes[name] = value; };
+    el.removeAttribute = (name) => { delete el.attributes[name]; };
+    el.scrollIntoView = () => {};
     el.focus = () => focused.push(id);
     elements[id] = el;
   }
@@ -60,6 +64,12 @@ const localStorage = {
     store[key] = String(value);
   },
 };
+
+const keys = [];
+let clockOffset = 0;
+class ProbeDate extends Date {
+  static now() { return Date.now() + clockOffset; }
+}
 
 const fetches = [];
 const held = {};
@@ -130,7 +140,7 @@ const context = {
     const entry = timers.find((t) => t.id === id);
     if (entry) entry.cancelled = true;
   },
-  Date,
+  Date: ProbeDate,
   String,
   Math,
   Boolean,
@@ -177,6 +187,35 @@ function renderResultsHtml() {
     '<summary class="results-summary">' + summary + '</summary>' + list + footer + '</details>';
 }
 
+function pressKey({ key, on, altKey }) {
+  const el = byId(on);
+  const record = { key, prevented: false, stopped: false };
+  const event = {
+    key,
+    altKey: Boolean(altKey),
+    target: el,
+    preventDefault: () => { record.prevented = true; },
+    stopPropagation: () => { record.stopped = true; },
+  };
+  keys.push(record);
+  fire(el.listeners, 'keydown', event);
+  if (!record.stopped) fire(documentListeners, 'keydown', event);
+}
+
+// What a mouse user does: open the picker, then click the option.
+async function pick(value) {
+  const control = byId('run-entry');
+  fire(control.listeners, 'click', { type: 'click', target: control });
+  await settle();
+  const list = byId('run-entry-list');
+  if (list.hidden || !list.html.includes(`data-value="${value}"`)) {
+    throw new Error(`the entry picker does not offer ${value}`);
+  }
+  const option = { dataset: { value } };
+  const target = { closest: (selector) => (selector === '[role="option"]' ? option : null) };
+  fire(list.listeners, 'click', { type: 'click', target });
+}
+
 async function step(one) {
   const [kind] = Object.keys(one);
   if (kind === 'poll') runNextTimer();
@@ -201,7 +240,10 @@ async function step(one) {
       el.open = Boolean(one.open);
       fire(el.listeners, 'toggle', { type: 'toggle', target: el });
     }
-  } else if (kind === 'key') fire(documentListeners, 'keydown', { key: one.key });
+  } else if (kind === 'key' && one.on) pressKey(one);
+  else if (kind === 'key') fire(documentListeners, 'keydown', { key: one.key });
+  else if (kind === 'wait') clockOffset += one.wait;
+  else if (kind === 'pick') await pick(one.pick);
   else {
     const el = byId(one[kind]);
     if ((kind === 'input' || kind === 'change') && !one.target && one.value !== undefined) {
@@ -250,6 +292,7 @@ async function step(one) {
     renders,
     views,
     focused,
+    keys,
     selections,
     clipboard,
     writes: {

@@ -6,7 +6,6 @@ import argparse
 from collections.abc import Sequence
 from typing import Literal
 
-from booley.core.boundary import parse_positive_int_arg
 from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import HelpGroup, HelpOption
@@ -14,12 +13,10 @@ from booley.flows.cli_help import HelpGroup, HelpOption
 
 def parse_mutant_count(value: str) -> int | Literal["auto"]:
     """argparse type of ``--count``: ``auto`` in any case, or a positive integer."""
-    if value.strip().lower() == "auto":
-        return "auto"
     try:
-        return parse_positive_int_arg(value)
-    except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError("must be a positive integer or 'auto'") from None
+        return flow_inputs.mutant_count(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 class _AccumulateScope(argparse.Action):

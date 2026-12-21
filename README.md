@@ -10,7 +10,8 @@
 Booley combines the speed of agentic workflows with strict, deterministic EDA
 checks and thorough reviews by engineers and LLMs. Agents get every tool
 hardware design needs, safely sandboxed. You get a control panel to orchestrate
-them and metrics you can trust.
+them and design metrics taken from the EDA tools' reports, not from an agent's
+summary.
 
 **Website:** [booley.dev](https://booley.dev/) for the full feature tour, docs,
 and blog.
@@ -23,8 +24,10 @@ and blog.
   machine.
 - **One command per job.** Simulate, synthesize, lint, build for FPGA: one short
   command each, for agents and humans, the same whichever EDA tool runs
-  underneath (built on open-source FuseSoC). Booley reads the numbers out of the
-  tool's reports, so no agent spends tokens on ad-hoc scripts or misreads a log.
+  underneath (built on open-source
+  [FuseSoC](https://github.com/olofk/fusesoc)). Booley reads the numbers out of
+  the tool's reports, so no agent spends tokens on ad-hoc scripts or misreads a
+  log.
 - **Many agents at once.** Run several Claude Code and Codex agents side by side
   in Booley UI, a web interface in your browser built on open-source [T3
   Code](https://github.com/pingdotgg/t3code). Each agent works in its own git
@@ -39,15 +42,16 @@ and blog.
   Fmax fails instead of slipping through.
 - **Waveform queries.** The agent asks questions of real simulation traces
   ("when did `data_o` equal `0xDEADBEEF`?") and can open a scoped waveform view
-  for you in Booley UI. An agent can't read a waveform file on its own, and
-  reasoning about a complex bug from the code alone is error-prone.
+  for you in Booley UI. Without these queries, an agent can't read a waveform
+  file and has to reason about a complex bug from the code alone, which is
+  error-prone.
 - **Mutation testing.** Booley plants small bugs in the RTL and counts how many
   the testbench catches. The resulting mutation score gives the agent a number
   to improve its testbench against.
-- **Independent reviewers.** Reviewers that didn't write the code follow guides
-  written by hardware engineers, covering common RTL bugs, style rules and
-  typical optimization opportunities. They catch bugs and rule violations that
-  deterministic EDA tools can't.
+- **Independent reviewers.** AI reviewers that didn't write the code follow
+  guides written by hardware engineers, covering common RTL bugs, style rules
+  and typical optimization opportunities. They catch bugs and rule violations
+  that deterministic EDA tools can't.
 
 ## Quick Start
 

@@ -1,26 +1,18 @@
 """The sim MCP tool refuses contradictory seed requests at dispatch (ADR 0072).
 
-The MCP server hands a tool call to a Flow child process. These tests call the real
-MCP application (argument transport, command construction, the Job) and run the real
-child through the endpoint-child fake: the refusal must come from the tool call itself,
-not only from constructing a ``SimRequest`` in-process.
+These tests call the real MCP application: the refusal must come from the tool call
+itself, before any process starts, not only from constructing a ``SimRequest``.
 """
 
 from __future__ import annotations
 
-import sys
 from pathlib import Path
 
 import pytest
 
 from booley.flows.sim.flow import SimulateFlow
-from booley.mcp import server
 from booley.mcp.flow_adapter import flow_schema
 from tests import mcp_runner_fake
-from tests.subprocess_budget import run_bounded_child
-from tests.time_budget import hang_guard_s
-
-_SRC = Path(server.__file__).resolve().parents[2]
 
 
 @pytest.mark.parametrize(
@@ -45,23 +37,13 @@ _SRC = Path(server.__file__).resolve().parents[2]
 def test_sim_tool_dispatch_refuses_contradictory_seed_requests(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arguments: dict, message: str
 ):
-    async def run_the_real_child(cmd: list[str], *, env: dict[str, str], **_kwargs):
-        assert cmd[0] == "python"
-        child = run_bounded_child(
-            [sys.executable, *cmd[1:]], cwd=tmp_path, env={**env, "PYTHONPATH": str(_SRC)}
-        )
-        return child.returncode, child.stdout, child.stderr, False
-
     app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
-    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
-    calls = mcp_runner_fake.install(monkeypatch, run_the_real_child)
+    calls = mcp_runner_fake.install(monkeypatch)
     result = mcp_runner_fake.call(app, "sim", {"work_dir": str(tmp_path), **arguments})
 
     assert result.is_error is True
     assert message in "\n".join(block.text for block in result.content)
-    # The refused request reached the child as the tool call wrote it.
-    (call,) = calls
-    assert all(f"--test={name}" in call.cmd or name in call.cmd for name in arguments["test"])
+    assert calls == []
     # Nothing ran: the request was refused before any report directory existed.
     assert not (tmp_path / "reports").exists()
 
