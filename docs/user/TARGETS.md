@@ -20,17 +20,11 @@ express, a per-test build step such as compiling a test's firmware, goes in
 
 ## Adding or changing a Target
 
-1. Ask the agent, for example: "add a Verible style-lint Target for the RTL"
-   or "add a sim Target with `WIDTH=32`".
-2. The agent edits the `.core` (and `tests.toml` for a sim Target) and runs
-   Doctor.
-3. Check the result with `booley targets` (the list) or
-   `booley targets <name>` (one Target in detail). `--for sim|lint|synth|fpga`
-   shows only the Targets that Flow can run.
-
-Renaming a Target also means updating its `tests.toml` section and
-anything else that calls it by name; ask the agent to do all of it in one
-change.
+Ask the agent, for example "add a sim Target with `WIDTH=32`". It edits the
+`.core` (and `tests.toml` for a sim Target) and runs Doctor. Ask for a
+rename as one change, so `tests.toml` and everything else that names the
+Target follow. Check the result with `booley targets`, or
+`booley targets <name>` for one Target in detail.
 
 ## Design description (`.core`)
 
@@ -167,8 +161,6 @@ targets:
 The allowed names are `sim`, `lint`, `synth`, and `fpga`. Plain `booley doctor`
 dry-runs each marked Target and `booley doctor --deep` runs it. An unmarked
 Target still runs whenever you or the agent ask for it.
-With an enabled `[flows.fpga]` table, Doctor fails until some Target is marked
-`fpga`; set `enabled = false` there if the Project has no FPGA build yet.
 
 ## Vendored and multi-core repos
 

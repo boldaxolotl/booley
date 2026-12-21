@@ -7,12 +7,11 @@ Flow refer to the same Test by the same name, and every pass or fail traces
 back to a declared configuration. The file also declares how a Test runs in
 another configuration (a **Test Variant**) and how runs are seeded.
 
-Project Setup writes `tests.toml` from your repository's existing tests, and
-afterwards you ask the Developer Agent to change it (see
-[Adding a Test](FLOW-SIM.md#adding-a-test)). `booley doctor` checks the file
-and names the entry and the rule for any mistake. Come here to look up what a
-key means. How to run Tests and read their results is in
-[Simulation](FLOW-SIM.md).
+Project Setup writes `tests.toml` from your repository's existing tests; to
+change it later, ask the Developer Agent (see
+[Adding a Test](FLOW-SIM.md#adding-a-test)). `booley doctor` checks the file.
+Come here to look up what a key means; how to run Tests and read their results
+is in [Simulation](FLOW-SIM.md).
 
 A Target without any registered Tests still runs: Booley starts its testbench
 once with no Test selected, so the testbench runs whatever it runs by default.
@@ -115,9 +114,7 @@ A **Test Variant** is one Test run with a fixed set of extra run-time
 arguments, environment variables, or both: a longer iteration count, a
 fault-injection mode, a verbose log. Booley has no option that passes
 free-form arguments to a run, so every run is a configuration the Project
-declared and anyone can rerun it by name. To try a Test in a new
-configuration, ask the agent to add a Variant: *"Add a `soak` variant of
-`stress` with 100000 iterations."*
+declared and anyone can rerun it by name.
 
 ```toml
 [sim_soc.variants.stress]
@@ -138,8 +135,7 @@ fault = { args = ["+err_rate=5"], env = { FAULT_MODE = "1" } }
 A Variant cannot override what the Target or Booley already decides: the
 Test-selecting argument, the seed arguments, a plusarg the `.core` Target
 declares as a parameter, or a variable the Target's own
-[`env`](#per-target-environment-env) sets. `booley doctor` names the Target,
-Test and Variant of any such conflict.
+[`env`](#per-target-environment-env) sets.
 
 <details markdown>
 <summary>With a cocotb testbench</summary>
@@ -210,15 +206,6 @@ A [Cocotb Target](FLOW-SIM.md#cocotb-targets-python-testbenches) cannot declare
 
 `booley doctor` prints one line per sim Target saying how its Test Runs are
 seeded and with which Default Seed, or that they are unseeded and why.
-
-<details markdown>
-<summary>With Verilator</summary>
-
-Doctor also notes a Verilator Target (HDL or cocotb testbench) that is not set
-up to start its initial values and explicit `X` values at random or at all
-ones, and says what to add.
-
-</details>
 
 ## Per-Target environment (`env`)
 

@@ -160,34 +160,14 @@ coverage, and `sim_fifo` only reports how many tests fail.
 
 ## Check the file
 
-`booley measure --validate` checks the `metrics.toml` of your working tree. It
-needs no commit, measures nothing, takes no other option, and lists every load
-error at once. Run it in a container terminal.
-
-Bound values are absolute numbers: `tests_failed_max = 0`, never `"+10%"`. A
-percentage value is an error that says so.
-
-Where Booley can give a corrected line, it prints it as a `write instead:`
-line. Four kinds of entry get one: an unquoted prefixed key, a relative-bound
-key name, `<metric>_increase_at_most`, `<metric>_increase_at_least`,
-`<metric>_reduce_at_most` or `<metric>_reduce_at_least`, a bound outside its
-metric's valid range, which gets the nearest edge of the range, and a test
-metric in a `coverage` table, which gets the `sim` table header and the entry
-to move there. An unknown metric lists the metrics of its Flow instead.
+`booley measure --validate` checks the `metrics.toml` of your working tree.
+It needs no commit, measures nothing, takes no other option, and lists
+every load error at once. Run it in a container terminal. Where it can, it
+prints the corrected line under the error:
 
 ```text
 [sim_core.sim] smoke: a table holds bounds at its top level, and an unquoted dotted key is a nested table; quote the key
   write instead: "smoke.cycle_count_max" = 1000
-```
-
-```text
-[sim_core.sim] tests_failed_increase_at_most: only absolute bounds exist (`_max` is at most, `_min` is at least)
-  write instead: tests_failed_max = <absolute number>
-```
-
-```text
-[sim_core.coverage] line_coverage_min: line_coverage must be within [0, 100], got 100.01
-  write instead: line_coverage_min = 100
 ```
 
 `--validate` also warns when a per-clock key or a tracked metric names a clock
@@ -236,13 +216,11 @@ its stored run, starts no Flow and exits with status 0. `--target` checks and
 measures its Target even then. A commit whose latest run is unmet, errored,
 stopped or cancelled is measured again without `--again`.
 
-| Option | Effect |
-|---|---|
-| `--base <sha>` | Compare with this commit, or with its merge-base with the measured commit when it is not an ancestor. See [Base runs](#base-runs). |
-| `--all` | Evaluate every table. Without it, the first unmet or errored table stops the run and the later tables are "not evaluated". |
-| `--again` | Measure a commit that is already Measured again and store a second run. |
-| `--target <name>` | Measure only this Target's tables. The run is never stored and never makes the commit Measured; its reports stay in the `measure` Job's directory under `common/job_logs/standalone/<run_id>/`. |
-| `--json` | Print the report as JSON. |
+`--all` evaluates every table; without it, the first unmet or errored
+table stops the run and the later tables are "not evaluated". The other
+options (`--base`, `--again`, `--target`, `--json`) are in the
+[CLI reference](CLI-REFERENCE.md#booley-measure) and
+`booley measure --help`.
 
 | Exit status | Meaning |
 |---|---|
