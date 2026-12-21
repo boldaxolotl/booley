@@ -285,6 +285,38 @@ ERRORS = {
             "[sim_core.review] exclude: must be a list of strings",
         ],
     ),
+    "unknown-key-before-value-errors": (
+        FOCUS + 'resolve = "blocker"\nseverity = "x"\n',
+        [
+            "[sim_core.review] severity: unknown key; use one of: rtl, tb, spec, resolve, exclude, paths",
+            "[sim_core.review] resolve: must be one of: critical, major, minor",
+        ],
+    ),
+    "list-with-a-non-string-reported-once": (
+        '[sim_core.review]\nrtl = ["speed", 1, 2]\n',
+        ["[sim_core.review] rtl: must be a list of strings"],
+    ),
+    "spec-focus-checked-beside-a-bad-focus": (
+        '[sim_core.review]\nrtl = ["spec", "speed"]\n',
+        [
+            "[sim_core.review] rtl: unknown focus 'speed'; use one of: " + RTL_FOCUSES,
+            "[sim_core.review] spec: the 'spec' focus needs a spec path; set spec",
+        ],
+    ),
+    "paths-error-after-the-focus-check": (
+        "[sim_core.review]\npaths = 1\n",
+        [
+            "[sim_core.review] rtl: declares no focus; set rtl or tb",
+            "[sim_core.review] paths: must be an array of tables",
+        ],
+    ),
+    "empty-entry-paths-after-value-errors": (
+        FOCUS + ENTRY + 'paths = []\nresolve = "blocker"\n',
+        [
+            "[[sim_core.review.paths]] #1 resolve: must be one of: critical, major, minor",
+            "[[sim_core.review.paths]] #1 paths: must not be empty",
+        ],
+    ),
     "review-is-not-a-table": ("[sim_core]\nreview = 1\n", ["[sim_core.review] must be a table"]),
     "paths-is-not-an-array-of-tables": (
         FOCUS + "paths = 1\n",
