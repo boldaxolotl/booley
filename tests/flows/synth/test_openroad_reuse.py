@@ -171,7 +171,7 @@ class Bench:
         elif tool == "yosys":
             for name, text in {
                 "yosys.log": "Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
-                "stat_dut.txt": "Number of cells: 100\n",
+                "stat_dut.txt": "Number of cells: 100\nChip area for top module dut: 6400.0\n",
                 "premap_check_dut.txt": "Found and reported 0 problems.\n",
                 "check_dut.txt": "Found and reported 0 problems.\n",
                 "synth_dut.v": self.netlist,
@@ -648,6 +648,43 @@ def test_no_cache_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
     producer = refreshed["run_evidence"]["run_id"]
     assert producer != first["run_evidence"]["run_id"]
     assert reused["openroad_reuse"]["producer_run_id"] == producer
+
+
+def test_screening_run_stops_after_yosys_and_keeps_the_openroad_slot(bench: Bench) -> None:
+    from booley.mcp._endpoint_dispatch import params_to_argv
+
+    _, physical = bench.run_fresh()
+    slot = {p: p.read_bytes() for p in sorted(bench.slot_root.rglob("*")) if p.is_file()}
+    assert slot
+
+    # The MCP schema offers the mode and its argv reaches the CLI parser.
+    properties = flow_schema(AsicSynthesizeFlow())["properties"]
+    assert set(properties["synth_mode"]["enum"]) == {"logical", "physical"}
+    argv = params_to_argv({"target": TARGET, "synth_mode": "logical"})
+    assert argv[argv.index("--synth-mode") + 1] == "logical"
+    assert parse_request(AsicSynthesizeFlow(), argv).synth_mode == "logical"
+
+    calls = bench.openroad_calls
+    bench.commands.clear()
+    outcome, screen = bench.run("--synth-mode", "logical")
+
+    assert bench.openroad_calls == calls
+    assert "openroad" not in [cmd[0] for cmd in bench.commands]
+    assert screen["synth_mode"] == "logical"
+    assert screen["area_source"] == "yosys_mapped"
+    override = {"declared": "physical", "effective": "logical"}
+    assert screen["synth_mode_override"] == override
+    recipe = screen["implementation"]["recipe"]
+    assert recipe["snapshot"]["synth_mode_override"] == override
+    assert recipe["fingerprint"] != physical["implementation"]["recipe"]["fingerprint"]
+    assert screen["run_evidence"]["recipe_sha256"] != physical["run_evidence"]["recipe_sha256"]
+    assert "logical estimate" in outcome.report_text
+    assert "OVERRIDE" in outcome.report_text
+    assert "openroad_reuse" not in screen
+    assert slot == {p: p.read_bytes() for p in sorted(bench.slot_root.rglob("*")) if p.is_file()}
+
+    _, hit = bench.run_hit()
+    assert hit["openroad_reuse"]["producer_run_id"] == physical["run_evidence"]["run_id"]
 
 
 def test_logical_mode_creates_no_slot_and_never_reports_reuse(bench: Bench) -> None:

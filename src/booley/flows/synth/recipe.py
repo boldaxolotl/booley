@@ -54,6 +54,7 @@ __all__ = [
     "RECIPE_SNAPSHOT_DETAIL",
     "RECIPE_SNAPSHOT_PARAM",
     "default_recipe_args",
+    "effective_synth_mode",
     "resolve_synth_mode",
     "synth_target_tools",
     "synthesis_recipe_changes",
@@ -83,6 +84,7 @@ def default_recipe_args() -> argparse.Namespace:
         "setup_margin_ns",
         "repair_tns_percent",
         "frontend",
+        "synth_mode",
     )
     return argparse.Namespace(**dict.fromkeys(names))
 
@@ -93,6 +95,7 @@ class _TargetRecipe:
 
     flatten: bool
     synth_mode: SynthMode
+    declared_mode: SynthMode
     ppa: PpaRecipe
     frontend: str
     slang_options: tuple[str, ...]
@@ -115,7 +118,8 @@ def _target_recipe(
 ) -> _TargetRecipe:
     """Resolve and validate the effective recipe of one Target."""
     recipe = dict(flow_options)
-    synth_mode = resolve_synth_mode(recipe, target=target)
+    declared = resolve_synth_mode(recipe, target=target)
+    synth_mode = effective_synth_mode(declared, getattr(args, "synth_mode", None), target=target)
     cli_flatten = getattr(args, "flatten", None)
     flatten = (
         bool(cli_flatten)
@@ -124,9 +128,14 @@ def _target_recipe(
             recipe, "flatten", default=True, field=f"Target {target!r} flow_options.flatten"
         )
     )
-    ppa = resolve_ppa_recipe(
-        recipe, args, synth_mode=synth_mode, field_prefix=f"Target {target!r} flow_options"
-    )
+    field_prefix = f"Target {target!r} flow_options"
+    ppa = resolve_ppa_recipe(recipe, args, synth_mode=declared, field_prefix=field_prefix)
+    if synth_mode is not declared:
+        # Validate the Target as authored, then drop its OpenROAD table: the
+        # screening recipe runs no OpenROAD and records none of its settings.
+        ppa.settings()
+        recipe.pop("advanced_settings_openroad", None)
+        ppa = resolve_ppa_recipe(recipe, args, synth_mode=synth_mode, field_prefix=field_prefix)
     frontend = (
         resolve_frontend(
             recipe,
@@ -138,7 +147,7 @@ def _target_recipe(
     slang_options = resolve_slang_options(
         recipe, field=f"Target {target!r} flow_options.slang_options"
     )
-    return _TargetRecipe(flatten, synth_mode, ppa, frontend, tuple(slang_options))
+    return _TargetRecipe(flatten, synth_mode, declared, ppa, frontend, tuple(slang_options))
 
 
 def _spec_inputs(resolved: ResolvedTarget) -> tuple[tuple[Path, ...], tuple[Path, ...]]:
@@ -248,6 +257,23 @@ def resolve_synth_mode(flow_options: Mapping[str, Any], *, target: str) -> Synth
     return SynthMode(mode)
 
 
+def effective_synth_mode(declared: SynthMode, requested: str | None, *, target: str) -> SynthMode:
+    """Return the mode a run uses: the Target's, or logical when the call lowers it.
+
+    Raises :class:`BoundaryError` when the call asks to raise a logical Target
+    to physical, and :class:`ValueError` for an unknown *requested* mode.
+    """
+    if requested is None:
+        return declared
+    mode = SynthMode(requested)
+    if mode is declared or declared.runs_openroad:
+        return mode
+    raise BoundaryError(
+        f"synth_mode {requested!r} refused for Target {target!r}, which declares "
+        f"{declared.value}: a per-call synth mode can only lower a physical Target to logical"
+    )
+
+
 def synth_target_tools(flow_options: Mapping[str, Any], target: str) -> SynthTools:
     """Resolve the synth mode, frontend, and EDA programs the Flow runs for a Target.
 
@@ -302,6 +328,16 @@ def synthesis_recipe_snapshot(
     recipe = _target_recipe(resolved.flow_options, args, target=target)
     synth_mode = recipe.synth_mode
     liberty, _found = resolve_liberty_lenient(None)
+    override = (
+        {
+            "synth_mode_override": {
+                "declared": recipe.declared_mode.value,
+                "effective": synth_mode.value,
+            }
+        }
+        if recipe.declared_mode is not synth_mode
+        else {}
+    )
     return {
         "schema": 5 if synth_mode.runs_openroad else 4,
         "flow": "synth",
@@ -321,6 +357,7 @@ def synthesis_recipe_snapshot(
         "toplevel": resolved.toplevel,
         "parameters": jsonable(resolved.parameters),
         "recipe_args": recipe.args(),
+        **override,
         "effective_ppa_settings": _effective_ppa_settings(recipe),
         "constraints": constraints,
         "technology": {

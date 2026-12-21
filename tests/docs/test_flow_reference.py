@@ -8,7 +8,6 @@ from types import SimpleNamespace
 
 from tests.flows.sim.simulation_record_test_support import outcome_stub
 
-from booley.flows.builtin_cli import build_parser
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record_presentation import _simulation_record_report_lines
@@ -39,17 +38,6 @@ def _flow_section(flow_name: str) -> str:
 def _shared_section() -> str:
     """Return the shared Flow page."""
     return _reference_text()
-
-
-def test_flow_reference_distinguishes_target_owned_synth_mode() -> None:
-    options = {
-        option
-        for action in build_parser(AsicSynthesizeFlow())._actions
-        for option in action.option_strings
-    }
-
-    assert "--synth-mode" not in options
-    assert "no per-call `--synth-mode` option" in _flow_section("synth")
 
 
 def test_flow_reference_uses_the_executable_target_filter() -> None:
