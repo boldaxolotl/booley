@@ -203,8 +203,14 @@ def _scanned_texts() -> list[tuple[str, str, bool]]:
 
 def test_agent_text_cites_shipped_docs_or_host_marker() -> None:
     texts = _scanned_texts()
-    labels = " ".join(label for label, _, _ in texts)
-    for expected in ("SKILL.md", "cheatsheet.md", "BOOLEY_TOML_SKELETON", "scaffold booley.toml"):
+    labels = " ".join(label for label, _, _ in texts).replace("\\", "/")
+    for expected in (
+        "SKILL.md",
+        "booley-setup/refs/",
+        "cheatsheet.md",
+        "BOOLEY_TOML_SKELETON",
+        "scaffold booley.toml",
+    ):
         assert expected in labels, f"the citation scan skipped {expected}"
     problems = [
         problem
