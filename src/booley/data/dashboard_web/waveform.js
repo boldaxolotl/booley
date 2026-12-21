@@ -494,17 +494,21 @@ function errorMessage(err) {
   const msg = err && err.message ? err.message : String(err);
   return err && err.isHttpError ? msg : `The Dashboard server did not answer: ${msg}`;
 }
+function copyText(text) {
+  return Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => 'Copied').catch(() => 'Copy failed');
+}
 function createHierarchyPicker(deps) {
-  const { mainEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
+  const { mainEl, headerEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
   const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Signals', title: 'Toggle signal hierarchy browser' });
   if (controlsEl) controlsEl.appendChild(toggleBtn);
-  const linkBarEl = mk('div', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
+  const linkBarEl = mk('span', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
   linkBarEl.setAttribute('role', 'region'); linkBarEl.setAttribute('aria-label', 'Updated waveform link');
-  const linkAnchor = mk('a', { id: 'wave-link-anchor', className: 'wave-link-anchor', href: '', textContent: '' });
+  const linkAnchor = mk('a', { id: 'wave-link-anchor', className: 'wave-link-anchor', textContent: 'View changed' });
   const linkStatusEl = mk('span', { id: 'wave-link-status', className: 'wave-link-status', textContent: '' });
-  const copyBtn = mk('button', { id: 'wave-link-copy', type: 'button', textContent: 'Copy link', disabled: true });
-  linkBarEl.replaceChildren(mk('span', { className: 'wave-link-label', textContent: 'Updated link:' }), linkAnchor, linkStatusEl, copyBtn);
+  const copyBtn = mk('button', { id: 'wave-link-copy', className: 'wave-copy', type: 'button', textContent: '⧉', title: 'Copy link', disabled: true });
+  copyBtn.setAttribute('aria-label', 'Copy link');
+  linkBarEl.replaceChildren(linkAnchor, linkStatusEl, copyBtn);
   const pickerEl = mk('aside', { id: 'wave-picker', className: 'wave-picker', hidden: true });
   pickerEl.setAttribute('aria-label', 'Signal hierarchy');
   const countEl = mk('span', { id: 'wave-picker-count', className: 'wave-picker-count', textContent: `0/${MAX_VIEW_ROWS}` });
@@ -516,21 +520,23 @@ function createHierarchyPicker(deps) {
   msgEl.setAttribute('role', 'status');
   const treeEl = mk('div', { id: 'wave-picker-tree', className: 'wave-picker-tree' });
   pickerEl.replaceChildren(headEl, searchInput, msgEl, treeEl);
-  if (mainEl && viewEl) { mainEl.insertBefore(linkBarEl, viewEl); mainEl.insertBefore(pickerEl, viewEl); }
+  if (headerEl && controlsEl) headerEl.insertBefore(linkBarEl, controlsEl);
+  if (mainEl && viewEl) mainEl.insertBefore(pickerEl, viewEl);
   const scopeCache = new Map(), expanded = new Set(), scopeLoading = new Set(), scopeErrors = new Map();
   let activeTrace = null;
   const showMsg = (text) => { msgEl.textContent = text || ''; msgEl.hidden = !text; };
   const renderLink = (info) => {
-    linkBarEl.hidden = !info; linkAnchor.href = info ? info.fullUrl : ''; linkAnchor.textContent = info ? info.fullUrl : '';
+    linkBarEl.hidden = !info; delete linkBarEl.dataset.state;
+    if (info) linkAnchor.href = info.fullUrl; else linkAnchor.removeAttribute('href');
     linkStatusEl.textContent = ''; copyBtn.disabled = !info;
   };
   const renderLinkPending = () => {
     if (linkBarEl.hidden) return;
-    linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkAnchor.removeAttribute('href'); delete linkBarEl.dataset.state;
     linkStatusEl.textContent = 'Updating link…'; copyBtn.disabled = true;
   };
   const renderLinkError = (err) => {
-    linkBarEl.hidden = false; linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkBarEl.hidden = false; linkAnchor.removeAttribute('href'); linkBarEl.dataset.state = 'error';
     linkStatusEl.textContent = `Could not build updated link: ${errorMessage(err)}`; copyBtn.disabled = true;
   };
   function makeSignalBtn(sig, label, depth) {
@@ -606,9 +612,9 @@ function createHierarchyPicker(deps) {
   }
   searchInput.addEventListener('input', () => renderTree());
   copyBtn.addEventListener('click', () => {
-    const text = linkAnchor.href || linkAnchor.textContent || '';
+    const text = linkAnchor.href;
     if (!text || copyBtn.disabled) return;
-    Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => { linkStatusEl.textContent = 'Copied'; }).catch(() => { linkStatusEl.textContent = 'Copy failed'; });
+    copyText(text).then((outcome) => { linkStatusEl.textContent = outcome; });
   });
   toggleBtn.addEventListener('click', () => {
     const open = pickerEl.hidden; pickerEl.hidden = !open;
@@ -625,7 +631,7 @@ function createHierarchyPicker(deps) {
 function boot() {
   const byId = (id) => document.getElementById(id);
   const [headerEl, statusEl, errorEl, noticeEl, viewEl] = ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view'].map(byId);
-  const [traceEl, rangeEl, cursorEl] = ['wave-trace', 'wave-range', 'wave-cursor'].map(byId);
+  const [traceEl, traceCopyEl, rangeEl, cursorEl] = ['wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor'].map(byId);
   const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
   const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
@@ -644,7 +650,7 @@ function boot() {
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
   const picker = createHierarchyPicker({
-    mainEl: document.querySelector?.('.wave-main') || null, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
+    mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
     onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
@@ -716,7 +722,9 @@ function boot() {
     if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
     populateValues(drawing.rows);
-    traceEl.textContent = activeSel.trace;
+    traceEl.textContent = latestInfo.trace_name || activeSel.trace.split(/[\\/]/).pop();
+    traceEl.title = activeSel.trace;
+    traceCopyEl.textContent = '⧉';
     rangeEl.textContent = drawing.range;
     cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
     cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
@@ -734,6 +742,10 @@ function boot() {
     hideTip();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
+  traceCopyEl?.addEventListener('click', () => {
+    const activeSel = committed ? committed.sel : selection;
+    copyText(activeSel.trace).then((outcome) => { traceCopyEl.textContent = outcome; });
+  });
   function fetchWindow(width) {
     if (windowController) windowController.abort();
     const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
