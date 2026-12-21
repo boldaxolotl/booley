@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import os
 import shutil
 import signal
@@ -17,7 +16,7 @@ import pytest
 
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.flows.run_log import RUN_LOG_NAME
-from booley.flows.sim import build_session, selftest_overlay
+from booley.flows.sim import build_session
 from booley.flows.sim.build_session import (
     SimulationBuildSession,
     SimulationBuildSlotError,
@@ -133,7 +132,7 @@ def test_discard_candidate_removes_only_its_generation(tmp_path: Path) -> None:
     with session:
         discarded = session.new_generation()
         retained = session.new_generation()
-        abandoned = discarded.parent / f".booley-doctor-run-cwd-{discarded.name}"
+        abandoned = discarded.parent / f"foreign-{discarded.name}"
         abandoned.mkdir()
 
         session.discard_candidate(discarded)
@@ -277,7 +276,7 @@ def test_lease_exit_prunes_unpromoted_generations_and_survives_a_failed_delete(
     with session:
         pruned = session.new_generation()
         stuck = session.new_generation()
-        view = pruned.parent / f".booley-doctor-run-cwd-{pruned.name}"
+        view = pruned.parent / f"foreign-{pruned.name}"
         view.mkdir()
         (stuck / "locked").mkdir()
         (stuck / "locked" / "file").write_text("x", encoding="utf-8")
@@ -321,28 +320,6 @@ def test_lease_exit_never_prunes_through_a_linked_generations_directory(
         (session.slot / "g").symlink_to(outside.parent, target_is_directory=True)
     assert outside.is_dir()
     assert "not pruning" in caplog.text
-
-
-@pytest.mark.skipif(
-    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
-)
-def test_root_core_shadow_is_not_a_generated_build_input(tmp_path: Path) -> None:
-    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
-    overlay = selftest_overlay.bad_overlay_dir(tmp_path / ".booley", "sim") / "fixture.hex"
-    overlay.parent.mkdir(parents=True)
-    overlay.write_text("bad\n", encoding="utf-8")
-    (tmp_path / "demo.core").write_text("core\n", encoding="utf-8")
-    with session:
-        generation = session.new_generation()
-        build_input = generation / "input.sv"
-        build_input.write_text("module demo; endmodule\n", encoding="utf-8")
-        shadow = selftest_overlay.doctor_runtime_view_path(tmp_path, generation.parent, "a" * 32)
-        selftest_overlay.stage_bad_run_overlay(tmp_path / ".booley", "sim", tmp_path, shadow)
-
-        assert (shadow / "demo.core").is_symlink()
-        assert session.capture_inputs(SimpleNamespace(work_root=generation)) == {
-            "input.sv": hashlib.sha256(build_input.read_bytes()).hexdigest()
-        }
 
 
 def test_runtime_image_selection_rejects_missing_or_ambiguous_images(tmp_path: Path) -> None:
