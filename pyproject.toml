@@ -83,6 +83,8 @@ test = [
     # --count=N repeats tests; the flake-stress CI job uses it to catch flaky
     # changed tests before merge. Inert without --count.
     "pytest-repeat==0.9.4",
+    # Selects each sharded CI job's tests (--splits/--group) from recorded durations.
+    "pytest-split==0.11.0",
     # Exact pin: pytest-cov owns xdist data collection/combining, while its
     # subprocess support depends on coverage.py's configured patch mechanism.
     "pytest-cov==7.1.0",

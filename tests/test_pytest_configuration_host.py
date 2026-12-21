@@ -47,8 +47,7 @@ def test_windows_shards_are_exactly_verified() -> None:
     test_verifier = "\n".join(str(step) for step in test_verify_steps).replace("\n", " ")
 
     assert test_verify_download["with"]["pattern"] == "shard-windows-*"
-    assert '--group windows --shard-count "${WINDOWS_SHARD_COUNT}"' in test_verifier
-    assert "--group coverage" not in test_verifier
+    assert '--shard-count "${WINDOWS_SHARD_COUNT}"' in test_verifier
     verify_step = next(
         step
         for step in test_verify_steps

@@ -1772,6 +1772,114 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
     ] == ["tb.b"]
 
 
+def _row_scenario(world, **routes: list[dict[str, Any]]) -> dict[str, Any]:
+    """A view with rows a, b, e and group G of c, d; ``windows`` answer later removals."""
+    trace = wf._named(world.wt)
+    names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
+    signals = [{"name": name, "width": 8} for name in names]
+    later = routes.pop("windows", [])
+    first = _ok(_picker_window([(name, 8, "00") for name in names]))
+    return {
+        "mode": "page",
+        "url": f"/waveform?worktree={world.wt}&trace={trace}&row=tb.a%25h&row=tb.b%25h"
+        "&row=tb.e%25h&group=G&row=tb.c%25h&row=tb.d%25h&ticks=0:100",
+        "width": 400,
+        "routes": {
+            "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": signals})],
+            "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
+            "/api/waveform/window": [first, *later],
+            **routes,
+        },
+    }
+
+
+def _picked(view: dict[str, Any]) -> str:
+    rows = [x for x in view["labels"] if x["className"] == "wave-label"]
+    return "".join("1" if x["selected"] else "0" for x in rows)
+
+
+def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp_path):
+    steps_and_picks: list[tuple[dict[str, Any], str]] = [
+        ({"clickRow": {"index": 0}}, "10000"),
+        ({"clickRow": {"index": 3, "shiftKey": True}}, "11110"),
+        ({"clickRow": {"index": 1, "ctrlKey": True}}, "10110"),
+        ({"clickRow": {"index": 4, "metaKey": True}}, "10111"),
+        ({"clickCanvas": {"x": 100}}, "10111"),
+        ({"key": "Escape"}, "00000"),
+        ({"clickRow": {"index": 2}}, "00100"),
+        ({"clickEmpty": True}, "00000"),
+        ({"contextRow": 3}, "00010"),
+        ({"key": "Escape", "targetTag": "INPUT"}, "00000"),
+    ]
+    with wf._client(world) as client:
+        scenario = {**_row_scenario(world), "steps": [step for step, _ in steps_and_picks]}
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "pick")
+    assert [_picked(v) for v in out["views"][1:]] == [picks for _, picks in steps_and_picks]
+    assert out["views"][-2]["rowMenuHidden"] is False and out["rowMenuHidden"] is True
+    # Selecting fetches nothing.
+    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
+
+
+def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):
+    windows = [
+        _ok(_picker_window([(f"tb.{n}", 8, "00") for n in names]))
+        for names in ("aecd", "ae", "a", "ab")
+    ]
+    link = _ok({"url": "/waveform?worktree=w", "record": None})
+    scenario = _row_scenario(world, windows=windows, **{"/api/waveform/link": [link] * 4})
+    scenario["steps"] = [
+        {"clickRow": {"index": 1}},
+        {"key": "Delete"},  # 2
+        {"clickRow": {"index": 2}},
+        {"clickRow": {"index": 3, "ctrlKey": True}},
+        {"contextRow": 3},  # 5: the menu keeps a selection that holds its row
+        {"clickButton": "wave-row-remove"},  # 6
+        {"clickRow": {"index": 0}},
+        {"clickRow": {"index": 1, "shiftKey": True}},
+        {"key": "Backspace"},  # 9: every row picked
+        {"clickRow": {"index": 0}},
+        {"key": "Delete"},  # 11: the sole row
+        {"clickRow": {"index": 0}},
+        {"contextRow": 0},
+        {"clickSignal": "tb.b"},  # 14: a picker edit drops the pick, the menu and the notice
+    ]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "remove")
+        bodies = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        reopened = [wf._link(client, world.wt, body) for body in bodies[2:3]]
+
+    views = out["views"]
+    titles = [[x["title"] for x in views[i]["labels"]] for i in (2, 6, 9, 11)]
+    assert titles == [["tb.a", "tb.e", "G", "tb.c", "tb.d"], ["tb.a", "tb.e"], ["tb.a"], ["tb.a"]]
+    assert {s["name"]: s["selected"] for s in views[2]["pickerSignals"]} == {
+        "tb.a": True, "tb.b": False, "tb.e": True, "tb.c": True, "tb.d": True,
+    }  # fmt: skip
+    assert views[2]["pickerCount"] == "4/256" and views[2]["linkHref"].endswith("worktree=w")
+    assert [s["name"] for s in views[6]["pickerSignals"] if s["selected"]] == ["tb.a", "tb.e"]
+    assert views[5]["rowMenuHidden"] is False and _picked(views[5]) == "0011"
+    assert views[6]["rowMenuHidden"] is True
+    assert views[9]["notices"] == ['Kept "tb.a": at least one signal row must remain in the view.']
+    assert views[11]["notices"] == ["At least one signal row must remain in the view."]
+    assert views[13]["rowMenuHidden"] is False and _picked(views[13]) == "1"
+    assert views[14]["notices"] == [] and _picked(views[14]) == "00"
+    assert views[14]["rowMenuHidden"] is True
+    windows_sent = [
+        parse_qs(urlsplit(f["url"]).query)["row"]
+        for f in out["fetches"]
+        if "/api/waveform/window?" in f["url"]
+    ]
+    assert windows_sent[1:] == [
+        ["tb.a%h", "tb.e%h", "tb.c%h", "tb.d%h"], ["tb.a%h", "tb.e%h"], ["tb.a%h"],
+        ["tb.a%h", "tb.b%h"],
+    ]  # fmt: skip
+    assert [[r["name"] for r in b["rows"]] for b in bodies] == [
+        ["tb.a", "tb.e"], ["tb.a", "tb.e"], ["tb.a"], ["tb.a", "tb.b"],
+    ]  # fmt: skip
+    assert [g["name"] for g in bodies[0]["groups"]] == ["G"] and bodies[1]["groups"] == []
+    assert [r.status_code for r in reopened] == [200]
+    assert parse_qs(urlsplit(reopened[0].json()["url"]).query)["row"] == ["tb.a%h"]
+
+
 def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_record(
     world, tmp_path
 ):
