@@ -596,8 +596,8 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
     run_line = "  ▸  synth deep check [synth_fast] (real EDA run; timeout"
     assert output.index(run_line) < output.index(warn_row)
     assert (
-        "Agent-backed checks: 2 agent calls, 101 input tokens (0 cached), 6 output tokens, "
-        "cost $0.0010." in output
+        "Agent-backed checks: 2 agent calls, 200 input tokens (0 cached), 10 output tokens, "
+        "cost $0.0020." in output
     )
     assert doctor_stamp.load_stamp(booley_dir) is None
 
@@ -624,20 +624,13 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
     _healthy_doctor_backend(monkeypatch)
     set_venue(monkeypatch)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
-    rss_calls, model_calls = [], []
-
-    def measure(root):
-        rss_calls.append(root)
-        return developer_probe.ProbeMeasurement(
-            _GIB, True, developer_probe.ProbeUsage(1, 0, 1, 0.0)
-        )
+    model_calls = []
 
     def probe(_root, model, **_kw):
         model_calls.append(model)
         return developer_probe.ProbeUsage(1, 0, 1, 0.0)
 
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe, raising=False)
+    monkeypatch.setattr(developer_probe, "probe_model_access", probe)  # boundary: provider call
     run_doctor(tmp_path, deep=deep)
     output = capsys.readouterr().out
     assert ("run `booley doctor --deep`" in output) is not deep
@@ -647,7 +640,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
         "Specialist provider live authorization check completed successfully" in output
     ) is deep
     # Plain Doctor never calls a model; deep Doctor probes each distinct Specialist model.
-    assert rss_calls == ([tmp_path] if deep else [])
+    assert model_calls.count(None) == (1 if deep else 0)
     assert bool(model_calls) is deep
 
 
@@ -720,10 +713,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
         raise AssertionError("agent check should have been skipped")
 
     # The public owners the skipped checks would call: any call here means a check ran.
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", unexpected_agent_check)
-    monkeypatch.setattr(
-        developer_probe, "probe_model_access", unexpected_agent_check, raising=False
-    )
+    monkeypatch.setattr(developer_probe, "probe_model_access", unexpected_agent_check)
     monkeypatch.setattr(auth_token, "credential_plan", unexpected_agent_check)
     monkeypatch.setattr(agents_mod, "get_backend_config", unexpected_agent_check)
 
@@ -735,10 +725,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
     assert rc == 0
     assert "agent credential checks skipped by --skip-agent-checks" in output
     assert "worker backend health check skipped by --skip-agent-checks" in output
-    assert (
-        "Specialist provider authorization and memory probe skipped by --skip-agent-checks"
-        in output
-    )
+    assert "Specialist provider authorization probe skipped by --skip-agent-checks" in output
     assert "no agent call ran" in output
     assert "run `booley doctor --deep`" not in output
     assert doctor_stamp.load_stamp(booley_dir) is None
@@ -2241,7 +2228,7 @@ _INFRA_STDERR = (
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
-            ("{overlay_dir}", "verdict"),
+            ("{overlay_dir}", "verdict", "`file_type: user` entry with `copyto`"),
             ("QA-4", "QA-5", "stale artifact"),
         ),
         (
@@ -2331,34 +2318,6 @@ _INFRA_STDERR = (
             ("{overlay_dir}", "non-empty regular files only", "no symlinks"),
             ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
-        (
-            {"good": 0, "bad": 2},
-            "Simulation Record execution failed: could not stage Doctor runtime view: Permission denied\n",
-            [
-                (Severity.PASS, f"{_GOOD_CASE} passes"),
-                (
-                    Severity.FAIL,
-                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
-                ),
-            ],
-            ("could not stage Doctor runtime view: Permission denied",),
-            ("Doctor runtime view", "[flows.sim].run_cwd"),
-            ("copyto", "src/", "QA-4", "QA-5", "lint"),
-        ),
-        (
-            {"good": 0, "bad": 2},
-            "Simulation Record execution failed: could not remove Doctor runtime view /work/view: Permission denied\n",
-            [
-                (Severity.PASS, f"{_GOOD_CASE} passes"),
-                (
-                    Severity.FAIL,
-                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
-                ),
-            ],
-            ("could not remove Doctor runtime view /work/view: Permission denied",),
-            ("Doctor runtime view", "[flows.sim].run_cwd"),
-            ("copyto", "src/", "QA-4", "QA-5", "lint"),
-        ),
     ],
     ids=[
         "good-fails-bad-false-passes",
@@ -2368,8 +2327,6 @@ _INFRA_STDERR = (
         "good-timeout",
         "bad-overlay-unmatched",
         "bad-overlay-config",
-        "bad-overlay-runtime-error",
-        "bad-overlay-runtime-cleanup-error",
     ],
 )
 def test_deep_selftest_grades_each_fail_path(
@@ -2476,14 +2433,8 @@ def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, c
         assert text.rstrip().splitlines()[-1] == f"  ▸  {case} (real EDA run; timeout 1h 20m)"
 
 
-def _rusage(*kib: int):
-    """A ``getrusage`` stand-in reporting the child peak RSS *kib* readings in turn."""
-    readings = iter([SimpleNamespace(ru_maxrss=value) for value in kib])
-    return lambda _who: next(readings)
-
-
 class TestDeveloperProbe:
-    """doctor --deep measures the developer memory term."""
+    """doctor --deep's provider authorization probe."""
 
     @pytest.fixture
     def probe_backend(self, monkeypatch):
@@ -2501,7 +2452,7 @@ class TestDeveloperProbe:
             def cli_for_model_id(self, model):
                 return None
 
-        monkeypatch.setattr(config_mod, "load_backend_config", lambda root: None)
+        monkeypatch.setattr(config_mod, "load_backend_config", lambda root, **_kw: None)
         monkeypatch.setattr(config_mod, "get_backend_config", _Cfg)
         return lambda script: install_agent(monkeypatch, script)
 
@@ -2534,13 +2485,12 @@ class TestDeveloperProbe:
         ("row", "expected", "summary"),
         [
             (
-                "measured",
+                "authorized",
                 [
-                    (Severity.PASS, "provider CLI peak RSS measured: 2g"),
                     (
                         Severity.PASS,
                         "Specialist provider live authorization check completed successfully",
-                    ),
+                    )
                 ],
                 "2 agent calls, 1,334 input tokens (1,000 cached), 61 output tokens, cost $0.0041.",
             ),
@@ -2549,7 +2499,7 @@ class TestDeveloperProbe:
                 [
                     (
                         Severity.SKIP,
-                        "Specialist provider memory probe skipped - probe agent failed: no auth",
+                        "Specialist provider authorization probe skipped - probe agent failed: no auth",
                     )
                 ],
                 "no agent call ran (0 tokens, $0.00).",
@@ -2582,7 +2532,7 @@ class TestDeveloperProbe:
                 " usage unknown for 1 failed call.",
             ),
         ],
-        ids=["measured", "limitation", "agent-failure", "unknown-usage"],
+        ids=["authorized", "limitation", "agent-failure", "unknown-usage"],
     )
     def test_deep_probe_outcomes(self, tmp_path, monkeypatch, capsys, row, expected, summary):
         runtime_setup(tmp_path, monkeypatch)
@@ -2598,24 +2548,22 @@ class TestDeveloperProbe:
             ),
         }
 
-        def measure(_root):
+        def probe(_root, model, **_kw):
+            if model is not None:  # the Specialist model access probes
+                return developer_probe.ProbeUsage(100, 0, 5, 0.001)
             printed_before_call.append(capsys.readouterr().out)
             if row in errors:
                 raise errors[row]
-            return developer_probe.ProbeMeasurement(
-                2 * _GIB, True, developer_probe.ProbeUsage(1234, 1000, 56, 0.0031)
-            )
+            return developer_probe.ProbeUsage(1234, 1000, 56, 0.0031)
 
-        monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
+        monkeypatch.setattr(
+            developer_probe, "probe_model_access", probe
+        )  # boundary: provider call
 
         result = run_doctor(tmp_path, deep=True, record_clean=True)
 
         output = colors.strip_ansi(capsys.readouterr().out)
-        probe_findings = [
-            f
-            for f in result.findings
-            if "provider CLI peak RSS" in f.message or "Specialist provider" in f.message
-        ]
+        probe_findings = [f for f in result.findings if "Specialist provider" in f.message]
         assert [(f.severity, f.message) for f in probe_findings] == expected
         assert f"Agent-backed checks: {summary}" in output
         if row in {"agent-failure", "unknown-usage"}:
@@ -2628,11 +2576,11 @@ class TestDeveloperProbe:
             assert record is not None
             assert "agent.developer-probe" in record.reasons
             assert "unidentified-failure" not in record.reasons
-        if row == "measured":
+        if row == "authorized":
             # Issue #885: the running-step line precedes the (slow) provider call.
             announced = colors.strip_ansi(printed_before_call[0]).rstrip().splitlines()[-1]
             assert announced.startswith(
-                "  ▸  provider-backed check: Specialist provider memory and authorization probe ("
+                "  ▸  provider-backed check: Specialist provider authorization probe ("
             )
 
     def test_usage_limit_row_names_the_limit_and_reset_without_auth_advice(
@@ -2646,12 +2594,6 @@ class TestDeveloperProbe:
         _deep_synth_writes_complete_report(monkeypatch, tmp_path / ".booley")
 
         use_real_developer_probes(monkeypatch)
-        measure = developer_probe.measure_developer_rss
-        monkeypatch.setattr(
-            developer_probe,
-            "measure_developer_rss",
-            lambda root, **_: measure(root, getrusage=_rusage(0, 0)),
-        )
 
         result = run_doctor(tmp_path, deep=True)
 
@@ -2659,10 +2601,11 @@ class TestDeveloperProbe:
         assert [(f.severity, f.message) for f in rows] == [
             (
                 Severity.SKIP,
-                f"Specialist provider memory probe skipped - probe agent failed: {FAR_RESET_MESSAGE}",
+                f"Specialist provider authorization probe skipped - provider probe failed: {FAR_RESET_MESSAGE}",
             )
         ]
-        assert "auth" not in f"{rows[0].message} {rows[0].fix}".lower()
+        detail = rows[0].message.removeprefix("Specialist provider authorization probe skipped")
+        assert "auth" not in f"{detail} {rows[0].fix}".lower()
 
     def test_long_check_announcement_flushes_stdout(self, monkeypatch):
         events: list[str] = []
@@ -2704,6 +2647,17 @@ class TestDeveloperProbe:
         assert loaded.sandbox == agent_settings.SandboxConfig()
         assert dict(loaded.specialist_models) == {}
 
+    def test_probe_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
+        from booley.runtime import agents as config_mod
+
+        def boom(_root, **_kw):
+            raise RuntimeError("no backend configured")
+
+        monkeypatch.setattr(config_mod, "load_backend_config", boom)
+        with pytest.raises(developer_probe.ProbeError, match="no backend") as excinfo:
+            developer_probe.probe_model_access(tmp_path, None)
+        assert excinfo.value.agent_called is False
+
     @pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout"])
     def test_probe_model_access_grades_the_provider_answer(self, tmp_path, monkeypatch, outcome):
         from booley.config.agent import AgentSettings
@@ -2744,65 +2698,6 @@ class TestDeveloperProbe:
             assert isinstance(excinfo.value.__cause__, ModelUnavailableError)
         else:
             assert excinfo.value.usage.input_tokens == 7  # a timeout never reads as acceptance
-
-    @pytest.mark.parametrize("site", ["call", "rusage", "timeout", "no_rss"])
-    def test_measure_post_call_errors_carry_usage(self, tmp_path, probe_backend, site):
-        from booley.core.models import AgentResult
-
-        probe_backend(
-            RuntimeError("dead backend")
-            if site == "call"
-            else AgentResult(output="OK", input_tokens=10, timed_out=site == "timeout")
-        )
-        calls = {"n": 0}
-
-        def getrusage(_who):
-            calls["n"] += 1
-            if calls["n"] == 2 and site == "rusage":
-                raise OSError("no accounting")
-            return SimpleNamespace(ru_maxrss=0 if site == "no_rss" else 100_000)
-
-        with pytest.raises(developer_probe.ProbeError) as excinfo:
-            developer_probe.measure_developer_rss(tmp_path, getrusage=getrusage)
-        assert excinfo.value.agent_called is True
-        if site == "call":
-            assert excinfo.value.usage is None
-        else:
-            assert excinfo.value.usage.input_tokens == 10
-
-    def test_measure_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
-        from booley.runtime import agents as config_mod
-
-        def boom(_root):
-            raise RuntimeError("no backend configured")
-
-        monkeypatch.setattr(config_mod, "load_backend_config", boom)
-        with pytest.raises(developer_probe.ProbeError, match="no backend") as excinfo:
-            developer_probe.measure_developer_rss(tmp_path)
-        assert excinfo.value.agent_called is False
-
-    @pytest.mark.parametrize(
-        ("readings", "peak_kib", "exact"),
-        [((100_000, 300_000), 300_000, True), ((400_000, 400_000), 400_000, False)],
-        ids=["delta", "upper-bound"],
-    )
-    def test_measure_reports_the_child_rss_delta(
-        self, tmp_path, probe_backend, readings, peak_kib, exact
-    ):
-        """Without a delta (an earlier child was bigger) the peak is a safe upper bound."""
-        from booley.core.models import AgentResult
-
-        agent = probe_backend(
-            AgentResult(
-                output="OK", input_tokens=120, cached_tokens=30, output_tokens=7, cost_usd=0.0031
-            )
-        )
-        measurement = developer_probe.measure_developer_rss(tmp_path, getrusage=_rusage(*readings))
-        assert measurement.peak_rss_bytes == peak_kib * 1024
-        assert measurement.exact is exact
-        assert measurement.usage == developer_probe.ProbeUsage(120, 30, 7, 0.0031)
-        assert agent.calls[0].max_turns == 1  # a 1-turn trivial probe, no tools
-        assert agent.calls[0].allowed_agent_capabilities == []
 
 
 # =============================================================

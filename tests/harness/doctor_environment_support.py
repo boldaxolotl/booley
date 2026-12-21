@@ -255,9 +255,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     config = _project_config(booley_dir)
     _answer_sandbox_limits(monkeypatch, root, config)
     _issue_git_identity(monkeypatch, booley_dir)
-    # Booley's own probes, answered whole: they start the Project's Agent CLI and read child
-    # RSS, which a test host cannot. A test about a probe calls use_real_developer_probes and
-    # answers the agent call itself (install_agent, raise_child_peak_rss).
+    # Booley's own probes, answered whole: they start the Project's Agent CLI,
+    # which a test host cannot. A test about a probe calls use_real_developer_probes and
+    # answers the agent call itself (install_agent).
     answer_developer_probes(monkeypatch)
     # The MCP server the start hook serves for the offered CLIs, answered whole; a test
     # about that check calls use_real_mcp_server_check.
@@ -329,10 +329,7 @@ def _issue_git_identity(monkeypatch, booley_dir: Path) -> None:
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
 
 
-_REAL_DEVELOPER_PROBES = (
-    developer_probe.measure_developer_rss,
-    developer_probe.probe_model_access,
-)
+_REAL_MODEL_PROBE = developer_probe.probe_model_access
 
 
 _REAL_MCP_SERVER_CHECK = incontainer_setup.inspect_http_server
@@ -366,22 +363,15 @@ def use_real_mcp_server_check(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def use_real_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Undo ``answer_developer_probes`` for a test that answers the agent calls themselves."""
-    measure, probe = _REAL_DEVELOPER_PROBES
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe)
+    monkeypatch.setattr(developer_probe, "probe_model_access", _REAL_MODEL_PROBE)
 
 
 def answer_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Healthy provider-backed probes; a test installs its own after this."""
-    healthy = developer_probe.ProbeMeasurement(
-        resource_policy.GIB_BYTES, True, developer_probe.ProbeUsage(1, 0, 1, 0.0)
-    )
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", lambda *_a, **_kw: healthy)
     monkeypatch.setattr(
         developer_probe,
         "probe_model_access",
         lambda *_args, **_kw: developer_probe.ProbeUsage(100, 0, 5, 0.001),
-        raising=False,
     )
 
 

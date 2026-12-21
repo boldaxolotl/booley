@@ -3102,7 +3102,7 @@ def _synth_target_warnings(top: str, defines: list[str]) -> list[str]:
 
     Both point at the same fix: synthesize a dedicated synth target whose
     toplevel is the DUT and that leaves ``SIMULATION`` undefined (see the
-    ``booley-setup`` skill, Step 6, ASIC synthesis). Returns human-readable
+    ``booley-setup`` skill, Step 2, ASIC synthesis). Returns human-readable
     warnings.
     """
     warnings: list[str] = []

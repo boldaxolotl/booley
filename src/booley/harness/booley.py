@@ -690,7 +690,7 @@ def _add_doctor_subparser(sub) -> None:
     doctor_p = sub.add_parser(
         "doctor",
         help="Run setup and environment health checks",
-        description="Check setup and environment health. Deep checks may invoke a Specialist provider authorization and memory probe unless skipped.",
+        description="Check setup and environment health. Deep checks may invoke Specialist provider authorization and model access probes unless skipped.",
     )
     _add_report_mode_arguments(doctor_p)
     doctor_p.add_argument(
@@ -703,7 +703,7 @@ def _add_doctor_subparser(sub) -> None:
         action="store_true",
         help=(
             "With --deep, skip agent credential inspection and the live "
-            "Specialist provider authorization and memory probe"
+            "Specialist provider authorization and model access probes"
         ),
     )
 
