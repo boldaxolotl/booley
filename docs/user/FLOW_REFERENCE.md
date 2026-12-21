@@ -33,11 +33,7 @@ result, or run a Flow yourself to check your setup or reproduce a problem.
 Ask the Developer Agent. Name the Target, and for simulation the test, or ask
 for the whole suite:
 
-> Lint `lint_soc`.
-
 > Run the `reset` test on `sim_soc`.
-
-> Synthesize `synth_soc` and compare the area with `main`.
 
 The agent replies with the verdict and the paths to the report and logs.
 
@@ -88,28 +84,19 @@ simulation resume (`sim --resume-from`) always uses the Target of the run it
 resumes.
 
 To run several Targets in one go, repeat the flag, use commas, or both:
-`--target a --target b,c` runs `a`, `b`, then `c`. Naming the same Target
-twice is an error.
+`--target a --target b,c` runs `a`, `b`, then `c`. `mutation` takes exactly
+one simulation Target and always needs `--target`.
 
 If two `.core` files declare the same Target name, use the longer name
 `booley targets` prints, such as `lowrisc:ibex:ibex_top#lint`.
 
 ### Common options
 
-Every built-in Flow accepts these. Options specific to one Flow are on its own
-page.
-
-| Option | Effect |
-|---|---|
-| `--target <name,...>` | Targets to run (see [Choosing Targets](#choosing-targets)). |
-| `-C/--project PATH` | Run in another Project or worktree; see [Selecting a Project](CLI-REFERENCE.md#selecting-a-project). |
-| `--timeout DURATION` | Time limit per unit of work, for example `90s`, `30m`, or `1h30m`. Time spent waiting in the queue doesn't count. |
-| `--dry-run` | Print what would run and stop. No EDA tool runs. |
-| `--report-dir <path>` | Write reports here instead of the default location. |
-| `-q/--quiet` | Hide live progress and log paths; show only the verdict and errors. |
-
-`mutation` is the exception to the Target rules above: it requires `--target`
-and takes exactly one simulation Target.
+Every built-in Flow accepts `--target`, `-C/--project`, `--timeout`,
+`--dry-run`, `--report-dir` and `-q/--quiet`. Each option's text is in the
+[CLI reference](CLI-REFERENCE.md#options) and in `booley flow <name> --help`;
+options specific to one Flow are on its own page. `--timeout` limits active
+time per unit of work, so time spent waiting in the queue doesn't count.
 
 Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 `booley.toml`, or its built-in default. Simulation builds have their own limit,
@@ -126,9 +113,7 @@ and inputs match what a fresh baseline run would use, and you did not pass
 commit again; otherwise the baseline runs fresh from an exported copy of that
 commit with no `.git` directory (so generators or post-setup hooks that call
 `git` fail there). The `baseline:` header states whether the baseline was reused
-(naming the Measurement Run ID) or run fresh. Repositories whose committed
-`.gitattributes` uses Git LFS, another Git filter, or `working-tree-encoding`
-are refused before any build runs.
+(naming the Measurement Run ID) or run fresh.
 
 ### Live progress and logs
 
@@ -301,11 +286,9 @@ Booley ships two:
 
 ### Running a Specialist
 
-Ask the agent, for example:
-
-> Review the RTL for bugs.
-
-The agent replies with the findings and the path to the report.
+Ask the agent; [Reviewer](REVIEWER.md#running-a-review) and
+[Coverage Analyst](COVERAGE.md#analyzing-a-coverage-record) show how. It
+replies with the findings and the path to the report.
 
 To run one yourself, in a container terminal:
 
@@ -313,6 +296,9 @@ To run one yourself, in a container terminal:
 booley specialist                             # list the Specialists
 booley specialist reviewer --help             # its options
 ```
+
+Each Specialist's options are in the
+[CLI reference](CLI-REFERENCE.md#booley-specialist).
 
 Specialists accept `-C/--project`, `--report-dir`, and, where
 it applies, `--target`. `--timeout` exists only on the command line:
