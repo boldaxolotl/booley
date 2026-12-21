@@ -1743,6 +1743,9 @@ def _edit_booley_toml(booley_dir: Path, old: str, new: str) -> None:
     "row",
     [
         "unset",
+        "unset-synth-disabled",
+        "unset-synth-absent",
+        "unset-fpga-enabled",
         "unparseable",
         "no-project",
         "inside-applied",
@@ -1756,7 +1759,7 @@ def _edit_booley_toml(booley_dir: Path, old: str, new: str) -> None:
 def test_sandbox_memory(row, tmp_path, monkeypatch):
     """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget; inside the Sandbox, the live limit does."""
     booley_dir = _setup_sandbox_memory_row(row, tmp_path, monkeypatch)
-    if row == "unset":
+    if row.startswith("unset"):
         _edit_booley_toml(booley_dir, 'memory = "16g"\n', "")
     elif row == "unparseable":
         _edit_booley_toml(booley_dir, '"16g"', '"8 gigs"')
@@ -1787,10 +1790,17 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
         assert not any("falls back to installed memory" in f.message for f in result.findings)
         assert result.exit_code == 1
     else:
-        (warning,) = warns
+        # Unset memory is a NOTE when neither synthesis nor FPGA implementation is enabled.
+        noted = row in {"unset-synth-disabled", "unset-synth-absent"}
+        notes = [
+            m for m in finding_messages(result, Severity.NOTE) if "falls back to installed" in m
+        ]
+        assert (warns if noted else notes) == []
+        (warning,) = notes if noted else warns
         assert "the Memory Budget falls back to installed memory" in warning
         assert "unparseable" not in warning
         assert "memory_budget" not in warning
+        assert "set [sandbox] memory" in _fixes(result, warning)[0]
 
 
 def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
@@ -1806,6 +1816,15 @@ def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
     else:
         booley_dir = write_project(tmp_path)
         patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
+        _edit_booley_toml(booley_dir, "[flows.synth]\n", "[flows.synth]\nenabled = false\n")
+    if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
+        fpga_enabled = "" if row == "unset-fpga-enabled" else "enabled = false\n"
+        _edit_booley_toml(
+            booley_dir, "[flows.synth]\n", f"[flows.fpga]\n{fpga_enabled}\n[flows.synth]\n"
+        )
+    if row == "unset-synth-absent":
+        _edit_booley_toml(booley_dir, "[flows.synth]\n", "")
     cgroup = tmp_path / "memory.max"
     monkeypatch.setattr(doctor.resource_policy, "CGROUP_MEMORY_LIMIT_PATHS", (cgroup,))
     if not row.endswith("unreadable"):
