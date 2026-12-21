@@ -215,7 +215,8 @@ def test_a_crashed_coverage_worker_fails_the_job(tmp_path: Path, when: str) -> N
     )
     # A quarantined test that passes its rerun must not hide the lost coverage data.
     held = ("pkg/test_case.py::test_crash",) if during else ()
-    args = ["-n", "2", "--cov=covmod", "--cov-report="]
+    # One worker: killing the idle second one races pytest-cov's data files.
+    args = ["-n", "2" if during else "1", "--cov=covmod", "--cov-report="]
     code, output, summary = _run(tmp_path / "w", source, args, quarantine=held, conftest=conftest)
 
     assert code == 1, output
