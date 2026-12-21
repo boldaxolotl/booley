@@ -14,7 +14,7 @@ use serde::de::{Deserializer, MapAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
-const DEFAULT_ALIAS: &str = "_last";
+pub(crate) const DEFAULT_ALIAS: &str = "_last";
 const STALE_AFTER: Duration = Duration::from_secs(86400);
 
 /// A checkout: a `.git` directory holding `HEAD`, or a `.git` file naming a gitdir.
@@ -109,7 +109,7 @@ fn temporary_store() -> PathBuf {
 }
 
 /// The store file, and its checkout root (`None` for the temporary store).
-fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+pub(crate) fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     let Some(checkout) = cwd
         .canonicalize()
         .ok()
@@ -130,19 +130,19 @@ fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
 }
 
 /// A JSON object's entries in file order, so `Available:` lists them as the wrapper does.
-struct Entries(Vec<(String, Value)>);
+pub(crate) struct Entries<V>(pub(crate) Vec<(String, V)>);
 
-impl<'de> Deserialize<'de> for Entries {
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Ordered;
-        impl<'de> Visitor<'de> for Ordered {
-            type Value = Entries;
+        struct Ordered<V>(std::marker::PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for Ordered<V> {
+            type Value = Entries<V>;
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a JSON object")
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<V>, A::Error> {
                 let mut entries = Vec::new();
-                while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                while let Some((name, value)) = map.next_entry::<String, V>()? {
                     // A repeated key keeps its first position and its last value, as in Python.
                     match entries.iter_mut().find(|(seen, _)| *seen == name) {
                         Some(seen) => seen.1 = value,
@@ -152,7 +152,7 @@ impl<'de> Deserialize<'de> for Entries {
                 Ok(Entries(entries))
             }
         }
-        deserializer.deserialize_map(Ordered)
+        deserializer.deserialize_map(Ordered(std::marker::PhantomData))
     }
 }
 
@@ -160,7 +160,7 @@ impl<'de> Deserialize<'de> for Entries {
 fn load_entries(store: &Path) -> Vec<(String, Value)> {
     fs::read(store)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Entries>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Entries<Value>>(&bytes).ok())
         .map_or_else(Vec::new, |entries| entries.0)
 }
 
