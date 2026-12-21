@@ -369,7 +369,7 @@ class SimulationRecord:
             [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
         ],
     ) -> None:
-        """Verify a resumed coverage record's original Simulator Bundle through its store."""
+        """Verify a resumed coverage record's original build through its store."""
         verify(
             SimulatorBundleStore(validated.record_directory),
             validated.manifest,

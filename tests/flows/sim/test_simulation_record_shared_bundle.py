@@ -6,7 +6,6 @@ import hashlib
 import json
 import os
 import shutil
-import stat
 import uuid
 from pathlib import Path
 from types import SimpleNamespace
@@ -29,7 +28,6 @@ from booley.flows.sim.execution.engine import PreparedOrdinaryGroup, SimulationB
 from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import SimulationCheckpointWriter, store_records
-from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     MANIFEST_MAX_BYTES,
@@ -48,7 +46,7 @@ from booley.flows.sim.record.coordinator import (
 from booley.flows.sim.record.model import create_simulation_record_plan
 from booley.flows.sim.record.planning import finalize_manifest
 from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
-from booley.flows.sim.record.store_records import capture_private_image
+from booley.flows.sim.record.store_records import hash_launch_image
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputError,
     materialize_simulation_record_runtime_inputs,
@@ -529,24 +527,20 @@ def test_recovered_bundle_preserves_verdict_log_trace_timeout_and_launch_contrac
 
 
 @pytest.mark.parametrize("declared", ["../image/in.hex", "C:in.hex", ""])
-def test_private_image_capture_refuses_an_unsafe_runtime_input_path(
+def test_launch_image_hashing_refuses_an_unsafe_runtime_input_path(
     tmp_path: Path, declared: str
 ) -> None:
-    """A resumed prerequisite manifest is not re-planned; capture must not copy outside."""
+    """A resumed prerequisite manifest is not re-planned; hashing must not read outside."""
     source_root = tmp_path / "image"
     source_root.mkdir()
     (source_root / "sim.bin").write_bytes(b"x")
     (source_root / "in.hex").write_bytes(b"y")
-    destination = tmp_path / "private"
     with pytest.raises(SimulationRecordIntegrityError, match="invalid runtime input path"):
-        capture_private_image(
+        hash_launch_image(
             (source_root / "sim.bin",),
             source_root,
-            destination,
             ({"source_artifact_path": declared},),  # type: ignore[arg-type]
         )
-    assert not (tmp_path / "in.hex").exists()
-    assert not destination.exists()  # refused before anything is written
 
 
 def test_authenticated_bundle_rejects_timed_out_compiler_process() -> None:
@@ -710,149 +704,6 @@ def test_record_attempts_launch_from_the_read_only_pinned_generation(
         "build-result.json",
         "evidence",
     ]
-
-
-@pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permission bits")
-def test_ready_bundle_files_are_read_only_and_the_simulator_stays_executable(
-    tmp_path: Path,
-) -> None:
-    bundle, _result, directory = _ready_bundle(tmp_path)
-    artifacts = bundle.document["artifacts"]
-    assert {artifact["path"] for artifact in artifacts} == {"simv"}
-    for artifact in artifacts:
-        mode = (directory / artifact["path"]).stat().st_mode
-        assert not mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
-        assert (mode & stat.S_IXUSR != 0) is (artifact["kind"] == "simulator_executable")
-        if os.geteuid() != 0:
-            with pytest.raises(PermissionError):
-                (directory / artifact["path"]).open("r+b")
-
-
-def _ready_bundle(tmp_path: Path):
-    """Publish the private copy of one image, as a coverage Record does; return it and its documents."""
-    manifest = _manifest_for(("alpha",))
-    project, build_root = _project_with_build(tmp_path)
-    store = publish_record(tmp_path / "record", manifest, tmp_path)
-    request = _request(store, manifest, manifest.document["work_items"][0], project, invocation=1)
-    directory, attempt = store_records.publish_shared_build_attempt(request)
-    execution_ref = store_records.capture_build_execution(
-        directory, attempt.document["build_attempt_id"], _build_execution()
-    )
-    artifacts = capture_private_image((build_root / "simv",), build_root, directory, ())
-    result, bundle = store_records.publish_ready_build_result(
-        request, directory, attempt, artifacts, execution_ref, 0.1, generation=FAKE_GENERATION
-    )
-    return bundle, result, directory
-
-
-@pytest.mark.parametrize(
-    ("change", "message"),
-    [
-        ("manifest", "bundle manifest changed"),
-        ("evidence", "bundle evidence changed"),
-        ("missing", "bundle artifact is unavailable"),
-        ("stray_directory", "undeclared bundle entry"),
-        ("stray_in_evidence", "undeclared bundle entry"),
-        ("stray_link", "undeclared bundle entry"),
-        ("hard_link", "another hard link"),
-        ("unreadable_digest", "unreadable"),
-        ("unreadable_scandir", "unreadable"),
-    ],
-)
-def test_in_place_verification_refuses_every_change_to_the_bundle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str, message: str
-) -> None:
-    from booley.flows.sim.record import bundle as bundle_module
-    from tests.conftest import require_symlinks, symlink_or_skip
-
-    bundle, result, directory = _ready_bundle(tmp_path)
-    verify = bundle_module.verify_bundle_in_place
-    # An untouched bundle verifies to its recorded inventory.
-    assert verify(bundle, result, directory) == bundle.document["inventory_sha256"]
-
-    def unreadable(*_args: object, **_kwargs: object) -> Any:
-        raise PermissionError("denied")
-
-    if change == "stray_link":
-        require_symlinks(tmp_path)
-        symlink_or_skip(directory / "stray", directory / "simv")
-    elif change == "stray_directory":
-        (directory / "stray").mkdir()
-    elif change == "stray_in_evidence":
-        (directory / "evidence" / "stray.json").write_bytes(b"{}")
-    elif change == "missing":
-        (directory / "simv").unlink()
-    elif change == "hard_link":
-        os.link(directory / "simv", tmp_path / "alias")
-    elif change == "unreadable_digest":
-        monkeypatch.setattr(bundle_module, "stream_digest", unreadable)
-    elif change == "unreadable_scandir":
-        monkeypatch.setattr(os, "scandir", unreadable)
-    else:
-        name = "bundle.json" if change == "manifest" else "build-execution.json"
-        (directory / "evidence" / name).write_bytes(b"changed")
-
-    with pytest.raises(SimulationRecordIntegrityError, match=message):
-        verify(bundle, result, directory)
-
-
-def _write_readonly(path: Path, data: bytes) -> None:
-    mode = path.stat().st_mode
-    path.chmod(mode | stat.S_IWRITE)
-    path.write_bytes(data)
-    path.chmod(mode)
-
-
-def test_warm_bundle_cache_refuses_mutations_and_rehashes_metadata(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.flows.sim.record.bundle import BundleVerificationCache
-
-    bundle, result, directory = _ready_bundle(tmp_path)
-    cache = BundleVerificationCache()
-    read_opens: list[Path] = []
-    real_open = Path.open
-
-    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
-            read_opens.append(self.resolve())
-        return real_open(self, mode, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", spy_open)
-    expected = bundle.document["inventory_sha256"]
-    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
-    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
-    simv = (directory / "simv").resolve()
-    manifest_path = (directory / "evidence/bundle.json").resolve()
-    evidence_path = (directory / "evidence/build-execution.json").resolve()
-    assert read_opens.count(simv) == 1
-    assert read_opens.count(manifest_path) == 2
-    assert read_opens.count(evidence_path) == 2
-
-    alias = tmp_path / "simv-alias"
-    os.link(simv, alias)
-    try:
-        with pytest.raises(SimulationRecordIntegrityError, match="another hard link"):
-            verify_bundle_in_place(bundle, result, directory, cache)
-    finally:
-        alias.unlink()
-
-    original = simv.read_bytes()
-    _write_readonly(simv, b"imXge")
-    with pytest.raises(SimulationRecordIntegrityError, match="bundle artifact changed"):
-        verify_bundle_in_place(bundle, result, directory, cache)
-    _write_readonly(simv, original)
-    assert verify_bundle_in_place(bundle, result, directory, cache) == expected
-
-    stray = directory / "stray.txt"
-    stray.write_bytes(b"extra")
-    with pytest.raises(SimulationRecordIntegrityError, match="undeclared bundle entry"):
-        verify_bundle_in_place(bundle, result, directory, cache)
-    stray.unlink()
-
-    manifest_path.write_bytes(b"changed")
-    with pytest.raises(SimulationRecordIntegrityError, match="bundle manifest changed"):
-        verify_bundle_in_place(bundle, result, directory, cache)
 
 
 def test_forty_test_runs_configure_their_shared_build_once(tmp_path: Path, monkeypatch) -> None:

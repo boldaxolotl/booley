@@ -265,7 +265,7 @@ Try:
     `--resume-from` with `--coverage` exits 2 (`simulation.json` restores
     coverage and waiver policy); resume with `--resume-from
     <...>/targets/sim_toggle/simulation.json --report-dir <owned>` → rc0,
-    reuses the original instrumented Simulator Bundle without rebuilding, skips
+    reuses the pinned instrumented build without rebuilding, skips
     `half`, finishes `upper` and `coverage_merge`, and matches `expected.json`
     case `union` (8/8) via `measurements.py`.
   - Merge-only resume: interrupt `coverage_merge` publication
@@ -280,8 +280,10 @@ Try:
     inventory; restore the exact archived `simulation.json` bytes →
     `--resume-from` exits 0 with no EDA launch, no merge, and unchanged attempt
     inventory.
-  - Tampered-build refusal: on a separate copy of the interrupted invocation,
-    modify the simulator executable under `record/build-variants/` →
+  - Changed pinned build refusal: on a disposable checkout, read
+    `build_generation.generation` from `build-result.json`, then modify the
+    simulator executable in that generation under `.booley/build/edalize/sim/`
+    →
     `--resume-from` and `--dry-run` exit 2 before any EDA launch naming a fresh
     `booley flow sim ... --coverage` command, leaving `simulation.json` and the
     attempt inventory unchanged.

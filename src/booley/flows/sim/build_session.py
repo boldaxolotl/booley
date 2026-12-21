@@ -13,11 +13,11 @@ import re
 import secrets
 import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 import yaml
 
@@ -106,6 +106,8 @@ def _runtime_artifacts(prepared: PreparedSimulationBuild) -> tuple[Path, ...]:
     return images
 
 
+_IdentityT = TypeVar("_IdentityT")
+_BUILD_MANIFEST = ".booley-build-manifest.json"
 _RUNTIME_INPUTS_DIR = ".booley-runtime-inputs"
 # Files Booley itself writes into a generation around a build or launch.
 _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
@@ -131,10 +133,12 @@ def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     )
 
 
-def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
-    """Snapshot files already present in a newly resolved generation."""
+def _walk_build_inputs(
+    prepared: PreparedSimulationBuild, identify: Callable[[Path], _IdentityT]
+) -> dict[str, _IdentityT]:
+    """Map each file already present in a generation to *identify* of it, with the usual refusals."""
     root = prepared.work_root
-    hashes: dict[str, str] = {}
+    identities: dict[str, _IdentityT] = {}
     try:
         for path in sorted(root.rglob("*")):
             if _RUNTIME_INPUTS_DIR in path.parts:
@@ -147,11 +151,33 @@ def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
                 continue
             if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 raise SimulationBuildSlotError(f"unsafe generated build input: {path}")
-            relative = path.relative_to(root).as_posix()
-            hashes[relative] = file_sha256(path)
-        return hashes
+            identities[path.relative_to(root).as_posix()] = identify(path)
+        return identities
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot read generated build input: {exc}") from exc
+
+
+def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
+    """Snapshot files already present in a newly resolved generation."""
+    return _walk_build_inputs(prepared, file_sha256)
+
+
+def stat_identity(path: Path) -> tuple[int, ...]:
+    """The inode, mode, size and times of *path*: any write, chmod or replace changes it."""
+    info = path.lstat()
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def stat_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, tuple[int, ...]]:
+    """Like :func:`snapshot_build_inputs`, by stat identity, so no file is read."""
+    return _walk_build_inputs(prepared, stat_identity)
 
 
 def verify_existing_build_inputs(
@@ -160,6 +186,15 @@ def verify_existing_build_inputs(
     """Reject edits to staged inputs while allowing new Pre-Sim outputs."""
     after = snapshot_build_inputs(prepared)
     if any(after.get(name) != digest for name, digest in before.items()):
+        raise SimulationBuildSlotError("Simulation build input changed during Pre-Sim Commands")
+
+
+def verify_existing_build_stats(
+    prepared: PreparedSimulationBuild, before: Mapping[str, tuple[int, ...]]
+) -> None:
+    """:func:`verify_existing_build_inputs` by stat identity."""
+    after = stat_build_inputs(prepared)
+    if any(after.get(name) != identity for name, identity in before.items()):
         raise SimulationBuildSlotError("Simulation build input changed during Pre-Sim Commands")
 
 
@@ -424,6 +459,36 @@ def simulation_build_slot(handle: TargetHandle, variant: str = "") -> Path:
     identity = f"{handle.identity}\0{variant}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return parent / digest[:20]
+
+
+def locate_pinned_build(slot: Path, recorded: Mapping[str, str]) -> Path:
+    """Return the build root of the generation a record pinned, without leasing *slot*.
+
+    It is the folder of the generation's one build manifest, which is written only at the
+    build root. A pin keeps the generation from pruning, so reading it needs no lease.
+
+    Raises ``SimulationBuildSlotError`` when the generation is missing or its build identity
+    key differs from the recorded one.
+    """
+    name = recorded.get("generation", "")
+    if not _GENERATION_NAME.fullmatch(name):
+        raise SimulationBuildSlotError(f"recorded Simulation generation {name!r} is invalid")
+    root = slot / _GENERATION_DIR / name
+    try:
+        manifests = [] if root.is_symlink() else list(root.rglob(_BUILD_MANIFEST))
+        if len(manifests) != 1 or manifests[0].is_symlink():
+            raise SimulationBuildSlotError("expected one build manifest")
+        build_root = manifests[0].parent
+        key = _build_identity_key(build_root)
+    except (OSError, ValueError, KeyError, TypeError, SimulationBuildSlotError) as exc:
+        raise SimulationBuildSlotError(
+            f"recorded Simulation generation {name} is missing: {exc}"
+        ) from exc
+    if key != recorded.get("build_identity_key"):
+        raise SimulationBuildSlotError(
+            f"recorded Simulation generation {name} has a different build identity key"
+        )
+    return build_root
 
 
 def preview_generation_root(handle: TargetHandle, variant: str = "") -> Path:
@@ -850,10 +915,13 @@ __all__ = [
     "SimulationBuildSession",
     "SimulationBuildSlotError",
     "TargetCompileSurface",
+    "locate_pinned_build",
     "preview_generation_root",
     "project_compile_surface",
     "resolve_target_compile_surface",
     "simulation_build_slot",
     "snapshot_build_inputs",
+    "stat_build_inputs",
     "verify_existing_build_inputs",
+    "verify_existing_build_stats",
 ]

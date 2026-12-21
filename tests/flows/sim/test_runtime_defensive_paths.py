@@ -111,9 +111,7 @@ def test_supervised_pre_sim_process_kills_after_communication_failure(
     assert processes.unregistered == [process]
 
 
-def test_coverage_execution_requires_authenticated_artifacts_and_containment(
-    tmp_path: Path,
-) -> None:
+def test_coverage_execution_requires_authenticated_artifacts(tmp_path: Path) -> None:
     # Private seam: an unprepared execution is unreachable through `prepare`, which sets both
     # fields; the guards behind `authenticated_image` need them unset or forged.
     execution = object.__new__(VerilatorCoverageExecution)
@@ -127,11 +125,9 @@ def test_coverage_execution_requires_authenticated_artifacts_and_containment(
     with pytest.raises(SimulationBuildSlotError, match="no artifacts"):
         execution.authenticated_image()
 
-    execution._artifact_paths = (tmp_path / "outside",)
-    with pytest.raises(SimulationBuildSlotError, match="escapes"):
-        execution.bind_authenticated_attempt(
-            tmp_path / "bundle", tmp_path / "evidence", tmp_path / "run", lambda: None
-        )
+    execution._prepared = None
+    with pytest.raises(SimulationBuildSlotError, match="not authorized"):
+        execution.bind_attempt(tmp_path / "evidence", tmp_path / "run", lambda: None)
 
 
 def test_recovery_short_circuits_unsafe_or_live_executions(monkeypatch, tmp_path: Path) -> None:
