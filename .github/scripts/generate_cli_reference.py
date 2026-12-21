@@ -33,9 +33,9 @@ from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_cli import human_endpoint_parser
 from booley.harness.booley import (
     _build_parser,  # pyright: ignore[reportPrivateUsage]  # the root parser has no public builder
-    _load_mcp_tool_class,  # pyright: ignore[reportPrivateUsage]  # dispatch's own class loader
     command_locations,
 )
+from booley.harness.endpoint_cmd import load_mcp_tool_class
 from booley.mcp.registry import discover_mcp_tools
 
 # Explained once in the reference's "Selecting a Project" section.
@@ -72,7 +72,7 @@ def _endpoint_sections(kind: str) -> Iterator[_Section]:
     for info in sorted(discover_mcp_tools(), key=lambda tool: tool.name):
         if info.kind != kind:
             continue
-        loaded = _load_mcp_tool_class(info)
+        loaded = load_mcp_tool_class(info)
         assert loaded is not None, info.name
         endpoint = loaded()
         parser = (
