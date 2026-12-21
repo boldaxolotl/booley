@@ -1,0 +1,112 @@
+$timescale 1ns $end
+$scope module t $end
+$var wire 1 ! clk $end
+$var wire 1 " vsv $end
+$var wire 1 # svs $end
+$var wire 1 $ rep $end
+$var wire 4 % bus [3:0] $end
+$var real 64 & r $end
+$var wire 1 ' same $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b0 "
+0#
+1$
+b0101 %
+r1.5 &
+b0 '
+#5
+b1 !
+b1 "
+1#
+1$
+x%
+0&
+b1 '
+0'
+b1 '
+#10
+0!
+0"
+b0 #
+b1 $
+b0101 %
+r1.5 &
+0'
+b1 '
+0'
+#15
+b1 !
+b1 "
+1#
+b1 $
+z%
+r1.5 &
+b1 '
+#20
+0!
+0"
+b0 #
+1$
+b101 %
+0&
+#25
+b1 !
+b0 "
+0#
+b0 $
+b0101 %
+r0 &
+#30
+0!
+b1 "
+1#
+0$
+x%
+r2 &
+#35
+b1 !
+1"
+b1 #
+b0 $
+x%
+1&
+#40
+0!
+0"
+b0 #
+1$
+b0101 %
+r2 &
+#45
+b1 !
+#50
+0!
+#55
+b1 !
+#60
+0!
+#65
+b1 !
+#70
+0!
+#75
+b1 !
+#80
+0!
+#85
+b1 !
+#90
+0!
+#95
+b1 !
+#100
+0!
+#105
+b1 !
+#110
+0!
+#115
+b1 !

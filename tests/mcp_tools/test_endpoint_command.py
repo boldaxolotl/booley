@@ -66,6 +66,10 @@ class TestEndpointCommand:
             "--transcript-dir",
             str(transcripts),
         ]
+        # F-12: argv rendering keeps an option-like value attached to its flag.
+        assert _endpoint_dispatch.endpoint_command(
+            "probe_tool", {"arg": "-x"}, CUSTOM_TOOL, collections.defaultdict(int)
+        ) == ["python", "/project/tools/probe.py", "--arg=-x"]
         assert _command("probe_tool", TOOL) == [
             "python",
             "-m",

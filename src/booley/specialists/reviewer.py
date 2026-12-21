@@ -22,10 +22,10 @@ from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Annotated, Any, ClassVar, Literal, cast
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 from uuid import uuid4
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
@@ -791,6 +791,12 @@ class ReviewerInput(BaseModel):
     recheck: str | None = Field(None, description=_RECHECK_HELP)
     waive: list[_WaivePair] | None = Field(None, description=str(_WAIVE_HELP))
     dry_run: bool = Field(False, description=DRY_RUN_HELP)
+
+    @model_validator(mode="after")
+    def _one_spec_source(self) -> Self:
+        if self.spec is not None and self.spec_text is not None:
+            raise ValueError("spec and spec_text are mutually exclusive")
+        return self
 
 
 class ReviewerSpecialist(Specialist):

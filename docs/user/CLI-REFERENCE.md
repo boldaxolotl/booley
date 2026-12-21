@@ -224,7 +224,7 @@ Every public command's user options, as `--help` prints them;
 | `--verbose, -v` | Show extra detail that the default report omits |
 | `--concise` | Hide successful check rows while preserving findings and final counts |
 | `--deep` | Run real sim/lint/synthesis smoke checks and FPGA implementation |
-| `--skip-agent-checks` | With --deep, skip agent credential inspection and the live Specialist provider authorization and memory probe |
+| `--skip-agent-checks` | With --deep, skip agent credential inspection and the live Specialist provider authorization and model access probes |
 
 ### `booley flow`
 

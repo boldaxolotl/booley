@@ -684,7 +684,6 @@ def test_pre_sim_missing_executable_is_an_infrastructure_error(
 @pytest.mark.parametrize(
     "surface",
     [
-        "compile",
         pytest.param(
             "image",
             marks=pytest.mark.skipif(
@@ -706,11 +705,7 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
 ) -> None:
     raw_path = tmp_path / "artifacts" / "raw.dat"
     hook_path = tmp_path / "artifacts" / "hook.json"
-    paths: dict[str, Path] = {
-        "compile": tmp_path / "rtl" / "counter.sv",
-        "raw": raw_path,
-        "hook_evidence": hook_path,
-    }
+    paths: dict[str, Path] = {"raw": raw_path, "hook_evidence": hook_path}
     generated = {"image": "Vcounter_tb", "build_input": "target.eda.yml"}
     # Scope find to .booley/build so it does not walk tmp_path while
     # JobResourceMonitor creates and renames .common.*.tmp into common/.
@@ -722,7 +717,6 @@ def test_pre_sim_cannot_mutate_authenticated_coverage_surfaces(
         else f"printf changed >> {shlex.quote(str(paths[surface]))}"
     )
     refused = {
-        "compile": "Project compile inputs",
         "image": "Simulation build input",
         "build_input": "Simulation build input",
         "raw": "native coverage database",

@@ -1604,14 +1604,13 @@ class TestT3CodeRelay:
         relay_ports: range,
     ):
         """Run `booley session up` and `down` on the Docker fake; stop every relay at teardown."""
-        from booley.harness import booley as cli
-        from booley.harness import doctor_deep
+        from booley.harness import doctor_deep, session_cmd
 
         isolate_session_cli(monkeypatch, tmp_path)
         # Doctor, its due check and upgrade advice need a real image and host state that the
         # Docker fake lacks, and they are not what these tests observe.
         monkeypatch.setattr(health, "due_reason", lambda _root: None)
-        monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _root: None)
+        monkeypatch.setattr(session_cmd, "_report_upgrade_before_session", lambda _root: None)
         monkeypatch.setattr(
             doctor_deep,
             "observe_deep_status",
@@ -3571,7 +3570,7 @@ def _linked_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path)
     "action", ["default", "up", "up-rebuild", "down", "status", "validate", "refresh"]
 )
 def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, action):
-    from booley.harness import booley as cli
+    from booley.harness import session_cmd
 
     root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
     observations = []
@@ -3579,7 +3578,7 @@ def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, 
     # Private: `up`, `--rebuild` and `refresh` start T3 Code or rebuild images, which no
     # Docker fake answers; only the Project the CLI routes to is under test.
     monkeypatch.setattr(
-        cli, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
+        session_cmd, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
     )
     argv = ["session"] + (
         [] if action == "default" else ["up", "--rebuild"] if action == "up-rebuild" else [action]

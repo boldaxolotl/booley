@@ -182,21 +182,26 @@ def _earlier_report_path(booley_dir):
     return folder / "flow-reports" / "sim.json"
 
 
-def _deep_run(booley_dir, monkeypatch, on_bad=None, *, lint_bad_exit=1):
+def _deep_run(booley_dir, monkeypatch, on_bad=None, *, lint_bad_exit=1, lint_smoke=None):
     """Run a whole deep Doctor, answering each self-test launch by kind.
 
     A good case exits 0; the lint bad case exits *lint_bad_exit*; the sim bad case exits 1
     after ``on_bad(argv, report_path)`` (by default the accepted failure report). Returns the result and one ``(flow, kind, argv, prior)`` per
     launch, *prior* being whether an earlier run's sim report existed when it started.
+    *lint_smoke(argv)* answers the lint deep check (a launch without the kind variable; it
+    is recorded with kind None) instead of the healthy host fake.
     """
     earlier = _earlier_report_path(booley_dir)
     launches = []
 
     def answer(argv, env):
         kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
-        if kind is None:
-            return None
         flow = "sim" if "booley.flows.sim" in argv else "lint"
+        if kind is None:
+            if flow == "lint" and lint_smoke is not None:
+                launches.append((flow, None, argv, earlier.exists()))
+                return lint_smoke(argv)
+            return None
         launches.append((flow, kind, argv, earlier.exists()))
         if kind == "bad" and flow == "sim":
             report = doctor_report_dir(booley_dir, argv) / "sim.json"
@@ -448,9 +453,9 @@ def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, le
         for flow, kind, argv, _ in launches
         if flow == "lint"
     ]
+    # The deep check's run is the good proof: only the fixture launches a self-test.
     assert lint == [
-        ("good", "lint_fast"),
-        (doctor_selftest.LINT_FIXTURE_KIND, doctor_selftest.LINT_FIXTURE_SELECTORS[tool]),
+        (doctor_selftest.LINT_FIXTURE_KIND, doctor_selftest.LINT_FIXTURE_SELECTORS[tool])
     ]
     notes = [
         f.message
@@ -481,6 +486,54 @@ def test_lint_selftest_runs_the_built_in_fixture(tmp_path, monkeypatch, tool, le
         ),
     ]
     assert not [reason for reason in _reasons(booley_dir) if reason.startswith("lint.selftest")]
+
+
+@pytest.mark.parametrize("case", ["exit-1", "timeout", "other-target"])
+def test_lint_good_case_grades_the_deep_check_run(tmp_path, monkeypatch, capsys, case):
+    """The deep check's lint run is the good proof unless it did not complete on the same Target."""
+    booley_dir = _setup(tmp_path, monkeypatch)
+    core = tmp_path / "unit.core"
+
+    def smoke(argv):
+        if case == "timeout":
+            raise subprocess.TimeoutExpired(argv, 1)
+        if case == "other-target":
+            core.write_text(core.read_text(encoding="utf-8").replace("lint_fast", "lint_next"))
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return subprocess.CompletedProcess(argv, 1, "RESULT: WARN (2 warnings)\n", "")
+
+    result, launches = _deep_run(booley_dir, monkeypatch, lint_smoke=smoke)
+
+    lint = [
+        (kind, argv[argv.index("--target") + 1])
+        for flow, kind, argv, _ in launches
+        if flow == "lint"
+    ]
+    good = [
+        f for f in result.findings if f.check_id == "flow.selftest" and f.subject == "lint:good"
+    ]
+    if case == "exit-1":
+        assert lint == [
+            (None, "lint_fast"),
+            (
+                doctor_selftest.LINT_FIXTURE_KIND,
+                doctor_selftest.LINT_FIXTURE_SELECTORS["verilator"],
+            ),
+        ]
+        (smoke_row,) = [f for f in result.findings if "ran end-to-end" in f.message]
+        assert smoke_row.severity.value == "pass"
+        (failure,) = good
+        assert failure.severity.value == "fail"
+        assert failure.message == "lint self-test good case 'lint_fast' did not pass (exit 1)"
+        smoke_dir = doctor_report_dir(booley_dir, launches[0][2])
+        assert failure.fix.endswith(f"; see {smoke_dir}")
+        assert smoke_dir.is_dir()
+        assert "RESULT: WARN (2 warnings)" in capsys.readouterr().out
+        return
+    assert not good
+    assert "lint.selftest.good" not in _reasons(booley_dir)
+    target = "lint_fast" if case == "timeout" else "lint_next"
+    assert [(kind, name) for kind, name in lint[:2]] == [(None, "lint_fast"), ("good", target)]
 
 
 def test_lint_target_without_a_tool_family_skips_the_self_test(tmp_path, monkeypatch):

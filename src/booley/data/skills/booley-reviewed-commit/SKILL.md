@@ -1,7 +1,6 @@
 ---
 name: booley-reviewed-commit
 description: Produce a Reviewed Commit, or a reviewed and measured commit, through the booley_review MCP tool. Use only when the user asks for a reviewed commit; never start it on your own.
-disable-model-invocation: true
 ---
 
 # Produce a Reviewed Commit

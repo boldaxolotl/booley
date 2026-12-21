@@ -23,6 +23,7 @@ from booley.flows.cli_selection import (
 from booley.flows.endpoint_cli import human_endpoint_parser
 from booley.flows.lint.flow import LintFlow
 from booley.harness import booley as cli
+from booley.harness import project_context
 from booley.harness.endpoint_help import tail_project_selections
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
@@ -124,9 +125,12 @@ def test_recursive_command_inventory():
     found = list(routes(root_parser(frozenset(cli.GATED_COMMANDS.values()))))
     top = {route[0] for route, _ in found if len(route) == 1}
     assert "feedback" not in top
-    assert top == cli.COMMAND_PROJECT_BINDINGS.keys()
+    assert top == project_context.COMMAND_PROJECT_BINDINGS.keys()
     for route, parser in found:
-        if route and (cli.COMMAND_PROJECT_BINDINGS[route[0]] is cli.ProjectBinding.INDEPENDENT):
+        if route and (
+            project_context.COMMAND_PROJECT_BINDINGS[route[0]]
+            is project_context.ProjectBinding.INDEPENDENT
+        ):
             assert "--project" not in option_actions(parser)
         else:
             # `session prepare --project-root` stays: an earlier issued spec passes it.

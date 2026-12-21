@@ -586,6 +586,17 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
         status="running",
         started="2026-10-08T10:00:18Z",
     )
+    mcp_input = '{"mode":"elab_only","target":"t_mcp","test":["smoke"]}'
+    _job(
+        world,
+        "run-mcp",
+        world.wt,
+        target=None,
+        extra_argv=("python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", mcp_input),
+        status="running",
+        started="2026-10-08T10:00:17Z",
+        pid=7005,
+    )
     ticks = iter((100.0, 102.0))
     client = _client(world, monkeypatch)
     monkeypatch.setattr(
@@ -600,6 +611,7 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
 
     assert [(row["target"], row["state"], row["queue_position"]) for row in first["now"]] == [
         ("t_spawn", "spawning", None),
+        ("t_mcp", "running", None),
         (None, "running", None),
         ("t_queued", "queued", 1),
         ("t_run", "running", None),
@@ -637,6 +649,11 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
         "memory_bytes": 2048 * 1024,
         "peak_memory_bytes": 2048 * 1024,
     }
+    assert by_id["run-mcp"]["args"] == [
+        {"label": "Target", "value": "t_mcp"},
+        {"label": "Test", "value": "smoke"},
+        {"label": "Mode", "value": "elab_only"},
+    ]
     assert by_id["run-auto"]["eda_tool"] == "verilator"
     assert by_id["run-s"]["resources"] is None
     second_run = next(row for row in second["now"] if row["run_id"] == "run-r")
@@ -649,6 +666,24 @@ def test_now_lists_running_and_queued_jobs_with_queue_position(world, monkeypatc
         "failed": 0,
         "truncated": False,
     }
+
+
+def test_job_report_shows_the_mode_of_a_built_in_mcp_call(world, monkeypatch):
+    mcp_input = '{"mode":"elab_only","target":"t_mcp"}'
+    _job(
+        world,
+        "run-mcp",
+        world.wt,
+        target=None,
+        extra_argv=("python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", mcp_input),
+        report={"flow": "sim"},
+    )
+
+    with _client(world, monkeypatch) as client:
+        row = _snapshot(client, world.wt)["results"]["jobs"][0]
+        page = client.get(row["report_url"])
+
+    assert "<dt>Mode</dt><dd>elab_only</dd>" in page.text
 
 
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):

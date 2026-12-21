@@ -14,7 +14,9 @@ The slug table comes from src/booley/runtime/docs_links.py, the same table
 Booley's printed links use. It is loaded by path because the site toolchain
 does not install booley.
 
-After the build, Pagefind indexes the site for the header search field.
+After the build, ``llms.txt`` and ``llms-full.txt`` are written to the site root
+(an index of the published docs and the full text of the user docs, for agents), and
+Pagefind indexes the site for the header search field.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import importlib.util
 import re
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -129,6 +132,11 @@ def rewrite_links(markdown: str, repo_dir: PurePosixPath | None) -> str:
 
     Fenced code blocks are left alone.
     """
+    return _map_link_targets(markdown, lambda target: _rewrite_target(target, repo_dir))
+
+
+def _map_link_targets(markdown: str, rewrite: Callable[[str], str]) -> str:
+    """Apply ``rewrite`` to every inline link target outside fenced code blocks."""
     lines = markdown.split("\n")
     fence = None
     for index, line in enumerate(lines):
@@ -139,10 +147,68 @@ def rewrite_links(markdown: str, repo_dir: PurePosixPath | None) -> str:
         if match:
             fence = match.group(1)
             continue
-        lines[index] = _LINK.sub(
-            lambda m: m.group(1) + _rewrite_target(m.group(2), repo_dir), line
-        )
+        lines[index] = _LINK.sub(lambda m: m.group(1) + rewrite(m.group(2)), line)
     return "\n".join(lines)
+
+
+# ------------------------------------------------------- llms.txt and llms-full.txt
+LLMS_NOTICE = (
+    "This site tracks Booley's `main` branch and may differ from the installed version. "
+    "Inside the Sandbox, the version-matched docs are in `/booley-docs/`; "
+    "on the host, `booley <command> --help` matches the installed version."
+)
+
+
+def _site_page(doc) -> str:
+    return f"{docs_links.SITE_URL}docs/{doc.slug}/"
+
+
+def _absolute_target(target: str, doc) -> str:
+    """Return a link target of ``doc`` as an absolute URL; an unresolvable one raises KeyError."""
+    resolved = _rewrite_target(target, PurePosixPath(doc.directory))
+    if "://" in resolved or resolved.startswith("mailto:"):
+        return resolved
+    path, hash_mark, fragment = resolved.partition("#")
+    if path.startswith("assets/"):
+        return f"{docs_links.SITE_URL}docs/{path}{hash_mark}{fragment}"
+    page = _site_page(_DOC_BY_FILE[path]) if path else _site_page(doc)
+    return f"{page}{hash_mark}{fragment}"
+
+
+def llms_txt(summary: str) -> str:
+    """Return the llmstxt.org index of every published doc, grouped by sidebar section."""
+    lines = [
+        "# Booley",
+        "",
+        f"> {summary}",
+        "",
+        LLMS_NOTICE,
+        "",
+        f"The full text of the user docs is at {docs_links.SITE_URL}llms-full.txt.",
+    ]
+    section = None
+    for doc in docs_links.SITE_DOCS:
+        if doc.section != section:
+            section = doc.section
+            lines += ["", f"## {section}", ""]
+        lines.append(f"- [{doc.title}]({_site_page(doc)})")
+    return "\n".join(lines) + "\n"
+
+
+def llms_full_txt() -> str:
+    """Return the user docs as one Markdown file whose links are all absolute URLs."""
+    parts = [f"# Booley user docs\n\n> {LLMS_NOTICE}"]
+    for doc in docs_links.USER_DOCS:
+        text = (REPO / doc.path).read_text(encoding="utf-8")
+        body = _map_link_targets(text, lambda target, doc=doc: _absolute_target(target, doc))
+        parts.append(f"Source: {_site_page(doc)}\n\n{body.rstrip(chr(10))}")
+    return "\n\n---\n\n".join(parts) + "\n"
+
+
+def write_llms_files(site_dir: Path, summary: str) -> None:
+    """Write llms.txt and llms-full.txt into the built site."""
+    (site_dir / "llms.txt").write_text(llms_txt(summary), encoding="utf-8")
+    (site_dir / "llms-full.txt").write_text(llms_full_txt(), encoding="utf-8")
 
 
 # ------------------------------------------------------------- MkDocs events
@@ -225,7 +291,8 @@ def _check_github_anchors(toc, src_uri: str) -> None:
 
 
 def on_post_build(config):
-    """Index the built site for search; a failure fails the build."""
+    """Write llms.txt and llms-full.txt, then index the site for search; a failure fails the build."""
+    write_llms_files(Path(config.site_dir), config.site_description)
     subprocess.run(
         [
             sys.executable,

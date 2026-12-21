@@ -308,3 +308,8 @@ def test_job_record_keeps_persisted_paths_literally(tmp_path: Path) -> None:
 
     assert loaded.work_dir == persisted_work
     assert loaded.report_root == persisted_reports
+
+
+@pytest.mark.parametrize("argv", [["--mcp-input", "{"], ["--mcp-input", "[1]"], ["--mcp-input"]])
+def test_an_unreadable_call_input_reads_as_empty(argv: list[str]) -> None:
+    assert jobrec.call_input(argv) == {}
