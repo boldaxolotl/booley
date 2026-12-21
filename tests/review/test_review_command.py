@@ -587,22 +587,10 @@ _UNTOUCHED = f"{_NONE_DECLARED} has a changed file since the Base"
             _UNTOUCHED,
             ["fw/boot.c", "rtl/new_block.sv"],
         ),
-        (
-            True,
-            {"rtl/a.sv": A_V2, ".booley/config/reviews.toml": ""},
-            _NONE_DECLARED,
-            [".booley/config/reviews.toml", "rtl/a.sv"],
-        ),
         (True, {"rtl/a.sv": A_V2, "fw/boot.c": "x\n"}, "Reviewed", ["fw/boot.c"]),
         (True, {"fw/old.c": None}, _UNTOUCHED, ["fw/old.c"]),
     ],
-    ids=[
-        "no-reviews-toml",
-        "uncovered-files",
-        "reviews-toml-emptied",
-        "one-review-passed",
-        "only-a-deletion",
-    ],
+    ids=["no-reviews-toml", "uncovered-files", "one-review-passed", "only-a-deletion"],
 )
 def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
     tmp_path: Path,
@@ -649,3 +637,130 @@ def test_only_a_run_that_reviewed_something_makes_a_reviewed_commit(
         assert said.startswith(f"{sha[:12]}: Reviewed (discovery Review Run")
     else:
         assert said == f"{sha[:12]}: not Reviewed (nothing to review)\n"
+
+
+_ENTRY = '[[sim_core.review.paths]]\npaths = ["{glob}"]\nrtl = ["{focus}"]\n'
+_NARROW_BASE = '[sim_core.review]\ntb = ["quality"]\n' + _ENTRY.format(
+    glob="rtl/*.sv", focus="bugs"
+)
+_LOST_BUGS = "rtl/a.sv lost rtl bugs, resolve major"
+_REDUCED = "Not Reviewed: review coverage reduced"
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "state", "lines", "now"),
+    [
+        (BUGS.format(resolve="major"), "", _REDUCED, [_LOST_BUGS], [None]),
+        (
+            _NARROW_BASE,
+            '[sim_core.review]\ntb = ["quality"]\n' + _ENTRY.format(glob="rtl/b.sv", focus="bugs"),
+            _REDUCED,
+            [_LOST_BUGS],
+            [None],
+        ),
+        (
+            BUGS.format(resolve="major"),
+            BUGS.format(resolve="major") + 'exclude = ["rtl/a.sv"]\n',
+            _REDUCED,
+            [_LOST_BUGS],
+            [None],
+        ),
+        (
+            BUGS.format(resolve="major"),
+            BUGS.format(resolve="critical"),
+            _REDUCED,
+            [f"{_LOST_BUGS}; now resolve critical"],
+            ["critical"],
+        ),
+        (
+            BUGS.format(resolve="major"),
+            BUGS.format(resolve="major").replace('"bugs"', '"bugs", "code_style"'),
+            "Reviewed",
+            [],
+            [],
+        ),
+        (BUGS.format(resolve="major"), BUGS.format(resolve="minor"), "Reviewed", [], []),
+        (
+            BUGS.format(resolve="major") + _ENTRY.format(glob="rtl/b.sv", focus="security"),
+            BUGS.format(resolve="major"),
+            "Reviewed",
+            [],
+            [],
+        ),
+        (
+            '[sim_core.review]\nrtl = "bugs"\n',
+            BUGS.format(resolve="major"),
+            "Reviewed",
+            ["the Base could not be compared: reviews.toml has 1 load error"],
+            [],
+        ),
+    ],
+    ids=[
+        "reviews-toml-emptied",
+        "path-entry-narrowed",
+        "exclude-narrowed",
+        "resolve-loosened",
+        "review-added",
+        "resolve-tightened",
+        "unchanged-file-lost",
+        "base-unreadable",
+    ],
+)
+def test_a_commit_that_reduces_the_coverage_of_its_changed_files_is_not_reviewed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,
+    capsys: pytest.CaptureFixture[str],
+    before: str,
+    after: str,
+    state: str,
+    lines: list[str],
+    now: list[str | None],
+) -> None:
+    """#7936: a changed file that lost a Declared Review it had at the Base is never Reviewed."""
+    root = project_on_main(tmp_path, feature_flags, before)
+    write(root / "rtl" / "a.sv", A_V2)
+    write(root / ".booley" / "config" / "reviews.toml", after)
+    git(root, "add", "-f", "rtl/a.sv", ".booley/config/reviews.toml")
+    sha = commit_all(root, "Change", staged_only=True)
+    agent.answer({"issues": []})
+
+    assert review(monkeypatch, root) == 0
+
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[shown.index("Review Report") + 1] == state
+    listed = shown[shown.index("Review coverage") + 1 :] if lines else []
+    assert listed[: len(lines)] == [f"  {line}" for line in lines]
+    (run,) = stored_runs(root)
+    assert [entry["now"] for entry in run["lost_coverage"]] == now
+    assert f"**{state}**" in stored_report(root, sha, run)
+    reviewed = state == "Reviewed"
+    assert review(monkeypatch, root, "--status") == (0 if reviewed else 1)
+    said = capsys.readouterr().out
+    if reviewed:
+        assert said.startswith(f"{sha[:12]}: Reviewed (discovery Review Run")
+    else:
+        assert said.startswith(f"{sha[:12]}: not Reviewed (review coverage reduced)\n")
+
+
+def test_a_commit_that_drops_a_changed_file_from_its_fileset_is_not_reviewed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7936: the Base resolves against its own export, so a core-file edit counts too."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    core = (root / "sim.core").read_bytes().replace(b"[rtl/a.sv, ", b"[")
+    (root / "sim.core").write_bytes(core)
+    write(root / "rtl" / "a.sv", A_V2)
+    sha = commit_all(root, "Change")
+    agent.answer({"issues": []})
+
+    assert review(monkeypatch, root) == 0
+
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[shown.index("Review coverage") + 1] == f"  {_LOST_BUGS}"
+    assert f"**{_REDUCED}**" in stored_report(root, sha, stored_runs(root)[0])

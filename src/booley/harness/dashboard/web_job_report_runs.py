@@ -19,8 +19,8 @@ from booley.evidence.review_vocabulary import (
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.measurement.report import report_sections as measurement_report_sections
 from booley.presentation.report_blocks import Block, Code, Rows, Section, Text, Tone
+from booley.review.review_report import coverage_lines, since_discovery_lines
 from booley.review.review_report import report_sections as review_report_sections
-from booley.review.review_report import since_discovery_lines
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
@@ -268,6 +268,13 @@ def _render_review_discovery(report: Mapping[str, Any], *, stored: bool) -> Root
             sections.insert(
                 1 if sections and sections[0][0] == "Run" else 0, ("Errored reviews", errored)
             )
+        if report.get("lost_coverage"):
+            pill, tone, state_text = (
+                "NOT REVIEWED",
+                "fail",
+                "Not Reviewed: review coverage reduced",
+            )
+        elif errored:
             pill, tone, state_text = "NOT REVIEWED", "fail", "Not Reviewed: a review failed"
         elif built.state.tone == "met" and (
             report.get("outcome") == OPEN
@@ -512,6 +519,14 @@ def _collect_verify_buckets(reviews: Sequence[Mapping[str, Any]]) -> _VerifyBuck
 def _verify_state(
     report: Mapping[str, Any], buckets: _VerifyBuckets, *, stored: bool, requested: str
 ) -> tuple[str, str, str]:
+    if report.get("lost_coverage"):  # it holds whatever else the run found
+        return ("NOT REVIEWED", "fail", "Not Reviewed: review coverage reduced")
+    return _verify_outcome_state(report, buckets, stored=stored, requested=requested)
+
+
+def _verify_outcome_state(
+    report: Mapping[str, Any], buckets: _VerifyBuckets, *, stored: bool, requested: str
+) -> tuple[str, str, str]:
     outcome, unread = _s(report, "outcome"), ""
     try:
         unread = unread_reason(report)
@@ -559,8 +574,12 @@ def _render_review_verify(report: Mapping[str, Any], *, stored: bool) -> RootRep
     base = as_dict(report.get("base")) or {}
     requested = "" if base.get("requested") is None else _s(base, "commit")
     pill, tone, state_text = _verify_state(report, buckets, stored=stored, requested=requested)
+    coverage: list[Block] = []
+    with contextlib.suppress(*_PARSE_ERRORS):  # another release's shape: see Raw JSON
+        coverage = list(coverage_lines(report))
     sections: list[Section] = [
         _verify_run_section(report),
+        ("Review coverage", coverage),
         ("Errored verifications", buckets.errored),
         ("Waivers", buckets.waivers),
         ("Re-grades", buckets.regrades),

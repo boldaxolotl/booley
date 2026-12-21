@@ -4,7 +4,7 @@ The chain is a discovery Review Run, the verify Review Runs of it that lead to t
 commit (oldest first), and the reported run last; a discovery run alone is its own chain.
 Both views render from the runs' JSON alone (no store, repository or clock) out of one
 content model, so they hold the same facts in the same order: the state, the Run, the
-Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, the reviews not
+Review coverage a changed file lost, the Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, the reviews not
 needed, and the changed files no Declared Review covers. A verify run's Run section also
 lists the files changed since its discovery commit, by whether a review read them.
 
@@ -125,7 +125,12 @@ def _count(count: int, noun: str) -> str:
 
 
 def _unjudged(run: _Run) -> str:
-    """Why *run* did not judge the whole change; empty when it did."""
+    """Why *run* did not judge the whole change; empty when it did.
+
+    Lost review coverage comes first: it holds whatever else the run found.
+    """
+    if run.get("lost_coverage"):
+        return "review coverage reduced"
     if any(review["outcome"] == ERROR for review in run["reviews"]):
         return "a review failed"
     # A passing run's unread changes are only unknown; its report is never rebuilt.
@@ -201,6 +206,22 @@ def _run_section(chain: Sequence[_Run]) -> Section:
     subject, _, body = run["message"].strip().partition("\n")
     blocks.append(Text(f"Commit message: {subject}"))
     return ("Run", [*blocks, *([Code(body.strip())] if body.strip() else [])])
+
+
+def coverage_lines(run: _Run) -> list[Block]:
+    """The lines naming the Declared Reviews a changed file lost, or the Base that was unread.
+
+    A run stored by an earlier release has neither key and gets no line.
+    """
+    lines: list[Block] = []
+    if error := run.get("coverage_base_error"):
+        lines.append(Text(f"the Base could not be compared: {error}", "warn"))
+    for lost in run.get("lost_coverage", ()):
+        spec = f" (spec {lost['spec']})" if lost["spec"] else ""
+        now = f"; now resolve {lost['now']}" if lost["now"] else ""
+        text = f"{lost['path']} lost {lost['role']} {lost['focus']}{spec}, resolve {lost['resolve']}{now}"
+        lines.append(Text(text, "fail"))
+    return lines
 
 
 _WAIVER_WORDS: dict[bool | None, tuple[str, Tone]] = {
@@ -305,6 +326,7 @@ def _sections(chain: Sequence[_Run], findings: Sequence[_Finding]) -> list[Secti
     shown = [f for f in findings if f.row["status"] != STATUS_WAIVED]
     sections: list[Section] = [
         _run_section(chain),
+        ("Review coverage", coverage_lines(chain[-1])),
         _waivers(chain),
         _regrades(chain, findings),
         ("Needs you", [_blocking_line(f) for f in shown if f.blocking]),
