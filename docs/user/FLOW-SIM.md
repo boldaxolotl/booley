@@ -236,10 +236,12 @@ sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
     booley flow sim --target sim_soc --test=stress+soak@846930886
 ```
 
-A `--trace` run names each waveform and lists the Test Runs even when all of
-them passed. A [Cocotb Target](#cocotb-targets-python-testbenches) with no
-Tests in `tests.toml` runs its test functions as one batch, so its card prints
-one rerun command for the whole batch at that seed.
+A `--trace` run names the waveforms and lists the Test Runs even when all of
+them passed. A card prints paths for at most eight Test Runs, failures first;
+the Simulation Record holds the rest. A
+[Cocotb Target](#cocotb-targets-python-testbenches) with no Tests in
+`tests.toml` runs its test functions as one batch, so its card prints one rerun
+command for the whole batch at that seed.
 
 The paths:
 
@@ -628,7 +630,11 @@ Verilator turns the design into C++ that has to be compiled, which is often the
 slowest part of a run. Booley compiles with the Job's share of the Sandbox's
 CPU cores ([`[jobs]`](CONFIG.md#jobs--concurrency-jobs); a `-j` in the Target's
 `make_options` overrides it), and with a compiler cache shared by every
-checkout of the Project, sized by `[flows.sim.compiler_cache]`.
+checkout of the Project, sized by `[flows.sim.compiler_cache]`. The cache
+lives under `/work/.booley/common/.runtime/compiler-cache/ccache`; inside the
+Sandbox, `CCACHE_DIR=<that path> ccache --show-stats` inspects it and
+`ccache --clear` empties it. Without ccache the build warns and compiles
+without it.
 
 ## Configuration (`[flows.sim]`)
 

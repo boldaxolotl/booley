@@ -380,8 +380,8 @@ you apply them.
 ## Git credential helpers in the Sandbox
 
 Any process in the Sandbox, the Developer Agent included, can ask a Git
-credential helper in the Sandbox's gitconfig for your Git logins. Doctor names
-each helper and how to remove or
+credential helper in the Sandbox's system or global gitconfig for your Git
+logins. Doctor names each helper and how to remove or
 [waive](DOCTOR.md#doctor-waivers-doctor-waiverstoml) it.
 
 ## Booley UI in the Sandbox
@@ -488,8 +488,10 @@ these on the host:
 | `[flows.fpga].enabled` with `[eda.vivado]` and a Vivado Grant | As a Sandbox settings change | As a Sandbox settings change |
 | Other `config.toml` keys | `booley bootstrap` | `booley bootstrap` |
 
-- After an upgrade, type `/booley-heal` in a Claude Code or Codex chat in the
-  new Sandbox; it runs the [upgrade review](DOCTOR.md#upgrade-review).
+- Until you recreate the Sandbox after an upgrade, Doctor in it warns
+  `upgrade.runtime-stale`. After the upgrade, type `/booley-heal` in a Claude
+  Code or Codex chat in the new Sandbox; it runs the
+  [upgrade review](DOCTOR.md#upgrade-review).
 - `booley session refresh` leaves the running Sandbox's Flows, Specialists, and
   custom MCP tools unchanged when nothing else changed (it prints
   `kept: already current`); that is why they need `down` then `up`.

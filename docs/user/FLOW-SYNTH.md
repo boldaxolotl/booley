@@ -292,15 +292,18 @@ time. `--ppa-profile` replaces any expert settings on the Target for that run,
 so you see the clean profile.
 
 For tuning experiments, expert options override single settings of the
-profile; `booley flow synth --help` and the
-[CLI reference](CLI-REFERENCE.md#booley-flow-synth) list them. Pass one for a
-single run, or set it on the Target: drop the leading `--`, write the name
-with underscores, and nest the Yosys mapping options (`abc_*` and
-`generic_abc_before_mapping`) under `advanced_settings_yosys` and the placement
-and repair options under `advanced_settings_openroad`. An option given for one
-run beats the Target's `flow_options`. `--ppa-profile` for one run drops the
-Target's expert settings, while expert options on the same command line still
-apply.
+profile. A custom `--abc-script` starts with `+` and needs `{D}` where the
+delay target goes (`+strash;map,{D}`); without it the script ignores
+`--abc-delay-ps`. `--abc-recipe fast` is a shortened `balanced` script and
+does not map for speed. `booley flow synth --help` and the
+[CLI reference](CLI-REFERENCE.md#booley-flow-synth) list the expert options.
+Pass one for a single run, or set it on the Target: drop the leading
+`--`, write the name with underscores, and nest the Yosys mapping options
+(`abc_*` and `generic_abc_before_mapping`) under `advanced_settings_yosys` and
+the placement and repair options under `advanced_settings_openroad`. An option
+given for one run beats the Target's `flow_options`. `--ppa-profile` for one
+run drops the Target's expert settings, while expert options on the same
+command line still apply.
 
 ```yaml
 flow_options:
@@ -325,9 +328,13 @@ tool and image versions) matches this Target's last completed run in this
 checkout. The run then says it was reused and reports that run's numbers, which
 count like a fresh run. A comment-only or testbench-only RTL edit usually gives
 the same netlist and reuses; a changed clock period, or any logic change that
-alters the netlist, runs OpenROAD again. Pass `--no-cache`, or ask the agent
-for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
-reusing a stored Measurement Run, and replace the stored results.
+alters the netlist, runs OpenROAD again. An SDC with Tcl beyond plain
+constraint commands, a run outside the Sandbox, a library that includes other
+files, and a preloaded library (`LD_PRELOAD`) always run OpenROAD. Booley
+deletes the stored results once no run has used the Target for 14 days. Pass
+`--no-cache`, or ask the agent for a fresh run, to run OpenROAD anyway, run
+`--baseline` fresh instead of reusing a stored Measurement Run, and replace the
+stored results.
 
 ## Fast logical estimates
 
