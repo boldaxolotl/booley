@@ -135,8 +135,9 @@ Authoring rules:
   hard-fails a sim target with an untagged TB); mark headers
   `is_include_file: true`; put defines (`paramtype: vlogdefine`) and `-G`
   parameters (`vlogparam`, with a literal `datatype`: no expression
-  parameters) in the `.core`, not on the CLI; and give vendored or example cores
-  you do not want discovered a `FUSESOC_IGNORE` file.
+  parameters; resolve one to a literal or a `vlogdefine` holding its text)
+  in the `.core`, not on the CLI; and give vendored or
+  example cores you do not want discovered a `FUSESOC_IGNORE` file.
 - **Target names** are project-unique and follow `<axis>_<subject>` (`sim_`,
   `lint_`, `synth_`, `fpga_`, then a subject, coarse to fine: `sim_soc`,
   `synth_matmul_b8`); `/booley-docs/TARGETS.md` has the naming rules. Do not
@@ -345,9 +346,9 @@ What goes here:
   `acme::demo:1.0` → `acme__demo_1.0`, `::my_ip:0` → `my_ip_0`); when unsure,
   check a scratch `fusesoc run --setup --build-root <scratch-dir>` tree. The
   overlay must build and then fail the selected smoke Test behaviorally (a
-  compile-only failure is insufficient). Doctor applies it only to its bad run,
-  so do not leak it through a `pre_run_commands` branch. Step 4 consumes this
-  fixture.
+  compile-only failure, timeout, or crash is insufficient). Doctor applies it
+  only to its bad run, so do not leak it through a `pre_run_commands` branch.
+  Step 4 consumes this fixture.
 - **Sentinels** (SV Targets; plan row 5): make a run's verdict legible, either
   the TB emits `[SIM_RESULT] PASSED`/`FAILED` or `[flows.sim].pass_sentinels` /
   `fail_sentinels` carry the TB's own wording, fail-dominant as row 5 recorded
@@ -422,10 +423,14 @@ Project Root `AGENTS.md` is a tracked copy rather than a generated link.
 Per the **onboarding voice** (`SKILL.md`), before showing the proposed config
 give a concise plain-English setup summary: restate (don't re-derive) the three
 artifacts and why the first-run Flow and Specialist opt-outs start disabled,
-then cover the project-specific bits. The standard Sandbox Image's tools are
-listed in `/booley-docs/SUPPORTED-EDA-TOOLS.md`; project extras (RISC-V GCC
+then cover the project-specific bits. The standard Sandbox Image likely
+provides FuseSoC, Verilator, Icarus Verilog, Yosys/ABC, sv2v, bwave, Make,
+GCC/G++, Python, Node.js, and npm (EDA versions:
+`/booley-docs/SUPPORTED-EDA-TOOLS.md`); project extras (RISC-V GCC
 toolchains, `srec_cat`, firmware SDKs, a Rust toolchain) still need evidence or
-user confirmation, and `booley doctor` can verify the actual image. Say whether
+user confirmation, `booley doctor` can verify the actual image, and licensed
+EDA exists only through a built-in provisioning policy, not an environment
+module. Say whether
 `.booley/config/hooks/post-setup.*` exists or should be proposed later, whether
 `[sandbox].image` is needed because the project depends on EDA tools that must
 be installed before any sandbox command starts, and **which decisions came from

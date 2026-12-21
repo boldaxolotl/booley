@@ -61,10 +61,10 @@ inputs are unavailable, omit the License Profile and record floating licensing
 as an experimental, unverified limitation. After the authority and `booley host
 doctor` are clean, create the issued Sandbox and move into it as item 3 of the
 [execution phase](../SKILL.md#execution-phase-after-an-approved-plan) says, then
-continue the rest of this step there; in a one-step run, the skill to invoke
+continue the rest of Step 2 there; in a one-step run, the skill to invoke
 again is `booley-setup 2`.
 
-## Step 2: fpga Targets and seats
+## Step 2: fpga Targets
 
 - **`fpga` Targets:** `flow: generic`, `flow_options: {tool: vivado, …}`;
   `xdc` is a typed fileset, `top` is `toplevel`, and the board `part` plus

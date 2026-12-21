@@ -134,7 +134,8 @@ compile-flag probe.
   emitting `.hex`/`.mem`/`.bin`; a `riscv*-`/`arm-none-eabi-` prefix), it is
   a **required toolchain**, not a data file: record the missing compiler and
   remedy in the evidence grid (bake the toolchain into a project image +
-  rebuild on demand — see "Data files & built artifacts" below). **Never**
+  rebuild on demand — see "Data files & built artifacts" in
+  `../steps/2-project-config.md`). **Never**
   compile it once and vendor the prebuilt blob.
 
 **Per-Variant staging.**
