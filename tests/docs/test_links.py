@@ -314,6 +314,16 @@ _PROJECT_FILES = {
 }
 
 
+def test_setup_skill_routes_every_conditional_ref() -> None:
+    """The setup skill's ``refs/`` holds exactly the five conditional guides, and
+    ``SKILL.md`` names each one so an agent can find when to load it."""
+    skill = REPO_ROOT / "src/booley/data/skills/booley-setup"
+    names = {"cocotb.md", "synth.md", "commercial-eda.md", "firmware-builds.md", "reporting.md"}
+    assert {path.name for path in (skill / "refs").glob("*.md")} == names
+    routing = (skill / "SKILL.md").read_text(encoding="utf-8")
+    assert [name for name in sorted(names) if f"`refs/{name}`" not in routing] == []
+
+
 def test_skill_local_markdown_references_resolve() -> None:
     """A skill's ``*.md`` code spans resolve from the citing file or the skill root."""
     missing: list[str] = []

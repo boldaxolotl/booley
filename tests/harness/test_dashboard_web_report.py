@@ -2130,7 +2130,28 @@ def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
     older.pop("since_discovery", None)  # published by an earlier release
     _write_root_job(world, "rev-ver-older", "review", older)
 
+    lost = [
+        {
+            "path": "rtl/b.sv",
+            "role": "rtl",
+            "focus": "bugs",
+            "spec": None,
+            "resolve": "major",
+            "now": None,
+        }
+    ]
+    for name, doc in (
+        ("rev-disc-lost", _review_discovery_doc(clean=True)),
+        ("rev-ver-lost", _review_verify_doc(clean=True)),
+    ):
+        _write_root_job(world, name, "review", {**doc, "lost_coverage": lost})
+
     pages = _fetch_reports(world, monkeypatch)
+    for name in ("rev-disc-lost", "rev-ver-lost"):
+        page = pages.pop(name).text
+        assert "report-banner-fail" in page and ">REVIEWED<" not in page, name
+        assert "Not Reviewed: review coverage reduced" in page, name
+        assert "rtl/b.sv lost rtl bugs, resolve major" in page, name
     page = pages.pop("rev-ver-unread").text
     assert "report-banner-fail" in page and ">REVIEWED<" not in page
     assert "Not Reviewed: fix commits changed files no review read: rtl/b.sv" in page

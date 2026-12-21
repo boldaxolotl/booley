@@ -15,7 +15,6 @@ import pytest
 
 from booley.core.models import AgentResult
 from booley.runtime.endpoint_execution import EndpointOutcome
-from booley.specialists.specialist import UnsupportedAgentOptionError
 from tests.mcp_tools.reviewer_support import (
     ScriptedAgent,
     guide_of,
@@ -261,13 +260,6 @@ def test_failed_call_publishes_no_findings(
     assert result.exit_code == 2, result.report_text
     assert result.detail["review_error"] is True
     assert "issue_list" not in result.detail
-
-
-def test_unsupported_option_is_reported_as_the_error(project: Path, agent: ScriptedAgent) -> None:
-    agent.answer(UnsupportedAgentOptionError("output_format is not supported here"))
-    result = review(project, BASE_ARGS)
-    assert result.exit_code == 2
-    assert "output_format is not supported here" in result.report_text
 
 
 @pytest.mark.parametrize(

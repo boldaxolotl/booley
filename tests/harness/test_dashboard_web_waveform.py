@@ -89,12 +89,13 @@ def _projection(target: Path, *traces: str | None) -> None:
     (target / "simulation.json").write_bytes(json.dumps({"tests": rows}).encode())
 
 
-def _recorded(world, checkout: Path) -> Path:
+def _recorded(world, checkout: Path, relative: str = "trace.fst") -> Path:
     """A trace a Test Run of one of the checkout's finished Simulation Jobs recorded."""
     web_tests._job(world, "run-1", checkout, report={})
     target = _target_directory(world)
-    trace = target / "trace.fst"
-    _projection(target, None, trace.name)
+    trace = target / relative
+    _projection(target, None, relative)
+    trace.parent.mkdir(parents=True, exist_ok=True)
     trace.write_bytes(MINIMAL_FST_BYTES)
     (target.parent / "unfinished").mkdir()  # a Target with no simulation.json yet names nothing
     return trace
@@ -116,6 +117,19 @@ def _view_record(world, checkout: Path) -> Path:
     )
     view_records.write_view_record(checkout, sel)
     return trace
+
+
+_EVIDENCE = "record/work-items/0001-a/attempts/0001-b/execution-evidence/trace.fst"
+
+
+def _job_evidence(world, checkout: Path) -> Path:
+    """A trace in a Target's Job evidence, named by a finished Job."""
+    return _recorded(world, checkout, relative=_EVIDENCE)
+
+
+def _session_evidence(world, checkout: Path) -> Path:
+    """A trace in a qualified Target's evidence that only a session names: no Job exists."""
+    return _named(checkout, f"flow-reports/sim/2/targets/core%3Auart/{_EVIDENCE}")
 
 
 _NAMERS = pytest.mark.parametrize(
@@ -287,9 +301,19 @@ def test_window_answers_for_a_trace_a_session_or_job_names(
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])
-@_NAMERS
+@pytest.mark.parametrize(
+    ("name", "trace_name"),
+    [
+        (_session, "trace.fst"),
+        (_recorded, "trace.fst"),
+        (_view_record, "record_only.fst"),
+        (_job_evidence, "uart \u00b7 trace.fst"),
+        (_session_evidence, "core:uart \u00b7 trace.fst"),
+    ],
+    ids=["session", "job", "view_record", "job_evidence", "session_evidence"],
+)
 def test_trace_info_answers_for_a_trace_a_session_or_job_names(
-    world, tmp_path, monkeypatch, which, name
+    world, tmp_path, monkeypatch, which, name, trace_name
 ):
     fake = _engine(tmp_path, monkeypatch)
     checkout = world.main if which == "main" else world.wt
@@ -304,6 +328,7 @@ def test_trace_info_answers_for_a_trace_a_session_or_job_names(
     assert response.json() == {
         "time_unit": "10ps",
         "end_tick": 200,
+        "trace_name": trace_name,
         "rows": [{"name": n, "width": w} for n, w in zip(rows, widths, strict=True)],
     }
     (call,) = fake.calls()
@@ -635,6 +660,7 @@ def test_waveform_routes_resolve_view_record_and_enforce_limits_and_refusals(
 
     assert r_rec.status_code == 200 and r_rec.json()["trace_changed"] is False
     assert r_rec.json()["record"] == rec.record_id
+    assert r_info.json()["trace_name"] == "rec.fst"
     assert r_info.status_code == 200 and [r["name"] for r in r_info.json()["rows"]] == [
         "tb.clk",
         "tb.dut.data[7:0]",

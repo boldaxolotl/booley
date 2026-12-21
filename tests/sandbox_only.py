@@ -258,10 +258,7 @@ def is_sandbox_only(relative_path: str) -> bool:
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
-    """Mark registered tests; skip them on Windows.
-
-    Runs before the CI shard plugin so its balancing sees the skip.
-    """
+    """Mark registered tests; skip them on Windows."""
     skip = pytest.mark.skip(reason=SKIP_REASON)
     for item in items:
         if is_sandbox_only(item.path.resolve().relative_to(config.rootpath.resolve()).as_posix()):

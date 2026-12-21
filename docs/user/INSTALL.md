@@ -57,7 +57,7 @@ booley bootstrap --update
 <!-- /booley-smoke:upgrade -->
 
 Then recreate each Project's Sandbox and run the upgrade review; see
-[After upgrading Booley](SANDBOX.md#after-upgrading-booley).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 ## Host Bootstrap
 
@@ -79,6 +79,13 @@ during the build (47 GiB with RISC-V). The finished image takes about 4 GB
 (6 GB with RISC-V). Booley checks first and stops with an estimate if Docker is
 too full; it never deletes images, caches, or your data. Set
 `BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1` on one command to skip the check.
+
+**Memory.** A local image build that compiles EDA tools from source needs
+about 2 GiB of memory per compiler job. Verilator always compiles with 4
+jobs. The other compile steps run one job per CPU, but no more jobs than the
+memory Docker sees allows at 2 GiB each, and at least one; with less memory
+they use fewer jobs and take longer. On Windows, that memory is the memory of
+Docker Desktop's WSL2 VM.
 
 **Build time.** A local image build can take over an hour.
 Booley stops a build after 7200 seconds (2 hours); set

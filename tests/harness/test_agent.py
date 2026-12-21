@@ -44,11 +44,12 @@ def test_agent_notice_names_role_and_purpose_on_stderr(capsys):
 
 
 def test_doctor_probe_notice_names_provider_authorization_not_developer_agent(capsys):
-    announce_agent_dispatch(SimpleNamespace(label="doctor-developer-probe"))
+    announce_agent_dispatch(SimpleNamespace(label="doctor-model-probe"))
     err = capsys.readouterr().err
     assert "for Doctor" in err
     assert "provider probe" in err
     assert "Specialist provider authorization" in err
+    assert "memory" not in err
     assert "Developer Agent" not in err
 
 

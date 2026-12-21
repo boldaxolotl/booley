@@ -256,6 +256,11 @@ LAZY_HANDLERS = (
     ("doctor", "booley.harness.doctor", "run_doctor"),
     ("init", "booley.harness.init_cmd", "run_init"),
     ("auth", "booley.harness.auth_cmd", "run_auth"),
+    ("session", "booley.harness.session_cmd", "run_session"),
+    ("targets", "booley.harness.targets_cmd", "run_targets"),
+    ("measure", "booley.harness.measure_cmd", "run_measure_cli"),
+    ("flow", "booley.harness.endpoint_cmd", "run_flow"),
+    ("specialist", "booley.harness.endpoint_cmd", "run_specialist"),
 )
 
 
@@ -266,12 +271,12 @@ def test_lazy_dispatch_reaches_real_handler(monkeypatch, tmp_path):
         module: ModuleType = importlib.import_module(module_name)
         seen: list[tuple[object, object]] = []
 
-        def recorder(args, project_root, seen=seen):
+        def recorder(args, project_root, seen=seen, **_kwargs):
             seen.append((args, project_root))
             return 37
 
         monkeypatch.setattr(module, attribute, recorder)
-        args = cli.argparse.Namespace(command=command)
+        args = cli.argparse.Namespace(command=command, endpoint_name=None, endpoint_args=[])
 
         # The lazy wrapper is the unit: `main()` would also need a Project, the venue and
         # the host-install gate.

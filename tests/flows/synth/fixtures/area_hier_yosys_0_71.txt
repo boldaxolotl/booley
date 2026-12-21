@@ -1,0 +1,386 @@
+--- rtl.sv ---
+module leaf #(parameter W = 4) (input logic clk, input logic [W-1:0] d, output logic [W-1:0] q);
+  always_ff @(posedge clk) q <= ~d;
+endmodule
+module mid (input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] t, q1;
+  leaf #(.W(4)) u0 (.clk(clk), .d(d), .q(t));
+  leaf #(.W(4)) u1 (.clk(clk), .d(t), .q(q1));
+  assign q = q1 ^ d;
+endmodule
+module dut (input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] a, b;
+  mid u_m0 (.clk(clk), .d(d), .q(a));
+  mid u_m1 (.clk(clk), .d(a), .q(b));
+  always_ff @(posedge clk) q <= b;
+endmodule
+--- typed.sv ---
+module leaf #(parameter type T = logic [3:0]) (input logic clk, input T d, output T q);
+  always_ff @(posedge clk) q <= ~d;
+endmodule
+module mid (input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] t, q1;
+  leaf #(.T(logic [3:0])) u0 (.clk(clk), .d(d), .q(t));
+  leaf #(.T(logic [3:0])) u1 (.clk(clk), .d(t), .q(q1));
+  assign q = q1 ^ d;
+endmodule
+module dut (input logic clk, input logic [3:0] d, output logic [3:0] q);
+  logic [3:0] a, b;
+  mid u_m0 (.clk(clk), .d(d), .q(a));
+  mid u_m1 (.clk(clk), .d(a), .q(b));
+  always_ff @(posedge clk) q <= b;
+endmodule
+--- paramod/stat_dut.txt ---
+
+8. Printing statistics.
+
+=== dut ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        9        - wires
+       21        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4   18.088 cells
+        4   18.088   DFF_X1
+        2        - submodules
+        2        -   mid
+
+   Chip area for module '\dut': 18.088000
+     of which used for sequential elements: 18.088000 (100.00%)
+
+=== mid ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        5        - wires
+       17        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4    6.384 cells
+        4    6.384   XOR2_X1
+        2        - submodules
+        2        -   $paramod\leaf\W=s32'00000000000000000000000000000100
+
+   Chip area for module '\mid': 6.384000
+     of which used for sequential elements: 0.000000 (0.00%)
+
+=== $paramod\leaf\W=s32'00000000000000000000000000000100 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '$paramod\leaf\W=s32'00000000000000000000000000000100': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== design hierarchy ===
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       44   111.72 dut
+        4    6.384 mid
+        8   20.216   $paramod\leaf\W=s32'00000000000000000000000000000100
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       51        - wires
+      123        - wire bits
+       27        - public wires
+       87        - public wire bits
+       21        - ports
+       63        - port bits
+        -        - memories
+        -        - memory bits
+        -        - processes
+       44   111.72 cells
+       20    90.44   DFF_X1
+       16    8.512   INV_X1
+        8   12.768   XOR2_X1
+        2   93.632 submodules
+        2   93.632   mid
+
+   Chip area for top module '\dut': 111.720000
+     of which used for sequential elements: 90.440000 (80.95%)
+
+--- specialized/stat_dut.txt ---
+
+8. Printing statistics.
+
+=== dut ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        9        - wires
+       21        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4   18.088 cells
+        4   18.088   DFF_X1
+        2        - submodules
+        2        -   mid
+
+   Chip area for module '\dut': 18.088000
+     of which used for sequential elements: 18.088000 (100.00%)
+
+=== mid ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        5        - wires
+       17        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4    6.384 cells
+        4    6.384   XOR2_X1
+        2        - submodules
+        2        -   leaf_51F50
+
+   Chip area for module '\mid': 6.384000
+     of which used for sequential elements: 0.000000 (0.00%)
+
+=== leaf_51F50 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '\leaf_51F50': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== design hierarchy ===
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       44   111.72 dut
+        4    6.384 mid
+        8   20.216   leaf_51F50
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       51        - wires
+      123        - wire bits
+       27        - public wires
+       87        - public wire bits
+       21        - ports
+       63        - port bits
+        -        - memories
+        -        - memory bits
+        -        - processes
+       44   111.72 cells
+       20    90.44   DFF_X1
+       16    8.512   INV_X1
+        8   12.768   XOR2_X1
+        2   93.632 submodules
+        2   93.632   mid
+
+   Chip area for top module '\dut': 111.720000
+     of which used for sequential elements: 90.440000 (80.95%)
+
+--- slang/stat_dut.txt ---
+
+6. Printing statistics.
+
+=== leaf$dut.u_m1.u1 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '\leaf$dut.u_m1.u1': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== leaf$dut.u_m1.u0 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '\leaf$dut.u_m1.u0': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== leaf$dut.u_m0.u1 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '\leaf$dut.u_m0.u1': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== leaf$dut.u_m0.u0 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        8        - wires
+       17        - wire bits
+        3        - public wires
+        9        - public wire bits
+        3        - ports
+        9        - port bits
+        8   20.216 cells
+        4   18.088   DFF_X1
+        4    2.128   INV_X1
+
+   Chip area for module '\leaf$dut.u_m0.u0': 20.216000
+     of which used for sequential elements: 18.088000 (89.47%)
+
+=== mid$dut.u_m1 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        5        - wires
+       17        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4    6.384 cells
+        4    6.384   XOR2_X1
+        2        - submodules
+        1        -   leaf$dut.u_m1.u0
+        1        -   leaf$dut.u_m1.u1
+
+   Chip area for module '\mid$dut.u_m1': 6.384000
+     of which used for sequential elements: 0.000000 (0.00%)
+
+=== mid$dut.u_m0 ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        5        - wires
+       17        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4    6.384 cells
+        4    6.384   XOR2_X1
+        2        - submodules
+        1        -   leaf$dut.u_m0.u0
+        1        -   leaf$dut.u_m0.u1
+
+   Chip area for module '\mid$dut.u_m0': 6.384000
+     of which used for sequential elements: 0.000000 (0.00%)
+
+=== dut ===
+
+        +----------Local Count, excluding submodules.
+        |        +-Local Area, excluding submodules.
+        |        | 
+        9        - wires
+       21        - wire bits
+        5        - public wires
+       17        - public wire bits
+        3        - ports
+        9        - port bits
+        4   18.088 cells
+        4   18.088   DFF_X1
+        2        - submodules
+        1        -   mid$dut.u_m0
+        1        -   mid$dut.u_m1
+
+   Chip area for module '\dut': 18.088000
+     of which used for sequential elements: 18.088000 (100.00%)
+
+=== design hierarchy ===
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       44   111.72 dut
+        4    6.384 mid$dut.u_m0
+        8   20.216   leaf$dut.u_m0.u0
+        8   20.216   leaf$dut.u_m0.u1
+        4    6.384 mid$dut.u_m1
+        8   20.216   leaf$dut.u_m1.u0
+        8   20.216   leaf$dut.u_m1.u1
+
+        +----------Count including submodules.
+        |        +-Area including submodules.
+        |        | 
+       51        - wires
+      123        - wire bits
+       27        - public wires
+       87        - public wire bits
+       21        - ports
+       63        - port bits
+        -        - memories
+        -        - memory bits
+        -        - processes
+       44   111.72 cells
+       20    90.44   DFF_X1
+       16    8.512   INV_X1
+        8   12.768   XOR2_X1
+        2   93.632 submodules
+        1   46.816   mid$dut.u_m0
+        1   46.816   mid$dut.u_m1
+
+   Chip area for top module '\dut': 111.720000
+     of which used for sequential elements: 90.440000 (80.95%)
+

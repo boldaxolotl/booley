@@ -7,6 +7,7 @@
 - **Status:** draft
 - **Date:** <DD MMM YYYY>
 - **Mode:** interactive | unattended
+- **Report:** true | false
 - **Repo:** <path or URL, commit at plan time>
 
 ## 1. Feasibility
@@ -52,34 +53,24 @@
 | 17 | Turn off any Specialist (AI reviewer, coverage analyst) from the start? | Keep optional AI helpers available by default, or record the ones you deliberately disable. | Specialists explicitly disabled from the start (reviewer, …) |  |  |  |  |  |
 | 18 | Cross-check Booley's results against your existing scripts (parity check)? | Compare results after setup only when both paths use the same EDA tool; propose sim for an identical runnable script, otherwise none. | Parity check (optional): native EDA-tool match per phase → tier, else `none` |  |  |  |  |  |
 | 19 | Which account pays for the AI agents? | Preserve a recorded billing policy; ask only when it is missing. | Agent backend: preserve a recorded `[agent] auth`; ask only for a missing value |  |  |  |  |  |
-| 21 | Keep setup's scratch evidence, or clean it up? | Preserve durable configuration and reports; minimal removes the run's scratch root, while diagnostic keeps it. | Setup artifact retention: `minimal` (recommended) or `diagnostic` |  |  |  |  |  |
 | 23 | Swap generic cells for your foundry library's cells (Tech Cell Replacement)? | Record one shared mapping and evidence for all synthesis builds; not applicable when synthesis is disabled. | Tech Cell Replacement: one Project-wide mapping shared by enabled synthesis Targets; `evidence-forced: not applicable` when synthesis is disabled |  |  |  |  |  |
 
 <!-- Repo-specific rows: continue numbering from 24 (git submodules, generator
      steps, env-var-parameterized TBs, scope exclusions such as a VHDL twin, …).
      The standard list is the floor, not the ceiling. Each added row also needs
      a plain label, an explanation, and an internal key.
-     Resolution column: `evidence-forced` (the repo determines it — no star, no
-     question), `pre-set` (already hand-set on disk; kept verbatim, not starred),
-     `user-confirmed`, `inferred`, or `review` (user judgment, or a
-     low-confidence inference — starred for the user to audit).
-     Confidence column: high/medium/low for `inferred` rows; `—` otherwise.
+     Resolution and Confidence columns, the three-sub-table split of §2, and
+     per-item resolution: `steps/0-plan.md`, "How a row resolves" and Part D.
      Rows 17/19 are never evidence-forced. Rows 17 and 18 are
-     defaults-block rows, not grill rows.
-     When filling §2, split the canonical table into three sub-tables with the
-     same columns and global numbering: ### Decisions you made
-     (user-confirmed, and unattended review rows), ### Defaults accepted
-     (defaults-block rows, inferred), and
-     ### Settled by your repo or existing config (evidence-forced, pre-set).
-     A row covering several
-     independent items (row 1's four flows) resolves per item or splits. -->
+     defaults-block rows, not grill rows. -->
 
 ### Tech Cell Replacement
 
 <!-- Synthesis-disabled Projects resolve row 23 as evidence-forced: not
      applicable and omit this subsection. Otherwise, a cell-name list alone is
-     not a decision or validation record. Keep one authoritative mapping here;
-     Targets reference its sources and record only their covered subset. -->
+     not a decision or validation record. Fill it per `refs/synth.md`; keep one
+     authoritative mapping here, and let Targets reference its sources and
+     record only their covered subset. -->
 
 #### Flow/library and authoritative location
 
@@ -130,20 +121,16 @@
 
 ### Execution-time checks
 
-<!-- Verifications that need the Sandbox and therefore run during Steps 2–4.
+<!-- Verifications that need the Sandbox and therefore run during Steps 2 and 4.
      A failed check that contradicts a decision triggers the stop-and-ask
      deviation rule. -->
 
 - [ ] <check — e.g. `fusesoc --cores-root <dir> run --setup --work-root "$(mktemp -d)" --target <target> <vlnv>`
       (raw fusesoc, for in-tree cores only: `--cores-root` before `run`,
       no `<vlnv>#<target>` form)>
-- [ ] <check — e.g. compile one firmware file with the project's exact `-march` flags>
-- [ ] <check — e.g. the packed-struct toplevel passes the synthesis RTL frontend (sv2v)>
 - [ ] <check — e.g. time each smoke candidate and re-pin row 6 to the measured fastest>
-- [ ] <check — e.g. compare every enabled synthesis Target's mapped-netlist
-      cell types/counts with the per-Target coverage matrix>
-- [ ] <check — e.g. for physical Targets, link the mapped netlist through
-      OpenROAD and record every Flow-supplied LEF/Liberty master resolution>
+- [ ] <check — e.g. a synthesis check from `refs/synth.md`, or the project's
+  exact `-march` flags from `refs/firmware-builds.md`>
 
 ## 3. Approval & deviations
 
@@ -159,18 +146,17 @@
 | --- | --- | --- |
 | | | |
 
-### Execution ledger
+### Execution status
 
-<!-- One resumable state machine for Steps 1–7 and cleanup. A plan without a
-     run ID has no cleanup. -->
+<!-- One status per execution Step, `pending | done | skipped`. A Step records
+     `done` when it finishes; Step 1 records `skipped` when the plan keeps the
+     base image, and Step 5 when row 18 is `none`. A resume starts at the first
+     `pending` Step; a pending Step 4 may add `resume at item <N>`.
+     Report mode (`Report: true`) adds these lines:
+     `- **Step 6 status:** pending`, `- **Run ID:** <id>`,
+     `- **Scratch root:** <path>`, `- **Final disposition:** <unset>`. -->
 
-- **Run ID:** <unset>
-- **Scratch root:** <unset>
 - **Step 1 status:** pending
 - **Step 2 status:** pending
-- **Step 3 status:** pending
 - **Step 4 status:** pending
 - **Step 5 status:** pending
-- **Step 6 status:** pending
-- **Step 7 status:** pending
-- **Final disposition:** <unset>

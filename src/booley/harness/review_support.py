@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
@@ -113,20 +114,47 @@ def stored_runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]
         raise ReviewRefusedError(str(exc)) from exc
 
 
+def _resolved_reviews(checkout: Path, target: str | None) -> dict[str, frozenset[DeclaredReview]]:
+    """The checkout's Declared Reviews by Target identity, narrowed to *target* when given.
+
+    Raises ``ReviewsFileError``, ``FuseSocError`` or another ``ValueError`` when they cannot be read.
+    """
+    declared = load_declared_reviews(checkout).reviews
+    identity = None if target is None else TargetCatalog.build(checkout).select(target).identity
+    return {key: value for key, value in declared.items() if identity in (None, key)}
+
+
 def load_reviews(checkout: Path, target: str | None) -> dict[str, frozenset[DeclaredReview]]:
     """The checkout's Declared Reviews by Target identity, narrowed to *target* when given."""
     try:
-        declared = load_declared_reviews(checkout).reviews
-        identity = (
-            None if target is None else TargetCatalog.build(checkout).select(target).identity
-        )
+        return _resolved_reviews(checkout, target)
     except ReviewsFileError as exc:
         for error in exc.errors:
             print(error.render(), file=sys.stderr)
         raise ReviewRefusedError(str(exc)) from exc
     except FuseSocError as exc:
         raise ReviewRefusedError(f"the Declared Reviews cannot be read: {exc}") from exc
-    return {key: value for key, value in declared.items() if identity in (None, key)}
+
+
+def base_reviews(
+    project_root: Path, base_commit: str, main: Path, run_id: str, target: str | None
+) -> tuple[dict[str, frozenset[DeclaredReview]], str | None]:
+    """The Base's Declared Reviews, resolved as a Review Run resolves the reviewed commit's.
+
+    A Base that cannot be exported, prepared or read covers nothing: the result is empty and
+    the reason, on one line, is returned beside it. A cancel still propagates.
+    """
+    try:
+        with exported_commit(project_root, base_commit, main, f"{run_id}-base") as checkout:
+            return _resolved_reviews(checkout, target), None
+    except (
+        ReviewRefusedError,
+        ValueError,
+        FuseSocError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        return {}, " ".join(str(exc).split())[:ERROR_LINE]
 
 
 def changed_paths(

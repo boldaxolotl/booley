@@ -12,8 +12,10 @@ from typing import Any
 
 from booley.core.boundary import require_str_value
 from booley.core.timefmt import UtcLogFormatter
+from booley.flows import endpoint_session
 from booley.flows.cli_arguments import add_project_args
 from booley.flows.endpoint_reporting import runtime_report_root
+from booley.flows.prepared_invocation import PreparedExecution
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult, execute_endpoint
 
 logger = logging.getLogger(__name__)
@@ -164,16 +166,19 @@ def parse_args(endpoint, argv: list[str] | None = None) -> argparse.Namespace:
     endpoint._args = parser.parse_args(argv)
     normalize_endpoint_args(endpoint._args)
     normalize_target_arg(endpoint._args)
-    if hasattr(endpoint._args, "steer") and isinstance(endpoint._args.steer, list):
-        if len(endpoint._args.steer) == 0:
-            endpoint._args.steer = ""
-        elif len(endpoint._args.steer) == 1:
-            endpoint._args.steer = endpoint._args.steer[0]
+    collapse_steer(endpoint._args)
     try:
         apply_environment(endpoint._args, endpoint.endpoint_kind)
     except ReportDirError as exc:
         parser.error(str(exc))
     return endpoint._args
+
+
+def collapse_steer(args: argparse.Namespace) -> None:
+    """Collapse a ``--steer`` list of at most one value to a string."""
+    steer = getattr(args, "steer", None)
+    if isinstance(steer, list) and len(steer) <= 1:
+        args.steer = steer[0] if steer else ""
 
 
 def _reject_unsupported_selector(parser, argv: list[str] | None) -> None:
@@ -206,7 +211,24 @@ def normalize_target_arg(args: argparse.Namespace) -> None:
 
 def execute_cli(endpoint, argv: list[str] | None = None) -> ExecutionResult:
     """Adapt CLI arguments and run the transport-independent coordinator."""
-    prepared = endpoint._prepare_cli_execution(argv)
+    return execute_prepared(endpoint, endpoint._prepare_cli_execution(argv))
+
+
+def execute_arguments(
+    endpoint: Any, args: argparse.Namespace, raw_argv: list[str]
+) -> ExecutionResult:
+    """Run arguments built outside the parser, as the server's child process does."""
+    endpoint._raw_argv = raw_argv
+    endpoint._args = args
+    endpoint._console_publication_requested = True
+    apply_environment(args, endpoint.endpoint_kind)
+    return execute_prepared(endpoint, endpoint_session.prepare_execution(endpoint))
+
+
+def execute_prepared(
+    endpoint: Any, prepared: PreparedExecution | EndpointOutcome
+) -> ExecutionResult:
+    """Run a prepared invocation, or report the outcome that ended preparation."""
     if isinstance(prepared, EndpointOutcome):
         return ExecutionResult(exit_code=prepared.exit_code, outcome=prepared)
     return execute_endpoint(endpoint, prepared)
@@ -219,14 +241,19 @@ def main(endpoint, argv: list[str] | None = None) -> int:
 
 def cli(endpoint) -> None:
     """Entry point for ``if __name__ == '__main__'`` usage."""
+    configure_cli_logging(endpoint)
+    sys.exit(endpoint.main())
+
+
+def configure_cli_logging(endpoint: Any) -> None:
+    """Set up INFO console logging for an endpoint process that does not own its own."""
     if getattr(endpoint, "owns_cli_logging", False) is True:
         # Built-ins own their invocation-scoped presentation. Installing INFO
         # console logging here leaks EDA text around quiet and the live region.
-        sys.exit(endpoint.main())
+        return
     handler = logging.StreamHandler()
     handler.setFormatter(UtcLogFormatter("%(asctime)s [%(name)s] %(levelname)s: %(message)s"))
     logging.basicConfig(level=logging.INFO, handlers=[handler])
-    sys.exit(endpoint.main())
 
 
 class ReportDirError(ValueError):

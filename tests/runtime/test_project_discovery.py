@@ -130,7 +130,7 @@ def test_linked_git_marker_and_symlink_data(tmp_path, monkeypatch):
 def test_source_stale_data_refuses_project_commands_including_feedback(tmp_path, monkeypatch):
     # `booley targets` runs its whole command after selecting, so the CLI
     # cannot isolate this selection rule.
-    from booley.harness.booley import _command_project_root
+    from booley.harness.project_context import _command_project_root
     from booley.runtime.project_discovery import ProjectRootDiscoveryError
 
     data = tmp_path / ".booley"

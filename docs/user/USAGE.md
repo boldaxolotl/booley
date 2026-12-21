@@ -82,9 +82,8 @@ Don't continue until `booley host doctor` shows no failures or warnings.
   change it also walks you through the
   [upgrade review](DOCTOR.md#upgrade-review).
 - For a quick overview of Booley, start with `booley cheat`. It lists the
-  available sections; print the ones you need, for example `booley cheat --metrics`
-  or `booley cheat --commands --project-files`. Use `booley cheat --all` for the
-  whole cheatsheet; `booley cheat --list` also shows the section list.
+  available sections; print the ones you need, for example
+  `booley cheat --metrics` or `booley cheat --commands --project-files`.
 - In a container terminal, `booley doctor` checks the configuration, Targets,
   EDA tools and agent setup. `booley doctor --deep` goes further and runs
   short real simulations, lints, and syntheses. Run it in a container terminal
@@ -99,34 +98,20 @@ Don't continue until `booley host doctor` shows no failures or warnings.
 
 ### Open your first Developer Agent session
 
-1. In a **host terminal** at the Project Root, run `booley session up`. It
-   starts the Sandbox and prints a pairing link.
+1. Open Booley UI and start a thread on the main checkout (your Project
+   folder), as in
+   [Open the Project in Booley UI](SETUP.md#open-the-project-in-booley-ui--host).
+   If the agent can't sign in, run `booley auth --status` in a container
+   terminal and follow its advice.
 
-2. Open the link in a browser on this machine. Booley UI, the web interface
-   the Sandbox serves, opens with your Project. The other `booley session`
-   commands are in [SANDBOX.md](SANDBOX.md).
-
-3. For `subscription` CLIs, sign in once per Project inside Booley UI with the
-   **Sign in to Claude** or **Sign in to Codex** action rather than the Welcome
-   setup (see [Sign-in and billing](SETUP.md#sign-in-and-billing)). Then start
-   a thread on the main checkout (your Project folder) and choose Claude or
-   Codex.
-
-    Both Agent CLIs get Booley's tools and skills and the sign-in their
-    `[agent] auth` policy in `.booley/config/booley.toml` allows. See
-    [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
-
-    If the agent still can't sign in, run `booley auth --status` in a container
-    terminal and follow its advice.
-
-4. Type this first request into the chat:
+2. Type this first request into the chat:
 
     > Check whether Booley is ready in this session. List the available
     > Targets and explain what each one is for.
 
     The agent asks Booley for this and summarizes what it found.
 
-5. If the agent listed a simulation Target, pick one and run it:
+3. If the agent listed a simulation Target, pick one and run it:
 
     > Run the `<target>` simulation.
 
@@ -137,8 +122,8 @@ before you keep going. Just ask for what you want.
 
 ### What you can ask for
 
-Simulation is only one of Booley's Flows. Your project has a Target for each
-kind of run that Project Setup configured, so ask the agent which ones you have.
+Simulation is only one of Booley's Flows. Your Project has a Target for
+each kind of run Project Setup configured; ask the agent which ones you have.
 
 | Flow or Specialist | What it does | Try asking | Guide |
 | --- | --- | --- | --- |
@@ -155,10 +140,9 @@ the goal and any limits, and it works out the details. Options and results
 shared by all Flows are in [FLOW_REFERENCE.md](FLOW_REFERENCE.md); which EDA
 tools each Flow supports is in [SUPPORTED-EDA-TOOLS.md](SUPPORTED-EDA-TOOLS.md).
 
-**New module or test?** Ask the agent to add it, for example *"Add a test for
-the new `fifo_ptr` module to the `sim_full` Target."* It updates the `.core`
-file and `.booley/config/tests.toml` for you. The background is in
-[TARGETS.md](TARGETS.md) and [TESTS.md](TESTS.md).
+The agent also adds modules and tests for you, updating the `.core` file and
+`.booley/config/tests.toml`; see [TARGETS.md](TARGETS.md) and
+[TESTS.md](TESTS.md).
 
 ### Booley skills
 
@@ -282,12 +266,11 @@ When a simulation with tracing fails, the Developer Agent reads the waveform on
 its own with `bwave` and can also open a scoped waveform view for you in Booley
 UI's preview panel.
 
-1. Ask the Developer Agent for the signals and time window you want to see, for
-   example: *"show the FIFO handshake signals around the failure"*.
-2. The agent opens the scoped Waveform Viewer in Booley UI's preview panel, or
-   gives you a link to open there. Waveform links open only in Booley UI's
-   preview panel, because they are served inside the Sandbox and cannot open in
-   a host browser tab.
+Ask the Developer Agent for the signals and time window you want to see, for
+example *"show the FIFO handshake signals around the failure"*. It opens the
+scoped Waveform Viewer in Booley UI's preview panel or gives you a link to open
+there. Waveform links open only in that panel, because the Sandbox serves them;
+a host browser tab can't open them.
 
 To reopen a traced simulation later, click **Waveform** on its finished Job
 card in the Dashboard to open a default view of its top-level signals.
@@ -300,8 +283,13 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
-- **Add or remove signals:** click a signal in the **Signals** panel. **Copy
-  link** shares the changed view.
+- **Add or remove signals:** click a signal in the **Signals** panel. **View
+  changed** in the header opens the changed view; the copy button beside it
+  copies its link to share.
+- **Remove rows:** click a row name to select it (`Shift`-click for a range,
+  `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
+  `Backspace`, or right-click and choose **Remove**. `Escape` clears the
+  selection. The view keeps at least one row.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.

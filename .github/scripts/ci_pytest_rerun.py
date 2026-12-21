@@ -20,6 +20,12 @@ from xml.etree import ElementTree
 
 #: A run with more failed tests than this is a likely deterministic break: no rerun.
 MAX_RERUN_FAILURES = 5
+# xdist and pytest-split options the serial rerun drops: splitting the failed ids
+# again would deselect some, and storing durations would overwrite the shard's.
+_SHARD_OPTIONS = frozenset(
+    {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path"}
+)
+_SHARD_FLAGS = frozenset({"--store-durations", "--clean-durations"})
 #: The one list of quarantined tests, relative to the checkout root.
 QUARANTINE_REGISTRY = Path("tests/flaky_quarantine.py")
 
@@ -117,11 +123,13 @@ def rerun_arguments(first: list[str], ids: list[str]) -> list[str]:
     index = 0
     while index < len(rest):
         arg = rest[index]
-        value = rest[index + 1 : index + 2]
-        separate = arg in {"-n", "--dist"} or (arg.startswith("--ci-") and "=" not in arg)
-        if separate or (arg == "-p" and value == ["ci_pytest_shard"]):
+        name, equals, _ = arg.partition("=")
+        option = name in _SHARD_OPTIONS or name.startswith("--ci-")
+        if arg == "-p" and rest[index + 1 : index + 2] == ["ci_shard_manifest"]:
             index += 2
-        elif arg.startswith(("--dist=", "--ci-")):
+        elif option:
+            index += 1 if equals else 2
+        elif arg.startswith("--dist=") or arg in _SHARD_FLAGS:
             index += 1
         else:
             kept.append(arg)

@@ -7,39 +7,27 @@ or Codex CLI on the host.
 Setup has two parts:
 
 1. **Project Initialization** (`booley init`) makes your codebase a Booley
-   Project. It is a plain CLI command that you run in a host terminal; no agent
-   is involved.
+   Project. You run it in a host terminal; no agent is involved.
 2. The **`booley-setup` skill** completes design-aware Project Setup. Your
    Claude Code or Codex agent runs it: it starts in your chat on the host and
-   finishes in Booley UI. Host Bootstrap already installed it, and this guide
-   hands off to it (see [The `booley-setup` skill](#the-booley-setup-skill)
-   below).
+   finishes in Booley UI. Host Bootstrap already installed it.
 
-Two paths, one sequence: Install, `booley init`, then `/booley-setup` on the
-host (`/booley-setup new` for a new IP). They differ only in the skill mode:
+The skill has one mode for each starting point:
 
-- **A new IP, from scratch.** The easy path. Every flow is green by
-  construction with the built-in Booley Flows, so you skip the feasibility triage
-  entirely: `/booley-setup new` asks the design choices and writes a working,
-  wired-together starter project, and drives it to a green
-  `booley doctor` (Booley's built-in health check, explained at
-  [Step 4](#porting-an-existing-project-plan-then-execute)).
-- **An existing RTL project (a port).** The harder path: a per-flow feasibility
-  triage and hand-authored config (a `.core` is usually a mechanical
-  restatement of the filelists you already have). See [Ports](#ports) for
-  open-source IPs that have gone through this path.
+- **A new IP, from scratch** (`/booley-setup new`). The easy path: every
+  Flow is green by construction with the built-in Booley Flows. The skill
+  asks the design choices, writes a working starter project, and drives it
+  to a clean `booley doctor`, Booley's built-in health check (see
+  [greenfield mode](#a-new-ip-greenfield-mode)).
+- **An existing RTL project, a port** (`/booley-setup`). The harder path:
+  the skill checks which Flows Booley can run on your design, then writes
+  the config (a `.core` is usually a mechanical restatement of the
+  filelists you already have). See [Ports](#ports) for open-source IPs
+  that have gone through this path.
 
-Both paths begin with host-side Project Initialization, then use their own skill mode.
-[Project files](#project-files) lists the files setup writes and where each is
-documented, and [Projects on this machine](#projects-on-this-machine--host)
-covers listing and forgetting Projects. See also
-[FLOW-SIM.md](FLOW-SIM.md#passfail-sentinels-and-cycle-counts)
-for sentinels (the log-pattern strings that decide a simulation's pass/fail
-verdict) and [SANDBOX.md](SANDBOX.md#commercial-eda-provisioning) for EDA
-provisioning.
-
-> An agent session can follow this file too. The [context map](../../GLOSSARY-MAP.md)
-> points to the definition of any Booley term you hit here.
+[Project files](#project-files) lists the files setup writes and where each
+is documented, and [Projects on this machine](#projects-on-this-machine--host)
+covers listing and forgetting Projects.
 
 ## Ports
 
@@ -96,31 +84,14 @@ booley init
 For a new IP, start from an empty repo (`mkdir my_ip && cd my_ip && git init`).
 When init finds no RTL, its closing advice points you at `/booley-setup new`.
 
-Every Sandbox offers both Claude Code and Codex, and each bills your
-subscription unless you say otherwise; see
-[Sign-in and billing](#sign-in-and-billing). To bill every Agent CLI through
-its API key, pass the policy as a flag:
+Every Agent CLI bills your subscription unless you choose its API key; see
+[Sign-in and billing](#sign-in-and-billing).
 
-```bash
-booley init --auth api-key
-```
-
-The flag spells the policy `api-key`; `.booley/config/booley.toml` spells it
-`api_key`. Re-running init keeps an explicit value; to change it later, edit
-the `[agent]` table (see [CONFIG.md](CONFIG.md)).
-
-`booley init` is safe to re-run. It never overwrites a hand-edited
-`.booley/common/docker/{Dockerfile,requirements.txt}` (one missing its
-`# AUTO-GENERATED` header or carrying `# booley:keep`). Project
-Initialization walks through:
-
-1. Creates `.booley/` with starter config files under `config/`
-2. Records the auth policy when you pass `--auth api-key`
-3. Checks the API key of each Agent CLI billed by API key
-4. Prepares the Project's Sandbox Image: the Docker image your agent and EDA
-   tools run in, built on top of Booley's base image
-5. Sets the repository's Git options for line endings and worktrees
-6. Prints any follow-up advice
+`booley init` is safe to re-run. It creates `.booley/` with starter config
+files and prepares the Project's Sandbox Image, the Docker image your agent
+and EDA tools run in, built on top of Booley's base image. It never
+overwrites a hand-edited `.booley/common/docker/{Dockerfile,requirements.txt}`
+(one missing its `# AUTO-GENERATED` header or carrying `# booley:keep`).
 
 `booley init --check-only` reports what init would change and changes nothing.
 It exits 0 when everything is current, 1 when work is pending or a required
@@ -140,6 +111,9 @@ api-key` records the API key as the payer in `.booley/config/booley.toml`:
 [agent]
 auth = "api_key"
 ```
+
+Re-running init keeps an explicit value; to change it later, edit the `[agent]`
+table.
 
 A Project can bill each CLI differently. All values and Doctor grading rules
 are in [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
@@ -179,49 +153,6 @@ To save a Codex API key without exporting it in every shell, run
 and run `booley session refresh`. The saved key lives in `~/.config/booley/`,
 outside every project, so it can't be committed by accident.
 
-### What `/booley-setup new` asks and writes
-
-> **New IP from scratch only.** Porting an existing project? Skip to
-> [The `booley-setup` skill](#the-booley-setup-skill).
-
-`/booley-setup new` runs on the host after plain `booley init`. It asks the
-design choices below, explains the trade-offs, and writes the starter project
-with your answers. A choice you leave to the default takes the default, and the
-skill tells you which defaults it used:
-
-| Choice | Options |
-| --- | --- |
-| Simulator EDA tool | Verilator (default) / Icarus |
-| Testbench style | SystemVerilog (default) / cocotb |
-| Lint | Verilator with all warnings (`-Wall`) and Verible style lint (default both) / either one alone |
-| Flows to enable | ASIC synthesis (default on), FPGA (default off, give the part) |
-| ASIC synthesis mode | `physical` (default) / `logical` |
-
-cocotb works with Verilator or Icarus.
-
-Physical synthesis (Yosys + OpenROAD) gets a generated 10 ns SDC; logical
-synthesis (Yosys area only) needs no SDC.
-
-What lands, wired together and ready to run:
-
-- `rtl/my_ip.sv`: a small parameterized counter standing in for your design
-- `tb/tb_my_ip.sv` (or `tb/test_my_ip.py` for cocotb): a self-checking
-  testbench with two tests, following the shipped TB style guides
-- `my_ip.core`: one Target per enabled flow (`sim_my_ip`, `lint_my_ip` with
-  Verilator and `-Wall`, `lint_my_ip_style` with Verible, and optionally
-  `synth_my_ip` (plus SDC in physical mode), `fpga_my_ip` + XDC)
-- `.booley/config/booley.toml` and [`.booley/config/tests.toml`](TESTS.md),
-  populated rather than skeletons
-
-The starter follows a completed plain `booley init`. It keeps what init
-recorded.
-
-The scaffold refuses to run in a repo that already contains `.core` or RTL
-files, or any configuration beyond what plain init wrote. That's a porting
-job, so use `/booley-setup` there. Once the scaffold is written,
-`/booley-setup new` takes it from here — see
-[greenfield mode](#a-new-ip-greenfield-mode).
-
 When initialization finishes, use the **`booley-setup`** skill.
 [Host Bootstrap](INSTALL.md#host-bootstrap) deployed it into your Claude Code
 or Codex installation. **Stay on the host**: invoke it in your Claude Code or
@@ -242,14 +173,16 @@ invoke it again in a thread on the main checkout to finish.
 ```text
 /booley-setup           # port: phase-detects, plans if no approved plan yet, else executes
 /booley-setup new       # a new IP: greenfield mode
-/booley-setup <N>       # runs just step N (0-7), to re-run or resume one
+/booley-setup --report  # also write the setup report and the notes behind it
+/booley-setup <N>       # runs just step N (0, 1, 2, 4, 5, 6), to re-run or resume one
 ```
 
 ### Porting an existing project: plan, then execute
 
-The skill runs eight steps. Steps 0–4 set the project up, and you're done when
-Doctor passes in Step 4. Steps 5–7 follow: an optional cross-check, a report,
-and cleanup. The skill stops for your approval only once, after Step 0.
+Steps 0–4 set the project up, and you're done when Doctor passes in Step 4.
+An optional cross-check (Step 5) follows, and with `--report` a report (Step
+6). The skill cleans up its scratch files itself, and stops for your approval
+only once, after Step 0.
 
 - **0 · Plan · host.** The agent reads your repository and checks, for each
   Flow (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it:
@@ -257,26 +190,26 @@ and cleanup. The skill stops for your approval only once, after Step 0.
   timing constraints file), or red (not supported, such as a VHDL-only design).
   It then settles every choice the later steps need. It asks you only a few
   questions and proposes defaults for the rest, which you can accept in one
-  go. It writes the result to `.booley/common/SETUP-PLAN.md` and stops for your
-  approval.
+  go. When your repository has no synthesis flow of its own, ASIC synthesis
+  and FPGA stay off unless you ask for them. It writes the result to
+  `.booley/common/SETUP-PLAN.md` and stops for your approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:
   [open the Project in Booley UI](#open-the-project-in-booley-ui--host).
 - **2 · Project config.** The [`.core` Target(s)](TARGETS.md),
-  [`tests.toml`](TESTS.md), and [`booley.toml`](CONFIG.md).
-- **3 · AGENTS.md.** A concise Project-level guidance file for Developer Agents.
-- **4 · Doctor.** `booley doctor` is Booley's built-in health check: it audits
-  your config, `.core` Targets, toolchain, and sandbox and reports on each
-  check, with a fix hint for each failure. `--deep` goes further and
-  runs live sim/lint/synthesis smoke tests and FPGA implementations against the
-  real EDA tools. Fix every
-  `FAIL`, then run `--deep` and fix those too. Setup is done when both pass.
+  [`tests.toml`](TESTS.md), [`booley.toml`](CONFIG.md), and `AGENTS.md`, a
+  concise Project-level guidance file for Developer Agents.
+- **4 · Doctor.** The skill runs [`booley doctor`](DOCTOR.md), Booley's
+  built-in health check, and fixes what it lists, runs `booley host doctor`
+  on the host, then runs `booley doctor --deep`, which adds real
+  simulation, lint, and synthesis smoke tests, and fixes that too. Setup is
+  done when the last two are clean.
 - **5 · Parity · optional.** Cross-check Booley against the native build system
   when the approved plan selects one.
-- **6 · Findings.** Report and triage findings from the setup run.
-- **7 · Cleanup.** Remove the setup run's scratch root (`minimal`), or keep it (`diagnostic`).
+- **6 · Findings · with `--report`.** Report and triage findings from the setup
+  run.
 
-Steps 2–4 run in the container and follow the approved plan without asking
+Steps 2 and 4 run in the container and follow the approved plan without asking
 again. A test
 that needs a non-RTL build step (per-case firmware, vector staging) is
 declared as [`[flows.sim].pre_run_commands`](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
@@ -284,44 +217,45 @@ during project config.
 Each step is also a standalone how-to file in the skill's `steps/` directory if
 you'd rather write it by hand.
 
-Once `booley doctor` (and `--deep`) is green, you're set up: start
+Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
 
 ### A new IP: greenfield mode
 
-After `booley init`, run `/booley-setup new` on the host, in your Claude Code or
-Codex chat at the Project Root. It asks the design choices in one batched round
-(IP name, simulator, testbench style, lint Targets, flows, and synthesis mode,
-each with a recommended answer), then writes a working,
-green-by-construction project. So there's no feasibility triage and no config
-to author.
+After `booley init`, run `/booley-setup new` on the host, in your Claude
+Code or Codex chat at the Project Root. It asks the design choices in one
+batched round (IP name, simulator, testbench style, lint Targets, Flows,
+and synthesis mode, each with a recommended answer; the options are those
+of [`booley init --scaffold`](CLI-REFERENCE.md#booley-init)), then writes a
+working, wired-together starter project:
+
+- `rtl/my_ip.sv`: a small parameterized counter standing in for your design
+- `tb/tb_my_ip.sv` (or `tb/test_my_ip.py` for cocotb): a self-checking
+  testbench with two tests
+- `my_ip.core`: one Target per enabled Flow (`sim_my_ip`, `lint_my_ip`,
+  `lint_my_ip_style`, and optionally `synth_my_ip` with a generated 10 ns
+  SDC in physical mode, and `fpga_my_ip` with an XDC)
+- `.booley/config/booley.toml` and [`.booley/config/tests.toml`](TESTS.md),
+  populated rather than skeletons
+
+It writes the starter only into a repository with no RTL or `.core` files
+yet; an existing project is a port.
 
 When the scaffold is written, the skill tells you to start the Sandbox.
-[Open the Project in Booley UI](#open-the-project-in-booley-ui--host) and run
-`/booley-setup new` again in a thread on the main checkout. It finds its
-recorded answers and does not re-ask. Because the scaffold already wrote the
-config (Step 2) and the project adopts the built-in Booley Flows, it skips
-config authoring and runs:
-
-- **The Doctor check (Step 4).** Run `booley doctor`, then `booley doctor
-  --deep`, and fix until both are clean with no warnings. Record a deliberate
-  project constraint in [`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
-  instead of ignoring the warning. Don't stop at a green plain `doctor`: the
-  deep smokes prove the wiring.
-- **AGENTS.md (Step 3), optional.** The Project-level guidance file from the
-  sequence above. A scaffolded project typically wants only this beyond the
-  Doctor check.
-- **Setup report (Step 6).** Summarizes what each Flow actually delivered
-  versus what you asked for.
+[Open the Project in Booley UI](#open-the-project-in-booley-ui--host) and
+run `/booley-setup new` again in a thread on the main checkout. It finds
+its recorded answers and does not re-ask, skips config authoring, and runs
+the Doctor check of Step 4 (record a deliberate project constraint in
+[`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
+instead of ignoring the warning), the optional `AGENTS.md` of Step 2, and,
+with `--report`, the setup report of Step 6.
 
 Then replace the counter in `rtl/my_ip.sv` with your design and grow the
-testbench, keeping the generated wiring as the pattern. Refresh
-`config/selftest/sim/bad-overlay/<top>.sv` under your selected Booley Directory
-to match the current interface, keeping it buildable and behaviorally failing
-the selected smoke Test; if your `.core` does not use `copyto`, match its staged
-path instead (see [Self-test fixtures](DOCTOR.md#self-test-fixtures)). Re-run
-the Doctor check whenever the shape of the project changes (new Target, new
-flow, new constraints). From there, start [your first task](#your-first-task).
+testbench, keeping the generated wiring as the pattern. Keep the
+simulation [self-test fixture](DOCTOR.md#self-test-fixtures) buildable
+against the current interface, and re-run the Doctor check whenever the
+shape of the project changes (new Target, new Flow, new constraints).
+From there, start [your first task](#your-first-task).
 
 ## Open the Project in Booley UI · host
 
@@ -422,7 +356,7 @@ the top of your repository.
 | `config/booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
 | `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository | [TARGETS.md](TARGETS.md) |
 | `config/tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
-| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
+| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 2](#porting-an-existing-project-plan-then-execute) |
 | `config/doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 | `common/docker/Dockerfile`, `common/docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
 | `config/hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyconfighooks) |
@@ -440,6 +374,8 @@ the top of your repository.
 - [SUPPORTED-EDA-TOOLS.md](SUPPORTED-EDA-TOOLS.md): which EDA tools Booley drives, at
   which boundary. The reference the skill's plan step checks against.
 - [USAGE.md](USAGE.md): day-to-day use and Developer Agent sessions.
+- [FLOW-SIM.md](FLOW-SIM.md#passfail-sentinels-and-cycle-counts): sentinels,
+  the log patterns that decide a simulation's pass/fail verdict.
 - [CLI-REFERENCE.md](CLI-REFERENCE.md): CLI reference.
 - [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the few problems Booley can't
   report by itself.
