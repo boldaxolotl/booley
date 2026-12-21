@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 import booley
+from booley.bwave.sessions import session_store
 from tests.booley_checkouts_support import RUNTIMES, isolate_git, linked_worktree, main_project
 from tests.bwave.native_binary import require_native_binary
 from tests.subprocess_budget import run_bounded_child
@@ -44,6 +45,19 @@ from booley.bwave import sessions
 for index in range(20):
     sessions.register_trace(Path(f"/traces/{sys.argv[1]}{index}.fst"), alias=f"{sys.argv[1]}{index}")
 """
+# The same, through the native binary (argv[2]) registering one real store (argv[3]).
+_REGISTER_MANY_NATIVE = """
+import subprocess
+import sys
+
+for index in range(20):
+    subprocess.run([*sys.argv[2:], "--as", f"{sys.argv[1]}{index}"], check=True)
+"""
+# A committed simulator-written store, for the native registrar (it reads the store).
+_COUNTER_FST = (
+    Path(__file__).resolve().parents[2]
+    / "crates/bwave/tests/fixtures/native_verilator_counter.fst"
+)
 
 
 def _env(tmp: Path) -> dict[str, str]:
@@ -69,8 +83,15 @@ def _python(code: str, cwd: Path, env: dict[str, str], *argv: str | Path) -> tup
     return child.returncode, child.stdout, child.stderr
 
 
-def _register(cwd: Path, env: dict[str, str], trace: Path, alias: str) -> None:
-    code, _out, err = _python(_REGISTER, cwd, env, trace, alias)
+def _register(
+    cwd: Path, env: dict[str, str], trace: Path, alias: str, registrar: str = "wrapper"
+) -> None:
+    if registrar == "native":
+        argv = [str(require_native_binary()), "register", str(trace), "--as", alias]
+        child = run_bounded_child(argv, cwd=cwd, env=env)
+        code, err = child.returncode, child.stderr
+    else:
+        code, _out, err = _python(_REGISTER, cwd, env, trace, alias)
     assert code == 0, err
 
 
@@ -87,10 +108,10 @@ def _resolve(cwd: Path, env: dict[str, str], *query: str, resolver: str = "wrapp
     return Path(out.strip()).resolve()
 
 
-def _trace(directory: Path, name: str) -> Path:
+def _trace(directory: Path, name: str, data: bytes = b"waveform") -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     trace = directory / name
-    trace.write_bytes(b"waveform")
+    trace.write_bytes(data)
     return trace.resolve()
 
 
@@ -128,16 +149,22 @@ def test_each_checkout_resolves_its_own_target_session(
     assert _store(main).read_bytes() == main_store
 
 
+@pytest.mark.parametrize("registrar", RESOLVERS)
 def test_in_checkout_trace_resolves_after_the_checkout_moves(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registrar: str
 ) -> None:
     isolate_git(tmp_path, monkeypatch)
     main = main_project(tmp_path)
     env = _env(tmp_path / "shared-tmp")
-    _register(main, env, _trace(main / "out", "dut.fst"), "dut")
-    outside = _trace(tmp_path / "elsewhere", "ext.fst")
-    _register(main, env, outside, "ext")
+    inside = _trace(main / "out", "dut.fst", _COUNTER_FST.read_bytes())
+    _register(main, env, inside, "dut", registrar)
+    outside = _trace(tmp_path / "elsewhere", "ext.fst", _COUNTER_FST.read_bytes())
+    _register(main, env, outside, "ext", registrar)
 
+    assert json.loads(_store(main).read_text(encoding="utf-8"))["dut"]["trace"] == "out/dut.fst"
+    assert (main / ".booley" / "build" / ".gitignore").read_text(encoding="utf-8") == "*\n"
+    # The Dashboard Waveform Viewer serves a trace the checkout's store names.
+    assert session_store(main.resolve()).named_traces() == {inside, outside}
     moved = main.rename(tmp_path / "moved")
 
     assert _resolve(moved, env, "@dut", "list") == (moved / "out" / "dut.fst").resolve()
@@ -227,22 +254,29 @@ def test_outside_a_project_uses_the_temporary_store(
     assert not (plain / ".booley").exists()
 
 
-def test_concurrent_registrations_keep_every_alias(tmp_path: Path) -> None:
-    """Two traced runs finishing together must not drop each other's aliases."""
+@pytest.mark.parametrize("registrar", RESOLVERS)
+def test_concurrent_registrations_keep_every_alias(tmp_path: Path, registrar: str) -> None:
+    """Two registrations finishing together must not drop each other's aliases."""
     import subprocess
     import sys
 
     project = _plain_project(tmp_path / "project")
     env = _env(tmp_path / "shared-tmp")
+    second = [sys.executable, "-c", _REGISTER_MANY, "b"]
+    if registrar == "native":
+        trace = _trace(project, "dut.fst", _COUNTER_FST.read_bytes())
+        native = [str(require_native_binary()), "register", str(trace)]
+        second = [sys.executable, "-c", _REGISTER_MANY_NATIVE, "b", *native]
     children = [
         subprocess.Popen(
-            [sys.executable, "-c", _REGISTER_MANY, prefix],
+            argv,
             cwd=project,
             env=env,
+            stdout=subprocess.DEVNULL,
             stderr=subprocess.PIPE,
             text=True,
         )
-        for prefix in ("a", "b")
+        for argv in ([sys.executable, "-c", _REGISTER_MANY, "a"], second)
     ]
     for child in children:
         # Kept on communicate: both children must run concurrently to race the store.
