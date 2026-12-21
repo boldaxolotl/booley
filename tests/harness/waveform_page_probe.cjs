@@ -245,6 +245,7 @@ const mediaQuery = {
 };
 const winObj = {
   devicePixelRatio: scenario.dpr || 2,
+  innerHeight: scenario.innerHeight || 800,
   addEventListener: (t, fn) => winListeners.push({ t, fn }),
   getComputedStyle: () => ({ getPropertyValue: (k) => PALETTES[theme][k] || '' }),
   matchMedia: () => mediaQuery,
@@ -316,6 +317,7 @@ const snap = () => ({
     : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
@@ -364,6 +366,10 @@ const snap = () => ({
     } else if (s.clickButton !== undefined) {
       const btn = byId(s.clickButton);
       if (!btn.disabled) btn._emit('click', { preventDefault() {} });
+    } else if (s.hover !== undefined) {
+      canvas._emit('pointermove', { pointerId: 1, clientX: s.hover.x, clientY: s.hover.y });
+    } else if (s.leave !== undefined) {
+      canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
       emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
