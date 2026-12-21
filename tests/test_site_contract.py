@@ -11,11 +11,18 @@ import importlib.util
 import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import pytest
 
-from booley.runtime.docs_links import SITE_URL
-from tests.docs.test_links import _destination_failure, _markdown_anchors, _repository_path
+from booley.runtime.docs_links import SITE_DOCS, SITE_URL, USER_DOCS
+from tests.docs.test_links import (
+    _destination_failure,
+    _markdown_anchors,
+    _repository_path,
+    _text_destinations,
+)
+from tests.docs.test_user_docs import _hook
 
 ROOT = Path(__file__).resolve().parent.parent
 WEBSITE = ROOT / "website"
@@ -317,3 +324,37 @@ def test_retired_doc_url_redirects_to_its_new_home(slug, file, default, expected
             continue  # the home page
         doc = docs[page.removeprefix("../").strip("/")]
         assert not anchor or anchor in _markdown_anchors(ROOT / doc.path), target
+
+
+def test_llms_files_list_published_docs_at_resolving_absolute_urls(tmp_path: Path):
+    """llms.txt lists every published doc and llms-full.txt carries the user docs, all resolving."""
+    _hook().write_llms_files(tmp_path, "One-line summary.")
+    index = (tmp_path / "llms.txt").read_text(encoding="utf-8")
+    full = (tmp_path / "llms-full.txt").read_text(encoding="utf-8")
+
+    assert index.startswith("# Booley\n\n> One-line summary.\n")
+    listing = index[index.index("\n## ") :].splitlines()
+    item = re.compile(r"- \[[^\]]+\]\(\S+\)")
+    assert all(not line or line.startswith("## ") or item.fullmatch(line) for line in listing)
+
+    for text in (index, full):
+        assert "`main`" in text[: text.index(f"{SITE_URL}docs/")]
+        failures = []
+        for url in _text_destinations(text):
+            target = _repository_path(ROOT / "README.md", url)
+            if not urlsplit(url).scheme or (target and _destination_failure(target, url)):
+                failures.append(url)
+        assert not failures
+
+    listed = {
+        _repository_path(ROOT / "README.md", url)
+        for url in _text_destinations(index)
+        if url.startswith(f"{SITE_URL}docs/")
+    }
+    assert listed == {(ROOT / doc.path).resolve() for doc in SITE_DOCS}
+    positions = [f"\n{full}".index(f"\n{heading}\n") for heading in _h1s()]
+    assert positions == sorted(positions)
+
+
+def _h1s() -> list[str]:
+    return [(ROOT / doc.path).read_text(encoding="utf-8").splitlines()[0] for doc in USER_DOCS]

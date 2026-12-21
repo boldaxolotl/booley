@@ -866,6 +866,9 @@ read RTL, testbench, or test contents by default.
   file does not already contain `booley cheat --metrics`. This holds for every
   row 15 fate that leaves a canonical file, including leave, where the pointer
   is the one line this step adds.
+- Keep the Booley docs bullet verbatim, adding it only when the file does not
+  already contain `booley.dev/llms.txt`, for every row 15 fate that leaves a
+  canonical file.
 
 **Content.** Only concrete, durable facts that change RTL work, in Booley's
 canonical terms. Gotchas come from an existing instruction file or the user's
