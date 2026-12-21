@@ -113,7 +113,8 @@ memory = "8g"                                  # container memory limit; unset =
 ```
 
 `memory` sets the [Memory Budget](CONFIG.md#jobs--concurrency-jobs) that
-admits Jobs; `booley doctor` warns while it is unset.
+admits Jobs; `booley doctor` warns while it is unset and ASIC synthesis or FPGA
+implementation is enabled, and notes it otherwise.
 
 `swap` is the swap the Sandbox may use beyond `memory`. Unset, it is a quarter
 of `memory`, but no more than the swap your Docker host has: `memory = "12g"`
