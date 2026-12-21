@@ -163,8 +163,8 @@
       "synth_mode": {
         "type": "string",
         "enum": [
-          "logical",
-          "physical"
+          "physical",
+          "logical"
         ],
         "description": "Lower a physical Target to 'logical' for this call: Yosys only, mapped area and estimated Fmax. Use it for area-only exploration; run physical for timing, Fmax, changes on the critical path, and anything measured. 'physical' on a logical Target is refused."
       },

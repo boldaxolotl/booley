@@ -153,7 +153,7 @@ class SynthInput(FlowInput):
         "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image). "
         "Overrides the selected Target's flow_options.frontend (default sv2v).",
     )
-    synth_mode: Literal["logical", "physical"] | None = Field(
+    synth_mode: Literal["physical", "logical"] | None = Field(
         None,
         description="Lower a physical Target to 'logical' for this call: Yosys only, "
         "mapped area and estimated Fmax. Use it for area-only exploration; run physical "
