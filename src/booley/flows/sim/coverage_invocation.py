@@ -23,6 +23,7 @@ from booley.flows.test_runs import TestRun
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, immutable_mapping
 
+from .build_session import SimulationBuildSlotError, project_compile_surface
 from .coverage_json import FrozenJson, freeze_coverage_mapping
 from .coverage_policy import CoverageCriterion
 from .coverage_provenance import coverage_digest, coverage_source_closure
@@ -115,6 +116,8 @@ class CoverageTargetPlan:
     criterion_key: str = ""
     collection_request: CoverageCollectionRequest | None = None
     source_closure: Mapping[str, FrozenJson] = field(default_factory=dict)
+    #: Preflight hashes of every compile input, including dependency ``.core`` files.
+    compile_surface: Mapping[str, str] = field(default_factory=dict)
     recipe_fingerprint: str = ""
     target_fingerprint: str = ""
     invocation_dir: Path | None = None
@@ -237,6 +240,7 @@ def _prepare_target(
         known_targets=tuple(DurableTargetIdentity(item.identity) for item in catalog.list()),
         collection_request=collection,
         source_closure=freeze_coverage_mapping(closure),
+        compile_surface=MappingProxyType(project_compile_surface(catalog.compile_inputs(handle))),
         rtl_candidates=rtl_module_candidates(inspection),
         recipe_fingerprint=coverage_digest(recipe),
         target_fingerprint=coverage_digest(
@@ -297,7 +301,7 @@ def prepare_coverage_invocation(
                 findings.append(finding)
             else:
                 targets.append(plan)
-        except (FuseSocError, ValueError, OSError) as exc:
+        except (FuseSocError, SimulationBuildSlotError, ValueError, OSError) as exc:
             findings.append(_finding("COV_TARGET_INVALID", f"{token}: {exc}"))
     return CoveragePreflightResult(
         None if findings else CoverageInvocationPlan(tuple(targets)), tuple(findings)

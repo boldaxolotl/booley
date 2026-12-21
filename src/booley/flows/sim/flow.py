@@ -80,6 +80,7 @@ from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
+from .coverage_provenance import coverage_preflight_digest
 from .coverage_transaction import (
     CoverageProgress,
     coverage_evaluation_digest,
@@ -1169,6 +1170,7 @@ class SimulateFlow(
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
             evaluation_sha256=coverage_evaluation_digest(plan),
+            coverage_preflight_sha256=coverage_preflight_digest(plan),
             recorded_run_cwd=self._resumed_run_cwd,
         )
 
