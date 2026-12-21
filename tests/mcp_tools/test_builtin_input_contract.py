@@ -28,9 +28,7 @@ from tests.target_test_support import write_sim_preview_project
 # Specialists are compared with their person-facing parser, Flows with the transport
 # parser.
 SPECIALIST_MCP_ONLY = frozenset({"work_dir", "wait_seconds"})
-SPECIALIST_CLI_ONLY = frozenset(
-    {"report_dir", "transcript_dir", "max_turns", "timeout", "project"}
-)
+SPECIALIST_CLI_ONLY = frozenset({"report_dir", "transcript_dir", "timeout", "project"})
 # The Job inline wait exists only over MCP.
 FLOW_MCP_ONLY = frozenset({"wait_seconds"})
 FLOW_CLI_ONLY = frozenset({"report_dir"})
