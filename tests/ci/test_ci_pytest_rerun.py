@@ -1,8 +1,7 @@
-"""The CI wrapper reruns a few failed tests once, serially, and records both attempts."""
+"""The CI plugin records pytest-rerunfailures reruns as flake-ledger hits and applies the quarantine."""
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from pathlib import Path
@@ -55,10 +54,20 @@ def test_broken(n):
     assert False, "broken"
 
 
-def test_skips_serially():
-    if attempt("test_skips_serially")[1] == "serial":
-        pytest.skip("not parallel")
-    assert False, "parallel"
+def test_skips_on_rerun():
+    if not attempt("test_skips_on_rerun")[0]:
+        pytest.skip("not again")
+    assert False, "first"
+"""
+_CRASHES = """
+
+def test_always_crash():
+    attempt("test_always_crash")
+    os._exit(1)
+
+
+def test_steady():
+    attempt("test_steady")
 """
 _BRANCHES = """
 import covmod
@@ -74,70 +83,16 @@ def test_other():
 """
 _COVMOD = "def pick(flag):\n    if flag:\n        return 1\n    return 2\n"
 
-_CASES = {
-    "collection-error": ("def test_one():\n    attempt('one')\n    assert False\n", ["-n", "2"]),
-    "shard-selection": (
-        "def test_one():\n    attempt('one')\n",
-        [
-            "-n",
-            "2",
-            "-p",
-            "ci_shard_manifest",
-            "--ci-shard-manifest",
-            "m.json",
-            "--splits",
-            "1",
-            "--group",
-            "3",
-        ],
-    ),
-    "class-collection-error": (
-        "class TestBad:\n"
-        "    @pytest.mark.parametrize('nope', [1])\n"
-        "    def test_a(self):\n"
-        "        pass\n\n\n"
-        "def test_one():\n"
-        "    attempt('one')\n",
-        ["-n", "2"],
-    ),
-    "malformed-junit": (
-        "import atexit\n\n\n"
-        "def test_one():\n"
-        "    attempt('one')\n"
-        "    atexit.register((DIR / 'junit.xml').write_text, '<broken')\n"
-        "    assert False\n",
-        [],
-    ),
-    "missing-junit": ("def test_one():\n    attempt('one')\n    os._exit(1)\n", []),
-    "too-many": (
-        "@pytest.mark.parametrize('n', range(6))\n"
-        "def test_many(n):\n    attempt(f'many{n}')\n    assert False\n",
-        ["-n", "2"],
-    ),
-    "coverage-crash": (
-        "def test_crash():\n    attempt('crash')\n    os._exit(1)\n",
-        ["-n", "2", "--cov=covmod", "--cov-report="],
-    ),
-}
-_MESSAGES = {
-    "collection-error": "collection failed",
-    "shard-selection": "not with test failures",
-    "class-collection-error": "collection failed: TestBad",
-    "malformed-junit": "malformed JUnit report",
-    "missing-junit": "no JUnit report",
-    "too-many": "6 tests failed, more than 5",
-    "coverage-crash": "worker crashed",
-}
-
 
 def _run(
     work: Path,
     test_source: str,
     pytest_args: list[str],
-    *wrapper_args: str,
+    *,
     quarantine: tuple[str, ...] = (),
+    conftest: str = "",
 ) -> tuple[int, str, str]:
-    """Run the wrapper in *work*; return its exit code, output, and step summary."""
+    """Run pytest as the CI steps do in *work*; return its exit code, output, and step summary."""
     work.mkdir(exist_ok=True)
     (work / "pytest.ini").write_text("[pytest]\n", encoding="utf-8", newline="\n")
     (work / "tests").mkdir()
@@ -146,6 +101,7 @@ def _run(
     (work / "covmod.py").write_text(_COVMOD, encoding="utf-8", newline="\n")
     (work / "pkg").mkdir()
     (work / "pkg/test_case.py").write_text(_HEADER + test_source, encoding="utf-8", newline="\n")
+    (work / "pkg/conftest.py").write_text(conftest, encoding="utf-8", newline="\n")
     if "collection" in work.name:
         (work / "pkg/test_bad.py").write_text("import missing_module_4412\n", encoding="utf-8")
     env = {
@@ -161,19 +117,10 @@ def _run(
     )
     command = [
         sys.executable,
-        str(_SCRIPTS / "ci_pytest_rerun.py"),
-        "--junitxml",
-        str(work / "junit.xml"),
-        "--basetemp",
-        str(work / "base"),
-        *wrapper_args,
-        "pytest",
-        "pkg",
-        "-q",
-        "--tb=short",
-        "-p",
-        "no:cacheprovider",
+        *("-m", "pytest", "pkg", "-q", "--tb=short", "-p", "no:cacheprovider"),
         *pytest_args,
+        *("--junitxml", str(work / "junit.xml"), "--basetemp", str(work / "base")),
+        *("-p", "ci_pytest_rerun", "--reruns=1", "--rerun-show-tracebacks"),
     ]
     result = run_bounded_child(command, cwd=work, env=env)
     summary = work / "summary.md"
@@ -195,9 +142,10 @@ def _children(work: Path, name: str) -> list[str]:
 
 
 _BROKEN = ["test_broken[1]", "test_broken[2]"]
-_FAILING = [*_BROKEN, "test_skips_serially"]
+_FAILING = [*_BROKEN, "test_skips_on_rerun"]
 #: The tests of ``_TWICE`` that each outcome quarantines.
 _QUARANTINED = {"quarantined": _FAILING, "one-quarantined": _BROKEN[:1]}
+_SKIPPED = "Skipped on rerun: `pkg/test_case.py::test_skips_on_rerun`"
 
 
 @pytest.mark.parametrize("outcome", ["passes", "fails-twice", "quarantined", "one-quarantined"])
@@ -209,126 +157,95 @@ def test_rerun_absorbs_a_flake_and_reports_a_repeated_failure(
     ids = tuple(f"pkg/test_case.py::{name}" for name in held)
     code, output, summary = _run(tmp_path / "w", source, ["-n", "2"], quarantine=ids)
     work = tmp_path / "w"
+    assert code == (0 if outcome in ("passes", "quarantined") else 1), output
     seen = _log(work)
     suite = ElementTree.parse(work / "junit.xml").getroot().find("testsuite")
 
     assert len(seen["test_steady"]) == 1
-    for name in ("test_flaky", "test_crash"):
-        assert seen[name][0].startswith("gw")
-        assert seen[name][1:] == ["serial"]
+    flaky_worker = seen["test_flaky"][0]
+    assert flaky_worker.startswith("gw")
+    assert seen["test_flaky"] == [flaky_worker, flaky_worker]
+    assert len(set(seen["test_crash"])) == 2  # the rerun starts in a replacement worker
     assert "flakyFailure" in _children(work, "test_flaky")
     assert "flakyError" in _children(work, "test_crash")
     assert "Passed on rerun: `pkg/test_case.py::TestGroup::test_flaky`" in summary
     assert "Passed on rerun: `pkg/test_case.py::test_crash`" in summary
-    assert code == (0 if outcome in ("passes", "quarantined") else 1)
     if code == 0:
         assert suite is not None
         assert (suite.get("failures"), suite.get("errors")) == ("0", "0")
     if outcome == "passes":
         return
-    assert output.count("FAILED pkg/test_case.py::test_broken") == 4
+    if code == 0:
+        assert suite is not None
+        assert suite.get("tests") == "6"
     for name, test_id in ((name, f"pkg/test_case.py::{name}") for name in _FAILING):
         warning = f"Quarantined test failed again: `{test_id}` (owner issue #4242)"
+        children = _children(work, name)
         if name in held:
-            assert _children(work, name) == ["quarantinedFailure", "rerunFailure"]
+            assert "quarantinedFailure" in children
             assert warning in summary and warning in output
             assert f"::warning title=Quarantined test::{test_id} " in output
+        elif name == "test_skips_on_rerun":
+            assert children == ["skipped"]
+            assert _SKIPPED in summary
         else:
-            assert _children(work, name) == ["failure", "rerunFailure"]
-            assert f"Failed again: `{test_id}`" in summary
-    assert "skipped on rerun" in (work / "junit.xml").read_text(encoding="utf-8")
+            assert children == ["failure"]
+            assert f"FAILED {test_id}" in output
+    if "test_skips_on_rerun" in held:
+        assert _SKIPPED not in summary
 
 
-def test_a_later_shard_reruns_its_failed_test(tmp_path: Path) -> None:
-    durations = tmp_path / "durations.json"
-    recorded = {"pkg/test_case.py::test_steady": 2.0, "pkg/test_case.py::test_flaky": 1.0}
-    durations.write_bytes(json.dumps(recorded).encode())
-    source = """
-
-def test_steady():
-    attempt("test_steady")
-
-
-def test_flaky():
-    assert not attempt("test_flaky")[0], "flaked"
-"""
-    args = [
-        *("-n", "2", "-p", "ci_shard_manifest"),
-        f"--ci-shard-manifest={tmp_path / 'm.json'}",
-        *("--splits", "2", "--group=2"),
-        *("--splitting-algorithm", "least_duration"),
-        *("--durations-path", str(durations)),
-        *("--store-durations", "--clean-durations"),
-    ]
-    work = tmp_path / "w"
-    code, output, summary = _run(work, source, args)
-    seen = _log(work)
-
-    assert code == 0, output
-    assert set(seen) == {"test_flaky"}
-    assert seen["test_flaky"][0].startswith("gw")
-    assert seen["test_flaky"][1:] == ["serial"]
-    assert "Passed on rerun: `pkg/test_case.py::test_flaky`" in summary
-    assert list(json.loads(durations.read_bytes())) == ["pkg/test_case.py::test_flaky"]
-
-
-@pytest.mark.parametrize("case", list(_CASES))
-def test_rerun_is_refused_when_the_failure_is_not_a_test_result(tmp_path: Path, case: str) -> None:
-    source, args = _CASES[case]
-    wrapper = (
-        ["--coverage-file", str(tmp_path / "w" / ".coverage.1")] if "--cov=covmod" in args else []
-    )
-    work = tmp_path / "collection" if case == "collection-error" else tmp_path / "w"
-    code, _, summary = _run(work, source, args, *wrapper)
-
-    assert code != 0
-    assert _MESSAGES[case] in summary
-    assert all(len(workers) == 1 for workers in _log(work).values())
-
-
-@pytest.mark.parametrize("quarantined", [False, True])
-def test_a_killed_coverage_rerun_still_reports_the_repeated_failure(
-    tmp_path: Path, quarantined: bool
-) -> None:
+@pytest.mark.parametrize("when", ["during-a-test", "after-the-last-test"])
+def test_a_crashed_coverage_worker_fails_the_job(tmp_path: Path, when: str) -> None:
+    during = when == "during-a-test"
     source = (
-        "def test_dies_serially():\n"
-        "    if attempt('dies')[1] == 'serial':\n"
-        "        os._exit(1)\n"
-        "    assert False\n"
+        "def test_crash():\n    if attempt('crash')[0]:\n        os._exit(1)\n"
+        if during
+        else "def test_steady():\n    attempt('steady')\n"
     )
-    work = tmp_path / "w"
+    conftest = (
+        ""
+        if during
+        else (
+            "import os\n\n\n"
+            "def pytest_sessionfinish(session):\n"
+            "    if hasattr(session.config, 'workerinput'):\n"
+            "        os._exit(1)\n"
+        )
+    )
+    # A quarantined test that passes its rerun must not hide the lost coverage data.
+    held = ("pkg/test_case.py::test_crash",) if during else ()
     args = ["-n", "2", "--cov=covmod", "--cov-report="]
-    test_id = "pkg/test_case.py::test_dies_serially"
-    code, _, summary = _run(
-        work,
-        source,
-        args,
-        "--coverage-file",
-        str(work / ".coverage.1"),
-        quarantine=(test_id,) if quarantined else (),
-    )
+    code, output, summary = _run(tmp_path / "w", source, args, quarantine=held, conftest=conftest)
 
-    assert code != 0
-    assert "No readable rerun report" in summary
-    label = "Quarantined test failed again" if quarantined else "Failed again"
-    assert f"{label}: `{test_id}`" in summary
-    assert "could not be combined" in summary
-    tag = "quarantinedFailure" if quarantined else "failure"
-    assert _children(work, "test_dies_serially") == [tag, "rerunError"]
+    assert code == 1, output
+    assert "its coverage data is lost" in summary
 
 
-def test_a_rerun_that_ends_without_test_results_fails_a_quarantined_test(tmp_path: Path) -> None:
-    source = (
-        "def test_dies_serially():\n"
-        "    if attempt('dies')[1] == 'serial':\n"
-        "        os._exit(3)\n"
-        "    assert False\n"
-    )
-    test_id = "pkg/test_case.py::test_dies_serially"
-    code, _, summary = _run(tmp_path / "w", source, ["-n", "2"], quarantine=(test_id,))
+@pytest.mark.parametrize("dist", ["load", "loadscope"])
+def test_a_quarantined_crash_is_held_only_after_its_rerun(tmp_path: Path, dist: str) -> None:
+    test_id = "pkg/test_case.py::test_always_crash"
+    work = tmp_path / "w"
+    code, output, _ = _run(work, _CRASHES, ["-n", "2", f"--dist={dist}"], quarantine=(test_id,))
 
-    assert code == 3
-    assert f"Quarantined test failed again: `{test_id}`" in summary
+    assert code == (0 if dist == "load" else 1), output
+    cases = ElementTree.parse(work / "junit.xml").getroot().iter("testcase")
+    crashed = [case for case in cases if case.get("name") == "test_always_crash"]
+    tags = {child.tag for case in crashed for child in case}
+    if dist == "load":
+        assert "quarantinedError" in tags
+        assert any(case.get("classname") == "pkg.test_case" for case in crashed)
+    else:  # xdist cannot reschedule the crashed test, so it never failed again
+        assert not tags & {"quarantinedFailure", "quarantinedError"}
+
+
+def test_a_collection_error_is_never_rerun(tmp_path: Path) -> None:
+    work = tmp_path / "collection"
+    code, output, _ = _run(work, "def test_one():\n    attempt('one')\n", ["-n", "2"])
+
+    assert code == 1, output  # xdist reports a collection error and still runs the rest
+    assert "RERUN" not in output
+    assert all(len(workers) == 1 for workers in _log(work).values())
 
 
 def test_coverage_after_a_rerun_matches_a_run_without_failures(tmp_path: Path) -> None:
@@ -339,14 +256,12 @@ def test_coverage_after_a_rerun_matches_a_run_without_failures(tmp_path: Path) -
             work.mkdir()
             (work / "test_flaky.seen").write_text("", encoding="utf-8")
         args = ["-n", "2", "--cov=covmod", "--cov-branch", "--cov-report="]
-        wrapper = ["--coverage-file", str(work / ".coverage.1")]
-        code, _, _ = _run(work, _BRANCHES, args, *wrapper)
-        assert code == 0
+        code, output, _ = _run(work, _BRANCHES, args)
+        assert code == 0, output
         store = coverage.CoverageData(basename=str(work / ".coverage.1"))
         store.read()
         (name,) = [f for f in store.measured_files() if f.endswith("covmod.py")]
         data.append((set(store.lines(name) or ()), set(store.arcs(name) or ())))
-        assert ("serial" in _log(work)["test_flaky"]) == (label == "rerun")
-        assert not Path(f"{work / '.coverage.1'}.rerun").exists()
+        assert len(_log(work)["test_flaky"]) == (2 if label == "rerun" else 1)
 
     assert data[0] == data[1]

@@ -189,27 +189,32 @@ measured runs; the CLI options and their allowed values are in `ci_changes.py`.
 
 The merge queue retries nothing, so one rare test failure would eject a PR or
 batch. The pytest steps of the `docs-check`, `test`, and `coverage-shards` jobs
-therefore run through `.github/scripts/ci_pytest_rerun.py`; other jobs do not
-rerun. When a run ends with test failures or errors, it reruns only the failed
-test ids once, in a separate serial pytest process (`-n 0`, without the
-`pytest-split` and shard manifest options). The rerun keeps the mark expression,
-per-test timeout, and time scale. The job passes when every rerun passes, or
-when only [quarantined](#quarantine-of-flaky-tests) tests fail again.
+therefore run with `-p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks`:
+`pytest-rerunfailures` reruns each failed test once, in its own worker right
+after the failure, with the same options as the run, and
+`.github/scripts/ci_pytest_rerun.py` records the result. Other jobs do not
+rerun. The job passes when every failed test passes again, or when only
+[quarantined](#quarantine-of-flaky-tests) tests fail again.
 
 - A test that fails once and passes on the rerun is recorded in the step
   summary ("Passed on rerun") and in `junit.xml` as `flakyFailure` or
-  `flakyError` inside its `testcase`, with the failure counts reduced. A test
-  that fails again keeps its failure and gains `rerunFailure` or `rerunError`;
-  the log shows both failures. A quarantined test's failure becomes
-  `quarantinedFailure` or `quarantinedError`, with the failure counts reduced.
-- No rerun starts, and the step summary says why, after a collection error, a
-  shard-selection error or any other exit that is not a test failure, a missing
-  or malformed JUnit report,
-  or more than `MAX_RERUN_FAILURES` (5, in `ci_pytest_rerun.py`) failed tests,
-  which likely means a deterministic break. A coverage shard also skips the
-  rerun after a crashed worker, because that worker's coverage data is lost.
-- The rerun's coverage data is combined into the shard's one `.coverage.<index>`
-  file, so lines only the failed attempt ran stay counted.
+  `flakyError` inside its `testcase`. A test that fails again keeps its
+  failure; the log's "rerun test summary info" shows its first failure. A
+  quarantined test's second failure becomes `quarantinedFailure` or
+  `quarantinedError`, and the failure counts leave it out.
+- A test that fails and then skips on the rerun fails the job ("Skipped on
+  rerun" in the step summary), unless it is quarantined.
+- There is no cap on the number of reruns, so a deterministic break fails its
+  rerun as well. A collection error is never rerun.
+- A crashed worker's test is rerun in a replacement worker only under the
+  `load` and `worksteal` schedulers. Under `loadscope` (the `docs-check` job,
+  the default of the Linux test shards, and the coverage shards) xdist cannot
+  reschedule a test, so a crash fails the test without a rerun, and a
+  quarantined test that crashes is not held.
+- A coverage shard fails after any crashed worker, even when its test passes
+  on the rerun, because that worker's coverage data is lost.
+- The rerun's lines count in the worker's own coverage data, so lines only the
+  failed attempt ran stay counted.
 - `flake-stress` never reruns: its job is to expose flakiness.
 - The rerun gets no extra time: it counts against the same step or job
   `timeout-minutes` as the first run.
@@ -260,13 +265,13 @@ It is not skipped: it runs in every job that selects it, and it stays visible
 until its issue is fixed.
 
 - In the jobs that [rerun](#rerun-of-failed-tests), a quarantined test that
-  fails on the run and does not pass the rerun does not fail the job. The log,
+  fails again on its rerun, or skips on it, does not fail the job. The log,
   the step summary, and a warning annotation name the test ID and owner issue,
   and `junit.xml` records `quarantinedFailure` or `quarantinedError`, which the
   [flake ledger](#flake-ledger) counts as a hit.
-- The job still fails when no rerun starts, for example after more than
-  `MAX_RERUN_FAILURES` failures, when the rerun process ends other than with
-  test results, or when its coverage data cannot be combined.
+- The job still fails when the test was not rerun (a collection error, or a
+  crash under `loadscope`), and a coverage shard still fails after a crashed
+  worker.
 - `flake-stress` does not apply the quarantine, so a PR that adds or modifies
   the test's module must pass it there.
 - The registry is `tests/flaky_quarantine.py`. Each entry is the exact pytest
