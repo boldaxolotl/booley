@@ -4599,6 +4599,121 @@ def test_captured_tristate_cases_reach_verdict(
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
 
 
+def _module_stat(name: str, area: float, children: tuple[tuple[str, int], ...] = ()) -> str:
+    """One module's ``stat -liberty`` section, with its child instance counts."""
+    kids = "".join(f"  {count}  -   {child}\n" for child, count in children)
+    submodules = f"  {len(children)}  -  submodules\n{kids}" if children else ""
+    return (
+        f"=== {name} ===\n\n  1  {area}  cells\n{submodules}\n"
+        f"   Chip area for module '\\{name}': {area}\n\n"
+    )
+
+
+def _stat_report(*sections: str, top_area: float) -> str:
+    hierarchy = f"=== design hierarchy ===\n\n  1  {top_area}  cells\n\n"
+    top = f"   Chip area for top module '\\dut': {top_area}\n"
+    return "8. Printing statistics.\n\n" + "".join(sections) + hierarchy + top
+
+
+_AREA_NOTE = (
+    "  lite: NOTE -- area by module{suffix}, pre-placement Yosys mapped area with hierarchy "
+    "kept (differs from a flattened run and, in physical mode, from the Area column):"
+)
+_LEAF_MID_DUT = [
+    "    leaf: 0.1 kGE (80.864 µm²), 72.4%, 4 instances",
+    "    dut: 0.0 kGE (18.088 µm²), 16.2%",
+    "    mid: 0.0 kGE (12.768 µm²), 11.4%, 2 instances",
+]
+_TEN_CHILDREN = tuple((f"c{index}", 1) for index in range(11))
+_TOP_TEN = [
+    "    c10: 0.0 kGE (11 µm²), 16.7%",
+    "    c9: 0.0 kGE (10 µm²), 15.2%",
+    "    c8: 0.0 kGE (9 µm²), 13.6%",
+    "    c7: 0.0 kGE (8 µm²), 12.1%",
+    "    c6: 0.0 kGE (7 µm²), 10.6%",
+    "    c5: 0.0 kGE (6 µm²), 9.1%",
+    "    c4: 0.0 kGE (5 µm²), 7.6%",
+    "    c3: 0.0 kGE (4 µm²), 6.1%",
+    "    c2: 0.0 kGE (3 µm²), 4.5%",
+    "    c1: 0.0 kGE (2 µm²), 3.0%",
+]
+
+
+def _paramod_without(pattern: str) -> str:
+    return re.sub(pattern, "", load_capture("area_hier_yosys_0_71.txt")["paramod/stat_dut.txt"])
+
+
+@pytest.mark.parametrize(
+    ("stat", "frontend", "flatten", "suffix", "rows"),
+    [
+        ("paramod/stat_dut.txt", "sv2v", False, "", _LEAF_MID_DUT),
+        ("specialized/stat_dut.txt", "sv2v", False, "", _LEAF_MID_DUT),
+        ("slang/stat_dut.txt", "slang", False, "", _LEAF_MID_DUT),
+        (
+            _stat_report(_module_stat("dut", 9.044), top_area=9.044),
+            "sv2v",
+            False,
+            "",
+            ["    dut: 0.0 kGE (9.044 µm²), 100.0%"],
+        ),
+        (
+            _stat_report(
+                _module_stat("dut", 0, _TEN_CHILDREN),
+                *(_module_stat(f"c{index}", index + 1) for index in range(11)),
+                top_area=66,
+            ),
+            "sv2v",
+            False,
+            ", top 10 of 11",
+            _TOP_TEN,
+        ),
+        ("paramod/stat_dut.txt", "sv2v", True, None, []),
+        (_paramod_without(r"   Chip area for module '\\mid'.*\n"), "sv2v", False, None, []),
+        (
+            _paramod_without(r"(?s)=== \$paramod.*?(?==== design hierarchy)"),
+            "sv2v",
+            False,
+            None,
+            [],
+        ),
+    ],
+    ids=[
+        "sv2v-paramod",
+        "sv2v-specialized",
+        "slang",
+        "single-module",
+        "top-10",
+        "flattened",
+        "module-area-missing",
+        "missing-child",
+    ],
+)
+def test_area_by_module_note(synth_cli: SynthCli, stat, frontend, flatten, suffix, rows):
+    # Real Yosys 0.71 output (#7702): leaf is instantiated twice under mid, and
+    # mid twice under dut. Rows are own area times total instances, folded into
+    # RTL definitions, and sum to the top module's area. A flattened run and
+    # unusable per-module data print no breakdown; the verdict is unchanged.
+    text = load_capture("area_hier_yosys_0_71.txt").get(stat, stat)
+    result, report = _synthesize(
+        synth_cli, _yosys_outputs(text), plan={"frontend": frontend, "flatten": flatten}
+    )
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert report["passed"] is True
+    lines = result.report_text.splitlines()
+    if suffix is None:
+        assert not any("area by module" in line for line in lines)
+        return
+    start = lines.index(_AREA_NOTE.format(suffix=suffix))
+    assert lines[start + 1 : start + 1 + len(rows)] == rows
+    assert not lines[start + 1 + len(rows)].startswith("    ")
+    if not suffix:
+        listed = sum(float(re.search(r"\(([\d.]+) µm²\)", row)[1]) for row in rows)
+        assert listed == pytest.approx(report["implementation"]["metrics"]["area_um2"])
+    # The breakdown is text only: no definition name reaches the JSON report.
+    assert "leaf" not in json.dumps(report) + json.dumps(result.detail)
+
+
 _SV2V_STRUCTURE = ("structure_sv2v_yosys_0_71.txt", "structure_dut.txt")
 _LOOPS_STRUCTURE = ("structure_loops_yosys_0_71.txt", "sv2v/structure_dut.txt")
 _LISTING_HEADERS = ("BOOLEY_LATCH_CELLS", "BOOLEY_LATCH_SIGNALS", "BOOLEY_TRISTATE_PORTS")
