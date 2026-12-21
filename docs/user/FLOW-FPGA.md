@@ -31,8 +31,6 @@ what all Flows share (choosing Targets, options, logs, exit codes), see
     > *"Run the FPGA build for `fpga_soc` and tell me LUTs and Fmax."*
     >
     > *"Compare `fpga_soc` resources and timing against `main`."*
-    >
-    > *"Try `fpga_soc` with the `max_frequency` profile and see if Fmax improves."*
 
 4. **Read the result.** The agent reports utilization, timing, and the verdict
    for each Target, plus percentage changes against the baseline when you asked
@@ -45,17 +43,16 @@ booley flow fpga --target fpga_soc
 booley flow fpga --target fpga_soc --ppa-profile max_frequency --baseline main
 ```
 
-The Target's `flow_options` set how it is built. Some also have an option
-that overrides the Target for one run; with `--baseline`, the override applies
-to the baseline build too:
+The Target's `flow_options` set how it is built:
 
-| Target setting | Option for one run | Effect |
-|---|---|---|
-| `part` | none | The FPGA part. Required. |
-| `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
-| `out_of_context` | none | `true` builds the block without I/O buffers. Default: `false`. See [Out-of-context builds](#out-of-context-builds). |
-| none | `--baseline <git-ref>` | Compare the Target against that revision and add the change in percent. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
-| none | `--no-cache` | Build again even when [an earlier build could be reused](#reusing-earlier-runs) and run `--baseline` fresh instead of reusing a stored [Measurement Run](METRIC-DRIVEN-DEVELOPMENT.md#measure-a-commit). |
+| Target setting | Effect |
+|---|---|
+| `part` | The FPGA part. Required. |
+| `ppa_profile` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
+| `out_of_context` | `true` builds the block without I/O buffers. Default: `false`. See [Out-of-context builds](#out-of-context-builds). |
+
+`--ppa-profile` overrides `ppa_profile` for one run, the `--baseline` build
+included.
 
 ## Reading results
 
@@ -189,7 +186,7 @@ set_property PACKAGE_PIN E3 [get_ports clk_i]
 set_property IOSTANDARD LVCMOS33 [get_ports clk_i]
 ```
 
-A Target without XDC stops with an `ERROR` before Vivado starts. An XDC
+An XDC
 without `create_clock` gives Vivado nothing to time against, so no slack is
 reported and the run ends in `ERROR` (missing timing evidence). An
 [out-of-context build](#out-of-context-builds) needs no pin locations.

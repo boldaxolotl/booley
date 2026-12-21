@@ -269,7 +269,7 @@ def test_specialist_reference_lists_every_reviewer_focus_and_mutation_mode() -> 
 def test_mutation_flow_page_documents_simulation_record_controls() -> None:
     """The Mutation Flow page owns the campaign, seed, threshold, and timeout rules."""
     page = " ".join((REPO_ROOT / "docs" / "user" / "FLOW-MUTATION.md").read_text("utf-8").split())
-    assert "`--count <N\\|auto>`" in page
+    assert "`--count <N|auto>`" in page
     assert "`--min-detected <N>`" in page
     assert "`--seed <N>`" in page and "(default `0`)" in page
     assert "80 % of `--count`, rounded up" in page
