@@ -88,6 +88,10 @@ RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
 
 # Yosys + ABC + native slang frontend, built from source.
 #
+# Each compiler job needs about 2 GiB, so a host with many CPUs and little memory
+# (such as a Docker Desktop WSL2 VM) would run out. The Yosys and Icarus steps
+# bound their jobs by MemTotal; Verilator's fixed -j4 is already bounded.
+#
 # Yosys 0.67 replaced the old `make config-gcc` Makefile flow with CMake
 # (>=3.28; the Ubuntu 26.04 builder ships 4.2.3). The SystemVerilog `read_slang` frontend
 # (povik/sv-elab on top of MikePopoloski/slang) is a git submodule and is
@@ -116,7 +120,12 @@ RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_C_COMPILER=gcc \
         -DCMAKE_CXX_COMPILER=g++ \
-    && cmake --build build --parallel "$(nproc)" \
+    && cpus="$(nproc)" \
+    && mem_jobs="$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 2097152))" \
+    && jobs="$((mem_jobs < cpus ? mem_jobs : cpus))" \
+    && jobs="$((jobs < 1 ? 1 : jobs))" \
+    && echo ">>> Using $jobs compiler jobs ($cpus CPUs; MemTotal allows $mem_jobs at 2 GiB each)" \
+    && cmake --build build --parallel "$jobs" \
     && cmake --install build --strip \
     && yosys-abc -c "quit" \
     && yosys -p 'help read_slang' >/dev/null \
@@ -139,7 +148,12 @@ RUN echo ">>> Building Icarus Verilog ${ICARUS_VERSION} (${ICARUS_REF}) from sou
     && test "$(git rev-parse HEAD)" = "${ICARUS_REF}" \
     && sh autoconf.sh \
     && ./configure --prefix=/usr/local \
-    && make -j$(nproc) \
+    && cpus="$(nproc)" \
+    && mem_jobs="$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 2097152))" \
+    && jobs="$((mem_jobs < cpus ? mem_jobs : cpus))" \
+    && jobs="$((jobs < 1 ? 1 : jobs))" \
+    && echo ">>> Using $jobs compiler jobs ($cpus CPUs; MemTotal allows $mem_jobs at 2 GiB each)" \
+    && make -j"$jobs" \
     && make install \
     && find /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/lib/ivl \
         -type f -exec sh -c 'for artifact do case "$(file -b "$artifact")" in ELF*) strip --strip-unneeded "$artifact";; esac; done' sh {} + \

@@ -171,7 +171,8 @@ ENV PATH="/opt/riscv/bin:${PATH}"
 # refreshed, and accepted. Spike builds softfloat from its
 # berkeley-softfloat-3 submodule, pinned by the superproject's gitlink and
 # fetched in full so a non-tip gitlink stays reachable. The explicit checks
-# make a broken build fail the image loudly.
+# make a broken build fail the image loudly. Compile jobs are bounded to one per
+# 2 GiB of MemTotal, as in Dockerfile.base.
 # ---------------------------------------------------------------------------
 # renovate: datasource=git-refs depName=riscv-isa-sim packageName=https://github.com/riscv-software-src/riscv-isa-sim currentValue=master
 ARG SPIKE_REF=8d3aef65b44e34d5c34c44ad01ab8cab033cbcbe
@@ -186,7 +187,12 @@ RUN echo ">>> Building Spike (riscv-isa-sim) ${SPIKE_REF} from source..." \
     && mkdir -p /tmp/spike/build && cd /tmp/spike/build \
     && ../configure --prefix=/opt/riscv \
         --without-boost --without-boost-asio --without-boost-regex \
-    && make -j"$(nproc)" \
+    && cpus="$(nproc)" \
+    && mem_jobs="$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 2097152))" \
+    && jobs="$((mem_jobs < cpus ? mem_jobs : cpus))" \
+    && jobs="$((jobs < 1 ? 1 : jobs))" \
+    && echo ">>> Using $jobs compiler jobs ($cpus CPUs; MemTotal allows $mem_jobs at 2 GiB each)" \
+    && make -j"$jobs" \
     && make check \
     && make install \
     && for artifact in \
