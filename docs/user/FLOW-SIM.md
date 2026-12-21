@@ -476,7 +476,8 @@ booley flow sim --resume-from <simulation.json>
 - One resume continues one Target. For a run of several Targets, resume each
   unfinished Target's `simulation.json`.
 - Only Test Runs without a result run again. They run on the read-only build
-  the original run kept, and resume never rebuilds. It refuses (exit `2`) and
+  the original run kept, and resume never rebuilds it (a run stopped before
+  its build finished builds once). It refuses (exit `2`) and
   prints the command for a fresh run when that build was deleted or replaced,
   its files changed, the run comes from a Booley version that kept no build,
   or finished Test Runs ran on another build (a run an earlier Booley version
