@@ -539,7 +539,7 @@ def _target_selection(
     # Private seam: Target selection reads the Flow's parsed request, and preparing it through
     # execute needs a resolved FuseSoC core.
     flow._args = SimpleNamespace(
-        work_dir=work_dir, target=",".join(names), baseline=None, frontend=None
+        work_dir=work_dir, target=",".join(names), baseline=None, frontend=None, synth_mode=None
     )
     selection = SimpleNamespace(handles=handles, matches=lambda *_args: True)
     return _prepared_for(TargetSelectionInvocation(flow, selection, flow._run))  # type: ignore[arg-type]
