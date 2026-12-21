@@ -894,7 +894,7 @@ def test_a_verify_run_keeps_lost_coverage_from_making_a_reviewed_commit(
     agent: ScriptedAgent,  # noqa: F811
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """#7936: a fix whose rules loosen the review of a changed file is not Reviewed."""
+    """#7936: a commit whose rules loosen the review of a changed file is not Reviewed."""
     root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
     write(root / "rtl" / "a.sv", A_V2)
     write(root / ".booley" / "config" / "reviews.toml", BUGS.format(resolve="critical"))

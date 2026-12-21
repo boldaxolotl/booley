@@ -48,9 +48,8 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   review ran (no Declared Review, or none has a changed file since the Base)
   never makes a Reviewed Commit, because nothing was read; it is stored and
   `booley review` exits 0. Nor does a run in which a changed file lost a
-  Declared Review it had at the Base (no longer covered, or only at a laxer
-  `resolve`), both resolved as a Review Run resolves them; a Base that cannot be
-  resolved covers nothing, and spec text is not judged. An earlier run never
+  Declared Review it had at the Base (dropped or laxer `resolve`) make one; a
+  Base that cannot be resolved covers nothing. An earlier run never
   decides: discovery is not reproducible, so a later open run outweighs an
   earlier clean one. A run with a requested Base (`--base`, or the MCP `base`
   argument) is stored and reported but never decides, since the Base is a scope

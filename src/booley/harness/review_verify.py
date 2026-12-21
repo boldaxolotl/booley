@@ -276,9 +276,9 @@ def verify_review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, sha, main, run_id) as checkout:
         keyed = key_of(project_root, sha)
         declared = load_reviews(checkout, None)
-        old, base_error = base_reviews(project_root, base_commit, main, run_id, None)
         planned = plan_reviews(declared, frozenset(), checkout)
         _refuse_changed_declarations(discovery, planned, sha)
+        old, base_error = base_reviews(project_root, base_commit, main, run_id, None)
         rules_changed = review_rules_changes(project_root, sha, base_commit)
         changes = changed_files(project_root, base_commit, sha)
         changed, _ = changed_paths(changes, checkout, declared)
@@ -363,7 +363,7 @@ def review_status(project_root: Path, request: ReviewRequest) -> int:
         print(f"{short}: not Reviewed (nothing to review)")
         return 1
     named = f"{run['kind']} Review Run {run['run_id']}"
-    if why := unread_reason(run) or lacking:
+    if why := lacking or unread_reason(run):
         said = f"not Reviewed ({why})"
     elif verdict:
         said = f"Reviewed ({named})"

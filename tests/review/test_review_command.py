@@ -742,3 +742,25 @@ def test_a_commit_that_reduces_the_coverage_of_its_changed_files_is_not_reviewed
         assert said.startswith(f"{sha[:12]}: Reviewed (discovery Review Run")
     else:
         assert said.startswith(f"{sha[:12]}: not Reviewed (review coverage reduced)\n")
+
+
+def test_a_commit_that_drops_a_changed_file_from_its_fileset_is_not_reviewed(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7936: the Base resolves against its own export, so a core-file edit counts too."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    core = (root / "sim.core").read_bytes().replace(b"[rtl/a.sv, ", b"[")
+    (root / "sim.core").write_bytes(core)
+    write(root / "rtl" / "a.sv", A_V2)
+    sha = commit_all(root, "Change")
+    agent.answer({"issues": []})
+
+    assert review(monkeypatch, root) == 0
+
+    shown = capsys.readouterr().out.splitlines()
+    assert shown[shown.index("Review coverage") + 1] == f"  {_LOST_BUGS}"
+    assert f"**{_REDUCED}**" in stored_report(root, sha, stored_runs(root)[0])
