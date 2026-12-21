@@ -297,6 +297,9 @@ booley specialist                             # list the Specialists
 booley specialist reviewer --help             # its options
 ```
 
+Each Specialist's options are in the
+[CLI reference](CLI-REFERENCE.md#booley-specialist).
+
 Specialists accept `-C/--project`, `--report-dir`, and, where
 it applies, `--target`. `--timeout` exists only on the command line:
 
