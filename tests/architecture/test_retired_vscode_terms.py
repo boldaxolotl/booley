@@ -13,10 +13,6 @@ from tests.source_checkout_support import source_checkout_files
 
 _ROOT = Path(__file__).resolve().parents[2]
 _SCAN_DIRS = ("src", "crates", ".github")
-# Generated test-ID timing models whose keys include existing test names.
-_GENERATED_TIMING_MODELS = frozenset(
-    {".github/ci/linux-test-timings.json", ".github/ci/windows-test-timings.json"}
-)
 _VSCODE_TERMS = re.compile(
     r"vs[\s_-]*code|vsix|dev[\s_-]+containers?|devcontainers|reopen[\s_-]+in[\s_-]+container|rebuild[\s_-]+container",
     re.IGNORECASE,
@@ -72,8 +68,6 @@ def test_no_source_data_or_ci_names_retired_vscode_terms() -> None:
         if "__pycache__" in path.parts:
             continue
         rel = path.relative_to(_ROOT).as_posix()
-        if rel in _GENERATED_TIMING_MODELS:
-            continue
         try:
             text = path.read_text(encoding="utf-8")
         except UnicodeDecodeError:

@@ -523,7 +523,7 @@ def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     result = run_doctor(tmp_path, deep=True)
 
     assert result.exit_code == 0
-    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 8
+    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 7
     lint_selftest = [
         call[call.index("--target") + 1]
         for call in calls

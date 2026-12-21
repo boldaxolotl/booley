@@ -13,6 +13,7 @@ against drift. ``render_index`` draws the section index.
 
 from __future__ import annotations
 
+import argparse
 from dataclasses import dataclass
 
 from booley.presentation.colors import accent, len_visible
@@ -60,6 +61,14 @@ _BY_SLUG: dict[str, Section] = {s.slug: s for s in SECTIONS}
 def section_slugs() -> tuple[str, ...]:
     """Return every section slug, in cheatsheet order."""
     return tuple(s.slug for s in SECTIONS)
+
+
+def lists_sections(args: argparse.Namespace) -> bool:
+    """Recognize the Project-independent section index, explicit or default."""
+    return getattr(args, "list", False) or (
+        not getattr(args, "all", False)
+        and not any(getattr(args, slug, False) for slug in section_slugs())
+    )
 
 
 def section_flags(slug: str) -> tuple[str, ...]:

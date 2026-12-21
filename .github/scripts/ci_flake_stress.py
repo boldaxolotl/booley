@@ -14,10 +14,10 @@ Mergify queue drafts skip it. A failed repetition fails ``ci-required``.
 The Windows leg repeats only the changed modules registered as OS-specific.
 
 Cost cap: Linux and Windows each plan their own repeat count against their own
-serial budget (``LINUX_BUDGET_SECONDS`` and ``WINDOWS_BUDGET_SECONDS``). The
-timing models record only slow tests, so each test function costs the larger of
-its recorded Windows and Linux times, or the default, floored per module at
-``MODULE_FLOOR_SECONDS``. Each leg's count is at most ``MAX_COUNT``. When even
+serial budget (``LINUX_BUDGET_SECONDS`` and ``WINDOWS_BUDGET_SECONDS``). Each
+test function costs the larger of its Windows and Linux times in the durations
+the last ``main`` run recorded, or ``DEFAULT_SECONDS`` when neither records it,
+floored per module at ``MODULE_FLOOR_SECONDS``. Each leg's count is at most ``MAX_COUNT``. When even
 ``MIN_COUNT`` repeats of a leg's eligible changed modules would exceed its
 budget (a broad refactor), that leg stresses only its eligible added modules;
 if they still do not fit, that leg stresses nothing. ``unstressed`` names the
@@ -27,11 +27,12 @@ modules the cap dropped so the classifier can report them.
 from __future__ import annotations
 
 import ast
+import json
+import sys
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-
-from ci_test_shards import TimingModel, load_timings
+from typing import cast
 
 MAX_COUNT = 10
 MIN_COUNT = 3
@@ -46,13 +47,11 @@ MODULE_FLOOR_SECONDS = 5.0
 # Mergify validates queued pull requests on draft PRs from these branches. The
 # PR already passed flake-stress, so the queue skips it.
 QUEUE_BRANCH_PREFIX = "mergify/merge-queue/"
-# Both OS legs share per-function max timings from these models. The Windows
-# model holds only the OS-specific modules, so the Linux model prices the rest.
-# The first model's default prices a function neither records.
-TIMING_MODELS = tuple(
-    Path(__file__).parents[2] / f".github/ci/{system}-test-timings.json"
-    for system in ("windows", "linux")
-)
+# Both OS legs share the per-function maximum of these pytest-split durations
+# files, which the ``changes`` job downloads from a ``main`` run. A function
+# neither records costs the default.
+DURATIONS_FILES = ("windows.json", "linux.json")
+DEFAULT_SECONDS = 1.0
 # A literal tuple there, read without importing the module.
 _REGISTRY = "tests/os_specific.py"
 _REGISTRY_NAME = "OS_SPECIFIC_TESTS"
@@ -152,28 +151,47 @@ def _test_functions(tree: ast.Module | None) -> list[str]:
     return names
 
 
-def _recorded_per_function(timings: TimingModel) -> dict[str, float]:
-    """Sum the model's parametrized cases per test function."""
+def _load_durations(path: Path) -> dict[str, float]:
+    """Read one pytest-split durations file; an absent file records nothing."""
+    if not path.exists():
+        return {}
+    try:
+        payload: object = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        raise ValueError(f"cannot read durations {path}: {error}") from error
+    tests = cast("dict[str, object]", payload) if isinstance(payload, dict) else None
+    if tests is None or not all(
+        name
+        and isinstance(seconds, int | float)
+        and not isinstance(seconds, bool)
+        and 0 <= seconds <= sys.float_info.max  # also rejects NaN and infinity
+        for name, seconds in tests.items()
+    ):
+        raise ValueError(f"durations {path} must map test IDs to finite seconds >= 0")
+    return cast("dict[str, float]", tests)
+
+
+def _recorded_per_function(durations: Mapping[str, float]) -> dict[str, float]:
+    """Sum the parametrized cases of each test function."""
     recorded: dict[str, float] = {}
-    for node_id, seconds in timings.tests.items():
+    for node_id, seconds in durations.items():
         function = node_id.split("[", 1)[0]
         recorded[function] = recorded.get(function, 0.0) + seconds
     return recorded
 
 
 def module_costs(
-    modules: Iterable[str], repo: Path, model_paths: Sequence[Path] = TIMING_MODELS
+    modules: Iterable[str], repo: Path, durations_dir: Path | None
 ) -> dict[str, float]:
     """Estimate each module's serial seconds for one repetition."""
-    models = [load_timings(path) for path in model_paths]
-    default = models[0].default_seconds
     recorded: dict[str, float] = {}
-    for timings in models:
-        for function, seconds in _recorded_per_function(timings).items():
+    for name in DURATIONS_FILES if durations_dir is not None else ():
+        per_function = _recorded_per_function(_load_durations(durations_dir / name))
+        for function, seconds in per_function.items():
             recorded[function] = max(seconds, recorded.get(function, 0.0))
     return {
         module: sum(
-            recorded.get(f"{module}::{name}", default)
+            recorded.get(f"{module}::{name}", DEFAULT_SECONDS)
             for name in _test_functions(_parse(repo / module))
         )
         for module in modules

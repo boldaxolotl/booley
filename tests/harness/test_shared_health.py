@@ -13,8 +13,7 @@ from mcp.types import CallToolResult, TextContent
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Findings, Severity
 from booley.core.timefmt import rfc3339_from_datetime
-from booley.harness import auto_doctor, doctor, doctor_shared
-from booley.harness import booley as cli
+from booley.harness import auto_doctor, doctor, doctor_shared, session_cmd
 from booley.runtime import health, health_presentation
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.booley_checkouts_support import LAYOUTS, RUNTIMES, linked_worktree
@@ -296,7 +295,7 @@ def test_stale_observation_reaches_doctor_and_mcp(project, monkeypatch, capsys):
 
     # Doctor's session start schedules a recheck rather than announcing stale findings.
     # private: `booley session up`, the public route, starts a Sandbox.
-    cli._report_session_health(root)
+    session_cmd._report_session_health(root)
     assert f"Automatic Doctor is running in the Sandbox ({expired})" in capsys.readouterr().err
     from booley.mcp import _protocol_handlers
 

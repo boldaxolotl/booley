@@ -147,13 +147,7 @@ def test_extract_schema_maps_each_argparse_form(args, kwargs, dest, expected, re
 
 def test_extract_schema_hides_the_agent_owned_arguments():
     p = _make_parser()
-    for flag in (
-        "--report-dir",
-        "--instruction",
-        "--transcript-dir",
-        "--max-turns",
-        "--timeout-ms",
-    ):
+    for flag in ("--report-dir", "--instruction", "--transcript-dir", "--timeout-ms"):
         p.add_argument(flag)
     p.add_argument("--keep-me")
 
@@ -230,12 +224,8 @@ def test_specialist_custom_schema_keeps_public_agent_controls() -> None:
         def mcp_schema(self) -> dict[str, Any]:
             return {
                 "type": "object",
-                "properties": {
-                    "custom": {"type": "string"},
-                    "max_turns": {"type": "integer"},
-                    "timeout_ms": {"type": "integer"},
-                },
-                "required": ["custom", "max_turns", "timeout_ms"],
+                "properties": {"custom": {"type": "string"}, "timeout_ms": {"type": "integer"}},
+                "required": ["custom", "timeout_ms"],
             }
 
     schema = flow_schema(CustomSchemaReviewer())

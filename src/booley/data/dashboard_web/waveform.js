@@ -9,6 +9,7 @@ const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
 const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
 const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
+const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -132,11 +133,27 @@ function toggleSignalInSelection(sel, signalName) {
   if (flat.some((r) => r.name === signalName)) {
     const nextRows = (sel.rows || []).filter((r) => r.name !== signalName);
     const nextGroups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter((r) => r.name !== signalName) })).filter((g) => g.rows.length > 0);
-    if (!nextRows.length && !nextGroups.length) return { ok: false, reason: 'At least one signal row must remain in the view.' };
+    if (!nextRows.length && !nextGroups.length) return { ok: false, reason: LAST_ROW_REASON };
     return { ok: true, action: 'removed', selection: { ...sel, rows: nextRows, groups: nextGroups } };
   }
   if (flat.length >= MAX_VIEW_ROWS) return { ok: false, reason: `Cannot add more than ${MAX_VIEW_ROWS} signal rows to a view.` };
   return { ok: true, action: 'added', selection: { ...sel, rows: [...(sel.rows || []), { name: signalName, radix: 'h', color: null }] } };
+}
+// `picked` holds flat row indexes: one signal may fill two rows with different radixes.
+function removeRowsFromSelection(sel, picked) {
+  const flat = allRows(sel), drop = new Set(picked);
+  let reason = '';
+  if (drop.size >= flat.length) {
+    if (flat.length === 1) return { ok: false, reason: LAST_ROW_REASON };
+    const keep = Math.min(...drop);
+    drop.delete(keep);
+    reason = `Kept "${flat[keep].name}": at least one signal row must remain in the view.`;
+  }
+  let i = 0;
+  const stays = () => !drop.has(i++);
+  const rows = (sel.rows || []).filter(stays);
+  const groups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter(stays) })).filter((g) => g.rows.length > 0);
+  return { ok: true, reason, selection: { ...sel, rows, groups } };
 }
 const signalDisplayName = (signalName, scopePath) => (scopePath && signalName.startsWith(`${scopePath}.`) ? signalName.slice(scopePath.length + 1) : signalName);
 function filterLoadedScopes(scopeCache, query) {
@@ -212,15 +229,34 @@ function parseTimeUnit(timeUnit) {
   const match = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
   return match ? [BigInt(match[1]), match[2]] : [1n, 't'];
 }
-function buildTimeAxis(start, end, timeUnit, width, measure) {
-  const [factor, unit] = parseTimeUnit(timeUnit);
-  const label = (t) => `${t * factor}${unit}`;
-  // Labels only grow with the tick, so the end tick's label is the widest.
-  const maxTicks = Math.max(2, Math.floor(width / (measure(label(end)) + AXIS_LABEL_GAP)));
+// Powers of ten in femtoseconds: trace units, and the display units picked from the visible span.
+const UNIT_EXP = { s: 15, ms: 12, us: 9, ns: 6, ps: 3, fs: 0 };
+const DISPLAY_UNITS = [['s', 15], ['ms', 12], ['µs', 9], ['ns', 6], ['ps', 3]];
+function timeScale(timeUnit, span) {
+  const [factor, unit] = parseTimeUnit(timeUnit), exact = (t) => `${t * factor}${unit}`;
+  if (!Object.hasOwn(UNIT_EXP, unit)) return { format: exact, exact, decimals: () => 0, readout: 0 };
+  const tickFs = factor * 10n ** BigInt(UNIT_EXP[unit]);
+  const [name, exp] = DISPLAY_UNITS.find(([, e]) => span * tickFs >= 10n ** BigInt(e)) || DISPLAY_UNITS.at(-1);
+  const unitFs = 10n ** BigInt(exp);
+  // Decimals that show `ticks` exactly in the display unit (at most `exp`, since unitFs = 10^exp).
+  const decimals = (ticks) => { let d = 0; while ((ticks * tickFs * 10n ** BigInt(d)) % unitFs !== 0n) d += 1; return d; };
+  const format = (t, d) => {
+    const s = ((t * tickFs * 10n ** BigInt(d) + unitFs / 2n) / unitFs).toString().padStart(d + 1, '0');
+    return `${d ? `${s.slice(0, -d)}.${s.slice(-d)}` : s} ${name}`;
+  };
+  return { format, exact, decimals, readout: Math.min(3, decimals(1n)) };
+}
+function buildTimeAxis(start, end, scale, width, measure) {
+  // Labels only grow with the tick, so the end tick's label is the widest. A first pass without
+  // decimals finds the finest step; its decimals bound every coarser step's.
+  const ticksFor = (d) => Math.max(2, Math.floor(width / (measure(scale.format(end, d)) + AXIS_LABEL_GAP)));
+  const maxTicks = ticksFor(scale.decimals(niceStep(end - start, ticksFor(0))));
   const step = niceStep(end - start, maxTicks);
   const first = start % step === 0n ? start : start + (step - (start % step));
   const ticks = [];
   for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) ticks.push(t);
+  // With no round tick in the window, the window's end ticks get the readout's precision.
+  const digits = ticks.length === 0 ? scale.readout : scale.decimals(step), label = (t) => scale.format(t, digits);
   if (ticks.length === 0) ticks.push(start, end);
   let shownRight = -Infinity;
   return ticks.map((t, i) => {
@@ -289,7 +325,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
   const endTick = info?.end_tick != null ? BigInt(info.end_tick) : null;
-  const [factor, unit] = parseTimeUnit(info?.time_unit);
+  const scale = timeScale(info?.time_unit, end - start), readout = (t) => scale.format(t, scale.readout);
   const notices = [], markers = [], groups = [], meta = [];
   for (const m of selection?.markers || []) {
     const t = BigInt(m.tick);
@@ -299,7 +335,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   const markerHeight = markers.length ? MARKER_HEIGHT : 0, headerHeight = markerHeight + AXIS_HEIGHT;
   let bracket = null, cursor = null, y = headerHeight;
   if (selection?.bracket) { const [bS, bE] = [BigInt(selection.bracket.start), BigInt(selection.bracket.end)], vis = bE > start && bS < end; bracket = { start: bS.toString(), end: bE.toString(), visible: vis, x0: vis ? tickToX(bS < start ? start : bS, start, end, w) : null, x1: vis ? tickToX(bE > end ? end : bE, start, end, w) : null, leftEdge: vis && bS >= start, rightEdge: vis && bE <= end }; }
-  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: `${cT * factor}${unit}`, visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
+  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: readout(cT), exact: scale.exact(cT), visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
   for (const r of selection?.rows || []) { meta.push({ y, color: r.color || null, group: null }); y += ROW_HEIGHT; }
   for (const g of selection?.groups || []) { groups.push({ name: g.name, y, height: GROUP_HEIGHT, rowCount: g.rows.length }); y += GROUP_HEIGHT; for (const r of g.rows) { meta.push({ y, color: r.color || null, group: g.name }); y += ROW_HEIGHT; } }
   const rows = (windowData.rows || []).map((r, idx) => {
@@ -311,7 +347,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   return {
     width: w, height: headerHeight + groups.length * GROUP_HEIGHT + rows.length * ROW_HEIGHT,
     axisHeight: AXIS_HEIGHT, markerHeight, headerHeight, groupHeight: GROUP_HEIGHT, rowHeight: ROW_HEIGHT,
-    axis: buildTimeAxis(start, end, info && info.time_unit, w, measure), markers, bracket, cursor, groups, rows, notices,
+    range: `${readout(start)} – ${readout(end)}`, axis: buildTimeAxis(start, end, scale, w, measure), markers, bracket, cursor, groups, rows, notices,
   };
 }
 
@@ -360,11 +396,26 @@ function drawBusSegment(ctx, seg, yTop, yBot, width, p) {
   }
 }
 
-function drawTransitionSegment(ctx, seg, yTop, yBot, p) {
-  const w = Math.max(1, seg.x1 - seg.x0);
-  ctx.fillStyle = w <= 2 ? p.transition : p.transitionFill;
-  ctx.fillRect(seg.x0, yTop, w, yBot - yTop);
-  if (w > 2) { ctx.strokeStyle = p.transition; ctx.lineWidth = 1; ctx.strokeRect(seg.x0 + 0.5, yTop + 0.5, w - 1, yBot - yTop - 1); }
+const HATCH_GAP = 5;
+// The diagonals sit on a grid anchored to the canvas, not to each segment, so a
+// run of one-pixel dense columns reads as one hatched stretch.
+function drawDenseHatch(ctx, segs, yTop, yBot, p) {
+  if (!segs.length) return;
+  const h = yBot - yTop;
+  ctx.save(); ctx.beginPath();
+  for (const s of segs) ctx.rect(s.x0, yTop, Math.max(1, s.x1 - s.x0), h);
+  ctx.clip();
+  ctx.strokeStyle = p.known; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.floor((segs[0].x0 - h) / HATCH_GAP) * HATCH_GAP; x < segs[segs.length - 1].x1; x += HATCH_GAP) {
+    ctx.moveTo(x, yBot); ctx.lineTo(x + h, yTop);
+  }
+  ctx.stroke(); ctx.restore();
+}
+
+function denseTipAt(drawing, x, y) {
+  const row = drawing.rows.find((r) => y >= r.y && y < r.y + r.height);
+  const seg = row?.segments.find((s) => s.kind === 'transition' && x >= s.x0 && x < Math.max(s.x1, s.x0 + 1));
+  return seg ? `${seg.count} changes here; zoom in to see them` : null;
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
@@ -400,8 +451,8 @@ function renderWaveform(ctx, drawing, p) {
     row.segments.forEach((seg, i) => {
       if (seg.kind === 'bit') drawBitSegment(ctx, seg, row.segments[i - 1], yTop, yBot, rp);
       else if (seg.kind === 'bus') drawBusSegment(ctx, seg, yTop, yBot, width, rp);
-      else drawTransitionSegment(ctx, seg, yTop, yBot, p);
     });
+    drawDenseHatch(ctx, row.segments.filter((seg) => seg.kind === 'transition'), yTop, yBot, rp);
   });
   const byTick = new Map();
   for (const m of drawing.markers || []) (byTick.get(m.tick) || byTick.set(m.tick, { x: m.x, names: [] }).get(m.tick)).names.push(m.name);
@@ -425,7 +476,7 @@ function readPalette() {
     bg: g('--wave-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
     known: g('--wave-known'), knownFill: g('--wave-known-fill'), x: g('--wave-x'),
     xFill: g('--wave-x-fill'), xText: g('--wave-x-text'), z: g('--wave-z'),
-    zFill: g('--wave-z-fill'), transition: g('--wave-transition'), transitionFill: g('--wave-transition-fill'),
+    zFill: g('--wave-z-fill'),
     colors: { red: c('red'), blue: c('blue'), green: c('green') }, groupBg: g('--wave-group-bg'),
     bracketFill: g('--wave-bracket-fill'), bracketEdge: g('--wave-bracket-edge'), marker: g('--wave-marker'),
     markerBg: g('--wave-marker-bg'), cursor: g('--wave-cursor'),
@@ -444,19 +495,15 @@ async function readResponse(response, parseBody) {
 function labelElements(sel, drawnRows) {
   const items = [], rowEl = (spec, drawn) => {
     const name = drawn ? drawn.name : spec.name, el = Object.assign(document.createElement('div'), { className: 'wave-label', title: name });
+    el.dataset.row = String(i);
     if (spec.color) el.dataset.color = spec.color;
     el.replaceChildren(Object.assign(document.createElement('span'), { className: 'wave-name', textContent: name }));
     return el;
   };
   let i = 0;
-  for (const r of sel.rows || []) items.push(rowEl(r, drawnRows?.[i++]));
-  for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) items.push(rowEl(r, drawnRows?.[i++])); }
+  for (const r of sel.rows || []) { items.push(rowEl(r, drawnRows?.[i])); i += 1; }
+  for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) { items.push(rowEl(r, drawnRows?.[i])); i += 1; } }
   return items;
-}
-function formatCursorLabel(tick, timeUnit) {
-  const t = BigInt(tick);
-  const m = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
-  return m ? `Cursor: ${t}t (${t * BigInt(m[1])}${m[2]})` : `Cursor: ${t}t`;
 }
 function valueState(bits) {
   return bits == null ? 'known' : (/x/i.test(bits) ? 'x' : (/z/i.test(bits) ? 'z' : 'known'));
@@ -465,17 +512,21 @@ function errorMessage(err) {
   const msg = err && err.message ? err.message : String(err);
   return err && err.isHttpError ? msg : `The Dashboard server did not answer: ${msg}`;
 }
+function copyText(text) {
+  return Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => 'Copied').catch(() => 'Copy failed');
+}
 function createHierarchyPicker(deps) {
-  const { mainEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
+  const { mainEl, headerEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
   const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Signals', title: 'Toggle signal hierarchy browser' });
   if (controlsEl) controlsEl.appendChild(toggleBtn);
-  const linkBarEl = mk('div', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
+  const linkBarEl = mk('span', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
   linkBarEl.setAttribute('role', 'region'); linkBarEl.setAttribute('aria-label', 'Updated waveform link');
-  const linkAnchor = mk('a', { id: 'wave-link-anchor', className: 'wave-link-anchor', href: '', textContent: '' });
+  const linkAnchor = mk('a', { id: 'wave-link-anchor', className: 'wave-link-anchor', textContent: 'View changed' });
   const linkStatusEl = mk('span', { id: 'wave-link-status', className: 'wave-link-status', textContent: '' });
-  const copyBtn = mk('button', { id: 'wave-link-copy', type: 'button', textContent: 'Copy link', disabled: true });
-  linkBarEl.replaceChildren(mk('span', { className: 'wave-link-label', textContent: 'Updated link:' }), linkAnchor, linkStatusEl, copyBtn);
+  const copyBtn = mk('button', { id: 'wave-link-copy', className: 'wave-copy', type: 'button', textContent: '⧉', title: 'Copy link', disabled: true });
+  copyBtn.setAttribute('aria-label', 'Copy link');
+  linkBarEl.replaceChildren(linkAnchor, linkStatusEl, copyBtn);
   const pickerEl = mk('aside', { id: 'wave-picker', className: 'wave-picker', hidden: true });
   pickerEl.setAttribute('aria-label', 'Signal hierarchy');
   const countEl = mk('span', { id: 'wave-picker-count', className: 'wave-picker-count', textContent: `0/${MAX_VIEW_ROWS}` });
@@ -487,21 +538,23 @@ function createHierarchyPicker(deps) {
   msgEl.setAttribute('role', 'status');
   const treeEl = mk('div', { id: 'wave-picker-tree', className: 'wave-picker-tree' });
   pickerEl.replaceChildren(headEl, searchInput, msgEl, treeEl);
-  if (mainEl && viewEl) { mainEl.insertBefore(linkBarEl, viewEl); mainEl.insertBefore(pickerEl, viewEl); }
+  if (headerEl && controlsEl) headerEl.insertBefore(linkBarEl, controlsEl);
+  if (mainEl && viewEl) mainEl.insertBefore(pickerEl, viewEl);
   const scopeCache = new Map(), expanded = new Set(), scopeLoading = new Set(), scopeErrors = new Map();
   let activeTrace = null;
   const showMsg = (text) => { msgEl.textContent = text || ''; msgEl.hidden = !text; };
   const renderLink = (info) => {
-    linkBarEl.hidden = !info; linkAnchor.href = info ? info.fullUrl : ''; linkAnchor.textContent = info ? info.fullUrl : '';
+    linkBarEl.hidden = !info; delete linkBarEl.dataset.state;
+    if (info) linkAnchor.href = info.fullUrl; else linkAnchor.removeAttribute('href');
     linkStatusEl.textContent = ''; copyBtn.disabled = !info;
   };
   const renderLinkPending = () => {
     if (linkBarEl.hidden) return;
-    linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkAnchor.removeAttribute('href'); delete linkBarEl.dataset.state;
     linkStatusEl.textContent = 'Updating link…'; copyBtn.disabled = true;
   };
   const renderLinkError = (err) => {
-    linkBarEl.hidden = false; linkAnchor.href = ''; linkAnchor.textContent = '';
+    linkBarEl.hidden = false; linkAnchor.removeAttribute('href'); linkBarEl.dataset.state = 'error';
     linkStatusEl.textContent = `Could not build updated link: ${errorMessage(err)}`; copyBtn.disabled = true;
   };
   function makeSignalBtn(sig, label, depth) {
@@ -577,9 +630,9 @@ function createHierarchyPicker(deps) {
   }
   searchInput.addEventListener('input', () => renderTree());
   copyBtn.addEventListener('click', () => {
-    const text = linkAnchor.href || linkAnchor.textContent || '';
+    const text = linkAnchor.href;
     if (!text || copyBtn.disabled) return;
-    Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => { linkStatusEl.textContent = 'Copied'; }).catch(() => { linkStatusEl.textContent = 'Copy failed'; });
+    copyText(text).then((outcome) => { linkStatusEl.textContent = outcome; });
   });
   toggleBtn.addEventListener('click', () => {
     const open = pickerEl.hidden; pickerEl.hidden = !open;
@@ -596,7 +649,7 @@ function createHierarchyPicker(deps) {
 function boot() {
   const byId = (id) => document.getElementById(id);
   const [headerEl, statusEl, errorEl, noticeEl, viewEl] = ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view'].map(byId);
-  const [traceEl, rangeEl, cursorEl] = ['wave-trace', 'wave-range', 'wave-cursor'].map(byId);
+  const [traceEl, traceCopyEl, rangeEl, cursorEl] = ['wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor'].map(byId);
   const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
   const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
@@ -604,6 +657,7 @@ function boot() {
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
+  let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '';
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -615,10 +669,53 @@ function boot() {
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
   const picker = createHierarchyPicker({
-    mainEl: document.querySelector?.('.wave-main') || null, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
+    mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
     onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
+  // Row indexes are valid only while the drawn rows are the pending selection's rows.
+  const rowsEditable = () => Boolean(committed) && committed.seq === selSeq;
+  const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
+  const markRows = () => {
+    const picked = pickedRows();
+    for (const el of namesEl.children) {
+      if (el.dataset.row === undefined) continue;
+      el.dataset.selected = String(picked.has(Number(el.dataset.row)));
+      el.setAttribute('aria-selected', el.dataset.selected);
+    }
+  };
+  const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
+  menuEl.setAttribute('role', 'menu');
+  const removeBtn = Object.assign(document.createElement('button'), { id: 'wave-row-remove', type: 'button', textContent: 'Remove' });
+  removeBtn.setAttribute('role', 'menuitem');
+  removeBtn.addEventListener('click', () => removePickedRows());
+  menuEl.appendChild(removeBtn);
+  document.querySelector('.wave-main').appendChild(menuEl);
+  const clearRows = () => { rowPick = { seq: 0, rows: new Set(), anchor: null }; menuEl.hidden = true; markRows(); };
+  function pickRow(idx, keys) {
+    const same = rowPick.seq === committed.seq;
+    let rows = new Set(same ? rowPick.rows : []), anchor = same ? rowPick.anchor : null;
+    if (keys.shiftKey && anchor !== null) {
+      const first = Math.min(anchor, idx);
+      rows = new Set(Array.from({ length: Math.abs(idx - anchor) + 1 }, (_, k) => first + k));
+    } else {
+      if (!keys.ctrlKey && !keys.metaKey) rows = new Set([idx]);
+      else if (!rows.delete(idx)) rows.add(idx);
+      anchor = idx;
+    }
+    rowPick = { seq: committed.seq, rows, anchor };
+    markRows();
+  }
+  function removePickedRows() {
+    const picked = pickedRows();
+    if (!picked.size) return;
+    const res = removeRowsFromSelection(selection, picked);
+    clearRows();
+    if (!res.ok) { rowNotice = res.reason; redraw(); return; }
+    picker.showMsg('');
+    applySelection(res.selection);
+    rowNotice = res.reason; // after applySelection, which clears the previous notice
+  }
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
     picker.hideAll();
@@ -632,7 +729,7 @@ function boot() {
       const oldCommittedSeq = committed.seq;
       selection = committed.sel; activeRecordId = committed.recordId;
       offeredLink = committed.link; offeredLinkSelSeq = offeredLink ? selSeq : 0;
-      cursorData = committed.cursorData || null;
+      cursorData = committed.cursorData || null; rowNotice = '';
       cursorDataSelSeq = cursorData ? selSeq : 0;
       if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
@@ -659,6 +756,11 @@ function boot() {
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
+  const tipEl = Object.assign(document.createElement('div'), { id: 'wave-tip', className: 'wave-tip', hidden: true });
+  tipEl.setAttribute('role', 'tooltip');
+  plotEl.appendChild(tipEl);
+  let shown = null;
+  const hideTip = () => { tipEl.hidden = true; };
   function fetchCursor(tick) {
     const target = committed || { sel: selection, seq: selSeq, recordId: activeRecordId };
     const cSeq = ++cursorSeq;
@@ -682,11 +784,14 @@ function boot() {
     if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
     populateValues(drawing.rows);
-    traceEl.textContent = activeSel.trace;
-    rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
-    cursorEl.textContent = cursorTick !== null ? formatCursorLabel(cursorTick, latestInfo.time_unit) : (drawing.cursor ? `cursor: ${drawing.cursor.label}` : '');
+    traceEl.textContent = latestInfo.trace_name || activeSel.trace.split(/[\\/]/).pop();
+    traceEl.title = activeSel.trace;
+    traceCopyEl.textContent = '⧉';
+    rangeEl.textContent = drawing.range;
+    cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
+    cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
-    showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
+    showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
     if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
@@ -695,8 +800,15 @@ function boot() {
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
+    markRows();
+    shown = drawing;
+    hideTip();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
+  traceCopyEl?.addEventListener('click', () => {
+    const activeSel = committed ? committed.sel : selection;
+    copyText(activeSel.trace).then((outcome) => { traceCopyEl.textContent = outcome; });
+  });
   function fetchWindow(width) {
     if (windowController) windowController.abort();
     const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
@@ -794,7 +906,10 @@ function boot() {
     const res = toggleSignalInSelection(selection, signalName);
     if (!res.ok) { picker.showMsg(res.reason); return; }
     picker.showMsg('');
-    selection = res.selection; selSeq += 1;
+    applySelection(res.selection);
+  }
+  function applySelection(next) {
+    selection = next; selSeq += 1; rowNotice = ''; clearRows();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     picker.refresh();
@@ -818,7 +933,22 @@ function boot() {
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
     drag = null; delete canvasEl.dataset.dragging;
   };
-  const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
+  const canvasPoint = (e) => {
+    const box = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  };
+  function showTip(e) {
+    const { x, y } = canvasPoint(e);
+    const text = !drag && shown ? denseTipAt(shown, x, y) : null;
+    if (text === null) { hideTip(); return; }
+    // Measured at the left edge so its width is not squeezed by the right one.
+    tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
+    const [tw, th] = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
+    tipEl.style.left = `${Math.max(0, Math.min(x + 12, shown.width - tw))}px`;
+    // Below the pointer only when it fits both the canvas and the visible window.
+    const fits = y + 12 + th <= shown.height && e.clientY + 12 + th <= window.innerHeight;
+    tipEl.style.top = `${fits ? y + 12 : Math.max(0, y - 12 - th)}px`;
+  }
 
   function startSelection(sel, notices) {
     selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
@@ -854,11 +984,13 @@ function boot() {
     if (!isReady() || !e.deltaY) return;
     e.preventDefault();
     const w = currentWidth();
-    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasX(e.clientX) / w, e.deltaY < 0 ? 0.5 : 2));
+    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasPoint(e).x / w, e.deltaY < 0 ? 0.5 : 2));
   }, { passive: false });
   zoomInBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); });
   zoomOutBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); });
   fitBtn.addEventListener('click', () => { if (isReady()) navigateTo(fitWindow(latestInfo.end_tick)); });
+  canvasEl.addEventListener('pointermove', showTip);
+  canvasEl.addEventListener('pointerleave', hideTip);
   canvasEl.addEventListener('pointerdown', (e) => {
     if (!isReady() || e.button !== 0) return;
     drag = { pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
@@ -869,6 +1001,7 @@ function boot() {
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
     drag.moved = true; canvasEl.dataset.dragging = 'true';
+    hideTip();
     navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
   });
   window.addEventListener('pointerup', (e) => {
@@ -876,15 +1009,33 @@ function boot() {
     const wasDrag = drag.moved;
     endDrag(e.pointerId);
     if (!wasDrag && isReady()) {
-      const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
+      const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
       placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
   canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  document.addEventListener('click', (e) => {
+    const label = e.target.closest('.wave-label');
+    if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
+    if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
+    // A canvas click places the cursor, so it keeps the selection.
+    else if (!e.target.closest('.wave-row-menu, button, input, a, canvas')) clearRows();
+  });
+  document.addEventListener('contextmenu', (e) => {
+    const label = e.target.closest('.wave-label');
+    if (!label || !rowsEditable()) { menuEl.hidden = true; return; }
+    e.preventDefault();
+    const idx = Number(label.dataset.row);
+    if (!pickedRows().has(idx)) pickRow(idx, {});
+    menuEl.hidden = false;
+    menuEl.style.left = `${Math.max(0, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth))}px`;
+    menuEl.style.top = `${Math.max(0, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight))}px`;
+  });
   window.addEventListener('keydown', (e) => {
     if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape') clearRows(); // also from the Signals filter
     const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
     const span = viewEnd - viewStart;
@@ -896,6 +1047,7 @@ function boot() {
     else if (e.key === '+' || e.key === '=') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); }
     else if (e.key === '-' || e.key === '_') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); }
     else if (e.key === '0' || e.key === 'f' || e.key === 'F') { e.preventDefault(); navigateTo(fitWindow(latestInfo.end_tick)); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removePickedRows(); }
   });
 
   window.addEventListener('booley-theme-change', () => redraw());

@@ -223,9 +223,7 @@ def test_coverage_job_exactly_verifies_before_combining() -> None:
     assert manifest_download["with"]["path"] == "${{ runner.temp }}/shards"
     assert manifest_download["with"].get("merge-multiple", False) is False
     # The verifier proves exactly the selections the coverage-shards matrix produced.
-    assert f"--group coverage --shard-count {COVERAGE_SHARD_COUNT}" in coverage_verifier[
-        "run"
-    ].replace("\n", " ")
+    assert f"--shard-count {COVERAGE_SHARD_COUNT}" in coverage_verifier["run"].replace("\n", " ")
     assert raw_download["with"]["path"] == "${{ runner.temp }}/coverage"
     assert raw_download["with"]["merge-multiple"] is True
     assert coverage_steps.index(manifest_download) < coverage_steps.index(coverage_verifier)
@@ -465,9 +463,9 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     assert download["with"]["path"] == "${{ runner.temp }}/linux-shards"
     assert prove["env"]["LINUX_SHARD_COUNT"] == "${{ needs.changes.outputs.linux_shard_count }}"
     assert groups == ["linux-3.11"]
-    assert f'--root "${{RUNNER_TEMP}}/linux-shards" --group {groups[0]}' in command
+    assert '--root "${RUNNER_TEMP}/linux-shards"' in command
     assert '--shard-count "${LINUX_SHARD_COUNT}"' in command
-    for artifact in ("shard-coverage-0", "coverage-shard-0", "pytest-timing-ubuntu-3.11-full"):
+    for artifact in ("shard-coverage-1", "coverage-shard-1"):
         assert not any(
             fnmatch.fnmatch(artifact, step.get("with", {}).get("pattern", "")) for step in steps
         )

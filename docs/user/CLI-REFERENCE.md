@@ -355,7 +355,6 @@ Explain the results of one Coverage Record: which coverage holes remain and what
 | `--report-dir REPORT_DIR` | Directory to write this run's reports to |
 | `--instruction INSTRUCTION` | Freeform instruction for the Specialist (e.g. distilled plan) |
 | `--transcript-dir TRANSCRIPT_DIR` | Directory for Specialist transcript output |
-| `--max-turns MAX_TURNS` | Maximum Specialist conversation turns (Claude Code only; not supported on Codex) |
 | `--record RECORD` | Exact canonical coverage.json path |
 | `--timeout DURATION` | Specialist model-call timeout; minimum 10m (600s), shorter values are raised to the minimum. Use seconds, 30m, or 1h30m. |
 
@@ -368,7 +367,6 @@ Have an AI reviewer discover findings in the --scope files with one review focus
 | `--report-dir REPORT_DIR` | Directory to write this run's reports to |
 | `--instruction INSTRUCTION` | Freeform instruction for the Specialist (e.g. distilled plan) |
 | `--transcript-dir TRANSCRIPT_DIR` | Directory for Specialist transcript output |
-| `--max-turns MAX_TURNS` | Maximum Specialist conversation turns (Claude Code only; not supported on Codex) |
 | `--scope SCOPE` | Comma-separated review files. RTL: .v, .vh, .sv, .svh. TB: .v, .vh, .sv, .svh, .py and C/C++ (.c, .cc, .cpp, .cxx, .h, .hh, .hpp, .hxx). |
 | `--base COMMIT` | Review only the change to --scope files since the merge-base of COMMIT and HEAD (uncommitted changes included), rather than whole files; any pre-existing issues encountered in the changed code are listed separately as non-blocking observations |
 | `--category {rtl,tb}` | Review category: rtl or tb |

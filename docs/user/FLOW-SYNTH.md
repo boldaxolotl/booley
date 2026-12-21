@@ -46,7 +46,7 @@ the baseline build too:
 | `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
-| `advanced_settings_yosys`, `advanced_settings_openroad` | the expert options | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
+| `advanced_settings_yosys`, `advanced_settings_openroad` | expert options (`booley flow synth --help`) | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
 | none | `--baseline <git-ref>` | Also synthesize the Target at that revision and add the change in percent to every row. Its timing reports are kept beside the current run's; the JSON report names both. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
 | none | `--no-cache` | Run OpenROAD even when [its results could be reused](#reusing-earlier-runs), and store the new results instead. |
 
@@ -99,7 +99,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision, plus `reused` and `measurement_run_id`), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. `synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
+| `targets/<target>.json` | The Target's results as JSON: the numbers of the table, the structure counts and, with `--baseline`, the baseline's numbers. `synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
 | `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |
@@ -112,8 +112,7 @@ has used it for 14 days (`[retention] build_trees_days`; see
 [Cleaning up build folders](FLOW_REFERENCE.md#cleaning-up-build-folders)).
 
 `build/flow-reports/synth_<target>.json`, next to `synth/`, is a copy of the
-latest run's `targets/<target>.json`. A VLNV-qualified Target selector becomes
-a sanitized file name with a hash suffix.
+latest run's `targets/<target>.json`.
 
 | Verdict | Meaning | Exit |
 |---|---|---:|
@@ -149,9 +148,21 @@ silently become an always-driven signal.
 
 ### Finding where the area is
 
-Ask the agent to synthesize with `--no-flatten`, then check the
-`design hierarchy` section of `run.log` for mapped area by module. Keeping
-hierarchy with `slang` is experimental.
+Ask the agent to rerun the synthesis with `--no-flatten` and read the
+breakdown the run prints below its result row. It lists up to 10 modules,
+largest first, with each module's own cells times its instances in kGE and
+µm², its share of the design, and its instance count when above 1:
+
+```text
+  lite: NOTE -- area by module, pre-placement Yosys mapped area with hierarchy kept (differs from a flattened run and, in physical mode, from the Area column):
+    leaf: 0.1 kGE (80.864 µm²), 72.4%, 4 instances
+    dut: 0.0 kGE (18.088 µm²), 16.2%
+    mid: 0.0 kGE (12.768 µm²), 11.4%, 2 instances
+```
+
+The numbers are Yosys mapped area before placement, so they differ from a
+flattened run and, in physical mode, from the Area column. Keeping hierarchy
+with `slang` is experimental.
 
 ### Measuring the logic that feeds critical endpoints
 
@@ -267,9 +278,9 @@ set_false_path -from [get_ports test_mode_i]
 
 Files load in the order the Target lists them. A Target without SDC stops with
 an error before synthesis starts, and one whose SDC creates no clock stops
-with an `ERROR` when the constraints are read. Booley sets no fanout limit: the library's limit applies, or 50 when it
-sets none. If very high-fanout nets dominate timing, set your own with
-`set_max_fanout <n> [current_design]`.
+with an `ERROR` when the constraints are read. Booley sets no fanout limit: the
+library's limit applies, or 50 when it sets none. If very high-fanout nets
+dominate timing, set your own with `set_max_fanout <n> [current_design]`.
 
 ## Optimization profiles
 
@@ -293,23 +304,18 @@ time. `--ppa-profile` replaces any expert settings on the Target for that run,
 so you see the clean profile.
 
 For tuning experiments, expert options override single settings of the
-profile. Pass them for one run, or set them on the Target: drop the leading
-`--`, write the name with underscores, and nest it under the table the
-second column names.
-
-| Option | Target table | What it changes | Default |
-|---|---|---|---|
-| `--abc-recipe <default\|balanced\|fast>` | `advanced_settings_yosys` | Logic-optimization script used during mapping. `fast` is a shortened `balanced` script; it does not map for speed. | From the profile |
-| `--abc-script <script>` | `advanced_settings_yosys` | Your own ABC commands in place of a recipe, starting with `+` (for example `+strash;map`). Write `{D}` where the delay target goes, comma-separated (for example `+strash;map,{D}`); without `{D}` the script ignores `--abc-delay-ps`. Cannot be combined with `--abc-recipe`. | None |
-| `--generic-abc-before-mapping` / `--no-generic-abc-before-mapping` | `advanced_settings_yosys` | Adds a generic logic-optimization pass before mapping. | Off |
-| `--abc-delay-ps <ps>` | `advanced_settings_yosys` | Delay target for mapping, in ps. Every profile maps with it; a custom `--abc-script` uses it only where the script contains `{D}`. | None |
-| `--utilization-pct <percent>` | `advanced_settings_openroad` | Share of the floorplan that cells fill. | From the profile |
-| `--placement-density <fraction>` | `advanced_settings_openroad` | Target density for placement. | From the profile |
-| `--repair-setup` / `--no-repair-setup` | `advanced_settings_openroad` | Repairs setup violations after placement. | On |
-| `--repair-hold` / `--no-repair-hold` | `advanced_settings_openroad` | Repairs hold violations. | Off |
-| `--gate-cloning` / `--no-gate-cloning` | `advanced_settings_openroad` | Lets setup repair duplicate gates. | From the profile |
-| `--setup-margin-ns <ns>` | `advanced_settings_openroad` | Extra setup slack that repair aims for, in ns. | From the profile |
-| `--repair-tns-percent <percent>` | `advanced_settings_openroad` | Share of violating endpoints that setup repair works on. | From the profile |
+profile. A custom `--abc-script` starts with `+` and needs `{D}` where the
+delay target goes (`+strash;map,{D}`); without it the script ignores
+`--abc-delay-ps`. `--abc-recipe fast` is a shortened `balanced` script and
+does not map for speed. `booley flow synth --help` and the
+[CLI reference](CLI-REFERENCE.md#booley-flow-synth) list the expert options.
+Pass one for a single run, or set it on the Target: drop the leading
+`--`, write the name with underscores, and nest the Yosys mapping options
+(`abc_*` and `generic_abc_before_mapping`) under `advanced_settings_yosys` and
+the placement and repair options under `advanced_settings_openroad`. An option
+given for one run beats the Target's `flow_options`. `--ppa-profile` for one
+run drops the Target's expert settings, while expert options on the same
+command line still apply.
 
 ```yaml
 flow_options:
@@ -329,25 +335,18 @@ otherwise the comparison mixes two recipes.
 ## Reusing earlier runs
 
 In physical mode Yosys always runs. OpenROAD, usually the slow part, is skipped
-when everything it reads matches this Target's last completed run in this
-checkout: the exact netlist Yosys wrote, the generated OpenROAD script, the
-library and SDC contents, the OpenROAD build, the Sandbox image, Booley's own
-build and OpenROAD's environment. That run's OpenROAD results are then used
-as this run's. A comment-only or testbench-only RTL edit usually gives the same
-netlist and reuses; a changed clock period, or any logic change that alters
-the netlist, runs OpenROAD again.
-
-A reused run prints `<target>: REUSED -- OpenROAD results reused from run <id>
-(<time>)`, its `run.log` ends with a `BOOLEY_OPENROAD_REUSED` line, and its
-JSON report has an `openroad_reuse` entry naming the producing run. The numbers
-are that run's, and the result counts like a fresh one.
-SDC files that use Tcl beyond plain constraint commands (variables, `set`,
-`expr`, `source`, `;`) always run OpenROAD, as do runs outside the Sandbox,
-a library that includes other files, and a preloaded library (`LD_PRELOAD`). The stored results survive
-cleaning the Target's build directory, but Booley also deletes them once no run
-has used the Target for 14 days. Pass `--no-cache`, or ask the agent
-for a fresh run, to run OpenROAD anyway, run `--baseline` fresh instead of
-reusing a stored Measurement Run, and replace the stored OpenROAD results.
+when everything it reads (the netlist Yosys wrote, the library and SDC, the
+tool and image versions) matches this Target's last completed run in this
+checkout. The run then says it was reused and reports that run's numbers, which
+count like a fresh run. A comment-only or testbench-only RTL edit usually gives
+the same netlist and reuses; a changed clock period, or any logic change that
+alters the netlist, runs OpenROAD again. An SDC with Tcl beyond plain
+constraint commands, a run outside the Sandbox, a library that includes other
+files, and a preloaded library (`LD_PRELOAD`) always run OpenROAD. Booley
+deletes the stored results once no run has used the Target for 14 days. Pass
+`--no-cache`, or ask the agent for a fresh run, to run OpenROAD anyway, run
+`--baseline` fresh instead of reusing a stored Measurement Run, and replace the
+stored results.
 
 ## Fast logical estimates
 
