@@ -278,9 +278,10 @@ those edits; inspect the exact changes in `git diff` or pull request review.
 ## Base runs
 
 The Base is the merge-base of your commit with the default branch; `--base`
-names another one. A base run is an ordinary stored run of the Base's tree.
-Booley never starts one by itself and it never decides a verdict. When one
-exists, the report adds the Δ column and warns where a metric got worse.
+names another one; a commit that is not an ancestor of yours is replaced by
+its merge-base with yours. A base run is an ordinary stored run of the Base's
+tree. Booley never starts one by itself and it never decides a verdict. When
+one exists, the report adds the Δ column and warns where a metric got worse.
 
 Without one, the report prints the command to create it:
 `booley measure --all <base>`. A commit on the default branch's own history
