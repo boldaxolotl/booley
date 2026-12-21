@@ -107,8 +107,15 @@ def _focus_list(role: str) -> str:
     return ", ".join(_FOCUSES[role])
 
 
+_FOCUS_ERROR: Final = "focus"
+_REQUIRED: Final = {
+    "missing": "is required: list the globs the entry covers",
+    "too_short": "must not be empty",
+}
+
+
 def _focus_check(role: str) -> AfterValidator:
-    """A validator that accepts only the focuses of *role*, with today's wording."""
+    """A validator that accepts only the focuses of *role*; the other role's get their own message."""
     other = "tb" if role == "rtl" else "rtl"
 
     def check(item: str) -> str:
@@ -192,16 +199,11 @@ class _PathEntry(BaseModel):
 
 
 _ModelT = type[_Holder] | type[_Review] | type[_PathEntry]
-_FOCUS_ERROR: Final = "focus"
-_REQUIRED: Final = {
-    "missing": "is required: list the globs the entry covers",
-    "too_short": "must not be empty",
-}
 
 
 @dataclass(frozen=True)
 class _Checked:
-    """A table that is a table: the keys that passed and the errors, by report phase."""
+    """The keys of a table that passed, and its errors grouped by report phase."""
 
     kept: dict[str, Any]  # focus lists without their bad items; a key with another error is out
     unknown: list[ReviewsLoadError]
