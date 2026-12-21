@@ -172,6 +172,7 @@ from .implementation_report import (
     synth_metrics_from_baseline_payload,
 )
 from .recipe import (
+    effective_synth_mode,
     resolve_synth_mode,
     sv2v_inputs,
     synthesis_recipe_snapshot,
@@ -1243,6 +1244,8 @@ def _build_report_dict(
         report["unconstrained"] = metrics.unconstrained.to_detail()
     if metrics.openroad_reuse:
         report["openroad_reuse"] = dict(metrics.openroad_reuse)
+    if "synth_mode_override" in metrics.recipe_snapshot:
+        report["synth_mode_override"] = dict(metrics.recipe_snapshot["synth_mode_override"])
     if baseline_metrics and baseline_ref:
         report["baseline"] = _baseline_report_detail(
             baseline_metrics,
@@ -1355,7 +1358,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         "frontend, synth_mode, and advanced_settings_yosys/advanced_settings_openroad "
         "recipe knobs belong in the selected .core Target's flow_options. "
         "Per-call flags can override ppa_profile, flatten, frontend, and expert "
-        "backend settings; synth_mode remains Target-owned. [flows.synth] in "
+        'backend settings. synth_mode: "logical" lowers a physical Target to Yosys-only '
+        "synthesis for one call (mapped area and estimated Fmax): use it for area-only "
+        "exploration, and run physical for timing, Fmax, changes on the critical path, "
+        'and anything measured; "physical" on a logical Target is refused. '
+        "[flows.synth] in "
         "booley.toml is only for enablement, verdict, and report "
         "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
         "timing_report_paths."
@@ -1580,7 +1587,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return tool_phases(SynthMode.PHYSICAL, "sv2v")
         try:
             options = catalog.inspect(handle).flow_options
-            mode = resolve_synth_mode(options, target=handle.selector)
+            mode = effective_synth_mode(
+                resolve_synth_mode(options, target=handle.selector),
+                self.args.synth_mode,
+                target=handle.selector,
+            )
             frontend = (
                 resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
             )
@@ -2676,6 +2687,16 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     def _target_note_lines(self, tgt: str, cur: SynthMetrics) -> list[str]:
         """Render the notes (everything but the table row) for one target."""
         lines: list[str] = []
+        if "synth_mode_override" in cur.recipe_snapshot:
+            lines.append(
+                note_line(
+                    tgt,
+                    "OVERRIDE",
+                    "synth_mode logical for this run; the Target declares physical. "
+                    "Mapped area and estimated Fmax only; run physical for timing, "
+                    "Fmax and anything measured",
+                )
+            )
         if cur.passed:
             detail = self._format_detail_note(tgt, cur)
             if detail:

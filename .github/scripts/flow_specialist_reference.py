@@ -92,7 +92,10 @@ _FLOW_KEY_CONTROLS: dict[str, str] = {
         "output summarizes unselected skips; the complete XML and JSON results are always retained"
     ),
     "synth": (
-        f"{_BASELINE_CONTROL}; physical Targets must own an SDC fileset that creates a clock"
+        f"{_BASELINE_CONTROL}; physical Targets must own an SDC fileset that creates a clock; "
+        "`--synth-mode logical` screens a physical Target with Yosys only (area-only "
+        "exploration), so run physical for timing, Fmax, critical-path changes, and "
+        "anything measured"
     ),
 }
 

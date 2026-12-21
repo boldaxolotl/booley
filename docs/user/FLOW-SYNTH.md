@@ -41,7 +41,7 @@ the baseline build too:
 
 | Target setting | Option for one run | Effect |
 |---|---|---|
-| `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
+| `synth_mode` | `--synth-mode logical` | `physical` (default) runs placement and timing; `logical` stops after mapping. The option lowers a physical Target to logical for one run; it cannot raise a logical Target. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
@@ -99,7 +99,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results as JSON: the numbers of the table, the structure counts and, with `--baseline`, the baseline's numbers. |
+| `targets/<target>.json` | The Target's results as JSON: the numbers of the table, the structure counts and, with `--baseline`, the baseline's numbers. `synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
 | `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |
@@ -359,9 +359,13 @@ warning, and the Crit path column reads `logical estimate`. The area and cell
 count leave out the buffers and larger cells that timing repair adds in
 physical mode.
 Use logical mode for quick area trends on large designs, and physical mode
-whenever timing matters. The mode belongs to the Target. There is
-no per-call `--synth-mode` option, so keep one Target per mode if you need
-both.
+whenever timing matters. `--synth-mode logical` runs one logical pass on a
+physical Target. Screen with it for area-only exploration. Run physical for
+timing, Fmax, changes on the critical path, and anything you measure or report.
+The run still needs the Target's SDC and checks the Target's OpenROAD settings,
+but does not apply them; a physical run afterward is unaffected. With
+`--baseline`, the baseline runs logical too and a stored Measurement Run is
+not reused.
 
 ## Large memories
 
