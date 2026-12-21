@@ -1,0 +1,31 @@
+name: Stage pytest durations
+description: Put this run's durations snapshot where a sharded pytest step reads it.
+
+inputs:
+  available:
+    description: "'true' when this run staged a pytest-durations-input artifact."
+    required: true
+  system:
+    description: Which durations file the shard splits with (linux or windows).
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Download this run's pytest durations
+      if: inputs.available == 'true'
+      uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+      with:
+        name: pytest-durations-input
+        path: ${{ runner.temp }}/durations
+
+    # Without a file, pytest-split weighs every test equally.
+    - name: Place the shard's durations file
+      shell: bash
+      env:
+        SYSTEM: ${{ inputs.system }}
+      run: |
+        mkdir -p "${RUNNER_TEMP}/shard"
+        if [ -f "${RUNNER_TEMP}/durations/${SYSTEM}.json" ]; then
+          cp "${RUNNER_TEMP}/durations/${SYSTEM}.json" "${RUNNER_TEMP}/shard/durations.json"
+        fi
