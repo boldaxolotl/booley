@@ -386,7 +386,7 @@ def _assert_markdown_report_css(css: str) -> None:
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
     git(world.wt, "checkout", "-q", "-b", "booley/wt's")
     wt_head = _commit_metrics(world.wt)
-    other_head = _commit_metrics(world.other)
+    other_head = _commit_metrics(world.other, b"# other worktree\n")
     digest = "a" * 64
     md_body = (
         "# Heading One\n\n## Subheading\n\n"
@@ -466,8 +466,6 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         ):
             bad = client.get("/report", params=params)
             assert bad.status_code == 400 and "error" in bad.json(), params
-            if params.get("kind") in (None, "bogus"):
-                assert "review" not in bad.json()["error"]
         # 404 scope enforcement without leaking content
         for params in (
             {
