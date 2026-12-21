@@ -1,50 +1,34 @@
-#!/usr/bin/env python3
-"""Run pytest, then rerun its few failed tests once, serially, in a new process.
+"""Pytest plugin: record pytest-rerunfailures reruns as flake-ledger hits.
 
-Usage: ``ci_pytest_rerun.py --junitxml J --basetemp B [--coverage-file F] pytest <args>``.
-The wrapper owns ``--junitxml`` and ``--basetemp`` for both runs. The step
-passes only when every failed test passes again or is quarantined in
-``tests/flaky_quarantine.py``; see ``.github/ci/README.md``.
+The CI pytest steps load it with ``-p ci_pytest_rerun --reruns=1``. A test that
+fails and then passes gets a ``flakyFailure``/``flakyError`` child in its JUnit
+``testcase``; a test listed in ``tests/flaky_quarantine.py`` that fails again
+gets ``quarantinedFailure``/``quarantinedError`` and does not fail the run. See
+``.github/ci/README.md#rerun-of-failed-tests``.
 """
 
 from __future__ import annotations
 
-import argparse
 import os
 import runpy
-import subprocess
-import sys
-from collections.abc import Collection
+from collections import defaultdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 from xml.etree import ElementTree
 
-#: A run with more failed tests than this is a likely deterministic break: no rerun.
-MAX_RERUN_FAILURES = 5
-# xdist and pytest-split options the serial rerun drops: splitting the failed ids
-# again would deselect some, and storing durations would overwrite the shard's.
-_SHARD_OPTIONS = frozenset(
-    {"-n", "--dist", "--splits", "--group", "--splitting-algorithm", "--durations-path"}
-)
-_SHARD_FLAGS = frozenset({"--store-durations", "--clean-durations"})
+import pytest
+from _pytest.junitxml import bin_xml_escape, xml_key
+
+if TYPE_CHECKING:
+    from xdist.workermanage import WorkerController
+
 #: The one list of quarantined tests, relative to the checkout root.
 QUARANTINE_REGISTRY = Path("tests/flaky_quarantine.py")
 
-_FAILURE_TAGS = {"failure": "flakyFailure", "error": "flakyError"}
-_RERUN_TAGS = {"failure": "rerunFailure", "error": "rerunError"}
 #: The children of a ``testcase`` that record a failure which passed on the rerun.
-FLAKY_TAGS = frozenset(_FAILURE_TAGS.values())
-_QUARANTINED_TAGS = {"failure": "quarantinedFailure", "error": "quarantinedError"}
+FLAKY_TAGS = frozenset({"flakyFailure", "flakyError"})
 #: Every child the flake ledger counts as a hit.
-HIT_TAGS = FLAKY_TAGS | frozenset(_QUARANTINED_TAGS.values())
-_Key = tuple[str, str]
-
-
-class RerunRefusedError(Exception):
-    """The first run's failure is not a few test results, so no rerun starts."""
-
-
-def _failure_children(case: ElementTree.Element) -> list[ElementTree.Element]:
-    return [child for child in case if child.tag in _FAILURE_TAGS]
+HIT_TAGS = FLAKY_TAGS | frozenset({"quarantinedFailure", "quarantinedError"})
 
 
 def load_quarantine(root: Path) -> tuple[object, ...]:
@@ -58,159 +42,6 @@ def quarantine_entry(entry: object) -> tuple[str, int] | None:
         case (str(test_id), int(issue)) if issue > 0 and not isinstance(issue, bool):
             return test_id, issue
     return None
-
-
-def node_id(classname: str, name: str, root: Path) -> str:
-    parts = classname.split(".")
-    for size in range(len(parts), 0, -1):
-        module = "/".join(parts[:size]) + ".py"
-        if (root / module).is_file():
-            return "::".join([module, *parts[size:], name])
-    raise RerunRefusedError(f"cannot map JUnit test {classname}::{name} to a file")
-
-
-def failed_ids(
-    exit_code: int, junit: Path, root: Path, *, coverage: bool = False
-) -> dict[_Key, str]:
-    """Map each failed JUnit test key to its node id, or refuse the rerun."""
-    if exit_code != 1:
-        raise RerunRefusedError(
-            f"pytest exited {exit_code}, not with test failures (interrupted, internal "
-            "error, usage or shard-selection error, or no tests)"
-        )
-    try:
-        tree = ElementTree.parse(junit)
-    except FileNotFoundError:
-        raise RerunRefusedError(f"no JUnit report at {junit}") from None
-    except ElementTree.ParseError as exc:
-        raise RerunRefusedError(f"malformed JUnit report at {junit}: {exc}") from None
-    failed = [case for case in tree.iter("testcase") if _failure_children(case)]
-    # A module's collection error has no classname; a class's one has, but says so.
-    broken = [
-        case.get("name", "")
-        for case in failed
-        if not case.get("classname")
-        or any(child.get("message") == "collection failure" for child in case)
-    ]
-    if broken:
-        raise RerunRefusedError(f"collection failed: {', '.join(broken)}")
-    keys = {(case.get("classname", ""), case.get("name", "")) for case in failed}
-    if not keys:
-        raise RerunRefusedError("pytest exited 1 but the JUnit report records no failed test")
-    if len(keys) > MAX_RERUN_FAILURES:
-        raise RerunRefusedError(
-            f"{len(keys)} tests failed, more than {MAX_RERUN_FAILURES} "
-            "(MAX_RERUN_FAILURES): likely a deterministic break"
-        )
-    if coverage and any(
-        "crashed while running" in child.get("message", "")
-        for case in failed
-        for child in _failure_children(case)
-    ):
-        raise RerunRefusedError(
-            "worker crashed: its coverage data is lost, so a rerun cannot restore the "
-            "shard's coverage"
-        )
-    return {key: node_id(*key, root) for key in sorted(keys)}
-
-
-def rerun_arguments(first: list[str], ids: list[str]) -> list[str]:
-    """Rebuild the pytest arguments for a serial run of *ids* without xdist or shard options."""
-    rest = list(first)
-    while rest and not rest[0].startswith("-"):
-        rest.pop(0)
-    kept: list[str] = []
-    index = 0
-    while index < len(rest):
-        arg = rest[index]
-        name, equals, _ = arg.partition("=")
-        option = name in _SHARD_OPTIONS or name.startswith("--ci-")
-        if arg == "-p" and rest[index + 1 : index + 2] == ["ci_shard_manifest"]:
-            index += 2
-        elif option:
-            index += 1 if equals else 2
-        elif arg.startswith("--dist=") or arg in _SHARD_FLAGS:
-            index += 1
-        else:
-            kept.append(arg)
-            index += 1
-    return [*kept, "-n", "0", *ids]
-
-
-def merge_rerun(first: Path, rerun: Path, keys: dict[_Key, str]) -> tuple[list[str], list[str]]:
-    """Record the rerun in the first report; return (passed ids, failed-again ids)."""
-    tree = ElementTree.parse(first)
-    after: dict[_Key, list[ElementTree.Element]] = {}
-    try:
-        for case in ElementTree.parse(rerun).iter("testcase"):
-            after.setdefault((case.get("classname", ""), case.get("name", "")), []).append(case)
-    except (FileNotFoundError, ElementTree.ParseError) as exc:
-        _say(f"No readable rerun report at {rerun}: {exc}")
-    passed: list[str] = []
-    again: list[str] = []
-    for suite in tree.iter("testsuite"):
-        for case in list(suite.iter("testcase")):
-            key = (case.get("classname", ""), case.get("name", ""))
-            if key not in keys or not _failure_children(case):
-                continue
-            reruns = after.get(key, [])
-            if reruns and not any(c.tag in {*_FAILURE_TAGS, "skipped"} for r in reruns for c in r):
-                _relabel(suite, case, _FAILURE_TAGS)
-            else:
-                _append_rerun_results(case, reruns)
-    for key, node_id in keys.items():
-        again_here = _still_failing(tree, key)
-        (again if again_here else passed).append(node_id)
-    tree.write(first, encoding="utf-8", xml_declaration=True)
-    return passed, again
-
-
-def _relabel(suite: ElementTree.Element, case: ElementTree.Element, tags: dict[str, str]) -> None:
-    """Rename the failure children of *case* and take them off the suite's counters."""
-    for child in _failure_children(case):
-        counter = "errors" if child.tag == "error" else "failures"
-        suite.set(counter, str(int(suite.get(counter, 0)) - 1))
-        child.tag = tags[child.tag]
-
-
-def quarantine_failures(junit: Path, keys: dict[_Key, str], held: Collection[str]) -> None:
-    """Record the failures of the *held* node ids as quarantined in the merged report."""
-    tree = ElementTree.parse(junit)
-    for suite in tree.iter("testsuite"):
-        for case in suite.iter("testcase"):
-            if keys.get((case.get("classname", ""), case.get("name", ""))) in held:
-                _relabel(suite, case, _QUARANTINED_TAGS)
-    tree.write(junit, encoding="utf-8", xml_declaration=True)
-
-
-def _still_failing(tree: ElementTree.ElementTree, key: _Key) -> bool:
-    return any(
-        _failure_children(case)
-        for case in tree.iter("testcase")
-        if (case.get("classname", ""), case.get("name", "")) == key
-    )
-
-
-def _append_rerun_results(case: ElementTree.Element, reruns: list[ElementTree.Element]) -> None:
-    added = False
-    for rerun in reruns:
-        for child in rerun:
-            if child.tag == "skipped":
-                message = f"skipped on rerun: {child.get('message', '')}"
-                ElementTree.SubElement(case, "rerunFailure", {"message": message})
-            elif child.tag in _FAILURE_TAGS:
-                copy = ElementTree.SubElement(case, _RERUN_TAGS[child.tag], dict(child.attrib))
-                copy.text = child.text
-            else:
-                continue
-            added = True
-    if not added:
-        ElementTree.SubElement(case, "rerunError", {"message": "no result in the rerun report"})
-
-
-def _run(argv: list[str], env: dict[str, str] | None = None) -> int:
-    """Run ``python -m <argv>``, streaming its output to the job log."""
-    return subprocess.run([sys.executable, "-m", *argv], env=env, check=False).returncode
 
 
 def _say(text: str) -> None:
@@ -228,69 +59,114 @@ def _warn(test_id: str, issue: int) -> None:
     print(f"::warning title=Quarantined test::{message}", flush=True)
 
 
-def _settle(
-    junit: Path, ids: dict[_Key, str], passed: list[str], again: list[str]
-) -> tuple[list[str], bool]:
-    """Report the rerun; return the ids that still block and whether any is quarantined."""
-    owners: dict[str, int] = {}
-    if again:
-        entries = map(quarantine_entry, load_quarantine(Path.cwd()))
-        owners = dict(entry for entry in entries if entry is not None)
-    held = {test_id: owners[test_id] for test_id in again if test_id in owners}
-    if held:
-        quarantine_failures(junit, ids, held)
-    for test_id in passed:
-        _say(f"Passed on rerun: `{test_id}`")
-    for test_id in again:
-        if test_id in held:
-            _warn(test_id, held[test_id])
+def _element(report: pytest.TestReport, kind: str) -> ElementTree.Element:
+    """The JUnit child *kind* (``flaky`` or ``quarantined``) that records *report*'s failure."""
+    crash = getattr(report.longrepr, "reprcrash", None)
+    lines = report.longreprtext.splitlines()
+    message: str = crash.message if crash is not None else (lines[-1] if lines else "")
+    element = ElementTree.Element(kind + ("Failure" if report.when == "call" else "Error"))
+    element.set("message", bin_xml_escape(message))  # a NUL in the text would break the XML
+    element.text = bin_xml_escape(report.longreprtext)
+    return element
+
+
+class _Rerun:
+    """Controller-side state: the kept rerun reports of each test and what they led to."""
+
+    def __init__(self, config: pytest.Config, owners: dict[str, int], coverage: bool) -> None:
+        self.config = config
+        self.owners = owners
+        self.coverage = coverage
+        self.reruns: defaultdict[str, list[pytest.TestReport]] = defaultdict(list)
+        self.failed: set[str] = set()  # tests whose current attempt failed or is rerun
+        self.skipped: set[str] = set()  # tests whose current attempt skipped
+        self.held: dict[str, int] = {}
+        self.passed: list[str] = []
+        self.skipped_again: list[str] = []
+        self.dead_workers: list[str] = []
+
+    def _record(self, report: pytest.TestReport, element: ElementTree.Element) -> None:
+        # pytest has no public API for extra ``testcase`` children: this is what its own
+        # ``record_xml_attribute`` fixture does. It must run before the writer finalizes
+        # the ``testcase`` at the teardown report, hence the ``tryfirst`` hook below.
+        xml = self.config.stash.get(xml_key, None)
+        if xml is not None:
+            reporter = xml.node_reporter(report)
+            reporter.record_testreport(report)
+            reporter.append(element)
+
+    def _hold(
+        self, node: str, report: pytest.TestReport, failure: pytest.TestReport, *, count: bool
+    ) -> None:
+        self.held[node] = self.owners[node]
+        self._record(report, _element(failure, "quarantined"))
+        xml = self.config.stash.get(xml_key, None)
+        if count and xml is not None:
+            xml.add_stats("passed")  # pytest's suite total counts only its own outcomes
+
+    @pytest.hookimpl(tryfirst=True)
+    def pytest_runtest_logreport(self, report: pytest.TestReport) -> None:
+        node = report.nodeid
+        if report.when == "setup":
+            self.failed.discard(node)
+            self.skipped.discard(node)
+        if report.outcome == "rerun":
+            self.reruns[node].append(report)
+            self.failed.add(node)
+        elif report.failed and node in self.owners and (node in self.reruns or node in self.held):
+            report.outcome = "quarantined"  # no failure for the run or the JUnit writer
+            if node not in self.held:  # a failing teardown after a held call adds nothing
+                self._hold(node, report, report, count=report.when != "teardown")
+        elif report.failed:
+            self.failed.add(node)
+        elif report.skipped:
+            self.skipped.add(node)
+        if report.when != "teardown" or node in self.failed or node in self.held:
+            return
+        kept = self.reruns.pop(node, [])
+        if not kept:
+            return
+        if node not in self.skipped:
+            self.passed.append(node)
+            for rerun in kept:
+                self._record(report, _element(rerun, "flaky"))
+        elif node in self.owners:  # a rerun that skips never passed
+            self._hold(node, report, kept[-1], count=False)
         else:
-            _say(f"Failed again: `{test_id}`")
-    return [test_id for test_id in again if test_id not in held], bool(held)
+            self.skipped_again.append(node)
+
+    @pytest.hookimpl(optionalhook=True)
+    def pytest_testnodedown(self, node: WorkerController, error: object) -> None:
+        # xdist: a worker that died, even after its last test, lost its coverage data.
+        if self.coverage and error is not None:
+            self.dead_workers.append(str(node.gateway.id))
+
+    def pytest_report_teststatus(self, report: pytest.TestReport) -> tuple[str, str, str] | None:
+        if report.outcome == "quarantined":
+            return "quarantined", "Q", "QUARANTINED"
+        return None
+
+    @pytest.hookimpl(trylast=True)
+    def pytest_sessionfinish(self, session: pytest.Session) -> None:
+        for test_id in self.passed:
+            _say(f"Passed on rerun: `{test_id}`")
+        for test_id in self.skipped_again:
+            _say(f"Skipped on rerun: `{test_id}`")
+        for test_id, issue in self.held.items():
+            _warn(test_id, issue)
+        if self.dead_workers:
+            _say(
+                f"Worker {', '.join(self.dead_workers)} crashed: "
+                "its coverage data is lost, so the job fails."
+            )
+        if (self.skipped_again or self.dead_workers) and session.exitstatus == pytest.ExitCode.OK:
+            session.exitstatus = pytest.ExitCode.TESTS_FAILED
 
 
-def main(argv: list[str] | None = None) -> int:
-    arguments = sys.argv[1:] if argv is None else argv
-    split = arguments.index("pytest")
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--junitxml", type=Path, required=True)
-    parser.add_argument("--basetemp", type=Path, required=True)
-    parser.add_argument("--coverage-file", type=Path)
-    own = parser.parse_args(arguments[:split])
-    first_args = arguments[split + 1 :]
-    junit: Path = own.junitxml
-    code = _run(["pytest", *first_args, "--junitxml", str(junit), "--basetemp", str(own.basetemp)])
-    if code == 0:
-        return 0
-    try:
-        ids = failed_ids(code, junit, Path.cwd(), coverage=own.coverage_file is not None)
-    except RerunRefusedError as refusal:
-        _say(f"Failed tests not rerun: {refusal}")
-        return code
-    _say(
-        f"Rerunning {len(ids)} failed tests serially in a new pytest process: {', '.join(ids.values())}"
-    )
-    rerun_junit = junit.with_name(f"{junit.stem}-rerun{junit.suffix}")
-    env = dict(os.environ)
-    if own.coverage_file is not None:
-        env["COVERAGE_FILE"] = f"{own.coverage_file}.rerun"
-    rerun_args = rerun_arguments(first_args, list(ids.values()))
-    base = f"{own.basetemp}-rerun"
-    rerun_code = _run(
-        ["pytest", *rerun_args, "--junitxml", str(rerun_junit), "--basetemp", base], env
-    )
-    passed, again = merge_rerun(junit, rerun_junit, ids)
-    blocking, quarantined = _settle(junit, ids, passed, again)
-    if own.coverage_file is not None:
-        # A killed rerun leaves no data file, so report its results before combining.
-        combine = ["coverage", "combine", "--append", f"--data-file={own.coverage_file}"]
-        if _run([*combine, env["COVERAGE_FILE"]]) != 0:
-            _say("Coverage data of the rerun could not be combined; failing the job.")
-            return code
-    # Exit 1 is "tests failed", which a quarantined failure alone explains.
-    green = not blocking and (rerun_code == 0 or (rerun_code == 1 and quarantined))
-    return 0 if green else rerun_code or 1
-
-
-if __name__ == "__main__":
-    raise SystemExit(main())
+def pytest_configure(config: pytest.Config) -> None:
+    if hasattr(config, "workerinput"):  # xdist workers forward their reports to the controller
+        return
+    entries = map(quarantine_entry, load_quarantine(Path.cwd()))
+    owners = dict(entry for entry in entries if entry is not None)
+    coverage = bool(config.getoption("cov_source", None))
+    config.pluginmanager.register(_Rerun(config, owners, coverage), "ci-pytest-rerun")

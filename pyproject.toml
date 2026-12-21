@@ -85,6 +85,9 @@ test = [
     "pytest-repeat==0.9.4",
     # Selects each sharded CI job's tests (--splits/--group) from recorded durations.
     "pytest-split==0.11.0",
+    # Reruns each failed test once in its own worker in the CI pytest steps
+    # (--reruns=1); .github/scripts/ci_pytest_rerun.py records the hits.
+    "pytest-rerunfailures==16.7",
     # Exact pin: pytest-cov owns xdist data collection/combining, while its
     # subprocess support depends on coverage.py's configured patch mechanism.
     "pytest-cov==7.1.0",
