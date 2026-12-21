@@ -175,8 +175,14 @@ fn positive_count(value: &str, flag: &str) -> Result<usize, String> {
 /// A plain integer too large for `usize` counts as the largest limit, so a
 /// session query caps it like any other stated limit above the cap.
 fn positive_limit(value: &str) -> Result<usize, String> {
+    let digits = value.strip_prefix('+').unwrap_or(value);
     match value.parse::<usize>() {
-        Err(error) if *error.kind() == std::num::IntErrorKind::PosOverflow => Ok(usize::MAX),
+        Err(error)
+            if *error.kind() == std::num::IntErrorKind::PosOverflow
+                && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok(usize::MAX)
+        }
         _ => positive_count(value, "--limit"),
     }
 }
@@ -1711,10 +1717,10 @@ fn option_value_count(subcommand: &clap::Command, token: &str) -> usize {
 }
 
 /// Rewrite `[@ALIAS | STORE] --grep PATTERN [options]` to
-/// `[@ALIAS] list [STORE] --signals=PATTERN [options]`, as the wrapper does.
+/// `[@ALIAS] list [STORE] --signals PATTERN [options]`, as the wrapper does.
 /// Only a first token that starts with `-` (after an existing store path, when
-/// no alias is given) is looked at; anything else is left to clap. `--signals=`
-/// keeps a pattern that starts with `-` a value.
+/// no alias is given) is looked at; anything else is left to clap. A pattern that
+/// starts with `-` is rejected by clap, as in the wrapper.
 fn expand_grep(
     args: &mut Vec<OsString>,
     at: usize,
@@ -1749,10 +1755,7 @@ fn expand_grep(
     if text(args, index).is_none() {
         return;
     }
-    let Some(pattern) = args
-        .get(index + 1)
-        .map(|pattern| pattern.to_string_lossy().into_owned())
-    else {
+    let Some(pattern) = args.get(index + 1).cloned() else {
         if !store {
             // The wrapper resolves the trace first, so a bad alias exits 1.
             registered_trace::resolve(alias).unwrap_or_else(|message| {
@@ -1764,7 +1767,7 @@ fn expand_grep(
         process::exit(2);
     };
     args.drain(index..index + 2);
-    args.insert(options, OsString::from(format!("--signals={pattern}")));
+    args.splice(options..options, [OsString::from("--signals"), pattern]);
     args.insert(at, OsString::from("list"));
 }
 

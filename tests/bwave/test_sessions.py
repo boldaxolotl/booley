@@ -585,6 +585,23 @@ def test_explicit_store_listing_keeps_a_larger_limit(wide_store):
 
 
 @pytest.mark.native_bwave
+def test_explicit_store_query_takes_a_limit_beyond_usize(wide_store):
+    """A store path is not capped, so a limit past ``usize`` must not overflow the held-value read."""
+    child = _native("signal", str(wide_store), "-s", "tb.clk", "-t", "2:2", "--limit", "9" * 25)
+
+    assert child.returncode == 0, child.stderr
+    assert "2 clk 0" in child.stdout
+
+
+@pytest.mark.native_bwave
+def test_a_limit_with_an_overflowing_prefix_stays_invalid(wide_store):
+    child = _native("list", str(wide_store), "--limit", "9" * 25 + "x")
+
+    assert child.returncode == 2
+    assert "--limit must be a positive integer" in child.stderr
+
+
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     ("args", "code", "stdout", "stderr"),
     [
@@ -593,6 +610,7 @@ def test_explicit_store_listing_keeps_a_larger_limit(wide_store):
         (["{store}", "--grep", "s999*"], 0, "s9999", ""),
         (["@dut", "--grep", "*"], 0, "", "limit (400) reached"),
         (["@dut", "--grep", "[oops"], 2, "", "invalid glob pattern"),
+        (["{store}", "--grep", "--wave"], 2, "", "unexpected argument '--wave'"),
         (["@dut", "--grep"], 2, "", "--grep requires a pattern argument"),
         (["@nope", "--grep", "s1"], 1, "", "No registered alias '@nope'"),
     ],
@@ -602,6 +620,7 @@ def test_explicit_store_listing_keeps_a_larger_limit(wide_store):
         "explicit",
         "list-default",
         "bad-glob",
+        "dash-pattern",
         "no-pattern",
         "unknown-alias",
     ],
