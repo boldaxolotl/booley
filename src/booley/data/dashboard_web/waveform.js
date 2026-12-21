@@ -9,6 +9,7 @@ const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
 const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
 const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
+const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -132,11 +133,27 @@ function toggleSignalInSelection(sel, signalName) {
   if (flat.some((r) => r.name === signalName)) {
     const nextRows = (sel.rows || []).filter((r) => r.name !== signalName);
     const nextGroups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter((r) => r.name !== signalName) })).filter((g) => g.rows.length > 0);
-    if (!nextRows.length && !nextGroups.length) return { ok: false, reason: 'At least one signal row must remain in the view.' };
+    if (!nextRows.length && !nextGroups.length) return { ok: false, reason: LAST_ROW_REASON };
     return { ok: true, action: 'removed', selection: { ...sel, rows: nextRows, groups: nextGroups } };
   }
   if (flat.length >= MAX_VIEW_ROWS) return { ok: false, reason: `Cannot add more than ${MAX_VIEW_ROWS} signal rows to a view.` };
   return { ok: true, action: 'added', selection: { ...sel, rows: [...(sel.rows || []), { name: signalName, radix: 'h', color: null }] } };
+}
+// `picked` holds flat row indexes: one signal may fill two rows with different radixes.
+function removeRowsFromSelection(sel, picked) {
+  const flat = allRows(sel), drop = new Set(picked);
+  let reason = '';
+  if (drop.size >= flat.length) {
+    if (flat.length === 1) return { ok: false, reason: LAST_ROW_REASON };
+    const keep = Math.min(...drop);
+    drop.delete(keep);
+    reason = `Kept "${flat[keep].name}": at least one signal row must remain in the view.`;
+  }
+  let i = 0;
+  const stays = () => !drop.has(i++);
+  const rows = (sel.rows || []).filter(stays);
+  const groups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter(stays) })).filter((g) => g.rows.length > 0);
+  return { ok: true, reason, selection: { ...sel, rows, groups } };
 }
 const signalDisplayName = (signalName, scopePath) => (scopePath && signalName.startsWith(`${scopePath}.`) ? signalName.slice(scopePath.length + 1) : signalName);
 function filterLoadedScopes(scopeCache, query) {
@@ -478,13 +495,14 @@ async function readResponse(response, parseBody) {
 function labelElements(sel, drawnRows) {
   const items = [], rowEl = (spec, drawn) => {
     const name = drawn ? drawn.name : spec.name, el = Object.assign(document.createElement('div'), { className: 'wave-label', title: name });
+    el.dataset.row = String(i);
     if (spec.color) el.dataset.color = spec.color;
     el.replaceChildren(Object.assign(document.createElement('span'), { className: 'wave-name', textContent: name }));
     return el;
   };
   let i = 0;
-  for (const r of sel.rows || []) items.push(rowEl(r, drawnRows?.[i++]));
-  for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) items.push(rowEl(r, drawnRows?.[i++])); }
+  for (const r of sel.rows || []) { items.push(rowEl(r, drawnRows?.[i])); i += 1; }
+  for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) { items.push(rowEl(r, drawnRows?.[i])); i += 1; } }
   return items;
 }
 function valueState(bits) {
@@ -639,6 +657,7 @@ function boot() {
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
+  let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '';
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -654,6 +673,49 @@ function boot() {
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
     onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
+  // Row indexes are valid only while the drawn rows are the pending selection's rows.
+  const rowsEditable = () => Boolean(committed) && committed.seq === selSeq;
+  const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
+  const markRows = () => {
+    const picked = pickedRows();
+    for (const el of namesEl.children) {
+      if (el.dataset.row === undefined) continue;
+      el.dataset.selected = String(picked.has(Number(el.dataset.row)));
+      el.setAttribute('aria-selected', el.dataset.selected);
+    }
+  };
+  const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
+  menuEl.setAttribute('role', 'menu');
+  const removeBtn = Object.assign(document.createElement('button'), { id: 'wave-row-remove', type: 'button', textContent: 'Remove' });
+  removeBtn.setAttribute('role', 'menuitem');
+  removeBtn.addEventListener('click', () => removePickedRows());
+  menuEl.appendChild(removeBtn);
+  document.querySelector('.wave-main').appendChild(menuEl);
+  const clearRows = () => { rowPick = { seq: 0, rows: new Set(), anchor: null }; menuEl.hidden = true; markRows(); };
+  function pickRow(idx, keys) {
+    const same = rowPick.seq === committed.seq;
+    let rows = new Set(same ? rowPick.rows : []), anchor = same ? rowPick.anchor : null;
+    if (keys.shiftKey && anchor !== null) {
+      const first = Math.min(anchor, idx);
+      rows = new Set(Array.from({ length: Math.abs(idx - anchor) + 1 }, (_, k) => first + k));
+    } else {
+      if (!keys.ctrlKey && !keys.metaKey) rows = new Set([idx]);
+      else if (!rows.delete(idx)) rows.add(idx);
+      anchor = idx;
+    }
+    rowPick = { seq: committed.seq, rows, anchor };
+    markRows();
+  }
+  function removePickedRows() {
+    const picked = pickedRows();
+    if (!picked.size) return;
+    const res = removeRowsFromSelection(selection, picked);
+    clearRows();
+    if (!res.ok) { rowNotice = res.reason; redraw(); return; }
+    picker.showMsg('');
+    applySelection(res.selection);
+    rowNotice = res.reason; // after applySelection, which clears the previous notice
+  }
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
     picker.hideAll();
@@ -667,7 +729,7 @@ function boot() {
       const oldCommittedSeq = committed.seq;
       selection = committed.sel; activeRecordId = committed.recordId;
       offeredLink = committed.link; offeredLinkSelSeq = offeredLink ? selSeq : 0;
-      cursorData = committed.cursorData || null;
+      cursorData = committed.cursorData || null; rowNotice = '';
       cursorDataSelSeq = cursorData ? selSeq : 0;
       if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
@@ -729,7 +791,7 @@ function boot() {
     cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
     cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
-    showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : [])]);
+    showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
     if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
@@ -738,6 +800,7 @@ function boot() {
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
+    markRows();
     shown = drawing;
     hideTip();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
@@ -843,7 +906,10 @@ function boot() {
     const res = toggleSignalInSelection(selection, signalName);
     if (!res.ok) { picker.showMsg(res.reason); return; }
     picker.showMsg('');
-    selection = res.selection; selSeq += 1;
+    applySelection(res.selection);
+  }
+  function applySelection(next) {
+    selection = next; selSeq += 1; rowNotice = ''; clearRows();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     picker.refresh();
@@ -950,8 +1016,26 @@ function boot() {
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
   canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  document.addEventListener('click', (e) => {
+    const label = e.target.closest('.wave-label');
+    if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
+    if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
+    // A canvas click places the cursor, so it keeps the selection.
+    else if (!e.target.closest('.wave-row-menu, button, input, a, canvas')) clearRows();
+  });
+  document.addEventListener('contextmenu', (e) => {
+    const label = e.target.closest('.wave-label');
+    if (!label || !rowsEditable()) { menuEl.hidden = true; return; }
+    e.preventDefault();
+    const idx = Number(label.dataset.row);
+    if (!pickedRows().has(idx)) pickRow(idx, {});
+    menuEl.hidden = false;
+    menuEl.style.left = `${Math.max(0, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth))}px`;
+    menuEl.style.top = `${Math.max(0, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight))}px`;
+  });
   window.addEventListener('keydown', (e) => {
     if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (e.key === 'Escape') clearRows(); // also from the Signals filter
     const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
     const span = viewEnd - viewStart;
@@ -963,6 +1047,7 @@ function boot() {
     else if (e.key === '+' || e.key === '=') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); }
     else if (e.key === '-' || e.key === '_') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); }
     else if (e.key === '0' || e.key === 'f' || e.key === 'F') { e.preventDefault(); navigateTo(fitWindow(latestInfo.end_tick)); }
+    else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removePickedRows(); }
   });
 
   window.addEventListener('booley-theme-change', () => redraw());
