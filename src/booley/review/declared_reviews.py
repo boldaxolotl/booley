@@ -25,11 +25,13 @@ import tomllib
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any, Final, Literal, cast, get_args
+from typing import Annotated, Any, ClassVar, Final, Literal, cast, get_args
+
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, ValidationError
+from pydantic_core import ErrorDetails, PydanticCustomError
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.core.boundary import is_str_list
 from booley.measurement.metrics_file import table_header
 from booley.runtime.pinned_history import FileCommitError, commit_config_dir, commit_file, raw_git
 from booley.specialists.reviewer import RTL_FOCUSES, TB_FOCUS_CATEGORIES
@@ -46,8 +48,6 @@ _FOCUSES: Final[Mapping[str, tuple[str, ...]]] = {
     "tb": tuple(sorted(TB_FOCUS_CATEGORIES)),
 }
 _ROLE_PHRASE: Final[Mapping[str, str]] = {"rtl": "an RTL", "tb": "a testbench"}
-_TABLE_KEYS: Final = ("rtl", "tb", "spec", "resolve", "exclude")
-_ENTRY_KEYS: Final = ("paths", "rtl", "tb", "spec", "resolve")
 
 
 @dataclass(frozen=True)
@@ -107,190 +107,269 @@ def _focus_list(role: str) -> str:
     return ", ".join(_FOCUSES[role])
 
 
-class _Reader:
-    """Validates a parsed ``reviews.toml`` and collects every load error."""
-
-    def __init__(self) -> None:
-        self.errors: list[ReviewsLoadError] = []
-
-    def error(self, table: str, key: str | None, message: str) -> None:
-        self.errors.append(ReviewsLoadError(table, key, message))
-
-    def _strings(self, header: str, key: str, value: object) -> tuple[str, ...] | None:
-        if not is_str_list(value):
-            self.error(header, key, "must be a list of strings")
-            return None
-        return tuple(dict.fromkeys(value))
-
-    def _focuses(self, header: str, role: str, value: object) -> tuple[str, ...] | None:
-        items = self._strings(header, role, value)
-        if items is None:
-            return None
-        other = "tb" if role == "rtl" else "rtl"
-        valid: list[str] = []
-        for item in items:
-            if item in _FOCUSES[role]:
-                valid.append(item)
-            elif item in _FOCUSES[other]:
-                self.error(
-                    header,
-                    role,
-                    f"{item!r} is {_ROLE_PHRASE[other]} focus, not {_ROLE_PHRASE[role]} focus; "
-                    f"use one of: {_focus_list(role)}",
-                )
-            else:
-                self.error(
-                    header, role, f"unknown focus {item!r}; use one of: {_focus_list(role)}"
-                )
-        return tuple(valid)
-
-    def _value(self, header: str, key: str, value: object) -> object | None:
-        """The checked *value* of *key*, or ``None`` after an error."""
-        if key in ("rtl", "tb"):
-            return self._focuses(header, key, value)
-        if key == "spec":
-            if isinstance(value, str) and value.strip():
-                return value
-            self.error(header, key, "must be a non-empty path string")
-        elif key == "resolve":
-            if value in _RESOLVES:
-                return value
-            self.error(header, key, f"must be one of: {', '.join(_RESOLVES)}")
-        else:  # exclude, paths
-            return self._strings(header, key, value)
-        return None
-
-    def values(
-        self, header: str, raw: Mapping[str, Any], allowed: tuple[str, ...]
-    ) -> dict[str, Any]:
-        """The valid values of the *allowed* keys in *raw*; each problem is an error."""
-        checked: dict[str, Any] = {}
-        for key, value in raw.items():
-            if key not in allowed:  # :meth:`table` reported it
-                continue
-            result = self._value(header, key, value)
-            if result is not None:
-                checked[key] = result
-        return checked
-
-    def table(self, header: str, value: object, allowed: tuple[str, ...]) -> dict[str, Any] | None:
-        """*value* as a table whose only keys are *allowed*, else ``None`` after an error."""
-        if not isinstance(value, dict):
-            self.error(header, None, "must be a table")
-            return None
-        table = cast(dict[str, Any], value)
-        for key in table:
-            if key not in allowed:
-                self.error(header, key, f"unknown key; use one of: {', '.join(allowed)}")
-        return table
-
-    def read(self, data: Mapping[str, Any]) -> tuple[TargetReviews, ...]:
-        defaults = self._defaults(data.get("defaults"))
-        tables: list[TargetReviews] = []
-        for key, value in data.items():
-            if key == "defaults":
-                continue
-            table = self._target(key, value, defaults)
-            if table is not None:
-                tables.append(table)
-        return tuple(tables)
-
-    def _defaults(self, value: object) -> dict[str, Any]:
-        if value is None:
-            return {}
-        table = self.table("[defaults]", value, ("review",))
-        if table is None or "review" not in table:
-            return {}
-        header = "[defaults.review]"
-        review = self.table(header, table["review"], _TABLE_KEYS)
-        return {} if review is None else self.values(header, review, _TABLE_KEYS)
-
-    def _target(
-        self, key: str, value: object, defaults: Mapping[str, Any]
-    ) -> TargetReviews | None:
-        table = self.table(table_header(key), value, ("review",))
-        if table is None or "review" not in table:
-            return None
-        header = table_header(key, "review")
-        review = self.table(header, table["review"], (*_TABLE_KEYS, "paths"))
-        if review is None:
-            return None
-        before = len(self.errors)
-        own = self.values(header, {k: v for k, v in review.items() if k != "paths"}, _TABLE_KEYS)
-        effective = {**_BUILT_IN}
-        inherited = {name for name in _TABLE_KEYS if name not in own and name in defaults}
-        effective.update({name: defaults[name] for name in inherited})
-        effective.update(own)
-        self._check_focus(header, effective, before)
-        entries = self._entries(key, review.get("paths", []), effective)
-        return TargetReviews(
-            key,
-            effective["rtl"],
-            effective["tb"],
-            effective["spec"],
-            effective["resolve"],
-            effective["exclude"],
-            entries,
-            frozenset(inherited),
-        )
-
-    def _check_focus(self, header: str, effective: Mapping[str, Any], before: int) -> None:
-        """Report a ``spec`` focus without a spec, or no focus at all, once."""
-        if "spec" in effective["rtl"] and effective["spec"] is None:
-            self.error(header, "spec", "the 'spec' focus needs a spec path; set spec")
-        if not effective["rtl"] and not effective["tb"] and len(self.errors) == before:
-            self.error(header, "rtl", "declares no focus; set rtl or tb")
-
-    def _entries(
-        self, key: str, raw: object, target: Mapping[str, Any]
-    ) -> tuple[PathReviews, ...]:
-        if not isinstance(raw, list):
-            self.error(table_header(key, "review"), "paths", "must be an array of tables")
-            return ()
-        entries: list[PathReviews] = []
-        for number, item in enumerate(cast(list[object], raw), 1):
-            entry = self._entry(entry_header(key, number), item, target)
-            if entry is not None:
-                entries.append(entry)
-        return tuple(entries)
-
-    def _entry(self, header: str, item: object, target: Mapping[str, Any]) -> PathReviews | None:
-        before = len(self.errors)
-        table = self.table(header, item, _ENTRY_KEYS)
-        if table is None:
-            return None
-        own = self.values(header, table, _ENTRY_KEYS)
-        if "paths" not in table:
-            self.error(header, "paths", "is required: list the globs the entry covers")
-        elif "paths" in own and not own["paths"]:
-            self.error(header, "paths", "must not be empty")
-        effective = {
-            "rtl": own.get("rtl", ()),
-            "tb": own.get("tb", ()),
-            "spec": own.get("spec", target["spec"]),
-            "resolve": own.get("resolve", target["resolve"]),
-        }
-        self._check_focus(header, effective, before)
-        if len(self.errors) != before:
-            return None
-        inherited = frozenset(name for name in ("spec", "resolve") if name not in own)
-        return PathReviews(
-            own["paths"],
-            effective["rtl"],
-            effective["tb"],
-            effective["spec"],
-            effective["resolve"],
-            inherited,
-        )
-
-
-_BUILT_IN: Final[Mapping[str, Any]] = {
-    "rtl": (),
-    "tb": (),
-    "spec": None,
-    "resolve": DEFAULT_RESOLVE,
-    "exclude": (),
+_FOCUS_ERROR: Final = "focus"
+_REQUIRED: Final = {
+    "missing": "is required: list the globs the entry covers",
+    "too_short": "must not be empty",
 }
+
+
+def _focus_check(role: str) -> AfterValidator:
+    """A validator that accepts only the focuses of *role*; the other role's get their own message."""
+    other = "tb" if role == "rtl" else "rtl"
+
+    def check(item: str) -> str:
+        if item in _FOCUSES[role]:
+            return item
+        if item in _FOCUSES[other]:
+            message = (
+                f"{item!r} is {_ROLE_PHRASE[other]} focus, not {_ROLE_PHRASE[role]} focus; "
+                f"use one of: {_focus_list(role)}"
+            )
+        else:
+            message = f"unknown focus {item!r}; use one of: {_focus_list(role)}"
+        raise PydanticCustomError(_FOCUS_ERROR, "{message}", {"message": message})
+
+    return AfterValidator(check)
+
+
+def _non_blank(path: str) -> str:
+    if not path.strip():  # not a ``pattern``: str.strip() also strips U+001C to U+001F
+        raise ValueError("blank")
+    return path
+
+
+_RtlFocus = Annotated[str, _focus_check("rtl")]
+_TbFocus = Annotated[str, _focus_check("tb")]
+_Spec = Annotated[str, AfterValidator(_non_blank)]
+_STRINGS: Final = "must be a list of strings"
+_SHARED_MESSAGES: Final[Mapping[str, str]] = {
+    "rtl": _STRINGS,
+    "tb": _STRINGS,
+    "exclude": _STRINGS,
+    "spec": "must be a non-empty path string",
+    "resolve": f"must be one of: {', '.join(_RESOLVES)}",
+}
+
+
+class _Holder(BaseModel):
+    """A ``[defaults]`` or ``[<target>]`` table: it holds only ``review``."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    messages: ClassVar[Mapping[str, str]] = {}
+
+    review: object = None
+
+
+class _Review(BaseModel):
+    """The keys of ``[defaults.review]``; the field defaults are the built-in values."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    messages: ClassVar[Mapping[str, str]] = _SHARED_MESSAGES
+
+    rtl: list[_RtlFocus] = []
+    tb: list[_TbFocus] = []
+    spec: _Spec | None = None
+    resolve: Resolve = DEFAULT_RESOLVE
+    exclude: list[str] = []
+
+
+class _TargetReview(_Review):
+    """The keys of ``[<target>.review]``; each ``paths`` item is read as a ``_PathEntry``."""
+
+    messages: ClassVar[Mapping[str, str]] = {
+        **_SHARED_MESSAGES,
+        "paths": "must be an array of tables",
+    }
+
+    paths: list[object] = []
+
+
+class _PathEntry(BaseModel):
+    """One ``[[<target>.review.paths]]`` entry; a key it leaves out reads from the Target."""
+
+    model_config = ConfigDict(extra="forbid", strict=True, frozen=True)
+    messages: ClassVar[Mapping[str, str]] = {**_SHARED_MESSAGES, "paths": _STRINGS}
+
+    paths: Annotated[list[str], Field(min_length=1)]
+    rtl: list[_RtlFocus] = []
+    tb: list[_TbFocus] = []
+    spec: _Spec | None = None
+    resolve: Resolve = DEFAULT_RESOLVE
+
+
+_ModelT = type[_Holder] | type[_Review] | type[_PathEntry]
+
+
+@dataclass(frozen=True)
+class _Checked:
+    """The keys of a table that passed, and its errors grouped by report phase."""
+
+    kept: dict[str, Any]  # focus lists without their bad items; a key with another error is out
+    unknown: list[ReviewsLoadError]
+    invalid: list[ReviewsLoadError]  # by the key's position in the file
+    required: list[ReviewsLoadError]  # entry ``paths`` missing or empty, after every value
+
+    def errors(self) -> list[ReviewsLoadError]:
+        return [*self.unknown, *self.invalid, *self.required]
+
+
+def _check(
+    model: _ModelT, header: str, raw: object, errors: list[ReviewsLoadError]
+) -> _Checked | None:
+    """Validate *raw* as *model*; ``None`` after a "must be a table" error appended to *errors*."""
+    try:
+        model.model_validate(raw)
+    except ValidationError as exc:
+        found = exc.errors()
+        if not found[0]["loc"]:
+            errors.append(ReviewsLoadError(header, None, "must be a table"))
+            return None
+        return _problems(model, header, cast(dict[str, Any], raw), found)
+    return _Checked(dict(cast(dict[str, Any], raw)), [], [], [])
+
+
+def _problems(
+    model: _ModelT, header: str, raw: dict[str, Any], found: list[ErrorDetails]
+) -> _Checked:
+    """Turn Pydantic's errors into the errors ``reviews.toml`` reports, in their order."""
+    position = {key: index for index, key in enumerate(raw)}
+    by_key: dict[str, list[ErrorDetails]] = {}
+    for error in found:
+        by_key.setdefault(str(error["loc"][0]), []).append(error)
+    fields = ", ".join(model.model_fields)
+    unknown: list[ReviewsLoadError] = []
+    invalid: list[ReviewsLoadError] = []
+    required: list[ReviewsLoadError] = []
+    kept = {key: value for key, value in raw.items() if key in model.model_fields}
+    for key in sorted(by_key, key=lambda name: position.get(name, len(position))):
+        group = by_key[key]
+        kinds = {error["type"] for error in group}
+        if kinds == {"extra_forbidden"}:
+            unknown.append(ReviewsLoadError(header, key, f"unknown key; use one of: {fields}"))
+        elif kinds <= _REQUIRED.keys():
+            required.append(ReviewsLoadError(header, key, _REQUIRED[group[0]["type"]]))
+            kept.pop(key, None)
+        elif kinds == {_FOCUS_ERROR}:
+            messages = dict.fromkeys(error["msg"] for error in group)
+            invalid.extend(ReviewsLoadError(header, key, message) for message in messages)
+            bad = {cast(int, error["loc"][1]) for error in group}
+            kept[key] = [item for index, item in enumerate(raw[key]) if index not in bad]
+        else:
+            invalid.append(ReviewsLoadError(header, key, model.messages[key]))
+            del kept[key]
+    return _Checked(kept, unknown, invalid, required)
+
+
+def _unique(values: object) -> tuple[str, ...]:
+    """The strings of a list read from the file, each once, in written order."""
+    return tuple(dict.fromkeys(cast(list[str], values)))
+
+
+def _check_focus(
+    header: str,
+    rtl: tuple[str, ...],
+    tb: tuple[str, ...],
+    spec: str | None,
+    suppressed: bool,
+    errors: list[ReviewsLoadError],
+) -> None:
+    """Report a ``spec`` focus without a spec, or no focus at all (unless *suppressed*)."""
+    if "spec" in rtl and spec is None:
+        errors.append(
+            ReviewsLoadError(header, "spec", "the 'spec' focus needs a spec path; set spec")
+        )
+    if not rtl and not tb and not suppressed:
+        errors.append(ReviewsLoadError(header, "rtl", "declares no focus; set rtl or tb"))
+
+
+def _held(header: str, raw: object, errors: list[ReviewsLoadError]) -> dict[str, Any] | None:
+    """The ``review`` key of a ``[defaults]`` or ``[<target>]`` table, when it holds one."""
+    checked = _check(_Holder, header, raw, errors)
+    if checked is None:
+        return None
+    errors.extend(checked.errors())
+    return checked.kept if "review" in checked.kept else None
+
+
+def _read_defaults(data: Mapping[str, Any], errors: list[ReviewsLoadError]) -> dict[str, Any]:
+    if "defaults" not in data:
+        return {}
+    held = _held("[defaults]", data["defaults"], errors)
+    if held is None:
+        return {}
+    checked = _check(_Review, "[defaults.review]", held["review"], errors)
+    if checked is None:
+        return {}
+    errors.extend(checked.errors())
+    return checked.kept
+
+
+def _read_target(
+    key: str, value: object, defaults: Mapping[str, Any], errors: list[ReviewsLoadError]
+) -> TargetReviews | None:
+    held = _held(table_header(key), value, errors)
+    if held is None:
+        return None
+    header = table_header(key, "review")
+    checked = _check(_TargetReview, header, held["review"], errors)
+    if checked is None:
+        return None
+    errors.extend(checked.unknown)
+    own = checked.kept
+    paths_errors = [error for error in checked.invalid if error.key == "paths"]
+    values_errors = [error for error in checked.invalid if error.key != "paths"]
+    errors.extend(values_errors)
+    inherited = {name for name in _Review.model_fields if name not in own and name in defaults}
+    effective = {**_Review().model_dump(), **{name: defaults[name] for name in inherited}, **own}
+    rtl, tb = _unique(effective["rtl"]), _unique(effective["tb"])
+    _check_focus(header, rtl, tb, effective["spec"], bool(values_errors), errors)
+    errors.extend(paths_errors)
+    entries = tuple(
+        entry
+        for number, item in enumerate(own.get("paths", []), 1)
+        if (entry := _read_entry(entry_header(key, number), item, effective, errors)) is not None
+    )
+    return TargetReviews(
+        key,
+        rtl,
+        tb,
+        effective["spec"],
+        effective["resolve"],
+        _unique(effective["exclude"]),
+        entries,
+        frozenset(inherited),
+    )
+
+
+def _read_entry(
+    header: str, item: object, target: Mapping[str, Any], errors: list[ReviewsLoadError]
+) -> PathReviews | None:
+    before = len(errors)
+    checked = _check(_PathEntry, header, item, errors)
+    if checked is None:
+        return None
+    errors.extend(checked.errors())
+    own = checked.kept
+    rtl, tb = _unique(own.get("rtl", [])), _unique(own.get("tb", []))
+    spec, resolve = own.get("spec", target["spec"]), own.get("resolve", target["resolve"])
+    _check_focus(header, rtl, tb, spec, len(errors) != before, errors)
+    if len(errors) != before:
+        return None
+    inherited = frozenset(name for name in ("spec", "resolve") if name not in own)
+    return PathReviews(_unique(own["paths"]), rtl, tb, spec, resolve, inherited)
+
+
+def _read_reviews(
+    data: Mapping[str, Any], errors: list[ReviewsLoadError]
+) -> tuple[TargetReviews, ...]:
+    defaults = _read_defaults(data, errors)
+    tables = (
+        _read_target(key, value, defaults, errors)
+        for key, value in data.items()
+        if key != "defaults"
+    )
+    return tuple(table for table in tables if table is not None)
 
 
 def parse_reviews_as_written(raw: bytes) -> tuple[TargetReviews, ...]:
@@ -308,10 +387,10 @@ def parse_reviews_as_written(raw: bytes) -> tuple[TargetReviews, ...]:
         raise ReviewsFileError((ReviewsLoadError("", None, f"is not UTF-8: {exc}"),)) from exc
     except tomllib.TOMLDecodeError as exc:
         raise ReviewsFileError((ReviewsLoadError("", None, f"is not valid TOML: {exc}"),)) from exc
-    reader = _Reader()
-    tables = reader.read(data)
-    if reader.errors:
-        raise ReviewsFileError(tuple(reader.errors))
+    errors: list[ReviewsLoadError] = []
+    tables = _read_reviews(data, errors)
+    if errors:
+        raise ReviewsFileError(tuple(errors))
     return tables
 
 
