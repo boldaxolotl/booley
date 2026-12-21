@@ -289,13 +289,15 @@ jobs:
       # step before pytest starts) when a named content test is not derived.
       - name: Run README, website and documentation content tests
         shell: bash
+        env:
+          PYTHONPATH: .github/scripts
         run: |
           python .github/scripts/ci_docs_tests.py --repo . > "${RUNNER_TEMP}/content-tests.txt"
           mapfile -t modules < "${RUNNER_TEMP}/content-tests.txt"
-          python .github/scripts/ci_pytest_rerun.py --junitxml "${RUNNER_TEMP}/junit.xml" \
-            --basetemp "${RUNNER_TEMP}/pytest" \
-            pytest "${modules[@]}" -q --tb=short -n 4 --dist=loadscope \
-            -m "not native_bwave" --timeout=60
+          python -m pytest "${modules[@]}" -q --tb=short -n 4 --dist=loadscope \
+            -m "not native_bwave" --timeout=60 \
+            --junitxml "${RUNNER_TEMP}/junit.xml" --basetemp "${RUNNER_TEMP}/pytest" \
+            -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
       - name: Publish pytest evidence
         if: always()
@@ -472,27 +474,28 @@ jobs:
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           LINUX_SCHEDULER: ${{ needs.changes.outputs.linux_scheduler }}
         run: >-
-          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
-          --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/ -q --tb=short -n 4 --dist="${LINUX_SCHEDULER}"
+          python -m pytest tests/ -q --tb=short -n 4 --dist="${LINUX_SCHEDULER}"
           -m "${TEST_MARK_EXPRESSION}"
           --timeout=60 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           --durations=30
+          --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"
+          -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
       - name: Run focused Windows compatibility suite
         if: matrix.mode == 'compatibility'
         timeout-minutes: 12
         env:
+          PYTHONPATH: .github/scripts
           RUNNER_TEMP: ${{ runner.temp }}
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
         run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
-          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
-          --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/core/test_atomic_files.py tests/runtime/test_host_install.py
+          python -m pytest tests/core/test_atomic_files.py tests/runtime/test_host_install.py
           tests/runtime/test_file_lock.py tests/runtime/test_pid.py
           tests/runtime/test_process_group.py tests/flows/sim/test_coverage_waivers_host.py
           -q --tb=short -n 4 --dist=loadscope -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=120 ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
+          --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"
+          -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
       - name: Stage pytest durations
         if: matrix.mode == 'shard'
@@ -510,9 +513,7 @@ jobs:
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
         run: >- # zizmor: ignore[template-injection] expands only values this workflow sets (env, matrix, needs outputs), no event data
-          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
-          --basetemp "${{ runner.temp }}/pytest"
-          pytest tests/ -q --tb=short -n 4 --dist=${{ runner.os == 'Linux' && needs.changes.outputs.linux_scheduler || 'worksteal' }}
+          python -m pytest tests/ -q --tb=short -n 4 --dist=${{ runner.os == 'Linux' && needs.changes.outputs.linux_scheduler || 'worksteal' }}
           -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=${{ runner.os == 'Windows' && 120 || 60 }} ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }} --durations=30
           -p ci_shard_manifest --ci-shard-manifest "${{ runner.temp }}/shard/shard-manifest.json"
@@ -520,6 +521,8 @@ jobs:
           --splitting-algorithm least_duration
           --durations-path "${{ runner.temp }}/shard/durations.json"
           --store-durations --clean-durations
+          --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"
+          -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
       - name: Publish pytest evidence
         if: always()
@@ -696,10 +699,7 @@ jobs:
           BOOLEY_PYTEST_EVIDENCE_DIR: ${{ runner.temp }}/pytest-timeouts
           BOOLEY_PYTEST_TIMING_FILE: ${{ runner.temp }}/pytest-timeouts/test-timings.jsonl
         run: >-
-          python .github/scripts/ci_pytest_rerun.py --junitxml "${{ runner.temp }}/junit.xml"
-          --basetemp "${{ runner.temp }}/pytest"
-          --coverage-file "${COVERAGE_FILE}"
-          pytest tests/ -q --tb=short -n 4 --dist=loadscope
+          python -m pytest tests/ -q --tb=short -n 4 --dist=loadscope
           -m "${{ env.TEST_MARK_EXPRESSION }}"
           --timeout=60 --cov=booley --cov-report= --cov-fail-under=0
           --durations=30
@@ -707,6 +707,8 @@ jobs:
           --splits "${{ matrix.shard_count }}" --group "${{ matrix.shard_index }}"
           --splitting-algorithm least_duration
           --durations-path "${{ runner.temp }}/shard/durations.json"
+          --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"
+          -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
       - name: Publish pytest evidence
         if: always()
