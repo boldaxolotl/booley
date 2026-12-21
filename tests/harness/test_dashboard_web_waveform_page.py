@@ -1281,12 +1281,14 @@ _LINK_PATH = "/api/waveform/link"
 
 
 def _link_view(
-    world: Any, links: list[tuple[str, dict[str, Any]]], steps: list[Any]
+    world: Any, links: list[tuple[str, dict[str, Any]]], steps: list[Any], opened: str = ""
 ) -> dict[str, Any]:
-    """A page over `ticks=200:400` whose windows echo the ticks asked for."""
+    """A page over `ticks=200:400` (plus `opened`) whose windows echo the ticks asked for."""
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
-    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=200:400"
+    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=200:400{opened}"
+    top = {"scope": None, "scopes": [], "signals": [{"name": "tb.extra", "width": 1}]}
     routes = {
+        "/api/waveform/scope": [_ok(top)],
         "/api/waveform/info": [_ok(info)],
         "/api/waveform/window": [_ok(_win_range(0, 1), echoTicks=True)],
         "/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "1")], tick=250))],
@@ -1333,6 +1335,26 @@ def test_each_view_change_offers_a_link_to_the_view_on_screen(
     query = parse_qs(urlsplit(served).query)
     assert query["ticks"] == [ticks] and query.get("cursor", [None]) == [cursor]
     assert out["linkHref"].endswith("&x=A") and out["linkCopyDisabled"] is False
+
+
+def test_clicking_the_cursor_tick_already_set_offers_no_link(world, tmp_path):
+    steps: list[Any] = [{"clickCanvas": {"x": 100}}, {"advance": 300}]
+    scenario = _link_view(world, [("A", {})], steps, "&cursor=250")
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert _link_posts(out) == [] and out["linkBarHidden"] is True
+
+
+def test_failed_signal_edit_keeps_the_pending_view_link_refresh(world, tmp_path):
+    win = "/api/waveform/window"
+    steps: list[Any] = [{"wheel": {"x": 100, "deltaY": -100}}, {"failNext": win}]
+    steps += [{"clickSignal": "tb.extra"}, {"advance": 300}]
+    scenario = _link_view(world, [("A", {}), ("B", {})], steps)
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    posts = _link_posts(out)
+    assert len(posts) == 2 and [r["name"] for r in posts[-1][1]["rows"]] == ["tb.clk"]
+    assert out["linkHref"].endswith("&x=B") and out["linkBarHidden"] is False
 
 
 def test_view_change_bursts_refresh_the_link_once_and_drop_stale_responses(world, tmp_path):

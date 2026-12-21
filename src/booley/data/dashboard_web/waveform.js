@@ -605,7 +605,7 @@ function boot() {
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
-  let linkTimer = null, linkDue = false;
+  let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
@@ -640,7 +640,8 @@ function boot() {
       if (cursorWindowSelSeq === oldCommittedSeq) cursorWindowSelSeq = selSeq;
       committed = { ...committed, seq: selSeq };
     }
-    if (!committed?.link || committed.link.viewKey === shownViewKey()) picker.renderLink(committed?.link || null);
+    const owed = refreshOwed; refreshOwed = false;
+    if (!owed && (!committed?.link || committed.link.viewKey === shownViewKey())) picker.renderLink(committed?.link || null);
     else viewChanged();
     picker.refresh();
     redraw();
@@ -786,7 +787,7 @@ function boot() {
         const fullUrl = new URL(data.url, location.href).href;
         const link = { url: data.url, fullUrl, record: data.record || null, viewKey };
         const current = viewKey === shownViewKey(), showNow = current && !windowBusy;
-        if (current) { offeredLink = link; offeredLinkSelSeq = targetSelSeq; }
+        if (current) { offeredLink = link; offeredLinkSelSeq = targetSelSeq; refreshOwed = false; }
         if (showNow) picker.renderLink(link);
         if (pendingRecordForSeq === targetSelSeq) {
           pendingRecordForSeq = null; activeRecordId = data.record || null;
@@ -819,6 +820,7 @@ function boot() {
     selection = res.selection; selSeq += 1;
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
+    refreshOwed = linkTimer !== null || linkDue || refreshOwed;
     clearTimeout(linkTimer); linkTimer = null; linkDue = false;
     picker.refresh();
     const targetSelSeq = selSeq;
@@ -901,7 +903,9 @@ function boot() {
     if (!wasDrag && isReady()) {
       const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
-      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw)); viewChanged();
+      const before = shownViewKey();
+      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
+      if (shownViewKey() !== before) viewChanged();
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });

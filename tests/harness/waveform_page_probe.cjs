@@ -192,7 +192,7 @@ const winListeners = [];
 const mediaListeners = [];
 const fetches = [];
 const held = {};
-const holdNext = {};
+const holdNext = {}, failNext = {};
 const routes = scenario.routes || {};
 // Manual clock for the page's setTimeout: nothing fires until an {"advance": ms} step.
 let clockNow = 0, timerSeq = 0;
@@ -241,6 +241,7 @@ function fetchStandIn(url, options) {
     const [start, end] = (new URL(url, 'http://127.0.0.1:8090').searchParams.get('ticks') || '').split(':').map(Number);
     if (Number.isFinite(start) && Number.isFinite(end)) res = { ...res, body: { ...res.body, start, end } };
   }
+  if (failNext[path]) { failNext[path] = false; res = { status: 500, body: { error: 'window failed' } }; }
   if (holdNext[path]) { holdNext[path] = false; res = { ...res, held: true }; }
   if (!res.held) {
     if (signal) signal.addEventListener('abort', () => { entry.aborted = true; });
@@ -383,6 +384,8 @@ const snap = () => ({
       emitWin('booley-theme-change', { detail: { theme } });
     } else if (s.advance !== undefined) {
       advanceClock(s.advance);
+    } else if (s.failNext !== undefined) {
+      failNext[s.failNext] = true;
     } else if (s.holdNext !== undefined) {
       holdNext[s.holdNext] = true;
     } else if (s.release !== undefined) {
