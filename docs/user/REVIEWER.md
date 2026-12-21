@@ -69,12 +69,12 @@ after each round of fixes. The Reviewer looks only at the findings that are
 still open, against the current files, and reports each as `fixed`,
 `still open`, or `can't tell`. It reports no new findings, and each `fixed`
 names the code that shows the fix. Repeat until every finding is fixed; a
-`can't tell` finding counts as open (with `--fail-on` on a re-check, only
-`still open` and `can't tell` findings count). A new full review replaces the
+`can't tell` finding counts as open. A new full review replaces the
 earlier findings, so run one only when you want fresh findings.
 
-To leave a finding as it is on purpose, ask for a waiver with the re-check and
-give the reason. The Reviewer accepts or refuses each proposal. An accepted
+To leave a finding as it is on purpose, say so with the re-check, for example
+*"Re-check the findings and waive `<ID>` because `<reason>`."*
+The Reviewer accepts or refuses each proposal. An accepted
 waiver marks the finding `waived`: it does not fail a gated run, the report
 lists it under `ACCEPTED WAIVERS` with your reason, and later re-checks keep it
 waived. A refused waiver leaves the finding judged as
@@ -90,7 +90,8 @@ re-grade a finding.
 
 Ask for a review of what changed since a commit or branch, for example
 *"Review my changes since `main` for bugs."* When you run it yourself, pass
-every file of the category as `--scope`, so the Reviewer also reads the
+`--base <commit>` and every file of the category as `--scope`, so the
+Reviewer also reads the
 unchanged files that use the changed ones. The Reviewer focuses on the change
 itself rather than whole files or untouched lines, reading unchanged files in
 scope that reference the changed ones for context, with the diff and commit

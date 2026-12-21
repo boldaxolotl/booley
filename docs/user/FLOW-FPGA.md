@@ -186,9 +186,8 @@ set_property PACKAGE_PIN E3 [get_ports clk_i]
 set_property IOSTANDARD LVCMOS33 [get_ports clk_i]
 ```
 
-An XDC
-without `create_clock` gives Vivado nothing to time against, so no slack is
-reported and the run ends in `ERROR` (missing timing evidence). An
+An XDC without `create_clock` gives Vivado nothing to time against, so no
+slack is reported and the run ends in `ERROR` (missing timing evidence). An
 [out-of-context build](#out-of-context-builds) needs no pin locations.
 
 ## Optimization profiles

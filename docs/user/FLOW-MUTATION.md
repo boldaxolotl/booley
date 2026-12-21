@@ -172,10 +172,10 @@ Three knobs control the choice; there is no filter by operator:
 - `--seed <N>`: which sample (default `0`). Change it to try a different one.
 
 `--min-detected <N>` sets the detected Mutants needed to pass. It defaults to
-80 % of `--count`, rounded up. If fewer candidates exist than `--count`, all of
-them that build run and the report says so; an unset `--min-detected` then
-becomes 80 % of the Mutants that ran, rounded up, and the tally labels that
-base as scored.
+80 % of `--count`, rounded up. If fewer Mutants are scored than `--count` (fewer
+candidates exist, or some fail to build), the report says so; an unset
+`--min-detected` then becomes 80 % of the Mutants scored, rounded up, and the
+tally labels that base as scored.
 
 The same RTL, scope, count, and seed choose the same Mutants (on a Verilator
 Target, with the same Verilator version).

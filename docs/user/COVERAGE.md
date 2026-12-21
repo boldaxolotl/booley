@@ -226,6 +226,7 @@ splitting on them.
   generated code is skipped, and so are [waived](#coverage-waivers) points, which the
   last line counts.
 - Exit `0` whether or not points are uncovered: this is a reader, not a gate.
+  A `--source` path that matches nothing prints `0 uncovered points`.
 - A run whose coverage collection failed (anything but `COMPLETE` in the
   result) prints a warning first: its list may be incomplete, and is not a
   coverage result.
@@ -271,7 +272,8 @@ Every coverage run applies current waivers: waived points are reported as
 How to add a waiver:
 
 1. Run `booley coverage uncovered <coverage.json> --waiver-entries`, or take
-   the entries from a [Coverage Analyst](#analyzing-a-coverage-record) report.
+   each point's `point_id` and `source_lines_sha256` from a
+   [Coverage Analyst](#analyzing-a-coverage-record) report.
 2. Add the `[[waiver]]` entry to the mirrored `.toml` file in your
    [waiver directory](#waiver-directory-coveragewaivers), filling in `reason`
    and `justification`. Either you or the Developer Agent can write the entry.
