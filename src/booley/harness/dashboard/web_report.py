@@ -12,10 +12,8 @@ from markdown_it.token import Token
 from markdown_it.utils import EnvType, OptionsDict
 from markupsafe import Markup
 
-from booley.config.feature_flags import feature_enabled, readable_features
 from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.measurement import stored_measurement_status
-from booley.harness.dashboard.reviewed_commit import FLAG as REVIEW_FLAG
 from booley.harness.dashboard.reviewed_commit import read_review_status
 
 REPORT_KINDS: dict[str, str] = {"measurement": "Measurement Report", "review": "Review Report"}
@@ -52,13 +50,6 @@ def render_markdown(markdown_text: str, *, allow_images: bool = True) -> str:
     """Render *markdown_text* to safe HTML with scrollable wrappers around tables."""
     renderer = _MARKDOWN if allow_images else _MARKDOWN_NO_IMAGES
     return renderer.render(markdown_text)
-
-
-def kind_error_detail(worktree: Path) -> tuple[str, str]:
-    """Allowed ``kind`` hint and refusal text for *worktree*, omitting gated ``review`` when off."""
-    if feature_enabled(REVIEW_FLAG, readable_features(worktree)):
-        return "measurement or review", "kind must be 'measurement' or 'review'"
-    return "measurement", "kind must be 'measurement'"
 
 
 def report_viewer_url(worktree: Path, kind: str, report: Path | None) -> str | None:
