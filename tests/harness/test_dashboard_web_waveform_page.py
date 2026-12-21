@@ -1844,7 +1844,7 @@ def _ruler(
     return (
         [t["label"] for t in out["drawing"]["axis"]],
         [t for t, _ in drawn],
-        out["drawing"]["range"],
+        out["drawing"].get("range", ""),
     )
 
 
