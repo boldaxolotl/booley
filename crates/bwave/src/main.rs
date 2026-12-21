@@ -1649,8 +1649,9 @@ const QUERY_SUBCOMMANDS: [&str; 11] = [
 /// Subcommands that take no store; a leading `@ALIAS` is ignored.
 const META_SUBCOMMANDS: [&str; 4] = ["build", "schema", "docs", "skill"];
 
-fn names_a_store(token: &str) -> bool {
-    Path::new(token).exists()
+/// A store extension names a store; without an alias an existing path does too.
+fn names_a_store(token: &str, alias: bool) -> bool {
+    (!alias && Path::new(token).exists())
         || [".fst", ".vcd", ".bwave"]
             .iter()
             .any(|extension| token.ends_with(extension))
@@ -1658,17 +1659,17 @@ fn names_a_store(token: &str) -> bool {
 
 /// Whether the first positional token of a subcommand names a store. Options
 /// before it skip the values their `Arg` takes.
-fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString]) -> bool {
+fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString], alias: bool) -> bool {
     let mut index = 0;
     while let Some(token) = rest.get(index) {
         let token = token.to_string_lossy();
         if token == "--" {
             return rest
                 .get(index + 1)
-                .is_some_and(|next| names_a_store(&next.to_string_lossy()));
+                .is_some_and(|next| names_a_store(&next.to_string_lossy(), alias));
         }
         if !token.starts_with('-') || token == "-" {
-            return names_a_store(&token);
+            return names_a_store(&token, alias);
         }
         index += 1;
         let option = match token.strip_prefix("--") {
@@ -1707,7 +1708,7 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         return args;
     }
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        let first_is_store = !subcommand.starts_with('-')
+        let first_is_store = names_a_store(&subcommand, false)
             && !META_SUBCOMMANDS.contains(&subcommand.as_str())
             && !["window", "help"].contains(&subcommand.as_str());
         if first_is_store
@@ -1733,9 +1734,9 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
     command.build();
     let explicit = command
         .find_subcommand(&subcommand)
-        .is_some_and(|sub| has_explicit_store(sub, &args[at + 1..]));
-    // Help needs no session; an alias still resolves (and can fail) as in the wrapper.
-    let trace = if help || (alias.is_none() && explicit) {
+        .is_some_and(|sub| has_explicit_store(sub, &args[at + 1..], alias.is_some()));
+    // Help needs no default session; an alias still resolves (and can fail) as in the wrapper.
+    let trace = if alias.is_none() && (help || explicit) {
         None
     } else {
         Some(

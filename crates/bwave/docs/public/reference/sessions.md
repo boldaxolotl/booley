@@ -1,8 +1,7 @@
 # Sessions
 
 A session is a name, `@<alias>`, that points at a registered trace, so
-queries need no file path. The Booley `bwave` wrapper and the native binary
-both resolve them from the same store.
+queries need no file path.
 
 ## Using a session
 

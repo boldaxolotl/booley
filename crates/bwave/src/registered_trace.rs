@@ -101,6 +101,7 @@ fn temporary_store() -> PathBuf {
         .iter()
         .filter_map(std::env::var_os)
         .map(PathBuf::from)
+        .chain(["/tmp", "/var/tmp", "/usr/tmp"].map(PathBuf::from))
         .find(|path| path.is_dir())
         .unwrap_or_else(std::env::temp_dir);
     let directory = std::path::absolute(&directory).unwrap_or(directory);
@@ -141,8 +142,12 @@ impl<'de> Deserialize<'de> for Entries {
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries, A::Error> {
                 let mut entries = Vec::new();
-                while let Some(entry) = map.next_entry::<String, Value>()? {
-                    entries.push(entry);
+                while let Some((name, value)) = map.next_entry::<String, Value>()? {
+                    // A repeated key keeps its first position and its last value, as in Python.
+                    match entries.iter_mut().find(|(seen, _)| *seen == name) {
+                        Some(seen) => seen.1 = value,
+                        None => entries.push((name, value)),
+                    }
                 }
                 Ok(Entries(entries))
             }

@@ -204,11 +204,41 @@ fn store_path_before_the_subcommand_and_meta_alias() {
     let (out, _, code) = world.run(&["list", "--help"]);
     assert_eq!(code, 0);
     assert!(out.contains("STORE_FILE"));
-    assert_eq!(world.run(&["@nope", "list", "--help"]).0, out);
+    // An alias still resolves for help, so an unknown one fails as in the wrapper.
+    let (out, err, code) = world.run(&["@nope", "list", "--help"]);
+    assert_eq!((out.as_str(), code), ("", 1), "{err}");
+    assert!(err.contains("No registered alias"), "{err}");
+    // A leading token that is not a store stays a clap error.
+    assert_eq!(world.run(&["nothing", "list"]).2, 2);
     // A token after `--` is a store.
     assert_eq!(world.run(&["list", "--", store]).2, 0);
     // An unknown first token stays a clap error.
     assert_eq!(world.run(&["@dut", "bogus"]).2, 2);
+}
+
+#[test]
+fn alias_takes_an_existing_directory_as_a_value_and_last_duplicate_wins() {
+    let world = World::new();
+    world.register(&world.store);
+    fs::create_dir(world.cwd.path().join("clk")).unwrap();
+    let (out, err, code) = world.run(&["@dut", "find", "clk", "1"]);
+    assert_eq!(code, 0, "{err}");
+    assert_eq!(out, world.run(&["find", world.store(), "clk", "1"]).0);
+
+    // A repeated key keeps the last value, as Python's JSON loader does.
+    let entry = |trace: &str| json!({ "trace": trace }).to_string();
+    let sessions = world.tmp.path().join("bwave/bwave_sessions.json");
+    fs::write(
+        &sessions,
+        format!(
+            r#"{{"dut": {}, "dut": {}}}"#,
+            entry(world.cwd.path().join("old.fst").to_str().unwrap()),
+            entry(world.store())
+        ),
+    )
+    .unwrap();
+    let (_, err, code) = world.run(&["@dut", "list"]);
+    assert_eq!(code, 0, "{err}");
 }
 
 #[test]
