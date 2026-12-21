@@ -897,33 +897,30 @@ def _under_coverage_and_trace(
 
 
 @pytest.mark.parametrize(
-    ("variant", "reservation", "run_alone"),
+    "variant",
     [
-        pytest.param(_as_coverage_test_run, 500.0, False, id="coverage-test-run-builds"),
-        # No history under the coverage and trace flags: the item runs alone.
-        pytest.param(_under_coverage_and_trace, None, True, id="no-history-runs-alone"),
+        pytest.param(_as_coverage_test_run, id="coverage-test-run-builds"),
+        # Built already, but its unmeasured coverage merge stands in on the build (#8020).
+        pytest.param(_under_coverage_and_trace, id="coverage-merge-stand-in"),
     ],
 )
-def test_item_reserves_its_build_when_the_shared_build_does_not_cover_it(
+def test_varied_item_reserves_the_build_estimate_after_the_shared_build(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     variant: Callable[[SimulationRecordManifest, dict], tuple[object, dict]],
-    reservation: float | None,
-    run_alone: bool,
 ) -> None:
     manifest = _manifest_for(NAMES)
     (item, *_) = manifest.document["work_items"]
     with _scenario(tmp_path, monkeypatch, history=_history("sim")) as scenario:
         claim = _flow_claim(scenario)
-        claim.settle(tmp_path, item)  # the shared build is settled, but this variant builds again
+        claim.settle(tmp_path, item)  # the shared build is settled
         plain = claim.item_claim(tmp_path, manifest, item)
         varied_manifest, varied_item = variant(manifest, item)
         varied = claim.item_claim(tmp_path, varied_manifest, varied_item)  # type: ignore[arg-type]
 
     assert plain is not None and plain.claim.reservation_mb == 125.0
-    assert varied is not None and varied.claim.run_alone is run_alone
-    if reservation is not None:
-        assert varied.claim.reservation_mb == reservation
+    assert varied is not None and varied.claim.run_alone is False
+    assert varied.claim.reservation_mb == 500.0
 
 
 @pytest.mark.parametrize(

@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 
 from booley.flows import job_estimates as estimates
+from booley.flows import memory_admission as admission
 from booley.runtime.resource_history import HistoryKey
 
 
@@ -144,6 +145,9 @@ def test_missing_key_borrows_from_target_then_project() -> None:
     fallback = _phase(unmeasured, "sim_pre_run")
     assert (fallback.memory_mb.value, fallback.memory_mb.source) == (25000.0, estimates.Source.OWN)
     assert fallback.key.phase == "sim_pre_run"
+    # A Custom Flow named like the coverage merge is no merge: it takes no stand-in.
+    custom = estimator.estimate([estimates.JobRequest("sim_postprocess", "t1")])
+    assert _phase(custom, "sim_postprocess").memory_mb.source is estimates.Source.UNKNOWN
 
     lint = estimator.estimate([estimates.JobRequest("lint", "t1")])
     lint_memory = _phase(lint, "lint").memory_mb
@@ -171,6 +175,39 @@ def test_missing_key_borrows_from_target_then_project() -> None:
         other = estimator.estimate([estimates.JobRequest(flow, "t3")])
         size_dependent = _phase(other, phase).memory_mb
         assert (size_dependent.value, size_dependent.source) == (None, estimates.Source.UNKNOWN)
+
+
+_RUN = [_record("t1", "sim_prepare", memory=40), _record("t1", "sim_run", memory=80)]
+_BUILD = _record("t1", "sim_build", memory=400)
+
+
+@pytest.mark.parametrize(
+    ("history", "expected"),
+    [
+        # No coverage merge measured in the Project: the Target's build stands in (#8020).
+        ([_BUILD], (500.0, "target")),
+        # A merge record for the key, the Target, or the Project wins over the stand-in.
+        (
+            [_BUILD, _record("t1", "sim_postprocess", memory=160, flags=("coverage",))],
+            (200.0, "own"),
+        ),
+        ([_BUILD, _record("t1", "sim_postprocess", memory=160)], (200.0, "target")),
+        ([_BUILD, _record("t2", "sim_postprocess", memory=160)], (200.0, "project")),
+        # With no build estimate the merge stays unknown, and the Job runs alone.
+        ([], (None, "unknown")),
+    ],
+)
+def test_coverage_merge_takes_the_build_as_stand_in_last(history, expected) -> None:
+    records, request = [*_RUN, *history], _sim("t1", "a", flags=("coverage",))
+
+    merge = _phase(estimates.ResourceEstimator(records).estimate([request]), "sim_postprocess")
+    job = admission.plan_memory_claim([request], records, 1000.0, None).claim
+    item = admission.plan_work_item_claim(
+        request, build=False, records=records, budget_mb=1000.0, budget_error=None
+    ).claim
+
+    assert (merge.memory_mb.value, merge.memory_mb.source) == expected
+    assert job.run_alone is item.run_alone is (expected[0] is None)
 
 
 def test_estimate_carries_memory_but_no_wall_clock() -> None:
