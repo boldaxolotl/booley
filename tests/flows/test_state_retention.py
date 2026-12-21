@@ -31,7 +31,7 @@ from booley.targets.catalog import PreparedTargetSelection
 from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
-from tests.flows.sim.leased_session import pinned_generation
+from tests.flows.sim.leased_session import assert_read_only, pinned_generation
 from tests.flows.sim.test_build_reuse import _handle
 from tests.sandbox_venue_fake import place
 
@@ -1571,7 +1571,7 @@ def test_a_pinned_slot_stays_while_its_record_exists(
     run = _reports(booley_dir) / "lint" / "1"
     run.mkdir(parents=True)
     generation, _identity = pinned_generation(handle, run)
-    # The pin made the generation read-only: retention still removes it.
+    assert_read_only(generation)  # the pin sealed it: retention still removes it
     run.rmdir()
     _run_folder(run.parent, 1, record_days, now)
     slot = simulation_build_slot(handle)
