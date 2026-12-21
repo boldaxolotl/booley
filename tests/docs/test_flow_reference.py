@@ -105,9 +105,10 @@ def test_synth_waivers_documented_per_flow() -> None:
     synth = (USER_DOCS / "FLOW-SYNTH.md").read_text(encoding="utf-8")
     fpga = (USER_DOCS / "FLOW-FPGA.md").read_text(encoding="utf-8")
     config = (USER_DOCS / "CONFIG.md").read_text(encoding="utf-8")
-    steps = REPO_ROOT / "src" / "booley" / "data" / "skills" / "booley-setup" / "steps"
+    skill = REPO_ROOT / "src" / "booley" / "data" / "skills" / "booley-setup"
     setup = [
-        (steps / name).read_text(encoding="utf-8") for name in ("0-plan.md", "2-project-config.md")
+        (skill / name).read_text(encoding="utf-8")
+        for name in ("refs/synth.md", "steps/0-plan.md", "steps/2-project-config.md")
     ]
 
     waivers = " ".join(_section(synth, "## Synth Waivers").split())
@@ -123,8 +124,7 @@ def test_synth_waivers_documented_per_flow() -> None:
     for phrase in ("ALLOW_COMBINATORIAL_LOOPS", "write_bitstream"):
         assert phrase in fpga_waivers, phrase
     assert "(FLOW-SYNTH.md#synth-waivers)" in config
-    for step in setup:
-        assert "[[synth_waivers]]" in step
+    assert "[[synth_waivers]]" in setup[0]
     configurations = [
         page.split("\n## Configuration", 1)[1].split("\n## ", 1)[0] for page in (synth, fpga)
     ]

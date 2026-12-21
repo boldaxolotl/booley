@@ -101,7 +101,8 @@ less what the running agents and Booley's own services use. Without
 swap the budget is smaller, so fewer Jobs run at once: give the Sandbox
 [swap](SANDBOX.md#project-settings-sandbox). Without `[sandbox].memory` the
 Sandbox has no limit, so Booley starts from the machine's installed memory;
-`booley doctor` warns while it is unset.
+`booley doctor` warns while it is unset and ASIC synthesis or FPGA
+implementation is enabled, and notes it otherwise.
 
 Earlier runs predict the next, so Booley Flow Jobs reserve the largest peak on
 record for them ([resource history](#job-resource-history)), memory and swap

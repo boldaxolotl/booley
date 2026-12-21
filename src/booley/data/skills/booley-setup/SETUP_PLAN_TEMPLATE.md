@@ -59,27 +59,18 @@
      steps, env-var-parameterized TBs, scope exclusions such as a VHDL twin, …).
      The standard list is the floor, not the ceiling. Each added row also needs
      a plain label, an explanation, and an internal key.
-     Resolution column: `evidence-forced` (the repo determines it — no star, no
-     question), `pre-set` (already hand-set on disk; kept verbatim, not starred),
-     `user-confirmed`, `inferred`, or `review` (user judgment, or a
-     low-confidence inference — starred for the user to audit).
-     Confidence column: high/medium/low for `inferred` rows; `—` otherwise.
+     Resolution and Confidence columns, the three-sub-table split of §2, and
+     per-item resolution: `steps/0-plan.md`, "How a row resolves" and Part D.
      Rows 17/19 are never evidence-forced. Rows 17 and 18 are
-     defaults-block rows, not grill rows.
-     When filling §2, split the canonical table into three sub-tables with the
-     same columns and global numbering: ### Decisions you made
-     (user-confirmed, and unattended review rows), ### Defaults accepted
-     (defaults-block rows, inferred), and
-     ### Settled by your repo or existing config (evidence-forced, pre-set).
-     A row covering several
-     independent items (row 1's four flows) resolves per item or splits. -->
+     defaults-block rows, not grill rows. -->
 
 ### Tech Cell Replacement
 
 <!-- Synthesis-disabled Projects resolve row 23 as evidence-forced: not
      applicable and omit this subsection. Otherwise, a cell-name list alone is
-     not a decision or validation record. Keep one authoritative mapping here;
-     Targets reference its sources and record only their covered subset. -->
+     not a decision or validation record. Fill it per `refs/synth.md`; keep one
+     authoritative mapping here, and let Targets reference its sources and
+     record only their covered subset. -->
 
 #### Flow/library and authoritative location
 
@@ -137,13 +128,9 @@
 - [ ] <check — e.g. `fusesoc --cores-root <dir> run --setup --work-root "$(mktemp -d)" --target <target> <vlnv>`
       (raw fusesoc, for in-tree cores only: `--cores-root` before `run`,
       no `<vlnv>#<target>` form)>
-- [ ] <check — e.g. compile one firmware file with the project's exact `-march` flags>
-- [ ] <check — e.g. the packed-struct toplevel passes the synthesis RTL frontend (sv2v)>
 - [ ] <check — e.g. time each smoke candidate and re-pin row 6 to the measured fastest>
-- [ ] <check — e.g. compare every enabled synthesis Target's mapped-netlist
-      cell types/counts with the per-Target coverage matrix>
-- [ ] <check — e.g. for physical Targets, link the mapped netlist through
-      OpenROAD and record every Flow-supplied LEF/Liberty master resolution>
+- [ ] <check — e.g. a synthesis check from `refs/synth.md`, or the project's
+  exact `-march` flags from `refs/firmware-builds.md`>
 
 ## 3. Approval & deviations
 

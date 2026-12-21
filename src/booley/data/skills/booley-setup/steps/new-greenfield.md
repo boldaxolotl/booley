@@ -135,7 +135,7 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 
 In report mode, after Doctor run **Step 6 §2 (write the report), §3 (walk
 through it), and §5 (close out)** per the shared **Delivered Flow results**
-contract in SKILL.md, including its snapshot into
+contract in `refs/reporting.md`, including its snapshot into
 `.booley/common/setup-evidence/<run-id>/`; triage and any `/booley-feedback`
 draft keep Step 6's existing consent requirements. The final summary then reuses
 the report's evidence rows, including unverified checks and deviations.
