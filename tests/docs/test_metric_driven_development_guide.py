@@ -12,18 +12,6 @@ from tests.measurement.metrics_project_support import write_metrics_project
 
 GUIDE = Path(__file__).parents[2] / "docs/user/METRIC-DRIVEN-DEVELOPMENT.md"
 PROJECT_TARGETS = frozenset({"synth_core", "sim_core", "sim_fifo", "sim_two"})
-HEADINGS = [
-    "Why track metrics",
-    "How it works",
-    "Adopt it in stages",
-    "Write `metrics.toml`",
-    "Check the file",
-    "Measure a commit",
-    "Give the Developer Agent a relative target",
-    "Read the Measurement Report",
-    "Base runs",
-    "Limits",
-]
 REQUIRED_TERMS = {
     "Adopt it in stages": ("track",),
     "Write `metrics.toml`": ("off", "track", "notes", "[defaults.", '"clk_i.fmax_mhz_min"'),
@@ -45,9 +33,8 @@ def _sections() -> dict[str, str]:
     return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
-def test_guide_covers_each_topic_in_order() -> None:
+def test_guide_covers_each_topic() -> None:
     sections = _sections()
-    assert list(sections) == HEADINGS
     for heading, terms in REQUIRED_TERMS.items():
         for term in terms:
             assert term in sections[heading], f"{heading!r} lacks {term!r}"

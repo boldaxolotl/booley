@@ -173,6 +173,8 @@ def _resolved_mode(job: JobView, report: Mapping[str, Any]) -> str:
         or _str_items(contract.get("mode"))
         or _str_items(_argv_flag(job.record.argv, "--mode"))
         or _str_items(_argv_flag(as_str_list(report.get("argv")), "--mode"))
+        or _str_items(job_records.call_input(job.record.argv).get("mode"))
+        or _str_items(job_records.call_input(as_str_list(report.get("argv"))).get("mode"))
     )
     return modes[0] if modes else ""
 

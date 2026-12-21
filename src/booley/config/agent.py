@@ -133,7 +133,7 @@ def unknown_models_key_message(name: str) -> str:
 
 
 # Built-in models. Every Specialist takes the same default per Agent CLI; the internal
-# model serves Booley's own calls (Doctor memory probe), never a Specialist.
+# model serves Booley's own calls (Doctor provider probe), never a Specialist.
 _DEFAULT_SPECIALIST_MODEL = {"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"}
 _INTERNAL_MODEL = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
 # Default Codex Specialist reasoning effort when [models] codex_effort is unset.

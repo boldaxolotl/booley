@@ -20,8 +20,9 @@ Booley ships five:
   RTL and check that your tests catch them.
 
 This page covers what they share: choosing Targets, common options, following
-a run, and reading the result. **Specialists**, the LLM agents that review code
-or explain coverage, have their own page: [Specialists](SPECIALISTS.md).
+a run, and reading the result. It also covers running
+[Specialists](#specialists), the LLM agents that review code or explain
+coverage.
 
 For everyday work [Usage](USAGE.md) is enough: the Developer Agent picks the
 Flow, Target, and options for you. Read on when you want to understand a

@@ -166,7 +166,7 @@ def test_windows_shard_experiment_builds_complete_matrix(shard_count: int) -> No
             "mark_expression": windows_mark,
         },
     ]
-    assert [entry["shard_index"] for entry in shards] == list(range(shard_count))
+    assert [entry["shard_index"] for entry in shards] == list(range(1, shard_count + 1))
     assert all(entry["shard_count"] == shard_count for entry in shards)
     assert len({entry["name"] for entry in entries}) == len(entries)
 
@@ -699,13 +699,14 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
 
 
 @pytest.mark.parametrize(
-    ("modified", "added", "registered", "expected"),
+    ("modified", "added", "registered", "expected", "durations"),
     [
         pytest.param(
             dict.fromkeys(_SESSION_6, 55),
             {},
             _SESSION_6,
             [("ubuntu", [*_SESSION_6], 7), ("windows", [*_SESSION_6], 4)],
+            {},
             id="mid-sized-diff",
         ),
         pytest.param(
@@ -716,6 +717,7 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
                 ("ubuntu", [*_SESSION_6, "tests/session/test_new.py"], 4),
                 ("windows", ["tests/session/test_new.py"], 10),
             ],
+            {},
             id="windows-degrades-to-added",
         ),
         pytest.param(
@@ -723,6 +725,7 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
             {},
             _SESSION_6,
             [("ubuntu", [*_SESSION_6], 4)],
+            {},
             id="windows-omitted-linux-kept",
         ),
         pytest.param(
@@ -733,7 +736,19 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
             {},
             ("tests/session/test_win.py",),
             [("windows", ["tests/session/test_win.py"], 10)],
+            {},
             id="linux-omitted-windows-kept",
+        ),
+        pytest.param(
+            {"tests/session/test_win.py": 10},
+            {},
+            ("tests/session/test_win.py",),
+            [
+                ("ubuntu", ["tests/session/test_win.py"], 5),
+                ("windows", ["tests/session/test_win.py"], 3),
+            ],
+            {"linux.json": {"tests/session/test_win.py::test_case_0": 400.0}},
+            id="recorded-durations",
         ),
     ],
 )
@@ -743,6 +758,7 @@ def test_flake_stress_plans_windows_budget_and_degradation_independently(
     added: dict[str, int],
     registered: tuple[str, ...],
     expected: list[tuple[str, list[str], int]],
+    durations: dict[str, dict[str, float]],
 ) -> None:
     repo, _ = _repository(tmp_path)
     _write(repo, "tests/os_specific.py", f"OS_SPECIFIC_TESTS: tuple[str, ...] = {registered!r}\n")
@@ -755,8 +771,18 @@ def test_flake_stress_plans_windows_budget_and_degradation_independently(
     _commit(repo, "change tests")
     _git(repo, "checkout", "main")
     head = _merge(repo, "feature")
+    recorded = tmp_path / "durations"
+    for name, seconds in durations.items():
+        _write(recorded, name, json.dumps(seconds))
 
-    outputs = _classify(repo, "", head, event_name="pull_request", head_ref="codex/feature")
+    outputs = _classify(
+        repo,
+        "",
+        head,
+        event_name="pull_request",
+        head_ref="codex/feature",
+        durations_dir=recorded if durations else None,
+    )
 
     assert json.loads(outputs["stress_matrix"])["include"] == [
         {"name": f"{o}-3.14", "os": f"{o}-latest", "python": "3.14", "modules": m, "count": n}
@@ -871,6 +897,8 @@ def test_riscv_image_input_requests_extended_image_smoke(path: str) -> None:
         (".github/scripts/verify_t3code_runtime.py", False),
         # The OpenROAD probe belongs to the standard image only.
         (".github/scripts/verify_openroad_runtime.sh", False),
+        # #7849: scaffold templates feed bwave-smoke's scaffold Verible e2e.
+        ("src/booley/data/scaffold/design.core.j2", False),
     ],
 )
 def test_release_regression_paths_request_focused_image_smoke(path: str, riscv: bool) -> None:
@@ -1025,8 +1053,7 @@ _TODAYS_LINUX_FULL_COMMAND = (
     ' -m "${TEST_MARK_EXPRESSION}"'
     " --timeout=60 ${{ runner.os == 'Windows' && '"
     "--timeout-headroom-warn=0.5' || '' }}"
-    " --durations=30 -p ci_pytest_shard"
-    ' --ci-timing-output "${{ runner.temp }}/timing/test-timings.json"'
+    " --durations=30"
 )
 
 
@@ -1047,7 +1074,7 @@ def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_p
                     "python": python,
                     "mode": "shard",
                     "group": f"linux-{python}",
-                    "shard_index": index,
+                    "shard_index": index + 1,
                     "shard_count": 3,
                     "mark_expression": "not native_bwave",
                 }
@@ -1075,7 +1102,7 @@ def test_default_linux_inputs_shard_ubuntu_in_three_and_keep_linux_command(tmp_p
                     "python": "3.14",
                     "mode": "shard",
                     "group": "windows",
-                    "shard_index": index,
+                    "shard_index": index + 1,
                     "shard_count": 10,
                     "mark_expression": "os_specific and not native_bwave",
                 }
@@ -1134,7 +1161,7 @@ def test_linux_shard_dispatch_emits_matrix_for_a_count_and_scheduler(
         == ("shard", f"linux-{entry['python']}", count)
         for entry in linux
     )
-    assert [entry["shard_index"] for entry in linux] == list(range(count))
+    assert [entry["shard_index"] for entry in linux] == list(range(1, count + 1))
 
 
 # The jobs that download the `pr-dist` artifact in test.yml.

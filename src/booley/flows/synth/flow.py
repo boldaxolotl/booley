@@ -116,6 +116,7 @@ from booley.flows.synth.backends.yosys.core import (
     structure_traces_instances,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
+from booley.flows.synth.backends.yosys.parsing import ModuleArea
 from booley.flows.synth.backends.yosys.structure import (
     STRUCTURE_ARGV,
     STRUCTURE_LOG,
@@ -406,6 +407,8 @@ def _timing_report_paths(work_dir: Path) -> int | None:
 # Standard-cell NAND2_X1 equivalent conversion for Nangate.
 # 1 GE is one NAND2_X1 cell; 1 kGE is 1000 NAND2_X1 cells.
 KGE_DIVISOR = NAND2_AREA_UM2 * 1000.0
+# Rows of the per-module area note a kept-hierarchy run prints.
+_AREA_ROWS = 10
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +533,9 @@ class SynthMetrics:
     #: The Project's Synth Waivers; None for metrics rebuilt from a stored baseline
     #: (raw counts judge it) or for an infrastructure error.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
+    #: Pre-placement Yosys mapped area per definition of a kept-hierarchy run,
+    #: largest first. Text only: the JSON report does not carry it.
+    area_by_module: tuple[ModuleArea, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize string-compatible construction at the metrics interface."""
@@ -888,6 +894,7 @@ def _stage_metrics(results: StageResults, elapsed_s: float, mode: SynthMode) -> 
         elapsed_s=elapsed_s,
         latches=results.latch_mentions if inventory is None else sum(inventory.values()),
         latch_types=inventory,
+        area_by_module=results.area_by_module,
     )
 
 
@@ -2644,6 +2651,28 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             if published != "":
                 self._baseline_timing[candidate] = published
 
+    @classmethod
+    def _area_note_lines(cls, tgt: str, cur: SynthMetrics) -> list[str]:
+        """The per-definition area breakdown of a kept-hierarchy run, whatever its verdict."""
+        rows = cur.area_by_module
+        if not rows:
+            return []
+        total = sum(row.area_um2 for row in rows)
+        suffix = "" if len(rows) <= _AREA_ROWS else f", top {_AREA_ROWS} of {len(rows)}"
+        lines = [
+            note_line(
+                tgt,
+                "NOTE",
+                f"area by module{suffix}, pre-placement Yosys mapped area with hierarchy kept "
+                "(differs from a flattened run and, in physical mode, from the Area column):",
+            )
+        ]
+        for row in rows[:_AREA_ROWS]:
+            area = cls._fmt_area(row.area_um2 / KGE_DIVISOR, round(row.area_um2, 3), pad=False)
+            count = f", {row.instances} instances" if row.instances > 1 else ""
+            lines.append(f"    {row.name}: {area}, {row.area_um2 / total * 100:.1f}%{count}")
+        return lines
+
     def _target_note_lines(self, tgt: str, cur: SynthMetrics) -> list[str]:
         """Render the notes (everything but the table row) for one target."""
         lines: list[str] = []
@@ -2669,6 +2698,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                     "run did not complete; do not use these numbers as final QoR",
                 )
             )
+        lines.extend(self._area_note_lines(tgt, cur))
         if not cur.structural_checks_complete and (
             cur.latches or cur.comb_loops or cur.multi_driven or cur.process_count
         ):
@@ -3081,7 +3111,7 @@ def _synth_target_warnings(top: str, defines: list[str]) -> list[str]:
 
     Both point at the same fix: synthesize a dedicated synth target whose
     toplevel is the DUT and that leaves ``SIMULATION`` undefined (see the
-    ``booley-setup`` skill, Step 6, ASIC synthesis). Returns human-readable
+    ``booley-setup`` skill, Step 2, ASIC synthesis). Returns human-readable
     warnings.
     """
     warnings: list[str] = []

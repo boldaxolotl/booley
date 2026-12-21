@@ -34,7 +34,7 @@ from booley.core.boundary import (
     require_list,
     require_str_value,
 )
-from booley.flows.sim.record_reports import projection_traces
+from booley.flows.sim.record_reports import projection_traces, trace_display_name
 from booley.harness.dashboard.jobs import JobReader
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
@@ -205,7 +205,8 @@ def view_record(worktree: Path, params: QueryParams) -> dict[str, Any]:
 
 def _resolve_store_and_rows(
     recorded: RecordedTraces, worktree: Path, params: QueryParams, *, with_radix: bool
-) -> tuple[Path, list[str]]:
+) -> tuple[Path, list[str], str]:
+    """The store to query, the requested rows, and the trace path as it was requested."""
     if "record" in params:
         if "trace" in params or "row" in params:
             raise WaveformRefusedError(400, "record cannot be combined with trace or row")
@@ -216,9 +217,10 @@ def _resolve_store_and_rows(
             if with_radix
             else [row.name for row in record.selection.all_rows]
         )
-        return store, rows
-    store = _named_store(worktree, params.get("trace"), recorded)
-    return store, params.getlist("row")
+        return store, rows, record.selection.trace
+    trace = params.get("trace")
+    store = _named_store(worktree, trace, recorded)
+    return store, params.getlist("row"), trace or ""
 
 
 class _Query:
@@ -521,11 +523,12 @@ def default_view_target(
 def trace_info(
     queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> dict[str, Any]:
-    """The time unit, end tick and width of each requested row (null when the trace lacks it).
+    """The time unit, end tick and width of each requested row (null when the trace lacks it),
+    and the trace's short display name.
 
     Accepts either inline ``trace`` + ``row`` parameters or ``record=<id>``.
     """
-    store, raw_rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=False)
+    store, raw_rows, trace = _resolve_store_and_rows(recorded, worktree, params, with_radix=False)
     rows = _validate_rows(raw_rows, empty_message="row is required: name a signal of the trace")
     binary = _native_binary()
     try:
@@ -539,6 +542,7 @@ def trace_info(
     return {
         "time_unit": info.time_unit,
         "end_tick": info.total_ticks,
+        "trace_name": trace_display_name(Path(trace)),
         "rows": [{"name": row, "width": info.widths.get(row)} for row in rows],
     }
 
@@ -596,7 +600,7 @@ def window(
 
     Accepts at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB of stdout.
     """
-    store, rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
+    store, rows, _ = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
     query = _window_query(params, rows)
     command = window_command(_native_binary(), store, query)
     done = queries.run(
@@ -685,7 +689,7 @@ def point(
 
     Accepts at most 256 ``row`` parameters and 16 MiB of stdout.
     """
-    store, rows = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
+    store, rows, _ = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
     query = _point_query(params, rows)
     command = point_command(_native_binary(), store, query)
     done = queries.run(

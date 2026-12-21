@@ -106,7 +106,8 @@ def test_endpoint_help_roots_are_derived() -> None:
     # code, while the Dashboard handler stays Sandbox-only.
     # Private names: the reach model works on the harness module's top-level function names,
     # and no public name identifies them.
-    assert {"_cmd_flow", "_cmd_specialist", "_load_mcp_tool_class"} <= reach.harness_functions
+    assert {"_cmd_flow", "_cmd_specialist"} <= reach.harness_functions
+    assert "booley.harness.endpoint_cmd" in reach.paths
     assert not {"_cmd_dashboard"} & reach.harness_functions
     endpoints = endpoint_modules()
     assert endpoints

@@ -14,7 +14,8 @@ from booley.bwave import cli as bwave_cli
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
 from booley.flows.endpoint_cli import human_endpoint_parser
-from booley.harness.booley import _build_parser, _load_mcp_tool_class
+from booley.harness.booley import _build_parser
+from booley.harness.endpoint_cmd import load_mcp_tool_class
 from booley.mcp.registry import discover_mcp_tools
 
 HISTORY_POLICY = json.loads(
@@ -113,7 +114,7 @@ def cli_help() -> dict[str, str]:
     for info in discover_mcp_tools():
         if info.kind not in {"flow", "specialist"}:
             continue
-        endpoint_cls = _load_mcp_tool_class(info)
+        endpoint_cls = load_mcp_tool_class(info)
         assert endpoint_cls is not None, info.name
         endpoint = endpoint_cls()
         parser = (

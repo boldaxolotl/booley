@@ -188,7 +188,6 @@ class CoverageAnalystSpecialist(Specialist):
             transcript_path=self.transcript_path(),
             label=self.name,
             reasoning_effort=self._resolve_effort(),
-            max_turns=self.args.max_turns,
         )
 
     def _invoke_coverage_model(self, params: AgentCallParams) -> AgentResult:
@@ -236,7 +235,7 @@ class CoverageAnalystSpecialist(Specialist):
 
     @staticmethod
     def _coverage_model_result(result: AgentResult, audit_path: Path) -> CoverageModelResult:
-        if result.timed_out or result.max_turns_exhausted:
+        if result.timed_out:
             raise CoverageAnalysisError("Coverage Analyst model did not finish")
         response = result.structured
         if response is None:
@@ -270,7 +269,7 @@ class CoverageAnalystSpecialist(Specialist):
 
     def _run(self) -> McpToolResult:
         try:
-            report = self._analyze_path(self.args.record, self.args.instruction)
+            report = self._analyze_path(Path(self.args.record), self.args.instruction)
         except ContextExhaustedError as exc:
             return McpToolResult(
                 exit_code=EXIT_ERROR,

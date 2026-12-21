@@ -25,8 +25,6 @@ _HISTORY_PREFIXES = (
 # The only lines allowed to name them, counted per file: the checks that the image no
 # longer carries the hook.
 _ALLOWED_HITS = {".github/contracts/session-runtime.toml": 1, "tests/ci/test_image_contract.py": 1}
-# Generated: its keys are test IDs, and this module's own test names the retired registry.
-_GENERATED_TIMING_MODEL = ".github/ci/linux-test-timings.json"
 
 
 @pytest.mark.parametrize(
@@ -55,7 +53,7 @@ def test_no_tracked_text_names_the_session_registry_or_session_handles() -> None
     counts: dict[str, int] = {}
     for path in source_checkout_files(_ROOT):
         name = path.relative_to(_ROOT).as_posix()
-        if path.resolve() == _THIS_FILE or name == _GENERATED_TIMING_MODEL:
+        if path.resolve() == _THIS_FILE:
             continue
         if name.startswith(_HISTORY_PREFIXES):
             continue

@@ -7,7 +7,7 @@ pub(super) mod snapshot;
 pub(super) mod stats;
 pub(super) mod stuck;
 pub(super) mod trace;
-mod wave;
+pub(super) mod wave;
 
 pub use diff::diff_from_cache;
 pub use distance::distance_from_cache;

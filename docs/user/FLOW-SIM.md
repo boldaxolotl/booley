@@ -50,17 +50,8 @@ booley flow sim --target sim_soc --test irq --trace     # with a waveform
 booley flow sim --target sim_soc --mode elab-only       # compile only
 ```
 
-| Option | Effect |
-|---|---|
-| `--test <test run>` | Run only these Test Runs (see below). Repeat for more. |
-| `--tests-file <path>` | Read the Test Runs from a file, one per line; blank lines and `#` comments are ignored. Not with `--test`. |
-| `--seed <N\|random>` | Run every selected Test Run with seed `N`, or with a separate random seed each. |
-| `--trace` | Capture a [waveform](#waveforms). Slows the simulation; use it for debugging, not for pass/fail runs. |
-| `--coverage` / `--cov` | Collect [coverage](COVERAGE.md) (Verilator only). |
-| `--no-waivers` | With `--coverage`, report coverage without applying coverage waivers. See [Coverage](COVERAGE.md). |
-| `--mode <simulate\|elab-only\|elab-only-standalone>` | Run the tests (default), or only [compile](#elaboration-checks). |
-| `--resume-from <simulation.json>` | [Resume](#resuming-an-interrupted-run) an interrupted run. |
-| `--no-kill` | Don't kill leftover simulator processes before the run. For diagnosis only. |
+Every option: `booley flow sim --help`, or the
+[CLI reference](CLI-REFERENCE.md#booley-flow-sim).
 
 ### Adding a Test
 
@@ -93,43 +84,30 @@ Without `--test`, Booley runs the default Variant of every Test at the Default
 Seed, minus the Tests in [`skip`](TESTS.md#skipping-known-bad-tests-skip).
 Naming Tests runs exactly those, skipped or not.
 
-Booley refuses a request before anything builds when a named Test or Variant
-doesn't exist, two selectors mean the same Test Run, it asks for more than 1000
-Test Runs of one Target (999 with `--coverage`), or it asks for a seed on an
-[unseeded](TESTS.md#seeds-seed-default_seed) Target. `--seed` can't be combined
-with a `--test` that already names a seed, with an elaboration check, or with
-`--resume-from`.
+Each run stands alone: Booley does not name or schedule regressions, compare
+results across runs, or group related failures.
 
-Tests run in the order you name them; with `--coverage`, in order of Test name.
+One request runs at most 1000 Test Runs of one Target (999 with `--coverage`);
+Booley checks the request before anything builds.
+
 By default each attempt runs in its own
 [Run View](#sim-working-directory-flowssimrun_cwd), so a Target's Test Runs run
 in parallel, up to one per CPU core, while their memory reservations fit the
 Memory Budget (see [Jobs & concurrency](CONFIG.md#jobs--concurrency-jobs)). A
-`--coverage` run always runs its Tests one at a time.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-On a [Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same
-seed, Variant arguments, and environment run as one batch in one simulator
-process, one after another. Separate batches follow the same run-directory
-rule.
-
-</details>
+`--coverage` run always runs its Tests one at a time. On a
+[Cocotb Target](#cocotb-targets-python-testbenches), Tests with the same seed,
+Variant arguments, and environment run as one batch in one simulator process.
 
 ## Reset and X checking
 
-<details markdown>
-<summary>With Verilator</summary>
-
-A reset and X check can find state that the design reads before it writes it,
-typically a flop missing from the reset. A normal Verilator run starts every
-variable at zero, so the bug stays hidden when zero is also the reset value. A
-run with the `xinit` [Test Variant](TESTS.md#test-variants-variants) starts
+Verilator Targets only, with an HDL or a cocotb testbench. A reset and X check
+can find state that the design reads before it writes it, typically a flop
+missing from the reset. A normal Verilator run starts every variable at zero,
+so the bug stays hidden when zero is also the reset value. A run with the
+`xinit` [Test Variant](TESTS.md#test-variants-variants) starts
 unreset state at random values instead.
 
-It works on Verilator Targets with either an HDL or a cocotb testbench. On
-such a Target, a new scaffold gives each Test an `xinit` Variant, and Project
+On such a Target, a new scaffold gives each Test an `xinit` Variant, and Project
 Setup gives one to the reset and smoke Tests (or to the first Test, when it
 can't identify either). Both also add `--x-assign unique` and
 `--x-initial unique` to the Target's Verilator options.
@@ -162,15 +140,7 @@ Limits:
   value picked from the run's seed in every run, plain runs included.
 
 A Project may also add an all-ones Variant, which passes
-`+verilator+rand+reset+1`. The Verilator guide reports that all-ones
-initialization finds the most problems.
-
-The Sandbox Image's
-[Verilator 5.054](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image)
-defaults to `--x-assign fast`,
-`--x-initial unique` and `+verilator+rand+reset+0` (all zeros).
-
-</details>
+`+verilator+rand+reset+1`.
 
 ## Cocotb Targets (Python testbenches)
 
@@ -249,87 +219,50 @@ failure, another seed or Variant, a Test that ran more than once, or a
 with a command that reruns it with the same seed, and every Test Run that did
 not pass names its log.
 
-Example (Verilator):
+Example (Verilator, a `--trace` run):
 
 ```text
 sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
   manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/build/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>
-  Test Runs: 3 (2 passed, 1 failed)
+  Test Runs: 2 (1 passed, 1 failed)
     PASS         stress+soak@1804289383
+      waveform: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
     FAIL         stress+soak@846930886
       log: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/run.log
-    PASS         stress+soak@1681692777
+      waveform: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/record/work-items/0002-…/attempts/0001-…/execution-evidence/trace.fst
   Rerun a failed Test Run with the same seed:
     booley flow sim --target sim_soc --test=stress+soak@846930886
 ```
 
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-A [Cocotb Target](#cocotb-targets-python-testbenches) with no Tests in
-`tests.toml` runs its test functions as one batch, so a failed test function
-cannot be rerun alone. The report then prints one command, however many of
-them failed, that reruns the whole batch at that seed:
-
-```text
-  Rerun the whole batch with the same seed (register its test IDs as Tests in tests.toml to rerun one alone):
-    booley flow sim --target sim_soc --seed 846930886
-```
-
-</details>
-
-In a `--trace` run the card also names each waveform, and lists the Test Runs
-even when all of them passed.
-
-Example (Verilator):
-
-```text
-sim_dma: PASS (Simulation Record 7b1c44d0-…)
-  manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/simulation.json
-  report: /work/.booley/build/flow-reports/sim/12/report.json
-  Test Runs: 1 (1 passed)
-    PASS         irq@1
-      waveform: /work/.booley/build/flow-reports/sim/12/targets/sim_dma/record/work-items/0001-…/attempts/0001-…/execution-evidence/trace.fst
-```
+A `--trace` run names the waveforms and lists the Test Runs even when all of
+them passed. A card prints paths for at most eight Test Runs, failures first;
+the Simulation Record holds the rest. A
+[Cocotb Target](#cocotb-targets-python-testbenches) with no Tests in
+`tests.toml` runs its test functions as one batch, so its card prints one rerun
+command for the whole batch at that seed.
 
 The paths:
 
-- **`manifest`** is the Target's `simulation.json` — its results and resume
+- **`manifest`** is the Target's `simulation.json`, its results and resume
   file. Pass it to `--resume-from` to
-  [resume an interrupted run](#resuming-an-interrupted-run).
+  [resume an interrupted run](#resuming-an-interrupted-run). A Test Run that
+  was resumed names the files of the attempt that finished.
 - **`report`** is the run's own `report.json`. Booley also keeps a copy of the
   newest run's report at `build/flow-reports/sim.json`; the next run overwrites
   it.
-- **`log`** is the full simulator output of that Test Run. A Test Run that did
-  not pass always names it, unless it never got as far as starting a simulator
-  (a build failure, for example): then there is no log and no `log:` line.
-  A Test Run that passed prints no log path.
-- **`waveform`** is the [waveform](#waveforms) the Test Run saved, when it ran
-  with `--trace`. It is printed under passing Test Runs too, and not at all
-  for a run without a waveform.
+- **`log`** is the full simulator output of a Test Run that did not pass,
+  unless it never started a simulator (a build failure, for example). A Test
+  Run that passed prints no log path.
+- **`waveform`** is the [waveform](#waveforms) a `--trace` Test Run saved,
+  printed under passing Test Runs too.
 
-The card prints the `log` and `waveform` paths for the first eight Test Runs of
-a Target, failures first, then says how many more there are; a coverage run
-prints none. A Test Run that was interrupted and then
-[resumed](#resuming-an-interrupted-run) names the files of the attempt that
-finished.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-The Test Runs of one [Cocotb Target](#cocotb-targets-python-testbenches)
-run as a batch, so they share one log and one waveform. A `--coverage` run
-is the exception: it gives each Test Run its own simulator process.
-
-</details>
-
-Each run has its own numbered directory (`sim/12/` above; see
-[Running Flows](FLOW_REFERENCE.md#reading-results)). For tools,
-`targets/<target>/simulation.json` records each Test Run with its seed, verdict
-and cycle count, and its `log` and `trace` paths (relative to that directory,
-`null` for a file that does not exist), passing Test Runs included.
+The Test Runs of one [Cocotb Target](#cocotb-targets-python-testbenches) run as
+a batch, so they share one log and one waveform, except under `--coverage`,
+where each Test Run has its own simulator process. Each run has its own
+numbered directory (`sim/12/` above; see
+[Running Flows](FLOW_REFERENCE.md#reading-results)).
 
 Each Test Run gets one verdict:
 
@@ -340,14 +273,9 @@ Each Test Run gets one verdict:
 | Timeout | The simulation ran past its time limit (`timeout_ms`, ten minutes by default). It counts as a failure: look for a deadlock in the RTL or testbench, or raise the limit if the test really needs longer. | `1` |
 | Error | An infrastructure problem stopped the test, such as a build timeout, a build failure with no recognised design error, a missing tool, or Pre-Sim Commands that can't start; the result says nothing about the design. An RTL compile error or a simulator crash is a failure instead. | `2` |
 
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-A [Cocotb Target](#cocotb-targets-python-testbenches) uses
-cocotb's result file. Error and assertion messages in the output still fail a
-test, and so does a nonzero simulator exit code.
-
-</details>
+On a [Cocotb Target](#cocotb-targets-python-testbenches), the verdict comes
+from cocotb's result file; error and assertion messages in the output still
+fail a test, and so does a nonzero simulator exit code.
 
 If every Test Run comes back inconclusive, the testbench prints no
 [sentinel](#passfail-sentinels-and-cycle-counts) that Booley looks for.
@@ -373,15 +301,8 @@ fail_sentinels = ["ERROR!", "TIMEOUT"]
 ```
 
 Your lists replace the defaults. When both a pass and a fail sentinel appear,
-the test fails.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-A [Cocotb Target](#cocotb-targets-python-testbenches) takes its
+the test fails. A [Cocotb Target](#cocotb-targets-python-testbenches) takes its
 verdicts from cocotb, so pass and fail sentinels don't apply to it.
-
-</details>
 
 **Error and assertion messages.** A pass sentinel isn't enough on its own.
 A test also fails, on any simulator and testbench kind, when its output
@@ -399,16 +320,8 @@ end, not the reset sequence). So the testbench reports it by printing
 Without it, Booley has no cycle count for the test.
 `cycle_sentinels` replaces that prefix with one your testbench already prints,
 such as `["CoreMark completed in:"]` for `CoreMark completed in: coremark 12345`.
-Counts appear as `cycles=N` on the verdict card and in the report.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-Cycle counts still appear for a
-[Cocotb Target](#cocotb-targets-python-testbenches), on its verdict
-card and in the report.
-
-</details>
+Counts appear as `cycles=N` on the verdict card and in the report, for a
+[Cocotb Target](#cocotb-targets-python-testbenches) too.
 
 ## Custom metrics
 
@@ -453,24 +366,16 @@ last Test Run that did not pass if any, else of the last Test Run. The last
 Target's waveform also becomes the default session, so `bwave list` alone reads
 the newest trace. Each checkout, the main checkout or a linked worktree, keeps
 its own sessions in its Booley Directory, so `@<target>` and the default session
-are that checkout's latest traced run. A shell or an agent reads the sessions of
-the checkout it works in, and a new worktree starts with none. Outside any
-Project, or in a checkout without a Booley Directory of its own, sessions stay in
-the temporary directory instead. A failure to
-register never changes the run's result.
+are that checkout's latest traced run, and a new worktree starts with none. A
+failure to register never changes the run's result.
 
 Booley stores every waveform as FST, a compact format that B-Wave and common
 viewers (GTKWave, Surfer) read. An FST file from the simulator is used as
 it is; a VCD file is converted to FST for you. How tracing is switched on, and
 when the conversion runs, depends on the simulator.
 
-<details markdown>
-<summary>With Icarus</summary>
-
-Booley adds its own waveform dump module, so the testbench needs no changes.
-Icarus writes a VCD, and Booley converts it after the run.
-
-</details>
+With Icarus, Booley adds its own waveform dump module, so the testbench needs
+no changes; Icarus writes a VCD, and Booley converts it after the run.
 
 <details markdown>
 <summary>With Verilator</summary>
@@ -492,14 +397,9 @@ trace_args = ["--trace={file}"]
 
 </details>
 
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-On a [Cocotb Target](#cocotb-targets-python-testbenches) Booley
-drives the dump itself, writes the VCD and converts it after the run; see
+On a [Cocotb Target](#cocotb-targets-python-testbenches) Booley drives the dump
+itself, writes the VCD and converts it after the run; see
 [Tracing a Cocotb Target](#tracing-a-cocotb-target).
-
-</details>
 
 If an HDL testbench writes its dump to a fixed file name of its own, tell
 Booley where to find it:
@@ -509,19 +409,20 @@ Booley where to find it:
 trace_files = ["fpu.vcd"]   # .fst also works; globs are allowed
 ```
 
-Booley looks for each entry in the [run directory](#sim-working-directory-flowssimrun_cwd),
-then the trace directory, then the build directory, and only when its own
-waveform file is missing. The file must be written by the current run. An FST
-file is used as it is. A VCD file of any size is converted after the run,
-within the `trace_convert_timeout_ms` budget. If the conversion fails or runs
-out of time, the run reports a trace incident and keeps the VCD for diagnosis.
-A failing simulation stays failed and a passing one is reported inconclusive
-(no waveform to query); neither becomes a timeout. Dump FST instead, or raise
+Booley looks for each entry in the
+[run directory](#sim-working-directory-flowssimrun_cwd), then the trace
+directory, then the build directory, and only when its own waveform file is
+missing. The file must be written by the current run. An FST file is used as it
+is. A VCD file of any size is converted after the run, within the
+`trace_convert_timeout_ms` budget. If the conversion fails or runs out of time,
+the run reports a trace incident and keeps the VCD for diagnosis. A failing
+simulation stays failed and a passing one is reported inconclusive (no
+waveform to query); neither becomes a timeout. Dump FST instead, or raise
 `trace_convert_timeout_ms`, when conversion is too slow.
 
-A literal relative `.vcd` entry inside the run directory is converted while
-the test runs, so the waveform is ready when the run ends and no VCD is left
-on disk. Any other case is converted after the run, as described above.
+A literal relative `.vcd` entry inside the run directory is converted while the
+test runs, so no VCD is left on disk, and none is kept when that conversion
+fails; every other entry is converted after the run as above.
 
 ### Tracing a Cocotb Target
 
@@ -532,20 +433,9 @@ in the Target's simulation work directory, next to the error output.
 [`[flows.sim].trace_args`](#waveforms)
 has no effect here: Booley drives the dump itself.
 
-<details markdown>
-<summary>With Verilator</summary>
-
-`verilator_options` may contain `--trace` or `--trace-vcd`, or no trace flag
-at all. `--trace-fst` makes a traced run fail with:
-
-```text
-Cocotb Target '<target>' requests native FST tracing, but the Cocotb run-half currently owns a VCD dump; use a VCD trace recipe for this Target
-```
-
-Replace `--trace-fst` with `--trace`, and remove any `-DVM_TRACE_FMT_FST`
-define along with it.
-
-</details>
+On Verilator, `verilator_options` may contain `--trace` or `--trace-vcd`, or no
+trace flag at all. `--trace-fst` is refused: replace it with `--trace` and
+remove any `-DVM_TRACE_FMT_FST` define.
 
 ## Elaboration checks
 
@@ -557,10 +447,9 @@ own. This catches a module that compiles only thanks to a define or include
 that the Target happens to supply. Each module is elaborated with the
 simulator of every selected Target that uses it, together with only the
 package and interface files of those Targets. A module shared by Targets with
-different simulators is compiled once per simulator, within the same sweep
-timeout, so a mixed-simulator project takes longer. A
-parse error from the Target's own compiler is a design failure (exit `1`) and
-the report names the compiler.
+different simulators is compiled once per simulator. A parse error from the
+Target's own compiler is a design failure (exit `1`) and the report names the
+compiler.
 
 Both modes skip Pre-Sim Commands, and refuse options that only make sense when
 tests run, such as `--test`, `--trace` and `--no-kill`. A compile error in the
@@ -600,18 +489,10 @@ booley flow sim --resume-from <simulation.json>
   directory the original run used.
 - Don't edit Simulation Record files by hand: resume checks that they are
   intact.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage, the
-unit of work is the whole batch. Finished batches are skipped; an interrupted
-batch reruns all its tests. A Cocotb batch is every test that shares a seed and
-Test Variant, run in one simulator process. A run with several seeds (`@x20`) or
-Test Variants has several batches. Under `--coverage`, each Cocotb Test Run
-runs and resumes on its own.
-
-</details>
+- On a [Cocotb Target](#cocotb-targets-python-testbenches) outside coverage,
+  the unit of work is the whole batch (every test that shares a seed and Test
+  Variant). Finished batches are skipped; an interrupted batch reruns all its
+  tests. Under `--coverage`, each Cocotb Test Run runs and resumes on its own.
 
 ## Pre-Sim Commands (`[flows.sim].pre_run_commands`)
 
@@ -625,16 +506,9 @@ immediately before each simulator process. That is once per Test Run.
 pre_run_commands = ["make -C tests build_case CASE=$BOOLEY_TEST_NAME"]
 ```
 
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-For a [Cocotb Target](#cocotb-targets-python-testbenches), the
-commands run once per batch. A
-[`--coverage` run](COVERAGE.md#collecting-coverage) gives each Test Run its own
-simulator process, so there they run once per Test Run, with that one Test in
-`BOOLEY_TEST_NAMES`.
-
-</details>
+For a [Cocotb Target](#cocotb-targets-python-testbenches), the commands run
+once per batch; under [`--coverage`](COVERAGE.md#collecting-coverage), once per
+Test Run, with that one Test in `BOOLEY_TEST_NAMES`.
 
 The commands run in the Project Root, not in `run_cwd`: write paths relative to
 the Project Root, or `cd "$BOOLEY_RUN_CWD"` first. Nothing creates output
@@ -666,12 +540,9 @@ with the command's output, and the run goes on with the next test. Each firing
 is listed in the report with its exit status and duration, `--dry-run` shows
 where the commands will run, and `booley doctor` checks their format.
 
-Booley measures each firing's memory and time per Target, and `booley resources`
-lists them as `sim_pre_run`. A Target's tests reserve memory for the larger of
-the commands and the simulation. Until the commands are measured for a Target,
-each test reserves as much as that Target's build. Each firing gets its own
-empty `TMPDIR`, deleted when the firing ends, before the tests it prepared run:
-keep files the tests read under `$BOOLEY_RUN_CWD` or the Project.
+Each firing gets its own empty `TMPDIR`, deleted when the firing ends, before
+the tests it prepared run: keep files the tests read under `$BOOLEY_RUN_CWD`
+or the Project.
 
 The commands can't change the simulator build: they run after it is built and
 see only run-time inputs, so the build can be reused across tests. A step that
@@ -698,8 +569,7 @@ By default each simulation attempt runs in its own **Run View** under the
 Booley Directory. Booley links top-level Project entries except the Booley
 Directory and untracked or ignored top-level files, and gives each attempt its
 own working directory (plus private paths for `copyto` inputs and declared
-trace files), so a Target's Test Runs run in parallel while their memory
-reservations fit the Memory Budget (`--coverage` runs Tests one at a time).
+trace files).
 
 Files the testbench writes in its working directory stay inside the attempt's
 Run View instead of the Project Root. Booley removes each Run View once its
@@ -723,15 +593,10 @@ there, such as `../fw/…`, work inside the Run View. The directory must already
 exist in every checkout: Booley doesn't create it, so commit a placeholder file
 such as `.gitkeep`.
 
-<details markdown>
-<summary>On Windows</summary>
-
-If symlinks cannot be created in the Booley Directory, Booley warns and falls
-back to running attempts one at a time in the shared directory (the Project
-Root or the literal `run_cwd`); see
-[Windows support](FEATURES.md#windows-support).
-
-</details>
+On Windows, if symlinks cannot be created in the Booley Directory, Booley warns
+and falls back to running attempts one at a time in the shared directory (the
+Project Root or the literal `run_cwd`); see
+[Windows support](INSTALL.md#windows-support).
 
 Other `run_cwd` forms:
 
@@ -756,40 +621,20 @@ must not rely on:
 
 A repeat Verilator run skips the build when nothing that goes into it has
 changed: sources, cores, toolchain, flags and environment. Icarus builds
-again on every run. Each Target's result says why a build was or wasn't
-reused.
-
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-[Cocotb Targets](#cocotb-targets-python-testbenches) always rebuild.
-
-</details>
+again on every run, and a [Cocotb Target](#cocotb-targets-python-testbenches)
+always rebuilds. Each Target's result says why a build was or wasn't reused.
 
 ## Verilator builds
 
-Verilator turns the design into C++ that has to be compiled, which is often
-the slowest part of a run. Booley speeds that up in two ways.
-
-**Parallel compilation.** Booley compiles the model with several jobs at once.
-It gives the build the Job's share of the Sandbox's CPU cores: every core when
-the Job runs alone, fewer when other Jobs run beside it
-([`[jobs]`](CONFIG.md#jobs--concurrency-jobs)). A `-j` in the Target's
-`make_options` overrides this.
-
-**Compiler cache.** The C++ compilation uses ccache, so a rebuild after a
-small change is quicker. The cache is kept in the Project's Booley Directory,
-so it survives Sandbox rebuilds and is shared by every checkout of the Project
-in the Sandbox, including worktrees. To inspect or empty it, run inside
-the Sandbox:
-
-```sh
-CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --show-stats
-CCACHE_DIR=/work/.booley/common/.runtime/compiler-cache/ccache ccache --clear
-```
-
-If ccache isn't available, the build prints a warning and compiles without it.
-Booley's ccache settings override your shell and the Target's `env`.
+Verilator turns the design into C++ that has to be compiled, which is often the
+slowest part of a run. Booley compiles with the Job's share of the Sandbox's
+CPU cores ([`[jobs]`](CONFIG.md#jobs--concurrency-jobs); a `-j` in the Target's
+`make_options` overrides it), and with a compiler cache shared by every
+checkout of the Project, sized by `[flows.sim.compiler_cache]`. The cache
+lives under `/work/.booley/common/.runtime/compiler-cache/ccache`; inside the
+Sandbox, `CCACHE_DIR=<that path> ccache --show-stats` inspects it and
+`ccache --clear` empties it. Without ccache the build warns and compiles
+without it.
 
 ## Configuration (`[flows.sim]`)
 
@@ -825,27 +670,22 @@ values shown are the defaults. Coverage settings are on the
 
 `timeout_ms` (or `--timeout` for one run) limits each simulation, and in
 `elab-only-standalone` mode the module sweep. A simulation that runs out of
-time is a test failure (exit `1`); a sweep that runs out of time exits `2`. `build_timeout_ms` limits each simulator build, for normal runs,
-coverage and elaboration checks alike; it defaults to `3600000` (one hour), and
-running out of time is an error (exit `2`). `timeout_ms` limits only the
-simulation: under `--trace`, converting the VCD to FST has its own
-`trace_convert_timeout_ms` budget (default `1800000`, 30 minutes) for the whole
-attempt, and running out of it is a trace incident, not a timeout. Pre-Sim Commands have an
-independent fixed 600-second budget that neither setting changes.
+time is a test failure (exit `1`); a sweep that runs out of time exits `2`.
+`build_timeout_ms` limits each simulator build, for normal runs, coverage and
+elaboration checks alike; it defaults to `3600000` (one hour), and running out
+of time is an error (exit `2`). `timeout_ms` limits only the simulation: under
+`--trace`, converting the VCD to FST has its own `trace_convert_timeout_ms`
+budget (default `1800000`, 30 minutes) for the whole attempt, and running out
+of it is a trace incident, not a timeout. Pre-Sim Commands have an independent
+fixed 600-second budget that neither setting changes.
 
 **Run directory limit.** `max_rundir_bytes` stops a run whose directory grows
 by more than the limit, for example a testbench that dumps every signal to
 disk; the message names the largest files.
 
-<details markdown>
-<summary>With a cocotb testbench</summary>
-
-`sim_time_grace_s` stops a run of a
-[Cocotb Target](#cocotb-targets-python-testbenches) whose simulation
-time is still zero that many seconds after cocotb starts, which usually means
-the cocotb version doesn't match the simulator; see
+On a [Cocotb Target](#cocotb-targets-python-testbenches), `sim_time_grace_s`
+stops a run whose simulation time is still zero that many seconds after cocotb
+starts, which usually means the cocotb version doesn't match the simulator; see
 [Python dependencies](SANDBOX.md#python-dependencies-sandboxpip_requirements).
 Raise it if your testbench spends minutes in Python setup before the first
 clock edge.
-
-</details>

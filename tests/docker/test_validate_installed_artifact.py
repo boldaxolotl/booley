@@ -48,6 +48,17 @@ def test_packaged_docs_are_expected_resources(validator):
     assert expected <= validator.EXPECTED_RESOURCES
 
 
+def test_scaffold_templates_are_expected_resources(validator):
+    """Every starter-file template is listed, and the validator requires it in the wheel."""
+    from booley.core.resources import package_data_dir
+    from booley.harness.setup.scaffold import SCAFFOLD_TEMPLATE_DIR, SCAFFOLD_TEMPLATES
+
+    shipped = {path.name for path in (package_data_dir() / SCAFFOLD_TEMPLATE_DIR).iterdir()}
+    assert shipped == set(SCAFFOLD_TEMPLATES)
+    expected = {f"booley/data/scaffold/{name}" for name in SCAFFOLD_TEMPLATES}
+    assert expected <= validator.EXPECTED_RESOURCES
+
+
 def test_expected_resources_and_package_data_stay_under_data(validator) -> None:
     repo_root = Path(__file__).parents[2]
     assert all(resource.startswith("booley/data/") for resource in validator.EXPECTED_RESOURCES)

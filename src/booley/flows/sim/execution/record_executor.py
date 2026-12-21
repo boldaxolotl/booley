@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -276,22 +275,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         )
 
     def _run_ready_group(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        run_cwd: Path,
-        spec: _LaunchSpec,
-    ) -> SimulationResult:
-        token = request.attempt_id.replace("-", "")
-        # Only a group that owns a runtime view has this method (the engine's PreparedOrdinaryGroup).
-        runtime_view: Callable[[Path, str], AbstractContextManager[Path]] | None = getattr(
-            spec.group, "runtime_view", None
-        )
-        view = runtime_view(run_cwd, token) if runtime_view is not None else nullcontext(run_cwd)
-        with view as effective_cwd:
-            return self._run_ready_group_in_view(request, build_directory, effective_cwd, spec)
-
-    def _run_ready_group_in_view(
         self,
         request: WorkExecutionRequest,
         build_directory: Path,

@@ -1,5 +1,7 @@
 # Step 6 — Findings: triage, report, and optional issue draft
 
+Runs only in report mode (`Report: true`).
+
 The reporting step of setup. Everything recorded in the run's scratch notes
 (written after `booley cleanup prepare` creates the run root at the end of
 Step 0 Part D, through Step 5) gets turned into `.booley/common/SETUP-REPORT.md`
@@ -17,9 +19,11 @@ Read the run's scratch notes under `.booley/build/setup/<run-id>/notes.md` (and
 any step notes left in that run root). If the plan has no run ID or no scratch
 notes file exists, continue cleanly and record that in `.booley/common/SETUP-REPORT.md`.
 
-If no observations or wins were recorded, something went wrong earlier: a setup
-run that hit **zero** friction and recorded **zero** wins means nobody was
-taking notes, not that the run was flawless. Say so plainly in the final report
+Steps that ran before report mode was on have no notes: say that in the report
+and do not call it a fault. If Steps that ran in report mode recorded no
+observations or wins, something went wrong: a setup run that hit **zero**
+friction and recorded **zero** wins means nobody was taking notes, not that the
+run was flawless. Say so plainly in the final report
 rather than presenting empty notes as a clean bill of health.
 
 ## 1. Triage every observation
@@ -66,7 +70,7 @@ unredacted and never published. Include:
   (`blocker`, `workaround`, or `note`) and any workarounds applied.
 - What setup did not cover (unconfigured Flows, deferred checks) and what went
   right (first-try wins).
-- One **Delivered Flow results** section following `SKILL.md`'s contract,
+- One **Delivered Flow results** section following `refs/reporting.md`,
   citing the retained copies snapshotted into
   `.booley/common/setup-evidence/<run-id>/`.
 
@@ -81,7 +85,7 @@ unverified row, never a success inferred from the requested configuration. The
 walkthrough and final summary use the same evidence rows, including deviations
 and failures.
 
-When the report is complete, mark Step 6 complete in the §3 execution ledger.
+When the report is complete, mark Step 6 `done` in §3.
 
 ## 3. Walk the user through their report
 

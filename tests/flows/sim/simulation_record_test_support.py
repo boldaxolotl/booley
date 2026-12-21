@@ -1129,6 +1129,7 @@ class _FixedSizing:
     def __init__(self, claim: MemoryClaim) -> None:
         self.claim = claim
         self.warnings: list[str] = []
+        self.booley_dir: Path | None = None  # no Resource History to order items by
 
     def plan_work_item(self, _request: object, *, build: bool) -> Any:
         return _planned(self.claim)
