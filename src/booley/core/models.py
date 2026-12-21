@@ -82,5 +82,4 @@ class AgentResult:
         False  # True when SDK returned no structured_output and we fell back to JSON extraction
     )
     timed_out: bool = False
-    max_turns_exhausted: bool = False  # True when the agent hit the max_turns limit
     session_id: str | None = None

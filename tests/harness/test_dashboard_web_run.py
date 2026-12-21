@@ -170,7 +170,7 @@ def test_specialist_forms_follow_the_values_given(world):
         coverage = form("coverage_analyst")
 
     assert [f["dest"] for f in spec["fields"]] == [
-        *("category", "focus", "spec", "scope", "instruction", "more", "max_turns", "timeout")
+        *("category", "focus", "spec", "scope", "instruction", "more", "timeout")
     ]
     assert spec["values"]["category"] == "rtl"
     assert spec["note"]
@@ -1140,9 +1140,7 @@ def test_a_failed_copy_keeps_the_refusal_it_follows(world, empty_home, tmp_path)
     assert probe["clipboard"] == []
 
 
-def test_specialist_form_keeps_max_turns_and_timeout_under_more_and_shows_its_error(
-    world, empty_home, tmp_path
-):
+def test_specialist_form_keeps_timeout_under_more_and_shows_its_error(world, empty_home, tmp_path):
     write_config(world.wt, '[agent]\nauth = "api_key"\n')
     run = _job(world, "run-cov", world.wt, report={})
     write_coverage_record(run.parent / "flow-reports" / "sim" / "run-cov", "uart")
@@ -1202,10 +1200,8 @@ def test_specialist_form_keeps_max_turns_and_timeout_under_more_and_shows_its_er
         assert "max_turns" not in view["run-fields"]["html"]
         assert view["run-error"]["text"] == answers[2]["body"]["error"] == "Choose a focus"
     assert 'data-dest="scope" value="fifo.v"' in released["run-fields"]["html"]
-    assert all(
-        f'data-dest="{dest}"' in released["run-fields"]["html"]
-        for dest in ("max_turns", "timeout")
-    )
+    assert 'data-dest="timeout"' in released["run-fields"]["html"]
+    assert "max_turns" not in released["run-fields"]["html"]
     # The rebuilt form puts the caret back where the user was typing.
     assert "field:scope" in probe["focused"]
     assert probe["selections"][0] == ["scope", 6, 6]
