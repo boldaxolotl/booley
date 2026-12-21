@@ -35,6 +35,7 @@ from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
 from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
+from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.recipe import (
     default_recipe_args,
     resolve_synth_mode,
@@ -418,6 +419,8 @@ _REAL_CONFIGURE_SYNTH = AsicSynthesizeFlow._configure_synth
 
 def _canned_configure(flow: AsicSynthesizeFlow, target: str, planned: Any) -> syn_make.SynthPlan:
     mode = resolve_synth_mode(planned.resolved.flow_options, target=target)
+    if getattr(flow.args, "synth_mode", None) == "logical":  # a screening call lowers the mode
+        mode = SynthMode.LOGICAL
     return _stub_plan(Path(flow.args.work_dir), target, mode=mode)
 
 
@@ -1100,10 +1103,35 @@ def test_unusable_sdc_fails_physical_planning(
 
         monkeypatch.setattr(Path, "read_bytes", read_bytes_or_deny)
 
-    outcome = synth_cli.run("--dry-run")
+    # A screening run of a physical Target still needs the Target's SDC.
+    for extra in ((), ("--synth-mode", "logical")):
+        outcome = synth_cli.run("--dry-run", *extra)
+
+        assert outcome.exit_code == EXIT_ERROR
+        assert message in outcome.report_text, outcome.report_text
+
+
+def test_synth_mode_override_keeps_the_target_rules(synth_cli: SynthCli) -> None:
+    # The fake `lite` Target is logical: asking for its own mode changes nothing.
+    assert (
+        synth_cli.plan("--synth-mode", "logical")["work_units"][0]["recipe"]
+        == synth_cli.plan()["work_units"][0]["recipe"]
+    )
+
+    outcome = synth_cli.run("--synth-mode", "physical")
 
     assert outcome.exit_code == EXIT_ERROR
-    assert message in outcome.report_text, outcome.report_text
+    assert "'lite'" in outcome.report_text
+    assert "only lower" in outcome.report_text
+    assert synth_cli.commands == []
+
+    # The Target's own OpenROAD settings are validated as authored, then ignored.
+    synth_cli.config(
+        'synth_mode = "physical"\n[flows.synth.advanced_settings_openroad]\nutilization_pct = 150\n'
+    )
+    outcome = synth_cli.run("--dry-run", "--synth-mode", "logical")
+    assert outcome.exit_code == EXIT_ERROR
+    assert "utilization_pct must be between 0 and 100" in outcome.report_text
 
 
 def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
@@ -5427,6 +5455,59 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
     report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
     assert report["baseline"]["reused"] is False
     assert report["baseline"]["measurement_run_id"] is None
+
+
+def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        unmarked_payload,
+        write_stored_baseline_run,
+    )
+
+    _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
+    seed = synth_cli.run(
+        "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
+    )
+    assert seed.exit_code == EXIT_SUCCESS, seed.report_text
+    seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    payload = unmarked_payload(baseline_payload_from_report(seed_report, flow="synth"))
+    payload["metrics"]["synth_mode"] = "physical"
+    payload["metrics"]["area_source"] = "openroad_post_optimization"
+    payload["status"]["completion"]["timing"] = True
+    write_stored_baseline_run(
+        project,
+        revision,
+        flow="synth",
+        target="lite",
+        identity=seed_report["baseline_target_identity"],
+        payload=payload,
+        run_id="mrun-synth-physical",
+    )
+    synth_cli.resolution.resolve = _resolving(
+        lambda root: _with_synth_mode(_fake_synth_resolved(root), "physical")
+    )
+    dry = synth_cli.run("--baseline", revision, "--dry-run")
+    assert any(
+        "reused from Measurement Run mrun-synth-physical" in d
+        for d in dry.detail["planning_disclosures"]
+    ), dry.report_text
+
+    runs.clear()
+    synth_cli.commands.clear()
+    outcome = synth_cli.run(
+        "--baseline", revision, "--synth-mode", "logical", "--report-dir", str(project / "check")
+    )
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(runs) == 2
+    assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
+    report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
+    assert report["baseline"]["reused"] is False
+    assert report["baseline"]["synth_mode"] == "logical"
+    assert report["synth_mode"] == "logical"
+    assert not any(cmd[0] == "openroad" for cmd in synth_cli.commands)
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"

@@ -66,17 +66,6 @@ def test_flow_reference_lists_every_long_cli_option(flow_type: type[Any]) -> Non
     assert parser_options <= documented_options
 
 
-def test_flow_reference_distinguishes_target_owned_synth_mode() -> None:
-    options = {
-        option
-        for action in build_parser(AsicSynthesizeFlow())._actions
-        for option in action.option_strings
-    }
-
-    assert "--synth-mode" not in options
-    assert "no per-call `--synth-mode` option" in _flow_section("synth")
-
-
 def test_flow_reference_uses_the_executable_target_filter() -> None:
     assert "`booley targets --for <flow>`" in _shared_section()
     assert "booley targets --for-flow <flow>" not in _reference_text()

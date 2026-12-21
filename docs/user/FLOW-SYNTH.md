@@ -41,7 +41,7 @@ the baseline build too:
 
 | Target setting | Option for one run | Effect |
 |---|---|---|
-| `synth_mode` | none | `physical` (default) runs placement and timing; `logical` stops after mapping. See [Fast logical estimates](#fast-logical-estimates). |
+| `synth_mode` | `--synth-mode logical` | `physical` (default) runs placement and timing; `logical` stops after mapping. The option lowers a physical Target to logical for one run; it cannot raise a logical Target. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
 | `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
@@ -99,7 +99,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision, plus `reused` and `measurement_run_id`), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
+| `targets/<target>.json` | The Target's results. `area_kge` and `cell_count`, each with its source (`area_source`, `cell_count_source`: `openroad_post_optimization` for the placed netlist after timing repair, `yosys_mapped` for the mapped netlist); `per_clock`, one entry per clock with its `period_ns`, setup slack `wns_ns`, hold slack `whs_ns`, `critical_path_ps` and `fmax_mhz` (both `null` when the clock's worst path starts on another clock); `reg2reg_fmax_mhz` (`null` when the worst register-to-register path crosses clocks); `conditions` with the latch, combinational-loop and multi-driven counts; `total_warnings` and `warning_summary`, the warnings grouped with a few sample messages. With `--baseline`: `baseline` (the same metrics at that revision, plus `reused` and `measurement_run_id`), and `delta_pct` (area) and `timing_delta_pct` (critical path) in percent. In physical mode, `unconstrained` gives the count and a sample of names for `endpoints`, `inputs_without_delay` and `outputs_without_delay`. A logical-mode run has `estimated_fmax_mhz` instead of clock timing. `synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. The implementation report's `wire_count` is the mapped netlist's count in both modes. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
 | `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |
@@ -360,9 +360,14 @@ warning, and the Crit path column reads `logical estimate`. The area and cell
 count leave out the buffers and larger cells that timing repair adds in
 physical mode.
 Use logical mode for quick area trends on large designs, and physical mode
-whenever timing matters. The mode belongs to the Target. There is
-no per-call `--synth-mode` option, so keep one Target per mode if you need
-both.
+whenever timing matters. `--synth-mode logical` (MCP `synth_mode: "logical"`)
+runs one logical pass on a physical Target. Screen with it for area-only
+exploration. Run physical for timing, Fmax, changes on the critical path, and
+anything you measure or report. The run still needs the Target's SDC, ignores
+the Target's OpenROAD settings, and leaves its stored OpenROAD results
+untouched, so the next physical run of unchanged RTL still reuses them. With
+`--baseline`, the baseline runs logical too and a stored Measurement Run is
+not reused. `--synth-mode physical` on a logical Target is refused.
 
 ## Large memories
 

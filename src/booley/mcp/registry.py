@@ -121,7 +121,11 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "frontend, synth_mode, and advanced_settings_yosys/advanced_settings_openroad "
             "recipe knobs belong in the selected .core Target's flow_options. "
             "Per-call flags can override ppa_profile, flatten, frontend, and expert "
-            "backend settings; synth_mode remains Target-owned. [flows.synth] in "
+            'backend settings. synth_mode: "logical" lowers a physical Target to Yosys-only '
+            "synthesis for one call (mapped area and estimated Fmax): use it for area-only "
+            "exploration, and run physical for timing, Fmax, changes on the critical path, "
+            'and anything measured; "physical" on a logical Target is refused. '
+            "[flows.synth] in "
             "booley.toml is only for enablement, verdict, and report "
             "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
             "timing_report_paths."

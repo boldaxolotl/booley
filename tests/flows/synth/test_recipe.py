@@ -141,6 +141,14 @@ def test_profile_table_edit_invalidates_only_recipes_that_run_it(tmp_path, monke
             {"repair_hold": False, "gate_cloning": True, "utilization_pct": 40.0},
             id="call-profile-skips-target",
         ),
+        pytest.param(
+            "physical",
+            {"advanced_settings_openroad": {"repair_hold": True}},
+            {"synth_mode": "logical"},
+            {},
+            None,
+            id="physical-target-screened-logical",
+        ),
     ],
 )
 def test_snapshot_records_the_settings_in_effect(
@@ -154,7 +162,13 @@ def test_snapshot_records_the_settings_in_effect(
     )
 
     settings = snapshot["effective_ppa_settings"]
-    assert ("openroad" in settings) is (mode == "physical")
+    screened = call.get("synth_mode") == "logical"
+    assert ("openroad" in settings) is (mode == "physical" and not screened)
+    assert snapshot.get("synth_mode_override") == (
+        {"declared": "physical", "effective": "logical"} if screened else None
+    )
+    if screened:
+        assert "--repair-hold" not in snapshot["recipe_args"]
     assert {k: settings["yosys"][k] for k in yosys} == yosys
     if openroad is not None:
         assert {k: settings["openroad"][k] for k in openroad} == openroad

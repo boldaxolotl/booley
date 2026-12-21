@@ -9,6 +9,7 @@ from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import BASELINE_HELP, EXPERT_GUIDANCE, PPA_HELP, HelpGroup, HelpOption
 from booley.flows.synth.backends.yosys.core import FRONTEND_CHOICES
+from booley.flows.synth.mode import SYNTH_MODE_CHOICES
 from booley.flows.synth.ppa_config import add_ppa_arguments
 
 logger = logging.getLogger(__name__)
@@ -33,6 +34,7 @@ class SynthArguments(BuiltinArguments):
                     "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image); "
                     "overrides the selected Target's flow_options.frontend",
                 ),
+                HelpOption("synth_mode", "When omitted, use Target flow_options.synth_mode."),
                 PPA_HELP,
                 HelpOption(
                     "no_cache",
@@ -139,6 +141,12 @@ class SynthArguments(BuiltinArguments):
             choices=list(FRONTEND_CHOICES),
             default=None,
             help=flow_inputs.field_help(flow_inputs.SynthInput, "frontend"),
+        )
+        parser.add_argument(
+            "--synth-mode",
+            choices=list(SYNTH_MODE_CHOICES),
+            default=None,
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "synth_mode"),
         )
         parser.add_argument(
             "--no-cache",

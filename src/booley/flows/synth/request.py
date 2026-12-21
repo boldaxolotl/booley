@@ -10,6 +10,7 @@ class SynthRequest(FlowRequest):
     baseline: str | None = None
     flatten: bool | None = None
     frontend: str | None = None
+    synth_mode: str | None = None
     ppa_profile: str | None = None
     abc_recipe: str | None = None
     abc_script: str | None = None
