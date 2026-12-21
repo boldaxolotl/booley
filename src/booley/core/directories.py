@@ -98,13 +98,17 @@ def _strip_windows_reparse_points(root: Path) -> None:
         logger.debug("Failed to walk %s for reparse points: %s", root, e)
 
 
+_NOT_RETRIED = (os.open, os.scandir, os.lstat, os.listdir)
+
+
 def safe_rmtree(path: str | Path, *, protect_git_root: bool = True) -> None:
     """Remove a tree while handling Windows read-only files and junctions.
 
     Git object files and Docker-created artifacts can be read-only on Windows.
     Worktrees can also contain NTFS junctions that `shutil.rmtree` may follow
     or fail to stat. This helper centralizes the retry behavior so cleanup
-    paths do not each grow their own slightly different version.
+    paths do not each grow their own slightly different version. A read-only
+    folder inside the tree is made writable by its owner so its entries can go.
     """
     root = Path(path)
     if not root.exists():
@@ -115,10 +119,20 @@ def safe_rmtree(path: str | Path, *, protect_git_root: bool = True) -> None:
     if sys.platform == "win32":
         _strip_windows_reparse_points(root)
 
-    def _on_error(func: Callable[[str], Any], failed_path: str, _exc_info: Any) -> None:
+    def _on_error(func: Callable[[str], Any], failed_path: str, exc_info: Any) -> None:
         # chmod follows links: never alter the target of a symlink or junction we remove.
-        if not is_link_or_junction(Path(failed_path)):
-            Path(failed_path).chmod(stat.S_IWRITE)
+        failed = Path(failed_path)
+        if not is_link_or_junction(failed):
+            if failed.is_dir():
+                failed.chmod(stat.S_IMODE(failed.stat().st_mode) | stat.S_IRWXU)
+            else:
+                failed.chmod(stat.S_IWRITE)
+            if failed != root:
+                # A read-only parent folder refuses the removal of its entries.
+                parent_mode = failed.parent.stat().st_mode
+                failed.parent.chmod(parent_mode | stat.S_IWUSR | stat.S_IXUSR)
+        if func in _NOT_RETRIED and exc_info is not None:
+            raise exc_info[1]  # a folder that could not be opened or listed cannot be retried
         func(failed_path)
 
     shutil.rmtree(root, onerror=_on_error)

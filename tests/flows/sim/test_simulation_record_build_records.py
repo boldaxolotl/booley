@@ -28,7 +28,6 @@ from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.flows.sim.execution import record_executor
 from booley.flows.sim.execution.contract import PreSimScopeStoppedError
 from booley.flows.sim.record import codec, coordinator, coverage_execution, store_records
-from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
@@ -134,10 +133,6 @@ def test_build_records_are_byte_identical_to_base(
     assert recovered.directory == directory
     attempt_val, bundle_val, result_val = recovered.attempt, recovered.bundle, recovered.result
 
-    assert (
-        verify_bundle_in_place(bundle_val, result_val, directory)
-        == bundle_val.document["inventory_sha256"]
-    )
     assert (
         _sha256_bytes(encode_simulation_record_document(attempt_val)),
         _sha256_bytes(encode_simulation_record_document(bundle_val)),

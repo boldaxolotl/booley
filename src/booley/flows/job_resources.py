@@ -147,8 +147,6 @@ class JudgedCommands:
         self._verdicts: dict[int, bool] = {}
         # Commands that exited zero as an unchanged repeat: written only when judged failed.
         self._unchanged_repeats: set[int] = set()
-        # An enclosing block that nested blocks join: it writes and judges for them.
-        self.joinable = False
 
     def __len__(self) -> int:
         """How many commands are held, so a Flow can tell which index each one got."""
@@ -179,18 +177,9 @@ class JudgedCommands:
 
 
 @contextlib.contextmanager
-def judged_commands(*, joinable: bool = False) -> Iterator[JudgedCommands]:
-    """Hold the records of the commands run inside the block; write them when it ends.
-
-    A *joinable* block lets a ``judged_commands`` block nested in it hold and
-    judge its commands there, so the outer block has the last word on them.
-    """
-    outer = _judged.get()
-    if outer is not None and outer.joinable:
-        yield outer
-        return
+def judged_commands() -> Iterator[JudgedCommands]:
+    """Hold the records of the commands run inside the block; write them when it ends."""
     held = JudgedCommands()
-    held.joinable = joinable
     token = _judged.set(held)
     active_token = _active_judged.set((*_active_judged.get(), held))
     try:
@@ -217,13 +206,13 @@ def unjudged_commands() -> Iterator[None]:
 
 
 @contextlib.contextmanager
-def judged_commands_failing_on_error(*, joinable: bool = False) -> Iterator[JudgedCommands]:
+def judged_commands_failing_on_error() -> Iterator[JudgedCommands]:
     """Like :func:`judged_commands`, but a block that raises judges its commands failed.
 
     For a block where an exception after a command is the Flow refusing that
     command's result.
     """
-    with judged_commands(joinable=joinable) as commands:
+    with judged_commands() as commands:
         try:
             yield commands
         except BaseException:

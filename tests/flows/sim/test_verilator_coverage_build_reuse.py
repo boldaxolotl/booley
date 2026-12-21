@@ -51,6 +51,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
+from tests.flows.sim.leased_session import assert_read_only
 from tests.flows.sim.test_execution_engine import _project_bytes
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
@@ -218,6 +219,29 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(list(root.parent.parent.iterdir())) == 1  # unused candidate discarded
     assert run.verdict == "pass", run.output
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
+
+
+def test_a_pinned_coverage_generation_is_reused_read_only(coverage_env: Path) -> None:
+    invoker = _Invoker(coverage_env)
+    execution = _execution(coverage_env, invoker)
+    holder = coverage_env.parent / "record"
+    holder.mkdir()
+    _build(execution, coverage_env)
+    with execution.retaining_build_lease():
+        _build(execution, coverage_env)
+        identity = execution.pin_generation(holder)
+    slot = simulation_build_slot(_handle(coverage_env), _PLAIN.name)
+    generation = slot / "g" / identity["generation"]
+    before = engine._tree_state(generation)
+
+    with execution.retaining_build_lease():
+        second = _build(execution, coverage_env)
+
+    assert _HIT in second.output
+    assert invoker.builds == 1
+    # The reuse hit wrote nothing into the pinned generation, which stays read-only.
+    assert engine._tree_state(generation) == before
+    assert_read_only(generation)
 
 
 def _build_plain(project: Path, invoker: _Invoker, *, trace: bool = False) -> bool:

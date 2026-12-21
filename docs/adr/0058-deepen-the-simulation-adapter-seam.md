@@ -48,8 +48,9 @@ forged output line could pass for current evidence.
   to infrastructure, returns in the outcome, never rebuilt from output markers.
 - Transport failure is typed infrastructure evidence, except that a wrapper
   timeout keeps its precedence when the child published no result.
-- Record publications are atomic replacements, and Simulator Bundles are
-  verified in place before launch and after process-tree exit; see
+- Record publications are atomic replacements, and a coverage Record's
+  Simulator Bundles are verified in place before launch and after
+  process-tree exit; see
   [ADR 0102](0102-make-simulation-json-checkpoint-the-resume-authority.md).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
   resolve from the Target's own checkout on every invocation, never from another
