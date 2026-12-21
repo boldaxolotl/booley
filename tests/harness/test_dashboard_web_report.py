@@ -2175,8 +2175,7 @@ def _render_root_report_without_fs(monkeypatch: pytest.MonkeyPatch, doc: Any) ->
     def _forbid(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("render_root_report must not probe or read the filesystem")
 
-    # Drain pending finalizers first and keep the guard to this one call: an unraisable-hook
-    # traceback that fires while the process-wide patches are live would hit them (a CI crash).
+    # Drain finalizers first: an unraisable-hook traceback under live guards crashes CI.
     gc.collect()
     with monkeypatch.context() as guard:
         for obj, attr in (

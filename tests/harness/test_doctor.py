@@ -1790,7 +1790,6 @@ def test_sandbox_memory(row, tmp_path, monkeypatch):
         assert not any("falls back to installed memory" in f.message for f in result.findings)
         assert result.exit_code == 1
     else:
-        # Unset memory is a NOTE when neither synthesis nor FPGA implementation is enabled.
         noted = row in {"unset-synth-disabled", "unset-synth-absent"}
         notes = [
             m for m in finding_messages(result, Severity.NOTE) if "falls back to installed" in m
@@ -1817,12 +1816,9 @@ def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
         booley_dir = write_project(tmp_path)
         patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
     if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
-        _edit_booley_toml(booley_dir, "[flows.synth]\n", "[flows.synth]\nenabled = false\n")
-    if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
-        fpga_enabled = "" if row == "unset-fpga-enabled" else "enabled = false\n"
-        _edit_booley_toml(
-            booley_dir, "[flows.synth]\n", f"[flows.fpga]\n{fpga_enabled}\n[flows.synth]\n"
-        )
+        fpga = "" if row == "unset-fpga-enabled" else "enabled = false\n"
+        flows = f"[flows.fpga]\n{fpga}\n[flows.synth]\nenabled = false\n"
+        _edit_booley_toml(booley_dir, "[flows.synth]\n", flows)
     if row == "unset-synth-absent":
         _edit_booley_toml(booley_dir, "[flows.synth]\n", "")
     cgroup = tmp_path / "memory.max"
