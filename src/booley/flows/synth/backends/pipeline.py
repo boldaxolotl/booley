@@ -102,6 +102,9 @@ class StageResults:
     abc_delay_ps: float | None
     #: None in a mode without OpenROAD, or without a fresh ``openroad.log``.
     openroad: openroad_reporting.OpenRoadResults | None
+    #: Pre-placement mapped area per RTL definition, largest first; None for a
+    #: flattened run or without usable per-module stat data.
+    area_by_module: tuple[yosys_parsing.ModuleArea, ...] | None
 
 
 @dataclass(frozen=True)
@@ -614,6 +617,32 @@ def _stale_output_failure(
     return None
 
 
+def _area_by_definition(
+    spec: SynthSpec, stat: yosys_parsing.StatSummary
+) -> tuple[yosys_parsing.ModuleArea, ...] | None:
+    """Fold a kept-hierarchy run's per-module areas into RTL definitions, largest first."""
+    if spec.flatten or stat.section is None:
+        return None
+    modules = yosys_parsing.module_areas(stat.section, spec.design_name)
+    if modules is None:
+        return None
+    area: dict[str, float] = {}
+    instances: dict[str, int] = {}
+    for module in modules:
+        name = (
+            structure.definition_name(module.name, frontend=spec.frontend, top=spec.design_name)
+            or module.name
+        )
+        area[name] = area.get(name, 0.0) + module.area_um2
+        instances[name] = instances.get(name, 0) + module.instances
+    rows = [
+        yosys_parsing.ModuleArea(name, total, instances[name])
+        for name, total in area.items()
+        if total > 0
+    ]
+    return tuple(sorted(rows, key=lambda row: (-row.area_um2, row.name)))
+
+
 def _stage_results(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> StageResults:
     """Parse the fresh stage result files."""
     design = plan.spec.design_name
@@ -627,13 +656,15 @@ def _stage_results(plan: SynthPlan, fresh_text: Callable[[str], str | None]) -> 
         openroad = openroad_reporting.parse_openroad_results(
             openroad_log, fresh_text("reports/timing/overall.csv.rpt")
         )
+    stat = yosys_parsing.parse_stage_stat(stat_text, yosys_log)
     return StageResults(
-        stat=yosys_parsing.parse_stage_stat(stat_text, yosys_log),
+        stat=stat,
         latch_mentions=sum(
             len(re.findall(r"\$dlatch", text or "")) for text in (yosys_log, stat_text, *checks)
         ),
         abc_delay_ps=None if delay_ps is None else round(delay_ps, 3),
         openroad=openroad,
+        area_by_module=_area_by_definition(plan.spec, stat),
     )
 
 

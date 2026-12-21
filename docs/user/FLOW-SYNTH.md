@@ -149,9 +149,21 @@ silently become an always-driven signal.
 
 ### Finding where the area is
 
-Ask the agent to synthesize with `--no-flatten`, then check the
-`design hierarchy` section of `run.log` for mapped area by module. Keeping
-hierarchy with `slang` is experimental.
+Ask the agent to rerun the synthesis with `--no-flatten` and read the
+breakdown the run prints below its result row. It lists up to 10 modules,
+largest first, with each module's own cells times its instances in kGE and
+µm², its share of the design, and its instance count when above 1:
+
+```text
+  lite: NOTE -- area by module, pre-placement Yosys mapped area with hierarchy kept (differs from a flattened run and, in physical mode, from the Area column):
+    leaf: 0.1 kGE (80.864 µm²), 72.4%, 4 instances
+    dut: 0.0 kGE (18.088 µm²), 16.2%
+    mid: 0.0 kGE (12.768 µm²), 11.4%, 2 instances
+```
+
+The numbers are Yosys mapped area before placement, so they differ from a
+flattened run and, in physical mode, from the Area column. Keeping hierarchy
+with `slang` is experimental.
 
 ### Measuring the logic that feeds critical endpoints
 

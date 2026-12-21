@@ -120,6 +120,7 @@ def _synth_metrics(stat: str = _SYNTH_STAT, openroad_log: str | None = _OPENROAD
         latch_mentions=0,
         abc_delay_ps=None,
         openroad=openroad,
+        area_by_module=None,
     )
     return synth_flow._stage_metrics(results, 1.0, mode)
 
