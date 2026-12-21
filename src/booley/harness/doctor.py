@@ -803,16 +803,21 @@ def _check_sandbox_memory(
     """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget Jobs are admitted against.
 
     Unset, the budget falls back to the installed memory, which an agent and the
-    Jobs then share, so Doctor WARNs. Set, Doctor compares it with the live limit
-    the Memory Budget reads.
+    Jobs then share. Doctor WARNs when ASIC synthesis or FPGA implementation is
+    enabled (Project Setup sizes the value from their peaks) and NOTEs otherwise.
+    Set, Doctor compares it with the live limit the Memory Budget reads.
     """
-    unset_warn = warning_sink(_warn, "sandbox.memory-unset")
     if project is None:
         _skip("sandbox memory skipped - no valid project config")
         return
     mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
     if not mem_str:
-        unset_warn(
+        report = (
+            warning_sink(_warn, "sandbox.memory-unset")
+            if _implementation_flow_enabled(project)
+            else _note
+        )
+        report(
             "[sandbox].memory is unset: the Memory Budget falls back to installed memory",
             'set [sandbox] memory = "<size>" (booley resources shows Job peaks)',
         )
@@ -822,6 +827,14 @@ def _check_sandbox_memory(
     _check_live_sandbox_memory(
         mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
     )
+
+
+def _implementation_flow_enabled(project: ProjectAudit) -> bool:
+    """Whether ``booley.toml`` has a ``[flows.synth]`` or ``[flows.fpga]`` table not set ``enabled = false``."""
+    from booley.core.boundary import as_dict
+
+    flows = as_dict(project.booley_toml.get("flows"), default={}) or {}
+    return any(name in flows and _flow_enabled(project, name) for name in ("synth", "fpga"))
 
 
 _MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
