@@ -242,14 +242,16 @@ invoke it again in a thread on the main checkout to finish.
 ```text
 /booley-setup           # port: phase-detects, plans if no approved plan yet, else executes
 /booley-setup new       # a new IP: greenfield mode
-/booley-setup <N>       # runs just step N (0-7), to re-run or resume one
+/booley-setup --report  # also write the setup report and the notes behind it
+/booley-setup <N>       # runs just step N (0, 1, 2, 4, 5, 6), to re-run or resume one
 ```
 
 ### Porting an existing project: plan, then execute
 
-The skill runs eight steps. Steps 0–4 set the project up, and you're done when
-Doctor passes in Step 4. Steps 5–7 follow: an optional cross-check, a report,
-and cleanup. The skill stops for your approval only once, after Step 0.
+Steps 0–4 set the project up, and you're done when Doctor passes in Step 4.
+An optional cross-check (Step 5) follows, and with `--report` a report (Step
+6). The skill cleans up its scratch files itself, and stops for your approval
+only once, after Step 0.
 
 - **0 · Plan · host.** The agent reads your repository and checks, for each
   Flow (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it:
@@ -257,26 +259,28 @@ and cleanup. The skill stops for your approval only once, after Step 0.
   timing constraints file), or red (not supported, such as a VHDL-only design).
   It then settles every choice the later steps need. It asks you only a few
   questions and proposes defaults for the rest, which you can accept in one
-  go. It writes the result to `.booley/common/SETUP-PLAN.md` and stops for your
-  approval.
+  go. When your repository has no synthesis flow of its own, ASIC synthesis
+  and FPGA stay off unless you ask for them. It writes the result to
+  `.booley/common/SETUP-PLAN.md` and stops for your approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:
   [open the Project in Booley UI](#open-the-project-in-booley-ui--host).
 - **2 · Project config.** The [`.core` Target(s)](TARGETS.md),
-  [`tests.toml`](TESTS.md), and [`booley.toml`](CONFIG.md).
-- **3 · AGENTS.md.** A concise Project-level guidance file for Developer Agents.
+  [`tests.toml`](TESTS.md), [`booley.toml`](CONFIG.md), and `AGENTS.md`, a
+  concise Project-level guidance file for Developer Agents.
 - **4 · Doctor.** `booley doctor` is Booley's built-in health check: it audits
   your config, `.core` Targets, toolchain, and sandbox and reports on each
   check, with a fix hint for each failure. `--deep` goes further and
   runs live sim/lint/synthesis smoke tests and FPGA implementations against the
-  real EDA tools. Fix every
-  `FAIL`, then run `--deep` and fix those too. Setup is done when both pass.
+  real EDA tools. The skill runs a plain `booley doctor`, fixes what it lists,
+  runs `booley host doctor` on the host, then runs `--deep` and fixes that too.
+  Setup is done when the last two are clean.
 - **5 · Parity · optional.** Cross-check Booley against the native build system
   when the approved plan selects one.
-- **6 · Findings.** Report and triage findings from the setup run.
-- **7 · Cleanup.** Remove the setup run's scratch root (`minimal`), or keep it (`diagnostic`).
+- **6 · Findings · with `--report`.** Report and triage findings from the setup
+  run.
 
-Steps 2–4 run in the container and follow the approved plan without asking
+Steps 2 and 4 run in the container and follow the approved plan without asking
 again. A test
 that needs a non-RTL build step (per-case firmware, vector staging) is
 declared as [`[flows.sim].pre_run_commands`](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
@@ -284,7 +288,7 @@ during project config.
 Each step is also a standalone how-to file in the skill's `steps/` directory if
 you'd rather write it by hand.
 
-Once `booley doctor` (and `--deep`) is green, you're set up: start
+Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
 
 ### A new IP: greenfield mode
@@ -303,16 +307,17 @@ recorded answers and does not re-ask. Because the scaffold already wrote the
 config (Step 2) and the project adopts the built-in Booley Flows, it skips
 config authoring and runs:
 
-- **The Doctor check (Step 4).** Run `booley doctor`, then `booley doctor
-  --deep`, and fix until both are clean with no warnings. Record a deliberate
-  project constraint in [`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
+- **The Doctor check (Step 4).** Run `booley doctor` and fix what it lists, run
+  `booley host doctor` on the host, then `booley doctor --deep`, until the last
+  two are clean with no warnings. Record a deliberate project constraint in
+  [`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
   instead of ignoring the warning. Don't stop at a green plain `doctor`: the
   deep smokes prove the wiring.
-- **AGENTS.md (Step 3), optional.** The Project-level guidance file from the
+- **AGENTS.md (Step 2), optional.** The Project-level guidance file from the
   sequence above. A scaffolded project typically wants only this beyond the
   Doctor check.
-- **Setup report (Step 6).** Summarizes what each Flow actually delivered
-  versus what you asked for.
+- **Setup report (Step 6), with `--report`.** Summarizes what each Flow
+  actually delivered versus what you asked for.
 
 Then replace the counter in `rtl/my_ip.sv` with your design and grow the
 testbench, keeping the generated wiring as the pattern. Refresh
@@ -422,7 +427,7 @@ the top of your repository.
 | `config/booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
 | `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository | [TARGETS.md](TARGETS.md) |
 | `config/tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
-| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 3](#porting-an-existing-project-plan-then-execute) |
+| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 2](#porting-an-existing-project-plan-then-execute) |
 | `config/doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
 | `common/docker/Dockerfile`, `common/docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
 | `config/hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyconfighooks) |
