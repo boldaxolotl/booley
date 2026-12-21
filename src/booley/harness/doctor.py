@@ -2679,9 +2679,10 @@ def _run_selftest_checks(
         if plan is None:
             continue
         if flow_name == "lint" and lint_smoke is not None and lint_smoke[0] == plan.good.target:
-            completed = _grade_reused_good_selftest(
+            _grade_reused_good_selftest(
                 project, plan.good, lint_smoke[1], _pass=_pass, _fail=_fail
             )
+            completed = True
         else:
             completed = _run_one_selftest(
                 project,
@@ -3027,7 +3028,7 @@ def _grade_reused_good_selftest(
     *,
     _pass: Check,
     _fail: FailWithId,
-) -> bool:
+) -> None:
     """Grade the lint deep check's run as the good case, which launches nothing.
 
     Same verdict as a separate run: exit 0 passes; any other exit FAILs, so a
@@ -3044,7 +3045,6 @@ def _grade_reused_good_selftest(
         _pass=_pass,
         _fail=_selftest_fail_sink(project, "lint", "good", smoke.report_root, _fail, []),
     )
-    return True
 
 
 def _run_one_selftest(
@@ -3372,7 +3372,6 @@ class _FlowCheckOutcome:
     process: subprocess.CompletedProcess[str] | None
     # The Flow ran and was not the stateless sim dry-run tb_top skip.
     completed: bool
-    # The check's report folder.
     report_root: Path
 
 
