@@ -1737,6 +1737,7 @@ impl<'a> ChunkParser<'a> {
             )
             .map_err(|error| worker_error(self.ir.sequence, error))?;
             self.push_record(change, 1)?;
+            self.forget_raw_value(group);
             return Ok(());
         }
         let start = u32::try_from(self.ir.values.len()).map_err(|_| VcdParseError::Worker {
@@ -1780,6 +1781,9 @@ impl<'a> ChunkParser<'a> {
         }
         .map_err(|error| worker_error(self.ir.sequence, error))?;
         self.push_record(change, if meta.is_real { 8 } else { meta.width as usize })?;
+        if self.fragment_mode && ready {
+            self.forget_raw_value(group);
+        }
         if self.fragment_mode && !ready {
             let slot = self.chain_slots[group as usize] as usize;
             let start =
@@ -1794,6 +1798,14 @@ impl<'a> ChunkParser<'a> {
             }
         }
         Ok(())
+    }
+
+    /// A scalar-form change makes the cached vector-form text stale.
+    fn forget_raw_value(&mut self, group: u32) {
+        if self.fragment_mode {
+            let slot = self.chain_slots[group as usize] as usize;
+            self.fragment_raw_ranges[slot] = (u32::MAX, 0);
+        }
     }
 
     #[inline(always)]

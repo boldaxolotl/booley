@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bwave::cache::ColumnCache;
-use bwave::fst::FstBuildHandler;
+use bwave::fst::{FstBuildHandler, PARALLEL_FST_SECTION_TARGET, PARALLEL_VCD_CHUNK_TARGET};
 use bwave::parser::parse_header;
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -17,7 +17,7 @@ fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
-fn build(input: &Path, parallel: bool, suffix: &str) -> PathBuf {
+fn build(input: &Path, parallel: Option<(usize, usize)>, suffix: &str) -> PathBuf {
     let number = TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
     let output = std::env::temp_dir().join(format!(
         "bwave_parallel_diff_{}_{}_{}.fst",
@@ -29,13 +29,11 @@ fn build(input: &Path, parallel: bool, suffix: &str) -> PathBuf {
     let mut reader = BufReader::new(file);
     let header = parse_header(&mut reader);
     let mut handler = FstBuildHandler::new(&header, None, &output).unwrap();
-    if parallel {
-        // Deliberately tiny targets exercise many boundaries and queue wraps.
-        handler
-            .parse_bytes_parallel(&mut reader, None, 1, 1, 3, 31, 89, None)
-            .unwrap();
-    } else {
-        handler.parse_bytes(&mut reader, None).unwrap();
+    match parallel {
+        Some((chunk, section)) => handler
+            .parse_bytes_parallel(&mut reader, None, 1, 1, 3, chunk, section, None)
+            .unwrap(),
+        None => handler.parse_bytes(&mut reader, None).unwrap(),
     }
     handler.finalize_and_write().unwrap();
     output
@@ -101,17 +99,28 @@ fn fixture_matrix_matches_serial_and_parallel_output_is_deterministic() {
         "test_wide_xz_outside_slice.vcd",
         "test_xcelium_dialect.vcd",
         "test_xz.vcd",
+        "test_mixed_form_repro.vcd",
+        "test_mixed_forms.vcd",
     ];
+    // Deliberately tiny targets exercise many boundaries and queue wraps.
+    let tiny = Some((31, 89));
 
     for name in fixtures {
         let input = fixture(name);
-        let serial_path = build(&input, false, "serial");
-        let parallel_a_path = build(&input, true, "parallel_a");
-        let parallel_b_path = build(&input, true, "parallel_b");
+        let serial_path = build(&input, None, "serial");
+        let parallel_a_path = build(&input, tiny, "parallel_a");
+        let parallel_b_path = build(&input, tiny, "parallel_b");
+        let default_path = build(
+            &input,
+            Some((PARALLEL_VCD_CHUNK_TARGET, PARALLEL_FST_SECTION_TARGET)),
+            "default",
+        );
 
         let serial = ColumnCache::load_from_file(&serial_path).unwrap();
         let parallel = ColumnCache::load_from_file(&parallel_a_path).unwrap();
         assert_semantically_equal(&serial, &parallel, name);
+        let default = ColumnCache::load_from_file(&default_path).unwrap();
+        assert_semantically_equal(&serial, &default, name);
         assert_eq!(
             fs::read(&parallel_a_path).unwrap(),
             fs::read(&parallel_b_path).unwrap(),
@@ -120,7 +129,8 @@ fn fixture_matrix_matches_serial_and_parallel_output_is_deterministic() {
 
         drop(serial);
         drop(parallel);
-        for path in [serial_path, parallel_a_path, parallel_b_path] {
+        drop(default);
+        for path in [serial_path, parallel_a_path, parallel_b_path, default_path] {
             let _ = fs::remove_file(path);
         }
     }
