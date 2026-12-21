@@ -51,6 +51,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
+from tests.flows.sim.leased_session import assert_read_only
 from tests.flows.sim.test_execution_engine import _project_bytes
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
@@ -240,8 +241,7 @@ def test_a_pinned_coverage_generation_is_reused_read_only(coverage_env: Path) ->
     assert invoker.builds == 1
     # The reuse hit wrote nothing into the pinned generation, which stays read-only.
     assert engine._tree_state(generation) == before
-    if os.name != "nt":
-        assert not generation.stat().st_mode & 0o222
+    assert_read_only(generation)
 
 
 def _build_plain(project: Path, invoker: _Invoker, *, trace: bool = False) -> bool:

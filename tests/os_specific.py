@@ -71,7 +71,6 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/flows/sim/test_simulation_record_shared_bundle.py",
     "tests/flows/sim/test_verilator_build_reuse_engine.py",
     "tests/flows/sim/test_verilator_build_reuse_record.py",
-    "tests/flows/sim/test_verilator_coverage_build_reuse.py",
     "tests/flows/sim/test_verilator_coverage_execution.py",
     "tests/flows/synth/backends/test_pipeline.py",
     "tests/flows/synth/test_flow.py",
