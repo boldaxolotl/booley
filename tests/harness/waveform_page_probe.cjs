@@ -126,6 +126,7 @@ function makeEl(tag, hidden, id = '') {
     get id() { return elId; },
     set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
     setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
+    removeAttribute(k) { delete el.attributes[k]; if (k === 'href') el.href = ''; },
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(el.attributes, k) ? el.attributes[k] : null; },
     addEventListener: (t, fn) => listeners.push({ t, fn }),
     _emit: (t, evt) => listeners.filter((l) => l.t === t).forEach((l) => l.fn(evt)),
@@ -156,7 +157,7 @@ function makeEl(tag, hidden, id = '') {
 }
 
 const staticIds = new Set([
-  'wave-header', 'wave-trace', 'wave-range', 'wave-cursor',
+  'wave-header', 'wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor',
   'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
@@ -177,6 +178,9 @@ const controlsEl = makeEl('div', false);
 controlsEl.className = 'wave-controls';
 for (const id of ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view']) mainEl.appendChild(byId(id));
 for (const id of ['wave-zoom-in', 'wave-zoom-out', 'wave-fit']) controlsEl.appendChild(byId(id));
+for (const id of ['wave-trace', 'wave-trace-copy']) byId('wave-header').appendChild(byId(id));
+for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(byId(id));
+byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
 if (scenario.shrinkPlotOnValues !== undefined) {
@@ -329,9 +333,10 @@ const snap = () => ({
     parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
   })),
   values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
-  header: byId('wave-header').children.length
-    ? byId('wave-header').children.map((c) => c.textContent)
-    : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
+  traceText: byId('wave-trace').textContent,
+  traceTitle: byId('wave-trace').title,
+  traceCopyText: byId('wave-trace-copy').textContent,
+  headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
   tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
@@ -357,6 +362,7 @@ const snap = () => ({
   pickerMsg: els['wave-picker-msg'] && !els['wave-picker-msg'].hidden ? els['wave-picker-msg'].textContent : '',
   linkBarPresent: Boolean(els['wave-link-bar']),
   linkBarHidden: els['wave-link-bar'] ? els['wave-link-bar'].hidden : true,
+  linkState: els['wave-link-bar']?.dataset.state || '',
   linkHref: els['wave-link-anchor'] ? els['wave-link-anchor'].href : '',
   linkText: els['wave-link-anchor'] ? els['wave-link-anchor'].textContent : '',
   linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',

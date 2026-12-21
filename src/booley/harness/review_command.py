@@ -1,8 +1,8 @@
 """``booley review [<sha>]``: discover findings in one commit and store the Review Run (#3272).
 
 The command composes existing pieces. It chooses the commit's Base as ``booley measure``
-does, exports the commit into a clean checkout, reads that checkout's own Declared Reviews,
-and for each distinct review that has a changed file runs the Reviewer in the export, one
+does, exports the commit into a clean checkout, reads that checkout's own Declared Reviews
+(and the Base's, from a second export, to find coverage a changed file lost), and for each distinct review that has a changed file runs the Reviewer in the export, one
 run after another and in this process. Two Targets that declare the same review share one
 Reviewer run. The result is stored as a Review Run in the Main Booley Directory, unless
 ``--target`` is given: such a run is only printed. ``--verify`` and ``--status`` are routed
@@ -36,6 +36,7 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    base_reviews,
     changed_paths,
     exported_commit,
     failure_text,
@@ -63,6 +64,7 @@ from booley.review.review_run import (
     ReviewResult,
     RunFacts,
     exit_code_of,
+    lost_coverage,
     new_run_id,
     plan_reviews,
     review_document,
@@ -209,6 +211,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, commit, main, run_id) as checkout:
         keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
+        old, base_error = base_reviews(project_root, base_commit, main, run_id, request.target)
         changes = changed_files(project_root, base_commit, commit)
         changed, folders = changed_paths(changes, checkout, declared)
         under = _Commit(project_root, checkout, base_commit, commit, changed, folders)
@@ -216,6 +219,7 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         progress = ReviewProgress(sum(planned.needed for planned in plans))
         results = tuple((planned, _run_reviewer(planned, under, progress)) for planned in plans)
         rules_changed = review_rules_changes(project_root, commit, base_commit)
+        lost = lost_coverage(old, declared, changed)
     facts = RunFacts(
         run_id,
         rfc3339_from_datetime(started_at),
@@ -227,6 +231,8 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
         keyed.message,
         rules_changed,
         earlier,
+        lost,
+        base_error,
     )
     return _report(main, request, review_document(facts), results)
 

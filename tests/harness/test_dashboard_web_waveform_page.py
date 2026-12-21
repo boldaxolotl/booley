@@ -192,9 +192,14 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
                     "/api/waveform/window": [{"status": 200, "body": wf.WINDOW}],
                     "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
+                "steps": [{"clickButton": "wave-trace-copy"}],
             },
             tmp_path / "probe",
         )
+        # The info answer sends no name, so the page falls back to the file name.
+        assert page_out["views"][0]["traceText"] == "dump 1.fst"
+        assert page_out["views"][0]["traceTitle"] == str(trace)
+        assert page_out["copied"] == [str(trace)] and page_out["traceCopyText"] == "Copied"
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
             "/api/waveform/scope",
             "/api/waveform/info",
@@ -1484,6 +1489,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
     info = {
         "time_unit": "1ns",
         "end_tick": 100,
+        "trace_name": "uart \u00b7 trace.fst",
         "rows": [{"name": "tb.clk", "width": 1}, {"name": "tb.bus", "width": 8}],
     }
     w_init, w_added, w_nogrp, w_one = (
@@ -1588,8 +1594,11 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         assert live_resp.status_code == 200 and live_resp.json()["url"].startswith("/waveform?")
 
     # Added row updated drawing, cursor values, and offered link while keeping original URL intact.
+    assert out["views"][0]["traceText"] == "uart \u00b7 trace.fst"
+    assert out["views"][0]["traceTitle"] == str(trace)
     v_add = out["views"][2]
-    assert v_add["url"] == url and v_add["linkBarHidden"] is False
+    assert v_add["linkText"] == "View changed" and "/waveform" not in v_add["headerText"]
+    assert v_add["url"] == url and v_add["linkBarHidden"] is False and v_add["linkState"] == ""
     assert v_add["linkHref"].endswith(link_added) and v_add["linkCopyDisabled"] is False
     assert [v["text"] for v in v_add["values"]] == ["1", "55", "", "AA"]
     assert (
@@ -1607,6 +1616,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         assert out["views"][idx]["errorHidden"] is False
     # Non-spillover invalid link URL shows link error with Copy disabled and does not inherit old link.
     assert [x["title"] for x in out["views"][12]["labels"]] == ["tb.clk", "tb.data[7:0]"]
+    assert out["views"][12]["linkHref"] == "" and out["views"][12]["linkState"] == "error"
     assert (
         out["views"][12]["linkCopyDisabled"] is True
         and "invalid waveform link" in out["views"][12]["linkStatus"].lower()

@@ -223,9 +223,10 @@ Try:
   returned URL in T3 Code's preview panel (testing zoom, pan, fit, and cursor
   readout), and open that finished traced simulation Job's **Waveform** link
   from the Dashboard.
-- Hierarchy signal picker: confirm the **Signals** panel opens by default with
-  the collapsed top-level scope (`▸`), row count (`N/256`), and `Updated
-  link:` bar hidden before any signal toggle. Expand the top-level scope and a
+- Hierarchy signal picker: confirm the **Signals** panel opens by default
+  (below the waveform at the default split) with the collapsed top-level scope
+  (`▸`), row count (`N/256`), and `View changed` hidden before any signal
+  toggle. Expand the top-level scope and a
   nested child scope (`▸` to `▾`), then check signal names and `<width>b`
   widths against `bwave @<alias> list` (runbook step 8), filter loaded scopes
   with `Filter loaded scopes…` (a matching substring, a non-matching query
@@ -234,14 +235,14 @@ Try:
 - Add/remove signals, updated link, and last-row guard: with a zoomed range and
   placed cursor, click an unselected signal (`+`) to add it (check `✓`,
   incremented count, new waveform row, and cursor value against `bwave @<alias>
-  value --async --at <tick>t -s '<signal>%h'`). Confirm the `Updated link:` bar
-  appears with a `/waveform?...` URL and an enabled **Copy link** button beside
-  it (do not press **Copy link** per runbook Hard rules; log the copy itself as
-  a standing gap). Click the link anchor in the `Updated link:` bar and confirm
+  value --async --at <tick>t -s '<signal>%h'`). Confirm the header shows `View
+  changed` and an enabled **Copy link** button (`⧉`) with no URL text (do not
+  press **Copy link** per runbook Hard rules; log the copy itself as a standing
+  gap). Click `View changed` (by x/y position in the preview panel) and confirm
   the reopened view loads cleanly with the modified signal list, viewport
-  range, and cursor values matching the CLI oracle (and `Updated link:` hidden
+  range, and cursor values matching the CLI oracle (and `View changed` hidden
   again). Re-expand the scope and click a selected signal (`✓`) to remove it
-  (check `+`, decremented count, row removal, and that `Updated link:`
+  (check `+`, decremented count, row removal, and that `View changed`
   reappears); once one row remains (or on a single-signal view), click that
   last selected signal and confirm the panel keeps the row and shows `At least
   one signal row must remain in the view.`.
@@ -252,13 +253,13 @@ Look for: a valid request that fails or prints a broken URL, a preview-panel
 page that fails to load or loses navigation/cursor values, hierarchy picker
 names or widths that disagree with `bwave list`, failed scope expansion, lost
 cursor values on signal toggle, removal of the last remaining row, a missing or
-broken `Updated link:` URL, dropped signals/range/cursor on reopen, a failing
+broken `View changed` link, dropped signals/range/cursor on reopen, a failing
 request or `--append` that exits 0, or a selector error that is silent or
 unclear.
 Evidence: `bwave-gui-*` `.txt` files with each command, CLI oracle output, and
 exit code, plus preview-panel screenshots of the expanded **Signals** panel
-with an added signal and `Updated link:` bar, the last-row refusal, and the
-reopened updated-link view.
+with an added signal and `View changed` in the header, the last-row refusal,
+and the reopened updated-link view.
 
 ### 6. stop-resume — Stop and start the Sandbox mid-measurement (~20 min)
 Intent: Booley's and T3 Code's state survive `booley session down` and `up`,

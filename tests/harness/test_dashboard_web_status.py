@@ -131,6 +131,7 @@ def _write_review(
         "finished_at": "2026-12-19T00:00:00Z",
         "commit": commit,
         "outcome": outcome,
+        "lost_coverage": [],
         "base": {"commit": "b" * 40, "requested": requested},
         "reviews": [],
     }
