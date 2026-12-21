@@ -42,6 +42,10 @@ class TestSafeRmtree:
         locked = d / "readonly.txt"  # read-only files (e.g. git objects) still go
         locked.write_text("locked")
         locked.chmod(stat.S_IREAD)
+        (d / "sub").chmod(0o555)  # a read-only folder (a pinned Simulation generation) goes too
+        if os.access(d / "sub", os.W_OK):
+            (d / "sub").chmod(0o755)
+            pytest.skip("this host does not enforce permission bits")
 
         safe_rmtree(str(d))
         assert not d.exists()

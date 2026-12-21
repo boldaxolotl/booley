@@ -34,7 +34,6 @@ exit stays 130.
 from __future__ import annotations
 
 import json
-import shutil
 import signal
 import sys
 import tempfile
@@ -50,6 +49,7 @@ from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.core.exit_codes import EXIT_CANCELLED
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
@@ -515,7 +515,8 @@ def _measure_commit(
         kept = main if preflight.scope is None else standalone_log_root(main) / run_id
         stored = MeasurementStore(kept).write(run, flow_reports)
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        with suppress(OSError):
+            safe_rmtree(scratch, protect_git_root=False)
     build_view = _view_builder(project_root, main, stored, commit, request, preflight.scope)
     # A signal while storing leaves a complete run: the exit must agree with what is stored.
     if status is RunStatus.CANCELLED:

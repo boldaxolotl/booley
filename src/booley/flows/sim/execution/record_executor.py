@@ -10,11 +10,9 @@ from pathlib import Path
 from typing import cast
 
 from booley.flows.base import DEFAULT_TIMEOUT_S
-from booley.flows.job_resources import judged_commands_failing_on_error
-from booley.flows.sim.build_session import project_compile_surface
+from booley.flows.sim.build_session import SimulationBuildSlotError, project_compile_surface
 from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.flows.sim.live_progress import end_phase
-from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
 from booley.flows.sim.record.manifest_view import SimulationRecordManifestView
@@ -37,8 +35,8 @@ from booley.flows.sim.record.store_records import (
     build_failure_from_outcome,
     bundle_result,
     capture_build_execution,
-    capture_bundle_evidence,
     claimed_attempt_run_directory,
+    hashed_bundle_evidence,
     link_hook_entries,
     publish_ready_build_result,
     publish_shared_build_attempt,
@@ -46,7 +44,6 @@ from booley.flows.sim.record.store_records import (
     request_workload,
     setup_result,
     staged_runtime_inputs,
-    verified_before_launch,
 )
 from booley.flows.sim.record.test_run_binding import work_item_test_runs
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
@@ -73,7 +70,6 @@ class _LaunchSpec:
     names: tuple[str, ...]
     run_directory: RunDirectory
     started: float
-    verification_cache: BundleVerificationCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -180,7 +176,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             names=inputs.names,
             run_directory=run_directory,
             started=started,
-            verification_cache=ready.verification_cache,
         )
         with claimed_attempt_run_directory(request, spec.run_directory) as run_cwd:
             return self._run_ready_group(request, ready.directory, run_cwd, spec)
@@ -211,11 +206,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             time.monotonic() - started,
             generation=captured.generation,
         )
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(bundle, result, directory, cache)
-        return SharedReadyBundle(
-            directory, result, bundle, captured.build_execution, group, verification_cache=cache
-        )
+        return SharedReadyBundle(directory, result, bundle, captured.build_execution, group)
 
     def _compile_and_capture(
         self,
@@ -231,10 +222,8 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         execution_ref = capture_build_execution(
             directory, cast(str, attempt.document["build_attempt_id"]), build_execution
         )
-        artifacts = capture_bundle_evidence(
-            group.artifact_paths, group.build_root, directory, workload
-        )
-        # After the capture, which refuses a build that authorized no image.
+        artifacts = hashed_bundle_evidence(group.artifact_paths, group.build_root, workload)
+        # After the hashing, which refuses a build that authorized no image.
         generation = group.pin_generation(directory)
         return _CapturedBuild(artifacts, execution_ref, build_execution, generation)
 
@@ -251,6 +240,12 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         ) as group:
             authenticate_planning_disclosure(request, group.planning_disclosure)
             group.bind_authenticated_bundle(ready.build_execution)
+            try:
+                group.bind_pinned_generation(
+                    cast(Mapping[str, str], ready.result.document["build_generation"])
+                )
+            except SimulationBuildSlotError as exc:
+                raise SimulationRecordIntegrityError(str(exc)) from exc
         return group
 
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
@@ -287,7 +282,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         spec: _LaunchSpec,
     ) -> SimulationResult:
         with staged_runtime_inputs(
-            request, build_directory, run_cwd, spec.run_directory
+            request, spec.group.build_root, run_cwd, spec.run_directory
         ) as bindings:
             failure = _immutable_hook_failure(request, build_directory, spec, run_cwd, bindings)
             if failure is not None:
@@ -302,7 +297,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
                 run_cwd,
                 bindings,
                 spec.started,
-                cache=spec.verification_cache,
             )
 
 
@@ -369,23 +363,16 @@ def launch_bundle_attempt(
     run_cwd: Path,
     bindings: tuple[RuntimeInputBinding, ...],
     started: float,
-    *,
-    cache: BundleVerificationCache | None = None,
 ) -> SimulationResult:
-    """Launch the record's bundle in place, verifying it before launch and after exit."""
-    checked = verified_before_launch(build_directory, build_result, bundle, cache)
+    """Launch the build the record pinned in place; its generation is read-only."""
     evidence_root = request.attempt_directory / "execution-evidence"
-    # The run's recorded outcome waits for the post-exit check: a bundle changed
-    # by the run is refused there, after the run's own verdict.
-    with judged_commands_failing_on_error(joinable=True):
-        outcome = group.launch_bundle(build_directory, evidence_root, run_cwd)
-        verification = checked.after_exit()
+    outcome = group.launch_bundle(group.build_root, evidence_root, run_cwd)
     return bundle_result(
         request,
         build_directory,
         build_result,
         bundle,
-        verification,
+        None,
         outcome,
         bindings,
         time.monotonic() - started,

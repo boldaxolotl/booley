@@ -592,6 +592,9 @@ class _CocotbGroup:
     def bind_authenticated_bundle(self, evidence) -> None:
         assert evidence == _build_execution()
 
+    def bind_pinned_generation(self, _generation) -> None:
+        return None
+
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
         del bundle_root, evidence_root, run_cwd
         self._harness.launches.append(self.names)

@@ -32,10 +32,12 @@ reading.
 - Publications use atomic replacement without `fsync`, so process death
   never exposes torn files; attempt ownership markers use direct writes
   without `fsync`.
-- Simulator Bundle verification runs in place on recovery or reuse, before
-  launch and after exit, re-hashing unchanged read-only artifacts at most
-  once per process but always hashing writable manifest and build-evidence
-  files.
+- Ordinary and Cocotb attempts launch from the pinned, read-only build the
+  Record recorded, hashed once at build; an adopting lane checks the recorded
+  generation and its build identity key. A coverage Record keeps its
+  Simulator Bundle copy, verified in place on recovery or reuse, before launch
+  and after exit, re-hashing unchanged read-only artifacts at most once per
+  process but always hashing writable manifest and build-evidence files.
 - A coverage run plans one work item per Test Run, all on one instrumented
   Simulator Bundle per Target, then one merge-and-publish item once every
   Test Run has a terminal result. Each Test Run result keeps its raw coverage

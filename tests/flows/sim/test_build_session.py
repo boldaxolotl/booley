@@ -158,6 +158,13 @@ def test_a_pinned_generation_outlives_its_lease_until_its_holder_is_gone(
     holder.mkdir(parents=True)
     generation, identity = pinned_generation(handle, holder, input_key=input_key)
     assert identity == {"generation": generation.name, "build_identity_key": expected_key}
+    if os.name != "nt":  # a pinned generation is read-only: folders, files and the manifest
+        for sealed in (
+            generation,
+            generation / "build",
+            generation / "build" / ".booley-build-manifest.json",
+        ):
+            assert not sealed.stat().st_mode & 0o222
     slot_name = simulation_build_slot(handle).relative_to(before.resolve())
 
     moved = before.rename(tmp_path / "b")  # a moved checkout keeps its pins
@@ -172,6 +179,25 @@ def test_a_pinned_generation_outlives_its_lease_until_its_holder_is_gone(
         pass
     assert not (slot / "g" / generation.name).exists()
     assert list((slot / "pins").iterdir()) == []
+
+
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+)
+def test_sealing_a_generation_leaves_the_files_a_link_points_at(tmp_path: Path) -> None:
+    outside = tmp_path / "project.sv"
+    outside.write_text("module m; endmodule\n", encoding="utf-8")
+    generation = tmp_path / "generation"
+    generation.mkdir()
+    (generation / "built.o").write_bytes(b"obj")
+    (generation / "link.sv").symlink_to(outside)
+    (generation / "dangling.sv").symlink_to(tmp_path / "gone.sv")
+
+    build_session._seal_generation(generation)  # pyright: ignore[reportPrivateUsage]
+
+    assert not (generation / "built.o").stat().st_mode & 0o222
+    assert outside.stat().st_mode & 0o200  # still writable: the link was not followed
+    generation.chmod(0o700)
 
 
 def test_a_holder_outside_a_moved_checkout_keeps_its_generation(tmp_path: Path) -> None:
@@ -217,6 +243,15 @@ def test_a_stray_file_among_the_pins_does_not_stop_pruning(tmp_path: Path) -> No
     assert kept.is_dir()
     assert not unpinned.exists()
     assert stray.is_file()
+
+
+def test_restoring_a_pinned_generation_needs_a_lease_and_a_generation_name(tmp_path: Path) -> None:
+    session = SimulationBuildSession(_handle(tmp_path), wait_s=60)
+    candidate = cast(Any, SimpleNamespace(work_root=tmp_path, build_root=tmp_path))
+    with pytest.raises(SimulationBuildSlotError, match="not leased"):
+        session.restore_pinned(candidate, {})
+    with session, pytest.raises(SimulationBuildSlotError, match="is invalid"):
+        session.restore_pinned(candidate, {"generation": "../escape"})
 
 
 def test_pinning_needs_a_lease_and_a_build_manifest(tmp_path: Path) -> None:
@@ -275,15 +310,15 @@ def test_lease_exit_prunes_unpromoted_generations_and_survives_a_failed_delete(
     session = SimulationBuildSession(handle, wait_s=60)
     with session:
         pruned = session.new_generation()
-        stuck = session.new_generation()
         view = pruned.parent / f"foreign-{pruned.name}"
         view.mkdir()
-        (stuck / "locked").mkdir()
-        (stuck / "locked" / "file").write_text("x", encoding="utf-8")
-        (stuck / "locked").chmod(0o500)
+    assert not pruned.exists()
+    assert view.is_dir()
+    with session:
+        stuck = session.new_generation()
+        # A folder the lease cannot remove from: the generation's own parent.
+        stuck.parent.chmod(0o500)
     try:
-        assert not pruned.exists()
-        assert view.is_dir()
         assert stuck.is_dir()
         assert str(stuck) in caplog.text
 
@@ -297,7 +332,7 @@ def test_lease_exit_prunes_unpromoted_generations_and_survives_a_failed_delete(
             generations.chmod(0o700)
         assert str(generations) in caplog.text
     finally:
-        (stuck / "locked").chmod(0o700)
+        stuck.parent.chmod(0o700)
 
     with SimulationBuildSession(handle, wait_s=60):
         pass
