@@ -1390,11 +1390,10 @@ _LINK_PATH = "/api/waveform/link"
 
 
 def _link_view(
-    world: Any, links: list[tuple[str, dict[str, Any]]], steps: list[Any], opened: str = ""
+    world: Any, links: list[tuple[str, dict[str, Any]]], steps: list[Any]
 ) -> dict[str, Any]:
-    """A page over `ticks=200:400` (plus `opened`) whose windows echo the ticks asked for."""
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
-    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=200:400{opened}"
+    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=200:400"
     top = {"scope": None, "scopes": [], "signals": [{"name": "tb.extra", "width": 1}]}
     routes = {
         "/api/waveform/scope": [_ok(top)],
@@ -1407,7 +1406,6 @@ def _link_view(
 
 
 def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
-    """Each link POST as (index of the step that sent it, its JSON body)."""
     counts = [v["fetchCount"] for v in out["views"]]
     return [
         (next(i for i, n in enumerate(counts) if idx < n), json.loads(f["body"]))
@@ -1434,7 +1432,9 @@ def test_each_view_change_offers_a_link_to_the_view_on_screen(
     scenario = _link_view(world, [("A", {})], [step, {"advance": 300}])
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
-        ((_, body),) = _link_posts(out)
+        posts = _link_posts(out)
+        assert len(posts) == 1, "a view change must request one updated link"
+        body = posts[0][1]
         served = wf._link(client, world.wt, body).json()["url"]
     assert (body["start"] + ":" + body["end"], body["cursor"]) == (ticks, cursor)
     query = parse_qs(urlsplit(served).query)
