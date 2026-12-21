@@ -21,7 +21,7 @@ import pytest
 import booley
 from booley import __version__
 from booley.harness import booley as tlr
-from booley.harness import bootstrap_cli, sandbox_stop_warning
+from booley.harness import bootstrap_cli, project_context, sandbox_stop_warning, session_cmd
 from booley.runtime import health, host_install, job_records
 from booley.runtime.lifecycle_lock import LifecycleLockError
 from booley.runtime.runtime_context import RuntimeLocation
@@ -209,7 +209,7 @@ def test_source_checkout_refuses_project_commands(host_main, tmp_path, capsys):
 
 def test_bootstrap_dispatch_precedes_project_discovery(host_main, monkeypatch):
     monkeypatch.setattr(bootstrap_cli, "run_bootstrap", lambda _args: 17)
-    monkeypatch.setattr(tlr, "find_project_root", _no_project_discovery)
+    monkeypatch.setattr(project_context, "find_project_root", _no_project_discovery)
     assert host_main("bootstrap", "--check-only") == 17
 
 
@@ -220,7 +220,7 @@ def test_projects_dispatch_precedes_active_project_discovery(host_main, monkeypa
 
     seen = {}
     monkeypatch.setattr(project_inventory_cli, "run", lambda _args, **kw: seen.update(kw) or 19)
-    monkeypatch.setattr(tlr, "find_project_root", _no_project_discovery)
+    monkeypatch.setattr(project_context, "find_project_root", _no_project_discovery)
 
     assert host_main("projects", "--json") == 19
     assert seen == {
@@ -356,7 +356,7 @@ def stub_session(tmp_path, monkeypatch):
     # Kept private: main() would resolve the host Session context through Docker first.
     return SimpleNamespace(
         events=events,
-        up=lambda rebuild=False: tlr._session_up(Namespace(rebuild=rebuild), tmp_path),
+        up=lambda rebuild=False: session_cmd._session_up(Namespace(rebuild=rebuild), tmp_path),
     )
 
 
@@ -489,7 +489,7 @@ def test_session_up_does_not_repeat_doctor_for_unchanged_mount_view(
 
     def session_up():
         # Kept private: main() would resolve the host Session context through Docker first.
-        return tlr._session_up(Namespace(), host)
+        return session_cmd._session_up(Namespace(), host)
 
     assert session_up() == 0
     capsys.readouterr()
@@ -941,7 +941,7 @@ def test_find_project_root_is_the_enclosing_checkout(tmp_path, monkeypatch, star
         (checkout / ".git" / "HEAD").write_text("ref: refs/heads/main\n")
     (tmp_path / start).mkdir(parents=True)
     monkeypatch.chdir(tmp_path / start)
-    assert tlr.find_project_root() == tmp_path
+    assert project_context.find_project_root() == tmp_path
 
 
 # ===========================================================================
@@ -1099,7 +1099,7 @@ def test_project_independent_commands_run_in_a_source_checkout(
     monkeypatch.chdir(_source_checkout(tmp_path / "source"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     # A discovery that these commands swallow or skip leaves no trace in their output.
-    monkeypatch.setattr(tlr, "find_project_root", _no_project_discovery)
+    monkeypatch.setattr(project_context, "find_project_root", _no_project_discovery)
     assert host_main(*argv) == 0
 
 
@@ -1147,7 +1147,7 @@ def test_cheat_renders_committed_cheatsheet_without_runtime_splicing(
             raise PermissionError("unreadable Project metadata")
 
         # No portable on-disk layout makes discovery hit a permission error.
-        monkeypatch.setattr(tlr, "find_project_root", discover)
+        monkeypatch.setattr(project_context, "find_project_root", discover)
     assert host_main("cheat", "--all") == 0
     output = capsys.readouterr().out
     assert "sim" in output

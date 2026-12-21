@@ -490,12 +490,14 @@ class JobLifecycle:
         wait_seconds: float,
         caller: Caller | None = None,
         attach: bool = True,
+        legacy_cmd: list[str] | None = None,
     ) -> JobSubmission:
         """Join identical live work or submit once, then wait within the inline budget.
 
         *attach* False always submits: the caller's argv does not pin what the work measures.
+        *legacy_cmd* also identifies identical live work; only *cmd* is run and recorded.
         """
-        attached = self._repository.find_attachable(name, cmd) if attach else None
+        attached = self._repository.find_attachable(name, cmd, legacy_cmd) if attach else None
         run_id = (
             attached
             if attached is not None

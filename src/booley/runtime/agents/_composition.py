@@ -347,12 +347,9 @@ def announce_agent_dispatch(params: AgentCallParams) -> None:
     """Disclose a Booley-owned agent call once its backend confirmed the start."""
     role = params.label or "specialist"
     purpose = {
-        "doctor-developer-probe": (
-            "estimate the provider CLI's memory and check Specialist provider authorization for Doctor"
-        ),
         "doctor-model-probe": (
-            "check that the provider accepts a configured Specialist model for Doctor"
-        ),
+            "check Specialist provider authorization and model access for Doctor"
+        )
     }.get(role, "perform the requested Specialist analysis")
     actor = "provider probe" if role.startswith("doctor-") else "Specialist"
     print(f"Booley is starting the {role} {actor} to {purpose}.", file=sys.stderr)

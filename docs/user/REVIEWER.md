@@ -1,14 +1,14 @@
 # Reviewer
 
-The **Reviewer** is a [Specialist](SPECIALISTS.md) that reads your RTL or
-testbench code and reports the problems it finds, graded CRITICAL, MAJOR, or
-MINOR. It looks for problems that deterministic EDA tools can't judge because
-they depend on the design's intent: RTL that doesn't match its spec, protocol
-and clock-domain-crossing (CDC) mistakes, security weaknesses, and tests that
-pass without checking anything. Each review covers one focus, so it looks hard
-at one kind of problem instead of skimming for everything at once. It reads
-code and never edits it. For a pass/fail verdict from an EDA tool, use a
-[Flow](FLOW_REFERENCE.md) instead.
+The **Reviewer** is a [Specialist](FLOW_REFERENCE.md#specialists) that reads
+your RTL or testbench code and reports the problems it finds, graded CRITICAL,
+MAJOR, or MINOR. It looks for problems that deterministic EDA tools can't judge
+because they depend on the design's intent: RTL that doesn't match its spec,
+protocol and clock-domain-crossing (CDC) mistakes, security weaknesses, and
+tests that pass without checking anything. Each review covers one focus, so it
+looks hard at one kind of problem instead of skimming for everything at once.
+It reads code and never edits it. For a pass/fail verdict from an EDA tool, use
+a [Flow](FLOW_REFERENCE.md) instead.
 
 ## Choosing a focus
 
@@ -44,7 +44,8 @@ and trace files your project configures.
 A review sees only one side of the RTL/testbench split. A testbench review
 never reads the RTL, so it judges the tests against the spec rather than
 against what the RTL happens to do.
-[Features](FEATURES.md#independent-specialists) explains why this matters.
+This helps catch bugs where the RTL and the tests share one misreading of the
+spec. An RTL review likewise never reads the testbench.
 
 ## Running a review
 
@@ -191,4 +192,5 @@ booley specialist reviewer --category rtl --focus spec --scope rtl/fifo.sv --spe
 | `--waive <finding ID> "<reason>"` | With `--recheck` only: [propose a waiver](#checking-your-fixes) for an open finding. Repeat it for more findings. A reason that starts with `-` is not accepted. |
 | `--dry-run` | Preview the call without running the review: lists the checks it would run; a `bugs`, `protocol`, `security`, `optimization` or testbench `quality` review shows two. |
 
-The options every Specialist shares are in [Specialists](SPECIALISTS.md#running-a-specialist).
+The options every Specialist shares are in
+[Running a Specialist](FLOW_REFERENCE.md#running-a-specialist).

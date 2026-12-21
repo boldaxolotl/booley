@@ -64,7 +64,7 @@ fn data_shapes(generator: &mut schemars::SchemaGenerator) -> [(&'static str, Sch
             generator.subschema_for::<StatsData<JsonStatsEntry>>(),
         ),
         ("signal", generator.subschema_for::<SignalData>()),
-        ("wave", generator.subschema_for::<WaveData<'static>>()),
+        ("wave", generator.subschema_for::<WaveData>()),
         ("distance", generator.subschema_for::<DistanceData>()),
         ("overview", generator.subschema_for::<OverviewData>()),
     ]
@@ -378,13 +378,13 @@ pub struct SignalData {
 
 #[derive(Serialize, JsonSchema)]
 #[schemars(rename = "waveData", deny_unknown_fields)]
-pub struct WaveData<'a> {
+pub struct WaveData {
     #[schemars(extend("enum" = ["sync", "async"]), transform = without_type)]
     pub mode: String,
-    pub columns: &'a [String],
-    pub ticks: &'a [u64],
-    pub names: &'a [String],
-    pub values: &'a [Vec<String>],
+    pub columns: Vec<String>,
+    pub ticks: Vec<u64>,
+    pub names: Vec<String>,
+    pub values: Vec<Vec<String>>,
 }
 
 #[derive(Serialize, JsonSchema)]

@@ -18,11 +18,15 @@ from booley.flows.endpoint_cli import human_endpoint_parser
 from booley.flows.sim.cli import parse_seed_argument
 from booley.flows.sim.mode import parse_simulation_mode
 from booley.flows.test_runs import MAX_SEED, SEED_REQUEST_RANDOM
+from booley.mcp import _endpoint_dispatch
+from booley.mcp.flow_adapter import flow_negative_flags
 from booley.mcp.registry import BUILTIN_ENDPOINTS
+from tests import mcp_runner_fake
 from tests.harness.booley_cli_support import endpoint_class
+from tests.target_test_support import write_sim_preview_project
 
 # Specialists are compared with their person-facing parser, Flows with the transport
-# parser that reads the argv an MCP call becomes.
+# parser.
 SPECIALIST_MCP_ONLY = frozenset({"work_dir", "wait_seconds"})
 SPECIALIST_CLI_ONLY = frozenset(
     {"report_dir", "transcript_dir", "max_turns", "timeout", "project"}
@@ -272,3 +276,112 @@ def test_input_drift_is_reported(
     )
 
     assert any(line.startswith(f"{drifted}:") for line in drift), drift
+
+
+# One representative MCP argument set per built-in endpoint.
+_MCP_ARGUMENTS: dict[str, dict[str, Any]] = {
+    "sim": {
+        "target": "t",
+        "test": ["a", "b+v"],
+        "seed": 7,
+        "mode": "simulate",
+        "coverage": True,
+        "no_waivers": True,
+        "trace": True,
+        "no_kill": True,
+        "timeout_ms": 5,
+    },
+    "lint": {"target": "t", "scope": "a.sv,b.sv", "dry_run": True},
+    "synth": {
+        "target": "t",
+        "baseline": "main",
+        "flatten": False,
+        "generic_abc_before_mapping": False,
+        "repair_setup": False,
+        "repair_hold": False,
+        "gate_cloning": False,
+        "utilization_pct": 40,
+        "placement_density": 0.5,
+        "abc_delay_ps": 3,
+    },
+    "fpga": {"target": "t", "baseline": "main", "no_cache": True, "ppa_profile": "compact"},
+    "mutation": {"target": "t", "scope": "a.sv", "count": "AUTO", "min_detected": 1, "seed": 2},
+    "reviewer": {
+        "scope": "a.v",
+        "category": "rtl",
+        "focus": "bugs",
+        "steer": ["one"],
+        "fail_on": "major",
+        "recheck": "evidence.json",
+        "waive": [["F1", "why"]],
+    },
+    "coverage_analyst": {"record": "coverage.json", "instruction": "-summarize"},
+}
+
+
+@pytest.mark.parametrize("info", BUILTIN_ENDPOINTS, ids=lambda info: info.name)
+def test_mcp_input_builds_the_request_its_cli_parse_built(info, tmp_path, monkeypatch):
+    """The typed input reaches the endpoint as the request the CLI argv used to build."""
+    from booley.flows.builtin_cli import prepare_request
+    from booley.flows.cli_selection import CliInvocation
+    from booley.flows.endpoint_cli import apply_environment
+    from booley.mcp import builtin_call
+
+    monkeypatch.delenv("BOOLEY_SLUG", raising=False)
+    arguments = {**_MCP_ARGUMENTS[info.name], "work_dir": str(tmp_path)}
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
+    calls = mcp_runner_fake.install(monkeypatch)
+    mcp_runner_fake.call(app, info.name, arguments)
+    command = calls[0].cmd
+    endpoint = endpoint_class(info)()
+    argv = _endpoint_dispatch.params_to_argv(arguments, flow_negative_flags(endpoint))
+    invocation = CliInvocation(transport=True)
+
+    child, actual = builtin_call.prepare_call(command[3:])
+
+    assert child.name == info.name
+    if info.kind == "flow":
+        assert actual == prepare_request(endpoint, argv, invocation)[0]
+        return
+    endpoint._cli_invocation = invocation
+    transcript = command[command.index("--transcript-dir") :]
+    expected = endpoint.parse_args([*argv, *transcript])
+    apply_environment(actual, child.endpoint_kind)
+    if info.name == "coverage_analyst":
+        expected.record = str(expected.record)  # the model carries a string
+    assert vars(actual) == vars(expected)
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "printed"),
+    [
+        ("sim", '{"dry_run":true,"target":"smoke"}', "1 pending work item"),
+        (
+            "reviewer",
+            '{"category":"rtl","dry_run":true,"focus":"bugs","scope":"fifo.sv"}',
+            "reviewer dry-run: rtl/bugs",
+        ),
+    ],
+)
+def test_builtin_call_runs_the_endpoint_in_this_process(
+    name, text, printed, tmp_path, monkeypatch, capsys
+):
+    """The child's entry runs a Flow and a Specialist in preview."""
+    from booley.mcp import builtin_call
+
+    write_sim_preview_project(tmp_path, {"smoke": []})
+    # The Reviewer isolates the RTL sources a core declares.
+    (tmp_path / "fifo.sv").write_bytes(b"module fifo; endmodule\n")
+    (tmp_path / "fifo.core").write_bytes(
+        b"CAPI=2:\nname: ::fifo:0\nfilesets:\n  rtl:\n    files: [fifo.sv]\n"
+        b"    file_type: systemVerilogSource\ntargets:\n  default: {filesets: [rtl]}\n"
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")  # the child runs inside a Sandbox
+    monkeypatch.delenv("BOOLEY_SLUG", raising=False)
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "rt"))
+    exit_code = builtin_call.main([name, "--mcp-input", text])
+
+    assert exit_code == 0
+    assert printed in capsys.readouterr().out

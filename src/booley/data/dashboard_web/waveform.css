@@ -10,8 +10,6 @@
   --wave-x-text: oklch(70.4% 0.191 22.216);
   --wave-z: oklch(78% 0.16 80);
   --wave-z-fill: oklch(78% 0.16 80 / 0.18);
-  --wave-transition: oklch(57.1% 0.21 264);
-  --wave-transition-fill: oklch(57.1% 0.21 264 / 0.45);
   --wave-color-red: oklch(72% 0.19 25); --wave-color-red-fill: oklch(72% 0.19 25 / 0.18);
   --wave-color-blue: oklch(73% 0.17 250); --wave-color-blue-fill: oklch(73% 0.17 250 / 0.18);
   --wave-color-green: oklch(75% 0.18 148); --wave-color-green-fill: oklch(75% 0.18 148 / 0.18);
@@ -33,8 +31,6 @@
   --wave-x-text: oklch(50.5% 0.213 27.518);
   --wave-z: oklch(58% 0.16 70);
   --wave-z-fill: oklch(58% 0.16 70 / 0.14);
-  --wave-transition: oklch(48.8% 0.217 264);
-  --wave-transition-fill: oklch(48.8% 0.217 264 / 0.35);
   --wave-color-red: oklch(54% 0.21 25); --wave-color-red-fill: oklch(54% 0.21 25 / 0.12);
   --wave-color-blue: oklch(50% 0.19 255); --wave-color-blue-fill: oklch(50% 0.19 255 / 0.12);
   --wave-color-green: oklch(49% 0.15 148); --wave-color-green-fill: oklch(49% 0.15 148 / 0.12);
@@ -99,7 +95,9 @@
 .wave-value { height: 32px; line-height: 31px; color: var(--foreground); box-sizing: border-box; }
 .wave-value[data-state="x"] { color: var(--wave-x-text); }
 .wave-value[data-state="z"] { color: var(--wave-z); }
-.wave-plot { min-width: 0; overflow: hidden; }
+.wave-plot { position: relative; min-width: 0; overflow: hidden; }
+.wave-tip { position: absolute; z-index: 1; pointer-events: none; box-sizing: border-box; max-width: 100%; padding: 0.25rem 0.5rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); color: var(--foreground); font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.wave-tip[hidden] { display: none; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
 

@@ -35,10 +35,6 @@ the work at hand.
   QA's **Capability Map** is not a Simulation Coverage **Coverage Record**.
 - Detailed behavior, schemas, commands, and implementation decisions belong in
   the relevant reference documentation rather than these glossaries.
-- The `booley-setup` skill ships a plain-language companion,
-  [its GLOSSARY.md](src/booley/data/skills/booley-setup/GLOSSARY.md), that
-  restates shared terms for users during Project Setup. It is not canonical:
-  when a shared definition changes, update the companion to match.
 
 System-wide decisions remain under [docs/adr/](docs/adr/). Context-specific ADR
 directories should be created only when that context has a qualifying decision

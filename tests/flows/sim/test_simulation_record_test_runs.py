@@ -331,3 +331,22 @@ def test_written_results_are_v3_and_name_their_test_run(tmp_path: Path):
         "count",
         "reset",
     ]
+
+
+def test_only_a_coverage_record_takes_a_preflight_digest(tmp_path: Path):
+    _project, handle, inspection, preview = _planning_fixture(tmp_path)
+
+    with pytest.raises(SimulationRecordIntegrityError, match="requires a coverage record"):
+        plan_coarse_simulation_record(
+            handle=handle,
+            inspection=inspection,
+            preview=preview,
+            selected_tests=("reset",),
+            required_suite=("reset",),
+            revision="abc123",
+            invocation_id=1,
+            execution_id="",
+            trace=False,
+            kind="cocotb_batch",
+            coverage_preflight_sha256="sha256:" + "0" * 64,
+        )

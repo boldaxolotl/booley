@@ -168,9 +168,8 @@ runs and their logs into metrics and a report. Once its Job is admitted, the
 Flow resolves the Target with FuseSoC, which also builds the EDA tool command
 for lint, sim, and fpga; synth renders its own Yosys and OpenROAD scripts.
 Mutation testing is a Flow (`booley flow mutation`), not a Specialist. A Flow
-that drives interchangeable EDA tools keeps one adapter per tool. The catalogs
-are in [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md) and
-[SPECIALISTS.md](../user/SPECIALISTS.md).
+that drives interchangeable EDA tools keeps one adapter per tool. Both catalogs
+are in [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md).
 
 ### Why FuseSoC
 

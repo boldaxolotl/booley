@@ -26,7 +26,15 @@
 </div>
 </header>
 <section id="run" class="run-form" hidden aria-label="Run a Booley Flow or Specialist">
-<label class="run-entry-label">Run <select id="run-entry"></select></label>
+<div class="run-entry">
+<span id="run-entry-label" class="run-entry-label">Run</span>
+<div id="run-entry" class="run-entry-control" role="combobox" tabindex="0"
+  aria-haspopup="listbox" aria-expanded="false" aria-controls="run-entry-list"
+  aria-labelledby="run-entry-label" aria-describedby="run-entry-blurb"></div>
+<div id="run-entry-list" class="run-entry-list" role="listbox"
+  aria-labelledby="run-entry-label" tabindex="-1" hidden></div>
+<p id="run-entry-blurb" class="muted run-entry-blurb" hidden></p>
+</div>
 <p id="run-problem" class="error" hidden></p>
 <button id="run-reread" type="button" hidden>Read the Targets again</button>
 <div id="run-fields"></div>

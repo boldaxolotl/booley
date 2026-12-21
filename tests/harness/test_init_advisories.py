@@ -106,7 +106,7 @@ def send_off(project: Path, capsys: pytest.CaptureFixture[str]) -> SendOffRunner
 
 _ALL_STEPS = [
     *(f"Step 2 ({name})" for name in ("project config", "sim", "lint", "synth", "fpga")),
-    "Step 3 (AGENTS.md)",
+    "Step 2 (AGENTS.md)",
 ]
 _NO_FPGA = CONFIGURED_TOML.replace("[flows.fpga]\nenabled = false\n", "")
 _OUTSTANDING = {
@@ -118,7 +118,7 @@ _OUTSTANDING = {
         ["Step 2 (sim)", "Step 2 (synth)", "Step 2 (fpga)"],
     ),
     "unwired-fpga": (_NO_FPGA, True, ["Step 2 (fpga)"]),
-    "no-agents-md": (CONFIGURED_TOML, False, ["Step 3 (AGENTS.md)"]),
+    "no-agents-md": (CONFIGURED_TOML, False, ["Step 2 (AGENTS.md)"]),
     "disabled-flow": (
         CONFIGURED_TOML.replace("[flows.lint]\n", "[flows.lint]\nenabled = false\n"),
         True,
@@ -147,7 +147,7 @@ def test_send_off_lists_only_outstanding_setup_steps(
 
     off = send_off()
 
-    assert re.findall(r"\* (Step [23] \([^)]*\))", off.advice) == outstanding
+    assert re.findall(r"\* (Step 2 \([^)]*\))", off.advice) == outstanding
     if outstanding:
         assert "Finish project setup with the booley-setup skill" in off.advice
         assert "Step 0, the plan phase" in off.advice

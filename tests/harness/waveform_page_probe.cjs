@@ -255,8 +255,9 @@ const mediaQuery = {
   addEventListener: (t, fn) => { if (t === 'change') mediaListeners.push(fn); },
 };
 const winObj = {
-  innerWidth: 1280, innerHeight: 720,
+  innerWidth: 1280,
   devicePixelRatio: scenario.dpr || 2,
+  innerHeight: scenario.innerHeight || 800,
   addEventListener: (t, fn) => winListeners.push({ t, fn }),
   getComputedStyle: () => ({ getPropertyValue: (k) => PALETTES[theme][k] || '' }),
   matchMedia: () => mediaQuery,
@@ -317,6 +318,7 @@ const snap = () => ({
   corner: byId('wave-corner').textContent,
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
+  cursorTitle: byId('wave-cursor').title,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,
@@ -332,6 +334,7 @@ const snap = () => ({
     : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
@@ -390,6 +393,10 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
     } else if (s.clickEmpty) {
       emitDoc('click', { target: mainEl });
+    } else if (s.hover !== undefined) {
+      canvas._emit('pointermove', { pointerId: 1, clientX: s.hover.x, clientY: s.hover.y });
+    } else if (s.leave !== undefined) {
+      canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
       emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });

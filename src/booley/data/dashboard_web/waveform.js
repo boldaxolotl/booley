@@ -229,15 +229,34 @@ function parseTimeUnit(timeUnit) {
   const match = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
   return match ? [BigInt(match[1]), match[2]] : [1n, 't'];
 }
-function buildTimeAxis(start, end, timeUnit, width, measure) {
-  const [factor, unit] = parseTimeUnit(timeUnit);
-  const label = (t) => `${t * factor}${unit}`;
-  // Labels only grow with the tick, so the end tick's label is the widest.
-  const maxTicks = Math.max(2, Math.floor(width / (measure(label(end)) + AXIS_LABEL_GAP)));
+// Powers of ten in femtoseconds: trace units, and the display units picked from the visible span.
+const UNIT_EXP = { s: 15, ms: 12, us: 9, ns: 6, ps: 3, fs: 0 };
+const DISPLAY_UNITS = [['s', 15], ['ms', 12], ['µs', 9], ['ns', 6], ['ps', 3]];
+function timeScale(timeUnit, span) {
+  const [factor, unit] = parseTimeUnit(timeUnit), exact = (t) => `${t * factor}${unit}`;
+  if (!Object.hasOwn(UNIT_EXP, unit)) return { format: exact, exact, decimals: () => 0, readout: 0 };
+  const tickFs = factor * 10n ** BigInt(UNIT_EXP[unit]);
+  const [name, exp] = DISPLAY_UNITS.find(([, e]) => span * tickFs >= 10n ** BigInt(e)) || DISPLAY_UNITS.at(-1);
+  const unitFs = 10n ** BigInt(exp);
+  // Decimals that show `ticks` exactly in the display unit (at most `exp`, since unitFs = 10^exp).
+  const decimals = (ticks) => { let d = 0; while ((ticks * tickFs * 10n ** BigInt(d)) % unitFs !== 0n) d += 1; return d; };
+  const format = (t, d) => {
+    const s = ((t * tickFs * 10n ** BigInt(d) + unitFs / 2n) / unitFs).toString().padStart(d + 1, '0');
+    return `${d ? `${s.slice(0, -d)}.${s.slice(-d)}` : s} ${name}`;
+  };
+  return { format, exact, decimals, readout: Math.min(3, decimals(1n)) };
+}
+function buildTimeAxis(start, end, scale, width, measure) {
+  // Labels only grow with the tick, so the end tick's label is the widest. A first pass without
+  // decimals finds the finest step; its decimals bound every coarser step's.
+  const ticksFor = (d) => Math.max(2, Math.floor(width / (measure(scale.format(end, d)) + AXIS_LABEL_GAP)));
+  const maxTicks = ticksFor(scale.decimals(niceStep(end - start, ticksFor(0))));
   const step = niceStep(end - start, maxTicks);
   const first = start % step === 0n ? start : start + (step - (start % step));
   const ticks = [];
   for (let t = first, i = 0; t <= end && i <= maxTicks + 1; t += step, i += 1) ticks.push(t);
+  // With no round tick in the window, the window's end ticks get the readout's precision.
+  const digits = ticks.length === 0 ? scale.readout : scale.decimals(step), label = (t) => scale.format(t, digits);
   if (ticks.length === 0) ticks.push(start, end);
   let shownRight = -Infinity;
   return ticks.map((t, i) => {
@@ -306,7 +325,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
   const endTick = info?.end_tick != null ? BigInt(info.end_tick) : null;
-  const [factor, unit] = parseTimeUnit(info?.time_unit);
+  const scale = timeScale(info?.time_unit, end - start), readout = (t) => scale.format(t, scale.readout);
   const notices = [], markers = [], groups = [], meta = [];
   for (const m of selection?.markers || []) {
     const t = BigInt(m.tick);
@@ -316,7 +335,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   const markerHeight = markers.length ? MARKER_HEIGHT : 0, headerHeight = markerHeight + AXIS_HEIGHT;
   let bracket = null, cursor = null, y = headerHeight;
   if (selection?.bracket) { const [bS, bE] = [BigInt(selection.bracket.start), BigInt(selection.bracket.end)], vis = bE > start && bS < end; bracket = { start: bS.toString(), end: bE.toString(), visible: vis, x0: vis ? tickToX(bS < start ? start : bS, start, end, w) : null, x1: vis ? tickToX(bE > end ? end : bE, start, end, w) : null, leftEdge: vis && bS >= start, rightEdge: vis && bE <= end }; }
-  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: `${cT * factor}${unit}`, visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
+  if (selection?.cursor != null) { const cT = BigInt(selection.cursor); if (endTick !== null && cT > endTick) notices.push(`Cursor at tick ${selection.cursor} is outside the trace (0–${endTick}).`); else { const vis = cT >= start && cT <= end; cursor = { tick: cT.toString(), label: readout(cT), exact: scale.exact(cT), visible: vis, x: vis ? tickToX(cT, start, end, w) : null, needsExact: false }; } }
   for (const r of selection?.rows || []) { meta.push({ y, color: r.color || null, group: null }); y += ROW_HEIGHT; }
   for (const g of selection?.groups || []) { groups.push({ name: g.name, y, height: GROUP_HEIGHT, rowCount: g.rows.length }); y += GROUP_HEIGHT; for (const r of g.rows) { meta.push({ y, color: r.color || null, group: g.name }); y += ROW_HEIGHT; } }
   const rows = (windowData.rows || []).map((r, idx) => {
@@ -328,7 +347,7 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   return {
     width: w, height: headerHeight + groups.length * GROUP_HEIGHT + rows.length * ROW_HEIGHT,
     axisHeight: AXIS_HEIGHT, markerHeight, headerHeight, groupHeight: GROUP_HEIGHT, rowHeight: ROW_HEIGHT,
-    axis: buildTimeAxis(start, end, info && info.time_unit, w, measure), markers, bracket, cursor, groups, rows, notices,
+    range: `${readout(start)} – ${readout(end)}`, axis: buildTimeAxis(start, end, scale, w, measure), markers, bracket, cursor, groups, rows, notices,
   };
 }
 
@@ -377,11 +396,26 @@ function drawBusSegment(ctx, seg, yTop, yBot, width, p) {
   }
 }
 
-function drawTransitionSegment(ctx, seg, yTop, yBot, p) {
-  const w = Math.max(1, seg.x1 - seg.x0);
-  ctx.fillStyle = w <= 2 ? p.transition : p.transitionFill;
-  ctx.fillRect(seg.x0, yTop, w, yBot - yTop);
-  if (w > 2) { ctx.strokeStyle = p.transition; ctx.lineWidth = 1; ctx.strokeRect(seg.x0 + 0.5, yTop + 0.5, w - 1, yBot - yTop - 1); }
+const HATCH_GAP = 5;
+// The diagonals sit on a grid anchored to the canvas, not to each segment, so a
+// run of one-pixel dense columns reads as one hatched stretch.
+function drawDenseHatch(ctx, segs, yTop, yBot, p) {
+  if (!segs.length) return;
+  const h = yBot - yTop;
+  ctx.save(); ctx.beginPath();
+  for (const s of segs) ctx.rect(s.x0, yTop, Math.max(1, s.x1 - s.x0), h);
+  ctx.clip();
+  ctx.strokeStyle = p.known; ctx.lineWidth = 1; ctx.beginPath();
+  for (let x = Math.floor((segs[0].x0 - h) / HATCH_GAP) * HATCH_GAP; x < segs[segs.length - 1].x1; x += HATCH_GAP) {
+    ctx.moveTo(x, yBot); ctx.lineTo(x + h, yTop);
+  }
+  ctx.stroke(); ctx.restore();
+}
+
+function denseTipAt(drawing, x, y) {
+  const row = drawing.rows.find((r) => y >= r.y && y < r.y + r.height);
+  const seg = row?.segments.find((s) => s.kind === 'transition' && x >= s.x0 && x < Math.max(s.x1, s.x0 + 1));
+  return seg ? `${seg.count} changes here; zoom in to see them` : null;
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
@@ -417,8 +451,8 @@ function renderWaveform(ctx, drawing, p) {
     row.segments.forEach((seg, i) => {
       if (seg.kind === 'bit') drawBitSegment(ctx, seg, row.segments[i - 1], yTop, yBot, rp);
       else if (seg.kind === 'bus') drawBusSegment(ctx, seg, yTop, yBot, width, rp);
-      else drawTransitionSegment(ctx, seg, yTop, yBot, p);
     });
+    drawDenseHatch(ctx, row.segments.filter((seg) => seg.kind === 'transition'), yTop, yBot, rp);
   });
   const byTick = new Map();
   for (const m of drawing.markers || []) (byTick.get(m.tick) || byTick.set(m.tick, { x: m.x, names: [] }).get(m.tick)).names.push(m.name);
@@ -442,7 +476,7 @@ function readPalette() {
     bg: g('--wave-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
     known: g('--wave-known'), knownFill: g('--wave-known-fill'), x: g('--wave-x'),
     xFill: g('--wave-x-fill'), xText: g('--wave-x-text'), z: g('--wave-z'),
-    zFill: g('--wave-z-fill'), transition: g('--wave-transition'), transitionFill: g('--wave-transition-fill'),
+    zFill: g('--wave-z-fill'),
     colors: { red: c('red'), blue: c('blue'), green: c('green') }, groupBg: g('--wave-group-bg'),
     bracketFill: g('--wave-bracket-fill'), bracketEdge: g('--wave-bracket-edge'), marker: g('--wave-marker'),
     markerBg: g('--wave-marker-bg'), cursor: g('--wave-cursor'),
@@ -470,11 +504,6 @@ function labelElements(sel, drawnRows) {
   for (const r of sel.rows || []) { items.push(rowEl(r, drawnRows?.[i])); i += 1; }
   for (const g of sel.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: g.name, title: g.name })); for (const r of g.rows) { items.push(rowEl(r, drawnRows?.[i])); i += 1; } }
   return items;
-}
-function formatCursorLabel(tick, timeUnit) {
-  const t = BigInt(tick);
-  const m = typeof timeUnit === 'string' && /^([1-9][0-9]*)([a-zA-Z]+)$/.exec(timeUnit.trim());
-  return m ? `Cursor: ${t}t (${t * BigInt(m[1])}${m[2]})` : `Cursor: ${t}t`;
 }
 function valueState(bits) {
   return bits == null ? 'known' : (/x/i.test(bits) ? 'x' : (/z/i.test(bits) ? 'z' : 'known'));
@@ -721,6 +750,11 @@ function boot() {
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
+  const tipEl = Object.assign(document.createElement('div'), { id: 'wave-tip', className: 'wave-tip', hidden: true });
+  tipEl.setAttribute('role', 'tooltip');
+  plotEl.appendChild(tipEl);
+  let shown = null;
+  const hideTip = () => { tipEl.hidden = true; };
   function fetchCursor(tick) {
     const target = committed || { sel: selection, seq: selSeq, recordId: activeRecordId };
     const cSeq = ++cursorSeq;
@@ -745,8 +779,9 @@ function boot() {
     namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
     populateValues(drawing.rows);
     traceEl.textContent = activeSel.trace;
-    rangeEl.textContent = `${latestWindow.start}:${latestWindow.end}`;
-    cursorEl.textContent = cursorTick !== null ? formatCursorLabel(cursorTick, latestInfo.time_unit) : (drawing.cursor ? `cursor: ${drawing.cursor.label}` : '');
+    rangeEl.textContent = drawing.range;
+    cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
+    cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
@@ -758,6 +793,8 @@ function boot() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     renderWaveform(ctx, drawing, readPalette());
     markRows();
+    shown = drawing;
+    hideTip();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   function fetchWindow(width) {
@@ -884,7 +921,22 @@ function boot() {
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
     drag = null; delete canvasEl.dataset.dragging;
   };
-  const canvasX = (clientX) => clientX - (canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect().left : 0);
+  const canvasPoint = (e) => {
+    const box = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : { left: 0, top: 0 };
+    return { x: e.clientX - box.left, y: e.clientY - box.top };
+  };
+  function showTip(e) {
+    const { x, y } = canvasPoint(e);
+    const text = !drag && shown ? denseTipAt(shown, x, y) : null;
+    if (text === null) { hideTip(); return; }
+    // Measured at the left edge so its width is not squeezed by the right one.
+    tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
+    const [tw, th] = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
+    tipEl.style.left = `${Math.max(0, Math.min(x + 12, shown.width - tw))}px`;
+    // Below the pointer only when it fits both the canvas and the visible window.
+    const fits = y + 12 + th <= shown.height && e.clientY + 12 + th <= window.innerHeight;
+    tipEl.style.top = `${fits ? y + 12 : Math.max(0, y - 12 - th)}px`;
+  }
 
   function startSelection(sel, notices) {
     selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
@@ -920,11 +972,13 @@ function boot() {
     if (!isReady() || !e.deltaY) return;
     e.preventDefault();
     const w = currentWidth();
-    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasX(e.clientX) / w, e.deltaY < 0 ? 0.5 : 2));
+    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasPoint(e).x / w, e.deltaY < 0 ? 0.5 : 2));
   }, { passive: false });
   zoomInBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); });
   zoomOutBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); });
   fitBtn.addEventListener('click', () => { if (isReady()) navigateTo(fitWindow(latestInfo.end_tick)); });
+  canvasEl.addEventListener('pointermove', showTip);
+  canvasEl.addEventListener('pointerleave', hideTip);
   canvasEl.addEventListener('pointerdown', (e) => {
     if (!isReady() || e.button !== 0) return;
     drag = { pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
@@ -935,6 +989,7 @@ function boot() {
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
     drag.moved = true; canvasEl.dataset.dragging = 'true';
+    hideTip();
     navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
   });
   window.addEventListener('pointerup', (e) => {
@@ -942,7 +997,7 @@ function boot() {
     const wasDrag = drag.moved;
     endDrag(e.pointerId);
     if (!wasDrag && isReady()) {
-      const raw = xToTick(canvasX(e.clientX), latestWindow.start, latestWindow.end, currentWidth());
+      const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
       placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
     }

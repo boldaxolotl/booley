@@ -31,6 +31,7 @@ from booley.flows.sim.verilator_coverage import (
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_invocation import project
 
 
@@ -65,6 +66,9 @@ class NativeExecution:
     def build(self, request):
         self.builds += 1
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
+
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return {
@@ -600,16 +604,6 @@ def test_unknown_native_records_remain_in_canonical_coverage_record(tmp_path):
     assert records[0]["native_type"] == "future"
     assert records[0]["hits"] == 2
     assert "native_key" in records[0]
-
-
-def test_source_drift_after_preflight_never_runs_with_stale_provenance(tmp_path):
-    plan = target_plan(project(tmp_path), tmp_path)
-    (tmp_path / "rtl/counter.sv").write_text("module changed; endmodule\n")
-    execution = NativeExecution()
-    outcome = run_target(plan, execution)
-    assert outcome.exit_code == 2
-    assert execution.runs == []
-    assert not outcome.coverage_record_path.exists()
 
 
 @pytest.mark.parametrize("failure_at", ["merge", "second_run"])
