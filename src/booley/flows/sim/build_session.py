@@ -11,7 +11,7 @@ import logging
 import os
 import re
 import secrets
-import shutil
+import stat
 import time
 from collections.abc import Mapping
 from contextlib import AbstractContextManager
@@ -24,7 +24,7 @@ import yaml
 from booley.core.atomic_files import atomic_write_once
 from booley.core.boundary import as_dict, require_dict
 from booley.core.build_paths import prepare_work_roots, work_root_for, write_build_tree_stamp
-from booley.core.directories import make_directories
+from booley.core.directories import make_directories, safe_rmtree
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
 from booley.core.file_lock import (
@@ -389,6 +389,35 @@ def _matching_hashes(root: Path, recorded: Mapping[str, str]) -> bool:
     )
 
 
+def _build_identity_key(build_root: Path) -> str:
+    """The manifest's reuse input key when the build is reusable, else the manifest's digest."""
+    manifest_path = build_root / ".booley-build-manifest.json"
+    manifest = require_dict(
+        json.loads(manifest_path.read_text(encoding="utf-8")), field="build manifest"
+    )
+    if manifest["reusable"] is True:
+        return str(manifest["input_key"])
+    return file_sha256(manifest_path)
+
+
+def _seal_generation(root: Path) -> None:
+    """Clear the write bits of every file under *root*, and of its folders on POSIX.
+
+    Windows folders stay as they are: their read-only attribute does not stop adding
+    files and only gets in the way of deleting them. A link a build step left behind is
+    skipped: chmod would follow it out of the generation.
+    """
+    for directory, _folders, files in os.walk(root, topdown=False):
+        for name in files:
+            path = Path(directory, name)
+            if path.is_symlink():
+                continue
+            path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
+        if os.name != "nt":
+            folder = Path(directory)
+            folder.chmod(stat.S_IMODE(folder.stat().st_mode) & ~0o222)
+
+
 def simulation_build_slot(handle: TargetHandle, variant: str = "") -> Path:
     """Return a selector-independent, checkout-local slot for one Target variant."""
     parent = work_root_for(handle.project_root, "sim", "slot").parent
@@ -596,7 +625,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         """Remove the unused fresh generation after a verified hit."""
         try:
             if root.exists():
-                shutil.rmtree(root)
+                safe_rmtree(root, protect_git_root=False)
         except OSError as exc:
             raise SimulationBuildSlotError(f"cannot discard unused candidate: {exc}") from exc
 
@@ -714,22 +743,44 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         """
         if not self._leased:
             raise SimulationBuildSlotError("Simulation build slot is not leased")
-        manifest_path = prepared.build_root / ".booley-build-manifest.json"
         try:
-            text = manifest_path.read_text(encoding="utf-8")
-            manifest = require_dict(json.loads(text), field="build manifest")
-            if manifest["reusable"] is True:
-                key = str(manifest["input_key"])
-            else:
-                key = file_sha256(manifest_path)
+            key = _build_identity_key(prepared.build_root)
             generation = prepared.work_root.name
             pin = state_retention.pin_text(holder, self.slot).encode("ascii")
             pins = self.slot / state_retention.SLOT_PINS / generation
             make_directories(pins)
             atomic_write_once(pins / hashlib.sha256(pin).hexdigest(), pin)
+            _seal_generation(prepared.work_root)
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise SimulationBuildSlotError(f"cannot pin Simulation generation: {exc}") from exc
         return {"generation": generation, "build_identity_key": key}
+
+    def restore_pinned(
+        self, candidate: PreparedSimulationBuild, recorded: Mapping[str, str]
+    ) -> PreparedSimulationBuild:
+        """Rebind *candidate* to the generation a record pinned, when it is still that build.
+
+        Raises ``SimulationBuildSlotError`` when the generation is missing or its build
+        identity key differs from the recorded one.
+        """
+        if not self._leased:
+            raise SimulationBuildSlotError("Simulation build slot is not leased")
+        name = recorded.get("generation", "")
+        if not _GENERATION_NAME.fullmatch(name):
+            raise SimulationBuildSlotError(f"recorded Simulation generation {name!r} is invalid")
+        root = self.slot / _GENERATION_DIR / name
+        build_root = root / candidate.build_root.relative_to(candidate.work_root)
+        try:
+            key = _build_identity_key(build_root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SimulationBuildSlotError(
+                f"recorded Simulation generation {name} is missing: {exc}"
+            ) from exc
+        if key != recorded.get("build_identity_key"):
+            raise SimulationBuildSlotError(
+                f"recorded Simulation generation {name} has a different build identity key"
+            )
+        return self._restore_prepared_build(root, candidate)
 
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         if self._leased:
@@ -769,7 +820,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             if not _GENERATION_NAME.fullmatch(entry.name):
                 continue
             try:
-                shutil.rmtree(entry)
+                safe_rmtree(entry, protect_git_root=False)
             except OSError as exc:
                 logger.warning("cannot delete unused Simulation generation %s: %s", entry, exc)
         self._prune_dead_pins(pinned)
@@ -787,7 +838,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             if folder.name in pinned or not folder.is_dir():
                 continue
             try:
-                shutil.rmtree(folder)
+                safe_rmtree(folder, protect_git_root=False)
             except OSError as exc:
                 logger.warning("cannot delete dead Simulation generation pins %s: %s", folder, exc)
 

@@ -55,7 +55,7 @@ from booley.flows.sim.runtime_inputs import (
 )
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.coverage_record_test_support import decode_document
-from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_boundary import (
     PASS_PROCESS,
     Launch,
@@ -80,10 +80,8 @@ from tests.flows.sim.simulation_record_test_support import (
     _two_item_manifest,
     _write_cocotb_core,
     handed_results,
-    mutate_bundle_directory,
     publish_record,
     recorded_manifest,
-    recovery_of,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
 from tests.flows.sim.test_simulation_record_manifest_codec import _sha
@@ -125,6 +123,18 @@ def test_shareable_variant_compiles_once_and_isolates_attempt_runtime_inputs(
     results = _completed_result_documents(store)
     assert all(result.document["$schema"] == RESULT_SCHEMA for result in handed)
     assert [result["observations"][0]["test_run"] for result in results] == ["alpha", "beta"]
+    # The record keeps the build-time hashes of the image and its runtime input, not the files.
+    (bundle,) = store.root.glob("build-variants/*/attempts/*")
+    listed = json.loads((bundle / "evidence/bundle.json").read_text(encoding="utf-8"))["artifacts"]
+    assert {item["path"]: (item["kind"], item["bytes"], item["sha256"]) for item in listed} == {
+        "simv": ("simulator_executable", 5, "sha256:" + hashlib.sha256(b"image").hexdigest()),
+        "input.bin": ("runtime_input", 8, "sha256:" + hashlib.sha256(b"pristine").hexdigest()),
+    }
+    assert sorted(path.name for path in bundle.iterdir()) == [
+        "build-attempt.json",
+        "build-result.json",
+        "evidence",
+    ]
 
 
 def _run_new_simulation_record(
@@ -406,7 +416,7 @@ def test_shared_recovery_refuses_two_settled_builds_of_one_invocation(tmp_path: 
         SimulatorBundleStore(completed.store.root).recover_shared_build(variant, 1)
 
 
-def test_reused_shared_bundle_changed_on_disk_is_refused_at_launch(tmp_path: Path) -> None:
+def test_a_lane_adopting_a_recovered_build_binds_its_recorded_generation(tmp_path: Path) -> None:
     manifest = _manifest_for(("alpha", "beta"))
     project, build_root = _project_with_build(tmp_path)
     store = SimulatorBundleStore(tmp_path / "record")
@@ -416,15 +426,23 @@ def test_reused_shared_bundle_changed_on_disk_is_refused_at_launch(tmp_path: Pat
     _executor(build_root, counters).execute(
         _request(store, manifest, items[0], project, invocation=1)
     )
-    (bundle,) = store.root.glob("build-variants/*/attempts/*")
-    mutate_bundle_directory(bundle, "changed_artifact")
+    bound: list[Any] = []
+    launched: list[Path] = []
 
-    with pytest.raises(SimulationRecordIntegrityError, match="bundle artifact changed"):
-        _executor(build_root, counters).execute(
-            _request(store, manifest, items[1], project, invocation=1)
-        )
+    _executor(build_root, counters, bound_generations=bound, launched_bundles=launched).execute(
+        _request(store, manifest, items[1], project, invocation=1)
+    )
 
-    assert counters == {"compile": 1, "durable_reuse": 0, "launch": 1}
+    assert bound == [FAKE_GENERATION]
+    assert launched == [build_root]
+    assert counters == {"compile": 1, "durable_reuse": 1, "launch": 2}
+    missing = SimulationBuildSlotError(
+        "recorded Simulation generation 0123456789abcdef is missing"
+    )
+    refusing = _executor(build_root, counters, bind_error=missing)
+    with pytest.raises(SimulationRecordIntegrityError, match=r"generation .* is missing"):
+        refusing.execute(_request(store, manifest, items[1], project, invocation=1))
+    assert counters["launch"] == 2  # a lane that cannot bind its generation never launches
 
 
 def test_shared_recovery_ignores_a_build_attempt_of_another_invocation(tmp_path: Path) -> None:
@@ -480,7 +498,7 @@ def _normalized_result(result: object) -> dict[str, object]:
             (item["kind"], item["bytes"], item["sha256"]) for item in document["evidence"]
         ],
         "build_result": document["build_result"]["sha256"],
-        "bundle": document["bundle_verification"]["pre_launch_sha256"],
+        "bundle": document["bundle_verification"],
     }
 
 
@@ -528,7 +546,7 @@ def test_private_image_capture_refuses_an_unsafe_runtime_input_path(
             ({"source_artifact_path": declared},),  # type: ignore[arg-type]
         )
     assert not (tmp_path / "in.hex").exists()
-    assert sorted(path.name for path in destination.iterdir()) == []
+    assert not destination.exists()  # refused before anything is written
 
 
 def test_authenticated_bundle_rejects_timed_out_compiler_process() -> None:
@@ -549,7 +567,7 @@ def test_authenticated_bundle_rejects_timed_out_compiler_process() -> None:
 
 
 def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
     manifest = _manifest_for(("alpha", "beta"))
     project, build_root = _project_with_build(tmp_path)
@@ -558,22 +576,14 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
     items = manifest.document["work_items"]
     counters = {"compile": 0, "durable_reuse": 0, "launch": 0}
     launched: list[Path] = []
+    bound: list[Any] = []
 
     first = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=1)
     )
-    recovered_reads: list[Path] = []
-    real_open = Path.open
-
-    def spy_open(self: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
-        if "r" in mode and "w" not in mode and "a" not in mode and "x" not in mode:
-            recovered_reads.append(self.resolve())
-        return real_open(self, mode, *args, **kwargs)
-
-    with monkeypatch.context() as scoped:
-        scoped.setattr(Path, "open", spy_open)
-        recovering = _executor(build_root, counters, launched_bundles=launched)
-        second = recovering.execute(_request(store, manifest, items[1], project, invocation=1))
+    second = _executor(
+        build_root, counters, launched_bundles=launched, bound_generations=bound
+    ).execute(_request(store, manifest, items[1], project, invocation=1))
     third = _executor(build_root, counters, launched_bundles=launched).execute(
         _request(store, manifest, items[0], project, invocation=2)
     )
@@ -582,24 +592,12 @@ def test_shared_build_is_recovered_by_a_fresh_executor_and_scoped_per_invocation
     assert first.document["build_result"]["sha256"] == second.document["build_result"]["sha256"]
     assert third.document["build_result"]["sha256"] != first.document["build_result"]["sha256"]
     assert len(tuple(store.root.glob("build-variants/*/attempts/*/build-result.json"))) == 2
-    # The recovered bundle is the one launched: second runs the first's, not a rebuild.
-    assert launched[0] == launched[1] != launched[2]
-    assert recovered_reads.count((launched[0] / "simv").resolve()) == 1
-    for result, bundle in zip((first, second, third), launched, strict=True):
-        assert (bundle / "build-result.json").is_file()
+    # The recovering executor launches the recorded generation of the first build, not a rebuild.
+    assert launched == [build_root] * 3
+    assert bound == [FAKE_GENERATION]
+    for result in (first, second, third):
         assert result.document["build_result"]["path"].endswith("build-result.json")
-        verification = result.document["bundle_verification"]
-        assert set(verification.keys()) == {
-            "bundle_manifest_sha256",
-            "pre_launch_sha256",
-            "post_exit_sha256",
-            "verified_after_exit",
-        }
-        assert verification["pre_launch_sha256"] == verification["post_exit_sha256"]
-        assert verification["verified_after_exit"] is True
-    mutate_bundle_directory(launched[0], "changed_artifact")
-    with pytest.raises(SimulationRecordIntegrityError, match="bundle artifact changed"):
-        recovering.execute(_request(store, manifest, items[1], project, invocation=1))
+        assert result.document["bundle_verification"] is None
 
 
 def _bundle_run(
@@ -654,12 +652,13 @@ def _bundle_directories(invocation: Path) -> list[Path]:
     return sorted(store.root.glob("build-variants/*/attempts/*"))
 
 
-def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
+def test_every_attempt_launches_the_shared_build_in_place(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     invocation, counters, launched, run = _bundle_run(
         tmp_path, monkeypatch, names=("alpha", "beta", "gamma"), observe_hooks=True
     )
+    build_root = tmp_path / "engine-build"
     read_opens: list[Path] = []
     real_open = Path.open
 
@@ -673,78 +672,76 @@ def test_shared_bundle_stores_the_simulator_once_and_every_attempt_launches_it(
         assert run().complete is True  # type: ignore[attr-defined]
 
     store = SimulatorBundleStore(invocation / "targets/sim/record")
-    (bundle,) = _bundle_directories(invocation)
-    assert read_opens.count((bundle / "simv").resolve()) == 1
+    # Hashed once at build, never again per launch.
+    assert read_opens.count((build_root / "simv").resolve()) == 1
     assert counters == {"compile": 1, "durable_reuse": 0, "launch": 3}
-    assert launched == [bundle, bundle, bundle]
+    assert launched == [build_root] * 3
     copies = [
         path for path in store.root.rglob("*") if path.is_file() and path.read_bytes() == b"image"
     ]
-    assert copies == [bundle / "simv"]
+    assert copies == []
     assert not tuple(store.root.glob("work-items/*/attempts/*/snapshot"))
-    # Immutable Pre-Sim Commands never receive the bundle: no build root is exposed.
+    # Immutable Pre-Sim Commands never receive the build: no build root is exposed.
     assert len(run.hooks) == 3  # type: ignore[attr-defined]
     for kwargs in run.hooks:  # type: ignore[attr-defined]
         assert kwargs["expose_build_root"] is False
-        assert str(bundle) not in repr(kwargs)
 
 
-@pytest.mark.parametrize("mutation", ["changed_artifact", "undeclared_entry", "before_launch"])
-def test_bundle_mutation_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mutation: str
+@pytest.mark.skipif(os.name == "nt", reason="Windows folders have no POSIX permission bits")
+def test_record_attempts_launch_from_the_read_only_pinned_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A changed bundle is refused during an attempt, and one changed before launch never launches."""
-    before_launch = mutation == "before_launch"
-    options: dict[str, Any] = {} if before_launch else {"mutate_bundle": mutation}
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, {"sim": ["alpha", "beta"]}, PASS_PROCESS
+    )
 
-    def change_bundle_before_launch(boundary: str) -> None:
-        if boundary == "after:runtime_inputs":
-            mutate_bundle_directory(_bundle_directories(invocation)[0], "undeclared_entry")
-
-    invocation, counters, _launched, run = _bundle_run(tmp_path, monkeypatch, **options)
-    expected = "bundle artifact changed" if mutation == "changed_artifact" else "undeclared bundle"
-
-    hook = change_bundle_before_launch if before_launch else None
-    with inject_faults(hook), pytest.raises(SimulationRecordIntegrityError, match=expected):
-        run()
-
-    store = SimulatorBundleStore(invocation / "targets/sim/record")
-    assert counters["launch"] == (0 if before_launch else 1)
-    if not before_launch:
-        assert recovery_of(store).pending == ()
-        assert len(recovery_of(store).interrupted) == 1
-    assert recovery_of(store).completed == ()
+    assert run.result.exit_code == 0, run.result.outcome.report_text
+    (build_result,) = (tmp_path / "reports").rglob("build-result.json")
+    generation = json.loads(build_result.read_text(encoding="utf-8"))["build_generation"]
+    assert len(run.launches) == 2
+    (build_dir,) = {Path(launch.work.build_dir) for launch in run.launches}
+    assert build_dir.parent.name == generation["generation"]
+    assert build_dir.parent.parent.name == "g"
+    for sealed in (build_dir.parent, build_dir, build_dir / "Vtop"):
+        assert not sealed.stat().st_mode & 0o222
+    # The record's build attempt keeps its documents, not the image.
+    assert sorted(path.name for path in build_result.parent.iterdir()) == [
+        "build-attempt.json",
+        "build-result.json",
+        "evidence",
+    ]
 
 
 @pytest.mark.skipif(os.name == "nt", reason="Windows has no POSIX permission bits")
 def test_ready_bundle_files_are_read_only_and_the_simulator_stays_executable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path,
 ) -> None:
-    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch)
-    assert run().complete is True  # type: ignore[attr-defined]
-
-    (bundle,) = _bundle_directories(invocation)
-    manifest = json.loads((bundle / "evidence/bundle.json").read_text(encoding="utf-8"))
-    artifacts = manifest["artifacts"]
+    bundle, _result, directory = _ready_bundle(tmp_path)
+    artifacts = bundle.document["artifacts"]
     assert {artifact["path"] for artifact in artifacts} == {"simv"}
     for artifact in artifacts:
-        mode = (bundle / artifact["path"]).stat().st_mode
+        mode = (directory / artifact["path"]).stat().st_mode
         assert not mode & (stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
         assert (mode & stat.S_IXUSR != 0) is (artifact["kind"] == "simulator_executable")
         if os.geteuid() != 0:
             with pytest.raises(PermissionError):
-                (bundle / artifact["path"]).open("r+b")
+                (directory / artifact["path"]).open("r+b")
 
 
-def _ready_bundle(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    """Run one shared record and return its bundle document, build result and directory."""
-    from booley.flows.sim.record.codec import decode_bundle_build_result, decode_simulator_bundle
-
-    invocation, _counters, _launched, run = _bundle_run(tmp_path, monkeypatch)
-    assert run().complete is True  # type: ignore[attr-defined]
-    (directory,) = _bundle_directories(invocation)
-    bundle = decode_simulator_bundle((directory / "evidence/bundle.json").read_bytes())
-    result = decode_bundle_build_result((directory / "build-result.json").read_bytes())
+def _ready_bundle(tmp_path: Path):
+    """Publish the private copy of one image, as a coverage Record does; return it and its documents."""
+    manifest = _manifest_for(("alpha",))
+    project, build_root = _project_with_build(tmp_path)
+    store = publish_record(tmp_path / "record", manifest, tmp_path)
+    request = _request(store, manifest, manifest.document["work_items"][0], project, invocation=1)
+    directory, attempt = store_records.publish_shared_build_attempt(request)
+    execution_ref = store_records.capture_build_execution(
+        directory, attempt.document["build_attempt_id"], _build_execution()
+    )
+    artifacts = capture_private_image((build_root / "simv",), build_root, directory, ())
+    result, bundle = store_records.publish_ready_build_result(
+        request, directory, attempt, artifacts, execution_ref, 0.1, generation=FAKE_GENERATION
+    )
     return bundle, result, directory
 
 
@@ -768,7 +765,7 @@ def test_in_place_verification_refuses_every_change_to_the_bundle(
     from booley.flows.sim.record import bundle as bundle_module
     from tests.conftest import require_symlinks, symlink_or_skip
 
-    bundle, result, directory = _ready_bundle(tmp_path, monkeypatch)
+    bundle, result, directory = _ready_bundle(tmp_path)
     verify = bundle_module.verify_bundle_in_place
     # An untouched bundle verifies to its recorded inventory.
     assert verify(bundle, result, directory) == bundle.document["inventory_sha256"]
@@ -809,9 +806,9 @@ def _write_readonly(path: Path, data: bytes) -> None:
 def test_warm_bundle_cache_refuses_mutations_and_rehashes_metadata(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
+    from booley.flows.sim.record.bundle import BundleVerificationCache
 
-    bundle, result, directory = _ready_bundle(tmp_path, monkeypatch)
+    bundle, result, directory = _ready_bundle(tmp_path)
     cache = BundleVerificationCache()
     read_opens: list[Path] = []
     real_open = Path.open
@@ -1057,11 +1054,6 @@ def _copy_ready_build_into_bundle_store(
     )
     bundle_doc = decode_simulator_bundle((source_build_dir / "evidence/bundle.json").read_bytes())
     result_doc = decode_bundle_build_result((source_build_dir / "build-result.json").read_bytes())
-    for artifact in bundle_doc.document["artifacts"]:
-        rel = Path(artifact["path"])
-        dest = directory / rel
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source_build_dir / rel, dest)
     (directory / "evidence").mkdir(exist_ok=True)
     (directory / "evidence" / "build-execution.json").write_bytes(
         (source_build_dir / "evidence" / "build-execution.json").read_bytes()
@@ -1187,10 +1179,6 @@ def test_bundle_store_shared_build_persistence_and_recovery_without_manifest(
     assert isinstance(recovered, SharedBuildRecovery)
     assert recovered.directory == directory
     assert recovered.bundle is not None and recovered.build_execution is not None
-    assert (
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory)
-        == recovered.bundle.document["inventory_sha256"]
-    )
     assert store.recover_shared_build(variant_id, 99) is None
     _assert_non_ready_and_escaping_shared_builds(
         tmp_path, completed.build_dir, directory, result_json, variant_id, attempt_id
