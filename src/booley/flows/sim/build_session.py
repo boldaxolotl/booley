@@ -404,11 +404,14 @@ def _seal_generation(root: Path) -> None:
     """Clear the write bits of every file under *root*, and of its folders on POSIX.
 
     Windows folders stay as they are: their read-only attribute does not stop adding
-    files and only gets in the way of deleting them. A generation holds no links.
+    files and only gets in the way of deleting them. A link a build step left behind is
+    skipped: chmod would follow it out of the generation.
     """
     for directory, _folders, files in os.walk(root, topdown=False):
         for name in files:
             path = Path(directory, name)
+            if path.is_symlink():
+                continue
             path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
         if os.name != "nt":
             folder = Path(directory)

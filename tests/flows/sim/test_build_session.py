@@ -182,6 +182,25 @@ def test_a_pinned_generation_outlives_its_lease_until_its_holder_is_gone(
     assert list((slot / "pins").iterdir()) == []
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32", reason="symlinks require elevated privileges on Windows"
+)
+def test_sealing_a_generation_leaves_the_files_a_link_points_at(tmp_path: Path) -> None:
+    outside = tmp_path / "project.sv"
+    outside.write_text("module m; endmodule\n", encoding="utf-8")
+    generation = tmp_path / "generation"
+    generation.mkdir()
+    (generation / "built.o").write_bytes(b"obj")
+    (generation / "link.sv").symlink_to(outside)
+    (generation / "dangling.sv").symlink_to(tmp_path / "gone.sv")
+
+    build_session._seal_generation(generation)  # pyright: ignore[reportPrivateUsage]
+
+    assert not (generation / "built.o").stat().st_mode & 0o222
+    assert outside.stat().st_mode & 0o200  # still writable: the link was not followed
+    generation.chmod(0o700)
+
+
 def test_a_holder_outside_a_moved_checkout_keeps_its_generation(tmp_path: Path) -> None:
     before = tmp_path / "a"
     before.mkdir()
