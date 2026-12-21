@@ -32,23 +32,23 @@ reading.
 - Publications use atomic replacement without `fsync`, so process death
   never exposes torn files; attempt ownership markers use direct writes
   without `fsync`.
-- Ordinary and Cocotb attempts launch from the pinned, read-only build the
-  Record recorded, hashed once at build; an adopting lane checks the recorded
-  generation and its build identity key. A coverage Record keeps its
-  Simulator Bundle copy, verified in place on recovery or reuse, before launch
-  and after exit, re-hashing unchanged read-only artifacts at most once per
-  process but always hashing writable manifest and build-evidence files.
-- A coverage run plans one work item per Test Run, all on one instrumented
-  Simulator Bundle per Target, then one merge-and-publish item once every
+- Ordinary, Cocotb and coverage attempts launch from the pinned, read-only
+  build the Record recorded, hashed once at build; an adopting lane checks the
+  recorded generation and its build identity key.
+- A coverage run plans one work item per Test Run, all on one pinned
+  instrumented build per Target, then one merge-and-publish item once every
   Test Run has a terminal result. Each Test Run result keeps its raw coverage
   data's digest or why it has none; failures are kept.
 - The merge replays the kept Test Runs, in frozen plan order, through the
   collector and Coverage Record publication. `coverage.json` is the commit
   marker: a partial merge is never published, and an interrupted merge is
   redone from kept data.
-- Coverage resume reuses the original build, verified in place, and refuses
-  (exit 2, with a fresh command) when verification fails. Data from two
-  builds is never merged.
+- Coverage resume reuses the original pinned build and refuses (exit 2, with
+  a fresh command) when the recorded generation is missing, its build identity
+  key differs, or a launch artifact or runtime input no longer matches its
+  recorded hash (checked once, before the first launch), or when a ready build
+  or kept Test Run result records no generation. Data from two builds is never
+  merged.
 - Single whole-Target coverage records are refused on `--resume-from` with a
   fresh-run command.
 
@@ -65,7 +65,8 @@ reading.
 ## Consequences
 
 - Resume refuses workload, revision, checkout or simulator changes, Cycle Count
-  baseline records, and single whole-Target coverage records.
+  baseline records, single whole-Target coverage records, and coverage records
+  written before generations were pinned.
 - Ordinary HDL tests and coverage Test Runs checkpoint one per work item;
   Cocotb batches outside coverage checkpoint per batch.
 - Dashboard and Measurement readers consume one `simulation.json` per Target.

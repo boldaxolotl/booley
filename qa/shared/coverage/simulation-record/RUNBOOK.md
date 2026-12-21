@@ -4,8 +4,8 @@ This runbook gives the QA agent running the coverage mission the exact steps
 for four Simulation Record recovery cases in area 6, `cov-retention`
 ([MISSION.md](../../../missions/coverage/MISSION.md)): resuming an interrupted
 per-Test-Run coverage run, resuming an interrupted merge, rejecting a corrupt
-terminal Result with complete-record resume control, and refusing a tampered
-Simulator Bundle. Fixture setup, the `boundary.so` fault library and
+terminal Result with complete-record resume control, and refusing a changed
+pinned build. Fixture setup, the `boundary.so` fault library and
 `filesystem.py` live in the [shared coverage runbook](../RUNBOOK.md). The
 validator here is an independent cross-check over saved evidence; only a real
 run against the candidate tests the product.
@@ -18,7 +18,7 @@ coverage run writes, under `<reports>/sim/<N>/targets/sim_toggle/`:
 | Path | What it is |
 |---|---|
 | `simulation.json` | The Simulation Record's checkpoint; the `--resume-from` input |
-| `record/build-variants/<digest>/attempts/<attempt>/` | Shared instrumented Simulator Bundle reused across resumed attempts |
+| `record/build-variants/<digest>/attempts/<attempt>/` | Build documents and hashes of the pinned instrumented build |
 | `record/work-items/<item>/attempts/<attempt>/coverage-test-run/` | One `coverage_test_run` attempt's `kept-run.json` and raw `.dat` file |
 | `record/work-items/<item>/attempts/<attempt>/coverage-record/` | One `coverage_merge` attempt's merged nested Coverage Record |
 
@@ -70,7 +70,7 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    policy).
 5. Resume in place with `booley flow sim --resume-from
    <...>/targets/sim_toggle/simulation.json --report-dir <owned>`. It must exit
-   0, reuse the original instrumented Simulator Bundle without rebuilding, skip
+   0, reuse the pinned instrumented build without rebuilding, skip
    `half`, finish `upper` and `coverage_merge`, and record the shared
    `bundle_id` across all three work-item results (with `producer_invocation_id`
    showing the original invocation on `half` and the resumed invocation on
@@ -141,12 +141,14 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
 5. Call `validate_recovery.validate_corrupt_terminal(archived_simulation,
    restored_simulation, rejection_record)`.
 
-## Tampered Simulator Bundle refusal
+## Changed pinned build refusal
 
 1. Copy an interrupted invocation directory into an owned working root while
    keeping the `sim/<N>/targets/sim_toggle/simulation.json` layout.
-2. Locate the `simulator_executable` recorded under `record/build-variants/`,
-   set mode `0600` on the copied executable, and alter its bytes.
+2. On a disposable checkout, read `build_generation.generation` from the
+   `build-result.json` under `record/build-variants/`. The pinned build lives
+   at `<checkout>/.booley/build/edalize/sim/<slot>/g/<generation>/`. Set mode
+   `0600` on the simulator executable in that generation and alter its bytes.
 3. Run `booley flow sim --resume-from <copy>/targets/sim_toggle/simulation.json
    --report-dir <owned>` and the same command with `--dry-run`. Each must exit
    2 before any EDA launch, print a fresh `booley flow sim ... --coverage`

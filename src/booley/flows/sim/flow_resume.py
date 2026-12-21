@@ -408,16 +408,26 @@ class SimulationRecordResumeMixin:
         trace = view.trace
         commands = frozen_pre_sim_commands(validated.manifest)
 
-        def collector_check() -> SimulationBuildResult:
+        def execution() -> AuthenticatedSimulationExecutionPort:
             return self._coverage_simulation_record_execution(
                 target_plan, SimulationOptions(trace=trace), commands
-            ).check_collector_identity()
+            )
+
+        def collector_check() -> SimulationBuildResult:
+            return execution().check_collector_identity()
+
+        def pinned_root(generation: Mapping[str, str]) -> Path:
+            return execution().pinned_build_root(generation, trace=trace)
 
         try:
             SimulationRecord.verify_resumed_coverage_bundle(
                 validated,
                 lambda store, manifest, recovery: verify_resumed_coverage_bundle(
-                    store, manifest, recovery, collector_check=collector_check
+                    store,
+                    manifest,
+                    recovery,
+                    collector_check=collector_check,
+                    pinned_root=pinned_root,
                 ),
             )
         except (CoverageBundleVerificationError, CoverageCollectorUnavailableError) as exc:

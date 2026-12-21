@@ -4,7 +4,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -26,6 +25,7 @@ from booley.flows.sim.adapter_transport import (
     write_adapter_result,
 )
 from booley.flows.sim.build import PreparedSimulationBuild
+from booley.flows.sim.build_session import SimulationBuildSlotError
 from booley.flows.sim.execution import engine
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.flow import SimRequest, SimulateFlow
@@ -434,26 +434,20 @@ def _collect_wrap(execution, tmp_path: Path, monkeypatch):
     )
 
 
-def _bind_bundle(execution, tmp_path: Path, run_cwd: Path, verify=None) -> tuple[Path, Path]:
-    """Copy the built image into a bundle directory and bind the execution to it."""
-    source_root, artifacts = execution.authenticated_image()
-    bundle_root = tmp_path / "bundle"
-    bundle_root.mkdir()
-    for artifact in artifacts:
-        destination = bundle_root / artifact.relative_to(source_root)
-        destination.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(artifact, destination)
+def _bind_attempt(
+    execution, tmp_path: Path, run_cwd: Path, before_launch=None
+) -> tuple[Path, Path]:
+    """Bind the execution to one attempt of the built image, where the build left it."""
+    build_root, _artifacts = execution.authenticated_image()
     evidence_root = tmp_path / "attempt" / "execution-evidence"
     evidence_root.mkdir(parents=True)
     if run_cwd.is_absolute():  # a relative one would land in the working directory
         run_cwd.mkdir(parents=True, exist_ok=True)
-    execution.bind_authenticated_attempt(
-        bundle_root, evidence_root, run_cwd, verify or (lambda: None)
-    )
-    return bundle_root, evidence_root
+    execution.bind_attempt(evidence_root, run_cwd, before_launch or (lambda: None))
+    return build_root, evidence_root
 
 
-def _bundle_entries(root: Path) -> dict[str, bytes]:
+def _build_entries(root: Path) -> dict[str, bytes]:
     return {
         path.relative_to(root).as_posix(): path.read_bytes()
         for path in sorted(root.rglob("*"))
@@ -461,7 +455,7 @@ def _bundle_entries(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outside_it(
+def test_attempt_bound_coverage_launches_from_the_pinned_build_and_writes_evidence_outside_it(
     tmp_path: Path, monkeypatch
 ) -> None:
     _pre_sim_config(
@@ -482,8 +476,8 @@ def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outs
     with _built_coverage(execution, target) as built:
         assert built.success
         run_cwd = tmp_path / "attempt" / "run"
-        bundle_root, evidence_root = _bind_bundle(execution, tmp_path, run_cwd)
-        before = _bundle_entries(bundle_root)
+        build_root, evidence_root = _bind_attempt(execution, tmp_path, run_cwd)
+        before = _build_entries(build_root)
         observed.clear()
 
         result = execution.run(_run_request(target, raw_path))
@@ -491,10 +485,10 @@ def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outs
         assert result.verdict == "pass"
         assert (tmp_path / "bound-cwd.txt").read_text(encoding="utf-8") == str(run_cwd)
         work = captured["work"]
-        assert (tmp_path / work.build_dir).resolve() == bundle_root.resolve()
+        assert (tmp_path / work.build_dir).resolve() == build_root.resolve()
         assert Path(work.work_dir) == evidence_root
         assert Path(work.adapter_result_path).parent == evidence_root
-        assert _bundle_entries(bundle_root) == before
+        assert _build_entries(build_root) == before
         assert [path.name for path in evidence_root.glob("*.json")] == [
             f"adapter-{work.attempt_token}.json"
         ]
@@ -507,39 +501,39 @@ def test_bundle_bound_coverage_launches_from_the_bundle_and_writes_evidence_outs
         }
 
 
-class _BundleTamperedError(Exception):
-    """Raised by the verify callback; the execution must not catch it."""
+class _BeforeLaunchError(Exception):
+    """Raised by the before-launch callback; the execution must not catch it."""
 
 
-def test_bound_run_verifies_the_bundle_after_pre_sim_and_before_launch(
+def test_bound_run_calls_before_launch_after_pre_sim_and_before_launch(
     tmp_path: Path, monkeypatch
 ) -> None:
-    bundle_holder: list[Path] = []
+    build_holder: list[Path] = []
     stray = "touch {}"
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
 
-        def verify() -> None:
-            if (bundle_holder[0] / "stray.so").exists():
-                raise _BundleTamperedError("undeclared bundle entry: stray.so")
+        def before_launch() -> None:
+            if (build_holder[0] / "stray.so").exists():
+                raise _BeforeLaunchError("stray.so")
 
-        bundle_root, _evidence = _bind_bundle(
-            execution, tmp_path, tmp_path / "attempt" / "run", verify
+        build_root, _evidence = _bind_attempt(
+            execution, tmp_path, tmp_path / "attempt" / "run", before_launch
         )
-        bundle_holder.append(bundle_root)
+        build_holder.append(build_root)
         monkeypatch.setattr(
             "booley.flows.sim.verilator_coverage_execution.resolve_pre_sim_commands",
-            lambda _root: (stray.format(shlex.quote(str(bundle_root / "stray.so"))),),
+            lambda _root: (stray.format(shlex.quote(str(build_root / "stray.so"))),),
         )
 
-        with pytest.raises(_BundleTamperedError, match="undeclared bundle entry"):
+        with pytest.raises(_BeforeLaunchError, match=r"stray\.so"):
             execution.run(_run_request(target, raw_path))
 
         assert "run_script" not in captured
 
 
-@pytest.mark.parametrize("bundle_bound", [False, True])
+@pytest.mark.parametrize("attempt_bound", [False, True])
 @pytest.mark.parametrize(
     "mutation",
     [
@@ -555,24 +549,29 @@ def test_bound_run_verifies_the_bundle_after_pre_sim_and_before_launch(
                 os.name == "nt", reason="Windows CI does not grant symlink privileges"
             ),
         ),
+        pytest.param(
+            "rewrite-same-size",
+            marks=pytest.mark.skipif(os.name == "nt", reason="POSIX shell redirection"),
+        ),
         "delete",
         "no-commands",
     ],
 )
-def test_pre_sim_reauthenticates_direct_and_bundle_bound_images(
-    tmp_path: Path, monkeypatch, bundle_bound: bool, mutation: str
+def test_pre_sim_reauthenticates_direct_and_attempt_bound_images(
+    tmp_path: Path, monkeypatch, attempt_bound: bool, mutation: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
-        source_root, artifacts = execution.authenticated_image()
+        _source_root, artifacts = execution.authenticated_image()
         image = artifacts[0]
-        if bundle_bound:
-            bundle_root, _evidence_root = _bind_bundle(
-                execution, tmp_path, tmp_path / "attempt" / "run"
-            )
-            image = bundle_root / image.relative_to(source_root)
+        if attempt_bound:
+            _bind_attempt(execution, tmp_path, tmp_path / "attempt" / "run")
+        # The same number of bytes and the same mode; only the times and inode state tell.
+        same_size = f"sleep 0.05 && printf 'COMPILED IMAGE' > {shlex.quote(str(image))}"
+        assert len(image.read_bytes()) == len("COMPILED IMAGE")
         commands = {
+            "rewrite-same-size": same_size,
             "chmod": f"chmod -x {shlex.quote(str(image))}",
             "symlink": (
                 f"cp {shlex.quote(str(image))} {shlex.quote(str(image) + '.copy')} && "
@@ -592,6 +591,8 @@ def test_pre_sim_reauthenticates_direct_and_bundle_bound_images(
         assert result.verdict == "inconclusive"
         assert result.infrastructure_error is True
         assert "coverage image" in result.output
+        if mutation == "rewrite-same-size":
+            assert "changed during Pre-Sim Commands" in result.output
         assert "run_script" not in captured
 
 
@@ -600,18 +601,36 @@ def test_bound_run_still_launches_after_the_build_lease_ends(tmp_path: Path, mon
     execution, target, raw_path, captured = _execution_fixture(
         tmp_path, monkeypatch, files=(ResolvedFile(source, "systemVerilogSource"),)
     )
+    holder = tmp_path / "pin-holder"
+    holder.mkdir()
     with execution.retaining_build_lease():
         built = _build_coverage(execution, target)
         assert built.success
         generation = captured["prepare"]["build_root"]
         (generation / source).parent.mkdir(parents=True)
         (generation / source).write_bytes(b"module counter; endmodule\n")
-        _bind_bundle(execution, tmp_path, tmp_path / "attempt" / "run")
+        execution.pin_generation(holder)
+        _bind_attempt(execution, tmp_path, tmp_path / "attempt" / "run")
 
-    # A bundle-bound run owns its image and reads nothing from the build generation.
-    assert not generation.exists()
-    assert execution.run(_run_request(target, raw_path)).verdict == "pass"
-    assert "run_script" in captured
+    # The pin keeps the generation, and a launch hashes none of its files.
+    assert generation.is_dir()
+    read_opens: list[Path] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, mode: str = "r", *args: object, **kwargs: object) -> object:
+        if "r" in mode and not set(mode) & set("wax"):
+            read_opens.append(self.resolve())
+        return real_open(self, mode, *args, **kwargs)
+
+    with monkeypatch.context() as spy:
+        spy.setattr(Path, "open", spy_open)
+        verdicts = [execution.run(_run_request(target, raw_path)).verdict for _ in range(2)]
+
+    assert verdicts == ["pass", "pass"]
+    assert [(tmp_path / work.build_dir).resolve() for work in captured["launched"]] == [
+        generation.resolve()
+    ] * 2
+    assert [path for path in read_opens if generation.resolve() in path.parents] == []
 
 
 @pytest.mark.skipif(os.name == "nt", reason="chmod mutation is POSIX-specific")
@@ -836,6 +855,7 @@ def _execution_fixture(
         target=handle.selector,
         target_identity=handle.identity,
         resolved=SimpleNamespace(
+            name=handle.name,
             vlnv="acme:demo:counter:1",
             cocotb_module="test_counter" if cocotb else "",
             parameters={},
@@ -877,7 +897,10 @@ def _fake_prepare(prepared, captured):
         root = kwargs["build_root"]
         root.mkdir(parents=True, exist_ok=True)
         edam = root / "target.eda.yml"
-        edam.write_text("cores: {}\nfiles: []\n")
+        cocotb = "flow_options:\n  cocotb_module: test_counter\n"
+        edam.write_text(
+            "cores: {}\nfiles: []\n" + (cocotb if prepared.resolved.cocotb_module else "")
+        )
         resolved = SimpleNamespace(**{**vars(prepared.resolved), "edam_path": edam})
         return replace(prepared, resolved=resolved, work_root=root, build_root=root)
 
@@ -1221,7 +1244,7 @@ def test_coverage_launch_failure_uses_the_ordinary_wording(
         captured["result"] = AdapterResult(False, True, 0, ("wrap",))
         with _built_coverage(execution, target):
             if failure == "relative-run-cwd":
-                _bind_bundle(execution, tmp_path, Path("relative/run"))
+                _bind_attempt(execution, tmp_path, Path("relative/run"))
             result = execution.run(_run_request(target, raw_path))
 
     assert (result.verdict, result.infrastructure_error) == ("inconclusive", True)
@@ -1391,7 +1414,7 @@ def test_coverage_pre_sim_project_relative_hook_uses_project_root(
     execution, target, raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
-        _bind_bundle(execution, tmp_path, run)
+        _bind_attempt(execution, tmp_path, run)
         result = execution.run(_run_request(target, raw_path))
         assert result.verdict == "pass"
         assert result.pre_sim is not None and result.pre_sim.status == "passed"
@@ -1649,7 +1672,7 @@ def test_unwritable_run_log_does_not_stop_a_coverage_test_run(tmp_path: Path, mo
     execution, target, raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
     with _built_coverage(execution, target) as built:
         assert built.success
-        _bundle_root, evidence_root = _bind_bundle(
+        _build_root, evidence_root = _bind_attempt(
             execution, tmp_path, tmp_path / "attempt" / "run"
         )
         # Neither the live log nor a final log can be written over a directory.
@@ -1941,25 +1964,28 @@ def test_command_forwards_oom_kill_flags_to_command_result(
     assert result.oom_context == oom_context
 
 
-@pytest.mark.parametrize("cocotb", [False, True], ids=["hdl", "cocotb"])
-def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
-    tmp_path: Path, monkeypatch, cocotb: bool
+@pytest.mark.parametrize("case", ["hdl", "cocotb", "missing", "rekeyed", "invalid-name"])
+def test_verilator_coverage_execution_binds_pinned_generation_without_rebuilding(
+    tmp_path: Path, monkeypatch, case: str
 ) -> None:
     execution, target, raw_path, captured = _execution_fixture(
-        tmp_path, monkeypatch, cocotb=cocotb
+        tmp_path, monkeypatch, cocotb=case == "cocotb"
     )
+    holder = tmp_path / "pin-holder"
+    holder.mkdir()
     with _built_coverage(execution, target) as built:
         assert built.success
         build_execution = execution.build_recovery_document()
-        source_root, artifacts = execution.authenticated_image()
-        bundle_root = tmp_path / "recovered-bundle"
-        bundle_root.mkdir()
-        executable_paths = []
-        for artifact in artifacts:
-            dest = bundle_root / artifact.relative_to(source_root)
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(artifact, dest)
-            executable_paths.append(dest)
+        _source_root, artifacts = execution.authenticated_image()
+        generation = execution.pin_generation(holder)
+        launch_paths = tuple(path.name for path in artifacts)
+        pinned = captured["prepare"]["build_root"]
+    if case == "rekeyed":
+        generation = {**generation, "build_identity_key": "0" * 64}
+    if case == "missing":
+        pinned.rename(pinned.with_name("e" * 16))
+    if case == "invalid-name":
+        generation = {**generation, "generation": "../escape"}
 
     captured["timeouts"].clear()
     captured.pop("prepare", None)
@@ -1972,29 +1998,48 @@ def test_verilator_coverage_execution_binds_recovered_bundle_without_rebuilding(
     checked = resumed.check_collector_identity()
     assert checked.success and checked.collector == PINNED_VERILATOR
     assert captured["timeouts"] == [(("verilator", "--version"), 30)]
+    if case in {"missing", "rekeyed", "invalid-name"}:
+        message = {
+            "missing": "is missing",
+            "rekeyed": "different build identity key",
+            "invalid-name": "is invalid",
+        }[case]
+        with pytest.raises(SimulationBuildSlotError, match=message):
+            resumed.pinned_build_root(generation, trace=False)
+        with pytest.raises(SimulationBuildSlotError, match=message):
+            resumed.bind_pinned_generation(generation, launch_paths, build_execution, trace=False)
+        return
+    # Finding the pinned build takes no lease and prepares nothing.
+    assert resumed.pinned_build_root(generation, trace=False) == pinned
     assert "prepare" not in captured
-    bound = resumed.bind_recovered_bundle(
-        bundle_root, tuple(executable_paths), build_execution, trace=False
-    )
+    bound = resumed.bind_pinned_generation(generation, launch_paths, build_execution, trace=False)
     assert bound.success and bound.collector == PINNED_VERILATOR
+    _assert_bound_run_launches_from(resumed, tmp_path, (target, raw_path, captured), pinned)
+    if case == "cocotb":
+        assert captured["work"].adapter == "cocotb"
+
+
+def _assert_bound_run_launches_from(
+    resumed: VerilatorCoverageExecution,
+    tmp_path: Path,
+    run: tuple[CoverageTarget, Path, dict],
+    pinned: Path,
+) -> None:
+    target, raw_path, captured = run
     evidence_root = tmp_path / "attempt2" / "execution-evidence"
     evidence_root.mkdir(parents=True)
     run_cwd = tmp_path / "attempt2" / "run"
     run_cwd.mkdir(parents=True)
-    verified = []
-    resumed.bind_authenticated_attempt(
-        bundle_root, evidence_root, run_cwd, lambda: verified.append(True)
-    )
+    before_launch_calls = []
+    resumed.bind_attempt(evidence_root, run_cwd, lambda: before_launch_calls.append(True))
 
     result = resumed.run(_run_request(target, raw_path))
 
     assert result.verdict == "pass"
-    assert verified == [True]
+    assert before_launch_calls == [True]
     assert not any("BOOLEY_BUILD_STAGE" in " ".join(cmd) for cmd, _ in captured["timeouts"])
-    assert (tmp_path / captured["work"].build_dir).resolve() == bundle_root.resolve()
+    assert (tmp_path / captured["work"].build_dir).resolve() == pinned.resolve()
     assert Path(captured["work"].work_dir) == evidence_root
-    if cocotb:
-        assert captured["work"].adapter == "cocotb"
 
 
 def test_failed_build_result_extracts_warning_hint_before_50_line_truncation() -> None:

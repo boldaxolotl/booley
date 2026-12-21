@@ -221,25 +221,6 @@ def test_coarse_planner_rejects_selection_that_disagrees_with_preview(tmp_path: 
         _plan_cocotb_batch(handle, inspection, preview, ("reset",))
 
 
-class _ImageCheckingExecution(NativeExecution):
-    def __init__(self) -> None:
-        super().__init__()
-        self.original_executable = self.executable
-        self.executed_original = False
-
-    def bind_authenticated_attempt(
-        self, bundle_root: Path, evidence_root: Path, run_cwd: Path, verify_bundle
-    ) -> None:
-        assert run_cwd.is_dir()
-        self.executable = bundle_root / self.executable.name
-        self.original_executable.write_bytes(b"substituted original image")
-
-    def run(self, request):
-        self.executed_original |= self.executable == self.original_executable
-        assert self.executable.read_bytes() == b"authenticated simulator image"
-        return super().run(request)
-
-
 class _RuntimeCheckingExecution(NativeExecution):
     def __init__(self) -> None:
         super().__init__()
@@ -251,15 +232,12 @@ class _RuntimeCheckingExecution(NativeExecution):
         self.records: list[Path] = []
 
     def build(self, request):
-        # The build, image copy and runtime staging all happen inside the retained lease.
+        # The build, image hashing and pinning all happen inside the retained lease.
         assert self.lease_open
         return super().build(request)
 
-    def bind_authenticated_attempt(
-        self, bundle_root: Path, evidence_root: Path, run_cwd: Path, verify_bundle
-    ) -> None:
-        super().bind_authenticated_attempt(bundle_root, evidence_root, run_cwd, verify_bundle)
-        self.run_cwd = run_cwd
+    def bind_attempt(self, evidence_root: Path, run_cwd: Path, before_launch) -> None:
+        super().bind_attempt(evidence_root, run_cwd, before_launch)
         assert (run_cwd / "data/stimulus.bin").read_bytes() == (b"authenticated runtime input")
         if self.records_dir is not None:  # what the staging left for a crash to find
             self.records = sorted(self.records_dir.glob("*.json"))
@@ -270,16 +248,7 @@ class _RuntimeCheckingExecution(NativeExecution):
         return super().run(request)
 
 
-def test_coverage_aggregate_executes_authenticated_bundle_not_original(tmp_path: Path) -> None:
-    native = _ImageCheckingExecution()
-    outcome, store = _run_coverage_simulation_record(tmp_path, native)
-
-    assert outcome.complete is True
-    assert native.executed_original is False
-    _assert_native_build_scope(store)
-
-
-def test_coverage_attempt_launches_from_its_bundle_without_a_copy(
+def test_coverage_attempt_launches_from_its_pinned_build_without_a_copy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     native = NativeExecution()
@@ -302,55 +271,18 @@ def test_coverage_attempt_launches_from_its_bundle_without_a_copy(
     build_dirs = list(store.root.glob("build-variants/*/attempts/*"))
     assert len(build_dirs) == 1
     assert list(store.root.rglob("private-build")) == []
-    build_dir = build_dirs[0]
-    assert read_opens.count((build_dir / "simv").resolve()) == 1
-    assert native.executable.parent == build_dir
+    # The image is read once, to hash it where the build left it; no launch re-reads it.
+    assert read_opens.count(native.executable.resolve()) == 1
+    assert native.executable.parent == native.build_root
     assert all(not (attempt / "snapshot").exists() for attempt in attempts)
     copies = [
         path
         for path in store.root.rglob("*")
         if path.is_file() and path.read_bytes() == b"authenticated simulator image"
     ]
-    assert copies == [build_dir / "simv"]
+    assert copies == []
     assert len(handed) == 3
-    assert all(
-        r.document["bundle_verification"]["verified_after_exit"] is True for r in handed[:2]
-    )
-
-
-class _MutatingExecution(NativeExecution):
-    """A native execution whose run changes the bundle before, during, or between launches."""
-
-    def __init__(self, when: str) -> None:
-        super().__init__()
-        self.when = when
-
-    def _stray(self) -> None:
-        (self.executable.parent / "stray.so").write_bytes(b"stray")
-
-    def run(self, request):
-        if self.when == "before_launch" or (self.when == "after_exit" and len(self.runs) == 1):
-            self._stray()
-        result = super().run(request)
-        if self.when == "during_run":
-            self._stray()
-        return result
-
-
-@pytest.mark.parametrize("when", ["before_launch", "during_run", "after_exit"])
-def test_coverage_bundle_mutation_fails_closed(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, when: str
-) -> None:
-    native = _MutatingExecution(when)
-    handed = handed_results(monkeypatch)
-
-    with pytest.raises(SimulationRecordIntegrityError, match="undeclared bundle entry"):
-        _run_coverage_simulation_record(tmp_path, native)
-
-    # The integrity failure is the bundle's, not a coverage collection error, and no
-    # Result is published for the failing attempt.
-    assert (len(native.runs) == 0) is (when == "before_launch")
-    assert len(handed) == (1 if when == "after_exit" else 0)
+    assert all(r.document["bundle_verification"] is None for r in handed[:2])
 
 
 class _UnreadableImageExecution(NativeExecution):

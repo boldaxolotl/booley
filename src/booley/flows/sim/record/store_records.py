@@ -1,4 +1,4 @@
-"""Bundle-store persistence, bundle verification, and document builders for Simulation Records."""
+"""Bundle-store persistence and document builders for Simulation Records."""
 
 from __future__ import annotations
 
@@ -32,7 +32,6 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
 )
 from booley.flows.sim.live_progress import attempt_scope
-from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record_files import create_immutable, document_digest, record_reference
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputBinding,
@@ -93,22 +92,13 @@ from .test_run_files import TRACE_VALIDATION_CODE, TRACE_WARNING_CODE
 BUILD_FAILED_REASON = "build failed"
 #: Where a build directory keeps its Simulator Bundle manifest.
 _BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
-# Bundle artifacts are read-only; only the simulator executable stays executable.
-_READ_ONLY = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
-_ARTIFACT_MODES = {
-    "simulator_executable": _READ_ONLY | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
-    "shared_library": _READ_ONLY,
-    "runtime_data": _READ_ONLY,
-    "runtime_input": _READ_ONLY,
-}
-
 
 _StateT = TypeVar("_StateT")
 _NextStateT = TypeVar("_NextStateT")
 
 
 class CoverageBundleVerificationError(SimulationRecordIntegrityError):
-    """A resumed coverage Simulation Record's original Simulator Bundle failed verification."""
+    """A resumed coverage Simulation Record's original build failed its resume check."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -132,17 +122,11 @@ class SharedReadyBundle(Generic[_StateT]):
     bundle: SimulatorBundle
     build_execution: Mapping[str, object]
     state: _StateT
-    verification_cache: BundleVerificationCache | None = None
 
     def with_state(self, state: _NextStateT) -> SharedReadyBundle[_NextStateT]:
         """Attach executor-specific launch state to this verified bundle."""
         return SharedReadyBundle(
-            self.directory,
-            self.result,
-            self.bundle,
-            self.build_execution,
-            state,
-            verification_cache=self.verification_cache,
+            self.directory, self.result, self.bundle, self.build_execution, state
         )
 
 
@@ -425,21 +409,6 @@ def publish_shared_build_attempt(request: WorkExecutionRequest) -> tuple[Path, B
     return directory, attempt
 
 
-def capture_bundle_evidence(
-    paths: tuple[Path, ...], source_root: Path, directory: Path, workload: Mapping[str, object]
-) -> list[dict[str, object]]:
-    """Copy a built image into *directory* between its publication boundaries."""
-    faults.fault_point("before:bundle_evidence")
-    artifacts = capture_private_image(
-        paths,
-        source_root,
-        directory,
-        cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"]),
-    )
-    faults.fault_point("after:bundle_evidence")
-    return artifacts
-
-
 def hashed_bundle_evidence(
     paths: tuple[Path, ...], source_root: Path, workload: Mapping[str, object]
 ) -> list[dict[str, object]]:
@@ -521,37 +490,6 @@ def staged_runtime_inputs(
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedBundle:
-    """A Simulator Bundle that passed its in-place check before launch."""
-
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    pre_launch_sha256: str
-    cache: BundleVerificationCache | None = None
-
-    def verify(self) -> str:
-        """Check the bundle in place; return its inventory digest."""
-        return verify_bundle_in_place(self.bundle, self.result, self.directory, self.cache)
-
-    def after_exit(self) -> dict[str, object]:
-        """Check again once the process tree is dead; return the Result's record."""
-        return bundle_verification(self.result, self.pre_launch_sha256, self.verify())
-
-
-def verified_before_launch(
-    directory: Path,
-    result: BundleBuildResult,
-    bundle: SimulatorBundle,
-    cache: BundleVerificationCache | None = None,
-) -> VerifiedBundle:
-    """Verify the bundle in place before anything launches from it."""
-    active_cache = cache if cache is not None else BundleVerificationCache()
-    pre_launch = verify_bundle_in_place(bundle, result, directory, active_cache)
-    return VerifiedBundle(directory, result, bundle, pre_launch, active_cache)
 
 
 def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt, RunDirectory]:
@@ -1024,20 +962,6 @@ def blocked_shared_result(
     )
 
 
-def bundle_verification(
-    build_result: BundleBuildResult, pre_launch: str, post_exit: str
-) -> dict[str, object]:
-    """The Result's record of the bundle inventory that passed each check."""
-    return {
-        "bundle_manifest_sha256": cast(Mapping[str, object], build_result.document["bundle"])[
-            "manifest_sha256"
-        ],
-        "pre_launch_sha256": pre_launch,
-        "post_exit_sha256": post_exit,
-        "verified_after_exit": True,
-    }
-
-
 def bundle_result(
     request: WorkExecutionRequest,
     build_directory: Path,
@@ -1486,34 +1410,6 @@ def hash_launch_image(
     return records
 
 
-def capture_private_image(
-    paths: tuple[Path, ...],
-    source_root: Path,
-    destination: Path,
-    runtime_declarations: tuple[Mapping[str, str], ...],
-) -> list[dict[str, object]]:
-    """Copy the build artifacts into *destination* and return their evidence records."""
-    sources = _image_sources(paths, source_root, runtime_declarations)
-    make_directories(destination.parent)
-    destination.mkdir(mode=0o700, exist_ok=True)
-    records: list[dict[str, object]] = []
-    for source, kind in sources:
-        authenticated = _regular_child(source_root, source.relative_to(source_root).as_posix())
-        target = destination / authenticated.relative_to(source_root)
-        make_directories(target.parent)
-        raw = authenticated.read_bytes()
-        create_immutable(target, raw, mode=_ARTIFACT_MODES[kind])
-        records.append(
-            {
-                "path": target.relative_to(destination).as_posix(),
-                "bytes": len(raw),
-                "sha256": content_digest(raw),
-                "kind": kind,
-            }
-        )
-    return records
-
-
 def _capture_outcome_evidence(
     request: WorkExecutionRequest, outcome: SimulationTargetOutcome, run_cwd: Path
 ) -> list[dict[str, object]]:
@@ -1707,17 +1603,13 @@ __all__ = [
     "PreparedAttempts",
     "RecordWorkExecutor",
     "SharedBuildFailure",
-    "VerifiedBundle",
     "authenticate_planning_disclosure",
     "blocked_shared_result",
     "bounded_build_execution_document",
     "build_failure_from_outcome",
     "bundle_build_attempt",
     "bundle_result",
-    "bundle_verification",
     "capture_build_execution",
-    "capture_bundle_evidence",
-    "capture_private_image",
     "claimed_attempt_run_directory",
     "common_record_fields",
     "hash_launch_image",
@@ -1735,5 +1627,4 @@ __all__ = [
     "simulation_attempt",
     "simulation_result",
     "staged_runtime_inputs",
-    "verified_before_launch",
 ]

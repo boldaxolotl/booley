@@ -11,14 +11,13 @@ from typing import Any
 import pytest
 
 from booley.flows.sim.config import parse_run_cwd_template
-from booley.flows.sim.record.bundle import verify_bundle_in_place
 from booley.flows.sim.record.codec import (
     SimulationRecordIntegrityError,
     canonical_json_bytes,
     decode_simulator_bundle,
 )
 from booley.flows.sim.record.coordinator import result_observations
-from booley.flows.sim.record.model import BundleBuildResult, SimulationResult
+from booley.flows.sim.record.model import SimulationResult
 from tests.flows.sim.simulation_record_test_support import (
     _completed,
     _read,
@@ -45,6 +44,8 @@ def bundle_document() -> dict[str, Any]:
 
 def test_a_bundle_artifact_path_outside_its_root_is_refused_before_use(tmp_path: Path) -> None:
     """The decoder no longer checks artifact paths, so the file operation must (#1743)."""
+    from booley.flows.sim.record.bundle import verify_pinned_image
+
     bundle_root = tmp_path / "bundle"
     bundle_root.mkdir()
     escaped = tmp_path / "escape"
@@ -55,12 +56,13 @@ def test_a_bundle_artifact_path_outside_its_root_is_refused_before_use(tmp_path:
     bundle = decode_simulator_bundle(canonical_json_bytes(document))
 
     with pytest.raises(SimulationRecordIntegrityError, match="contained"):
-        verify_bundle_in_place(bundle, BundleBuildResult({}), bundle_root)
+        verify_pinned_image(bundle, bundle_root)
 
 
-def test_bundle_verification_rejects_simulated_windows_junction(
+def test_pinned_image_check_rejects_simulated_windows_junction(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from booley.flows.sim.record.bundle import verify_pinned_image
     from tests.reparse_point_support import mark_reparse_points
 
     bundle_root = tmp_path / "bundle"
@@ -77,23 +79,11 @@ def test_bundle_verification_rejects_simulated_windows_junction(
             "sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
         }
     ]
-    bundle_raw = canonical_json_bytes(document)
-    (bundle_root / "bundle.json").write_bytes(bundle_raw)
-    bundle = decode_simulator_bundle(bundle_raw)
-    build_result = BundleBuildResult(
-        {
-            "bundle": {
-                "manifest_path": "bundle.json",
-                "manifest_bytes": len(bundle_raw),
-                "manifest_sha256": "sha256:" + hashlib.sha256(bundle_raw).hexdigest(),
-            },
-            "evidence": (),
-        }
-    )
+    bundle = decode_simulator_bundle(canonical_json_bytes(document))
     mark_reparse_points(monkeypatch, [sub])
 
     with pytest.raises(SimulationRecordIntegrityError):
-        verify_bundle_in_place(bundle, build_result, bundle_root)
+        verify_pinned_image(bundle, bundle_root)
 
 
 @pytest.mark.parametrize(
@@ -147,6 +137,34 @@ def test_a_malformed_published_record_is_corrupt_storage(tmp_path: Path, case: s
         _write(build_path, build_result)
         with pytest.raises(SimulationRecordIntegrityError):
             store.recover_shared_build(variant, 1)
+
+
+@pytest.mark.parametrize("changed", ["simulator_executable", "runtime_input"])
+def test_pinned_image_refuses_a_changed_launch_artifact_or_runtime_input(
+    tmp_path: Path, changed: str
+) -> None:
+    from booley.flows.sim.record.bundle import verify_pinned_image
+
+    files = {"simulator_executable": ("simv", b"image"), "runtime_input": ("in.hex", b"data")}
+    document = bundle_document()
+    document["artifacts"] = []
+    for kind, (name, payload) in files.items():
+        (tmp_path / name).write_bytes(payload)
+        document["artifacts"].append(
+            {
+                "bytes": len(payload),
+                "kind": kind,
+                "path": name,
+                "sha256": "sha256:" + hashlib.sha256(payload).hexdigest(),
+            }
+        )
+    bundle = decode_simulator_bundle(canonical_json_bytes(document))
+    verify_pinned_image(bundle, tmp_path)  # untouched, it passes
+
+    (tmp_path / files[changed][0]).write_bytes(b"altered")
+
+    with pytest.raises(SimulationRecordIntegrityError, match="pinned build artifact changed"):
+        verify_pinned_image(bundle, tmp_path)
 
 
 def _bundle_with_artifacts(artifacts: list[dict[str, object]]):
