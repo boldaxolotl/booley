@@ -629,8 +629,13 @@ def _area_by_definition(
     area: dict[str, float] = {}
     instances: dict[str, int] = {}
     for module in modules:
+        # The top keeps its own name: a hex-looking suffix on it is not sv2v's.
         name = (
-            structure.definition_name(module.name, frontend=spec.frontend, top=spec.design_name)
+            module.name
+            if module.name == spec.design_name
+            else structure.definition_name(
+                module.name, frontend=spec.frontend, top=spec.design_name
+            )
             or module.name
         )
         area[name] = area.get(name, 0.0) + module.area_um2

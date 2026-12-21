@@ -4626,8 +4626,16 @@ _LEAF_MID_DUT = [
 ]
 _TEN_CHILDREN = tuple((f"c{index}", 1) for index in range(11))
 _TOP_TEN = [
-    f"    c{index}: 0.0 kGE ({index + 1} µm²), {(index + 1) / 66 * 100:.1f}%"
-    for index in range(10, 0, -1)
+    "    c10: 0.0 kGE (11 µm²), 16.7%",
+    "    c9: 0.0 kGE (10 µm²), 15.2%",
+    "    c8: 0.0 kGE (9 µm²), 13.6%",
+    "    c7: 0.0 kGE (8 µm²), 12.1%",
+    "    c6: 0.0 kGE (7 µm²), 10.6%",
+    "    c5: 0.0 kGE (6 µm²), 9.1%",
+    "    c4: 0.0 kGE (5 µm²), 7.6%",
+    "    c3: 0.0 kGE (4 µm²), 6.1%",
+    "    c2: 0.0 kGE (3 µm²), 4.5%",
+    "    c1: 0.0 kGE (2 µm²), 3.0%",
 ]
 
 
@@ -4681,8 +4689,8 @@ def _paramod_without(pattern: str) -> str:
     ],
 )
 def test_area_by_module_note(synth_cli: SynthCli, stat, frontend, flatten, suffix, rows):
-    # Real Yosys 0.71 output (#7702): a definition instantiated twice under one
-    # instantiated twice. Rows are own area times total instances, folded into
+    # Real Yosys 0.71 output (#7702): leaf is instantiated twice under mid, and
+    # mid twice under dut. Rows are own area times total instances, folded into
     # RTL definitions, and sum to the top module's area. A flattened run and
     # unusable per-module data print no breakdown; the verdict is unchanged.
     text = load_capture("area_hier_yosys_0_71.txt").get(stat, stat)
