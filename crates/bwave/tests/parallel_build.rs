@@ -121,6 +121,13 @@ fn fixture_matrix_matches_serial_and_parallel_output_is_deterministic() {
         assert_semantically_equal(&serial, &parallel, name);
         let default = ColumnCache::load_from_file(&default_path).unwrap();
         assert_semantically_equal(&serial, &default, name);
+        if name == "test_mixed_form_repro.vcd" {
+            let want: Vec<(u64, String)> = [(0, "0"), (5, "1"), (10, "0"), (15, "1"), (20, "0")]
+                .iter()
+                .map(|&(tick, value)| (tick, value.to_string()))
+                .collect();
+            assert_eq!(serial.read_transitions(0), want);
+        }
         assert_eq!(
             fs::read(&parallel_a_path).unwrap(),
             fs::read(&parallel_b_path).unwrap(),

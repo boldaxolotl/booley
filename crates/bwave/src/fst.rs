@@ -1781,7 +1781,7 @@ impl<'a> ChunkParser<'a> {
         }
         .map_err(|error| worker_error(self.ir.sequence, error))?;
         self.push_record(change, if meta.is_real { 8 } else { meta.width as usize })?;
-        if self.fragment_mode && ready {
+        if ready {
             self.forget_raw_value(group);
         }
         if self.fragment_mode && !ready {
