@@ -208,8 +208,14 @@ def _coverage_edit_warning(rec: jobrec.JobRecord) -> str | None:
     argv = rec.argv[: rec.argv.index("--")] if "--" in rec.argv else rec.argv
     if "--coverage" in argv or "--cov" in argv:
         return _COVERAGE_EDIT_WARNING
+    call = jobrec.call_input(rec.argv)
+    if call.get("coverage") is True:
+        return _COVERAGE_EDIT_WARNING
     # A resume takes its coverage policy from the record, not from a flag.
-    if (checkpoint := _resume_from_arg(argv)) is None:
+    checkpoint = _resume_from_arg(argv)
+    if checkpoint is None and isinstance(call.get("resume_from"), str):
+        checkpoint = call["resume_from"]
+    if checkpoint is None:
         return None
     if rec.run_id not in _resumed_coverage:
         _resumed_coverage[rec.run_id] = _checkpoint_is_coverage(Path(checkpoint))
@@ -640,11 +646,13 @@ async def dispatch_async_job(
     caller: Caller | None = None,
     inline_wait: float | None = None,
     attach: bool = True,
+    legacy_cmd: list[str] | None = None,
 ) -> CallToolResult:
     """Compose inline completion or a background handoff from the lifecycle.
 
     *inline_wait* replaces the configured inline wait; 0 hands the ``run_id`` back at once.
-    *attach* False never joins identical live work.
+    *attach* False never joins identical live work. *legacy_cmd* is a second
+    command form that counts as identical; it is never run.
     """
     try:
         submission = await jobs.submit_and_wait(
@@ -655,6 +663,7 @@ async def dispatch_async_job(
             wait_seconds=job_inline_wait_seconds() if inline_wait is None else inline_wait,
             caller=caller,
             attach=attach,
+            legacy_cmd=legacy_cmd,
         )
         state = submission.poll
         if state.status != "running" or (submission.attached and not state.tracked):

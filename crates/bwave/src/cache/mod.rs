@@ -28,15 +28,6 @@ pub use queries::{
 pub use store::{CachedSignal, ClockEntry, ColumnCache};
 pub use streams::VirtualEntry;
 
-pub(crate) use diagnostics::exit_no_signal_match;
 pub(crate) use grid::{tick_to_cycle, EventCollect, SyncGrid};
 pub(crate) use store::minimal_xz;
-pub(crate) use streams::{
-    evaluate_streams_at_tick, select_streams, select_target_streams, value_in_window, SignalStream,
-    VirtualBank,
-};
-// Preserves the pre-split `crate::cache::StreamSelection` crate-internal
-// re-export alongside `select_streams`; rustc `-D warnings` otherwise flags
-// a `pub(crate) use` whose type name is only named inside `streams.rs`.
-#[allow(unused_imports)]
-pub(crate) use streams::StreamSelection;
+pub(crate) use streams::{evaluate_streams_at_tick, value_in_window, SignalStream, VirtualBank};

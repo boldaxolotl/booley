@@ -2,7 +2,9 @@ use crate::format::TriggerMode;
 use crate::ExtractConfig;
 
 use super::config::query_reset_deassert_tick;
-use super::{select_target_streams, ColumnCache, SignalStream, VirtualBank};
+use super::diagnostics::QueryError;
+use super::streams::resolve_target_streams;
+use super::{ColumnCache, SignalStream, VirtualBank};
 
 pub(super) fn sampled_value(
     cfg: &ExtractConfig,
@@ -73,10 +75,10 @@ pub(super) fn collect_event_ticks(
     cfg: &ExtractConfig,
     grid: &SyncGrid,
     bank: &VirtualBank,
-) -> EventCollect {
-    let streams = select_target_streams(cache, bank, pattern);
+) -> Result<EventCollect, QueryError> {
+    let streams = resolve_target_streams(cache, bank, pattern)?;
     if streams.is_empty() {
-        return EventCollect::NoPatternMatch;
+        return Ok(EventCollect::NoPatternMatch);
     }
 
     let mode = TriggerMode::classify(value_str);
@@ -129,23 +131,23 @@ pub(super) fn collect_event_ticks(
     }
     if sync_mode && cache.clock_period_ticks > 0 {
         let runs = union_cycle_runs(runs);
-        return if runs.is_empty() {
+        return Ok(if runs.is_empty() {
             EventCollect::NoEvents {
                 multi_bit_edge: edge_on_multibit_only,
             }
         } else {
             EventCollect::Runs(runs)
-        };
+        });
     }
     ticks.sort();
     ticks.dedup();
-    if ticks.is_empty() {
+    Ok(if ticks.is_empty() {
         EventCollect::NoEvents {
             multi_bit_edge: edge_on_multibit_only,
         }
     } else {
         EventCollect::Ticks(ticks)
-    }
+    })
 }
 
 /// Inclusive runs of matching sampling cycles. Their size follows raw

@@ -56,7 +56,6 @@ SHIPPED_DOCS: tuple[str, ...] = (
     "docs/user/TROUBLESHOOTING.md",
     "docs/user/SANDBOX.md",
     "docs/user/FLOW_REFERENCE.md",
-    "docs/user/WORKTREES.md",
     "docs/internals/FLOW_REPORTS.md",
 )
 
@@ -66,8 +65,6 @@ PLAIN_TEXT_TARGETS: frozenset[str] = frozenset(
         "docs/user/SETUP.md",
         "docs/user/USAGE.md",
         "docs/user/DOCTOR.md",
-        "docs/user/FEATURES.md",
-        "docs/user/SPECIALISTS.md",
         "docs/user/REVIEWER.md",
         "docs/user/CLI-REFERENCE.md",
         "docs/user/INSTALL.md",

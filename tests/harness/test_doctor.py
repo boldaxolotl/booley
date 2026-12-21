@@ -1176,11 +1176,9 @@ class TestKnownTablesMatchLiveConfig:
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
     def test_scaffolded_booley_toml_is_fully_recognized(self, asic, fpga_part):
         """`booley init --scaffold` must not write a table its own doctor warns about."""
-        # Private on purpose: the scaffold's TOML text is also read by name from production
-        # source (the repository-text scan of #4359).
-        from booley.harness.setup.scaffold import ScaffoldChoices, _booley_toml
+        from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 
-        body = _booley_toml(
+        body = scaffold_files(
             ScaffoldChoices(
                 name="my_ip",
                 sim_eda_tool="verilator",
@@ -1189,7 +1187,7 @@ class TestKnownTablesMatchLiveConfig:
                 asic=asic,
                 fpga_part=fpga_part,
             )
-        )
+        )[".booley/config/booley.toml"]
 
         emitted = set(tomllib.loads(body))
         assert emitted <= project_schema.KNOWN_BOOLEY_TOML_TABLES, (

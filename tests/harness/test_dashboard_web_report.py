@@ -2036,6 +2036,7 @@ def _review_verify_doc(
         "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "discovery": {"commit": "a" * 40, "run_id": "20261008T100000-rev1"},
         "commits": ["d" * 40, "c" * 40],
+        "since_discovery": [{"path": "rtl/alu.sv", "read": "re-checked"}],
         "message": f"Fix findings{s}\n\nVerify body{s}.",
         "rules_changed": [],
         "reviews": reviews,
@@ -2108,8 +2109,8 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
 
 
-def test_report_page_never_marks_a_requested_base_or_empty_review_reviewed(world, monkeypatch):
-    """#7927, #7935: neither a requested-Base run nor one that reviewed nothing shows Reviewed."""
+def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
+    """#7925, #7927, #7935: unread changes, a requested Base or no review never show Reviewed."""
     asked = "b" * 40
     _write_root_job(
         world, "rev-disc-req", "review", _review_discovery_doc(clean=True, requested=asked)
@@ -2120,8 +2121,23 @@ def test_report_page_never_marks_a_requested_base_or_empty_review_reviewed(world
     empty = _review_discovery_doc(clean=True)
     empty.update(reviews=[], outcome="nothing-to-review", changed_files=["rtl/alu.sv"])
     _write_root_job(world, "rev-disc-none", "review", empty)
+    unread = _review_verify_doc(clean=True)
+    unread.update(
+        outcome="unreviewed-changes", since_discovery=[{"path": "rtl/b.sv", "read": "unreviewed"}]
+    )
+    _write_root_job(world, "rev-ver-unread", "review", unread)
+    older = _review_verify_doc(clean=True)
+    older.pop("since_discovery", None)  # published by an earlier release
+    _write_root_job(world, "rev-ver-older", "review", older)
 
     pages = _fetch_reports(world, monkeypatch)
+    page = pages.pop("rev-ver-unread").text
+    assert "report-banner-fail" in page and ">REVIEWED<" not in page
+    assert "Not Reviewed: fix commits changed files no review read: rtl/b.sv" in page
+    assert "changed since discovery, unreviewed: rtl/b.sv" in page
+    page = pages.pop("rev-ver-older").text
+    assert "report-banner-warn" in page and ">REVIEWED<" not in page
+    assert "does not record what its fix commits changed" in page
     for name, page in pages.items():
         assert "report-banner-warn" in page.text and ">REVIEWED<" not in page.text, name
         if name != "rev-disc-none":

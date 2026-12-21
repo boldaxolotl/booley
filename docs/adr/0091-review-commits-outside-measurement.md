@@ -36,15 +36,19 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
 - **One bounded loop.** Discovery runs once. The Developer Agent fixes or
   waives each introduced finding at or above `resolve`, commits and runs
   `booley review --verify`, which re-checks only those findings and adds none.
-  It pairs with a discovery run of the same kind of Base, requested or default.
+  It lists each file changed since the discovery commit; one that is no
+  re-checked finding's file was not read. It pairs with a discovery run of the
+  same kind of Base, requested or default.
   What remains open is reported to the human.
 - **Reviewed Commit:** the commit whose latest Review Run against the default
   Base, discovery or verify, leaves nothing open at or above `resolve` and had
-  no failed review. A run in which no review ran (no Declared Review, or none
-  has a changed file since the Base) never makes a Reviewed Commit, because
-  nothing was read; it is stored and `booley review` exits 0. An earlier run
-  never decides: discovery is not reproducible, so a later open run outweighs
-  an earlier clean one. A run with a
+  no failed review. A verify run must also record the files changed since the
+  discovery commit and have re-checked each one a Declared Review covers;
+  otherwise a new loop on the fix commit is the user's call. A run in which no
+  review ran (no Declared Review, or none has a changed file since the Base)
+  never makes a Reviewed Commit, because nothing was read; it is stored and
+  `booley review` exits 0. An earlier run never decides: discovery is not
+  reproducible, so a later open run outweighs an earlier clean one. A run with a
   requested Base (`--base`, or the MCP `base` argument) is stored and reported
   but never decides, since the Base is a scope choice; so a commit with no
   default Base cannot become a Reviewed Commit. It records what happened on
@@ -56,8 +60,9 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
   no trusted CI form, and the user docs must state these limits when the
   `reviewed-commits` Feature Flag is deleted.
 - A verify run links to the discovery run it checked. The report lists waivers
-  first, every fix made for a finding, and every changed file no Declared
-  Review covers.
+  first, every fix made for a finding, every changed file no Declared Review
+  covers and, for a verify run, every file changed since the discovery commit
+  with whether a review read it.
 - **Readable context.** Category membership comes only from `.core` filesets.
   Every project file outside a Reviewer's opposite category, firmware included
   but not undeclared HDL, is readable; findings outside the review never count.
@@ -72,6 +77,7 @@ Reviews are declared per Target in `config/reviews.toml` and produce a
 - **Defaults applied only to hand-run reviews:** nothing runs automatically.
 - **Capturing the user's request as the spec:** needs hooks in every agent
   client, and in a long chat the request is unclear.
+- **Diff-scoped discovery inside verify:** it breaks the one bounded loop.
 - **A commit trailer naming the Review Run:** writing it changes the sha.
 - **A Git note:** not pushed or fetched by default, so the record stays local.
 - **A CI review as the trusted one:** no more reproducible than a local one.

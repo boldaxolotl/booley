@@ -24,6 +24,7 @@ from tests.qa.simulation_checkpoint_support import (
 
 from booley.flows.sim.record.checkpoint import decode_simulation_checkpoint
 from booley.flows.sim.record.projection import decode_simulation_projection
+from booley.mcp.report_encoding import ReportEncoder
 
 ROOT = Path(__file__).resolve().parents[2]
 TAXI_VALIDATOR = ROOT / "qa/missions/taxi/fixtures/simulation-record/validate_phase5.py"
@@ -253,6 +254,9 @@ def _retain(invocation: Path, key: str, raw: bytes) -> dict[str, object]:
     retained.parent.mkdir(parents=True, exist_ok=True)
     retained.write_bytes(raw)
     return _reference(key, relative, raw)
+
+
+_PASSING_AXES = {"execution": "completed", "functional": "pass", "assertions": "clean"}
 
 
 def _mcp_observations(names: list[str]) -> dict[str, object]:
@@ -601,6 +605,11 @@ def _v4_simulation_artifact(simulation_record: dict, invocation: Path) -> None:
             "counts differ from preview",
             id="counts-differ",
         ),
+        pytest.param(
+            _detail(lambda value: (value.pop("observations"), value.update(grade="fail"))),
+            "preview is missing",
+            id="non-passing-without-preview",
+        ),
     ],
 )
 def test_taxi_mcp_validator_rejects_unauthenticated_or_inconsistent_response(
@@ -609,6 +618,40 @@ def test_taxi_mcp_validator_rejects_unauthenticated_or_inconsistent_response(
     response, invocation = _mcp_response(tmp_path, mutation)
     with pytest.raises(ValueError, match=message):
         _validate_mcp(taxi, response, invocation)
+
+
+def _as_sent(simulation_record: dict) -> None:
+    """Replace the record with what the MCP transport sends for it."""
+    report = {"flow": "sim", "detail": {"records": {"taxi": simulation_record}}}
+    sent = ReportEncoder().structured_report(report)
+    assert sent is not None
+    stub = sent["reports"][0]["detail"]["records"]["taxi"]
+    assert "observations" not in stub
+    simulation_record.clear()
+    simulation_record.update(stub)
+
+
+def test_taxi_mcp_validator_binds_a_passing_stub(taxi, tmp_path: Path) -> None:
+    response, invocation = _mcp_response(tmp_path, _detail(_as_sent))
+    _validate_mcp(taxi, response, invocation)
+
+    for counts, message in (
+        ({"functional": {"fail": 2}}, "contradict the grade"),
+        ({"execution": {"timeout": 2}}, "contradict the grade"),
+        ({"assertions": {"dirty": 2}}, "contradict the grade"),
+        ({"assertions": {"typo": 2}}, "contradict the grade"),
+        ({"functional": {"pass": 1}}, "totals disagree"),
+        (
+            {key: {name: 3} for key, name in _PASSING_AXES.items()},
+            "total differs from the checkpoint selection",
+        ),
+    ):
+        response, invocation = _mcp_response(tmp_path, _detail(_as_sent))
+        document = json.loads(response.read_bytes())
+        records = document["structured_content"]["reports"][0]["detail"]["records"]
+        records["taxi"]["observation_counts"].update(counts)
+        with pytest.raises(ValueError, match=message):
+            _validate_mcp(taxi, _write(response, document), invocation)
 
 
 def test_taxi_mcp_validator_rejects_symlinked_artifact(taxi, tmp_path: Path) -> None:

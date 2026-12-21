@@ -1,9 +1,6 @@
-use std::io::{self, BufWriter, Write};
-
 use crate::ExtractConfig;
 
 use super::grid::cycle_base;
-use super::render::query_meta;
 use super::ColumnCache;
 
 /// The output modes whose stderr shows a diagnostic line.
@@ -17,7 +14,7 @@ pub(super) enum Shown {
 
 /// The stderr lines a query reports, in order, each tagged with its modes.
 #[derive(Debug, Default)]
-pub(super) struct Diagnostics(Vec<(Shown, String)>);
+pub(super) struct Diagnostics(pub(super) Vec<(Shown, String)>);
 
 impl Diagnostics {
     pub(super) fn push(&mut self, shown: Shown, line: String) {
@@ -32,31 +29,6 @@ impl Diagnostics {
             .map(|(_, line)| line.as_str())
             .collect()
     }
-
-    /// Transitional: write `lines(json_format)` to stderr.
-    ///
-    /// A failed write panics on a `Text` line and is ignored on a
-    /// `TextUnchecked` or `Both` line, so a query with an unwritable stderr
-    /// keeps its exit code.
-    pub(super) fn print(&self, json_format: bool) {
-        if json_format {
-            return print_lines(&self.lines(json_format));
-        }
-        for (shown, line) in &self.0 {
-            match shown {
-                Shown::Text => eprintln!("{line}"),
-                Shown::TextUnchecked | Shown::Both => print_lines(&[line]),
-            }
-        }
-    }
-}
-
-fn print_lines<S: AsRef<str>>(lines: &[S]) {
-    let mut err = BufWriter::new(io::stderr().lock());
-    for line in lines {
-        let _ = writeln!(err, "{}", line.as_ref());
-    }
-    let _ = err.flush();
 }
 
 /// A query input error; the CLI exits with code 2 for each.
@@ -99,32 +71,6 @@ impl QueryError {
     }
 }
 
-/// Transitional: print the error's lines and exit 2.
-///
-/// A failed write is ignored on a total miss and panics on every other error.
-pub(super) fn exit_with(error: &QueryError) -> ! {
-    let lines = error.lines();
-    match error {
-        QueryError::NoSignalMatch { .. } => print_lines(&lines),
-        QueryError::BadPattern(_)
-        | QueryError::InvalidInput(_)
-        | QueryError::TimeOutOfRange { .. }
-        | QueryError::BadVirtual { .. } => lines.iter().for_each(|line| eprintln!("{line}")),
-    }
-    std::process::exit(2);
-}
-
-/// Transitional: print `diagnostics` for the mode, then return the value or
-/// exit on the error.
-pub(super) fn report_or_exit<T>(
-    diagnostics: &Diagnostics,
-    json_format: bool,
-    result: Result<T, QueryError>,
-) -> T {
-    diagnostics.print(json_format);
-    result.unwrap_or_else(|error| exit_with(&error))
-}
-
 pub(super) fn explicit_glob(pattern: &str) -> bool {
     let scan = match (pattern.rfind('['), pattern.strip_suffix(']')) {
         (Some(open), Some(_)) => {
@@ -153,32 +99,8 @@ pub(super) fn explicit_glob(pattern: &str) -> bool {
     false
 }
 
-pub(super) fn emit_query_json<T: serde::Serialize>(
-    cfg: &ExtractConfig,
-    command: &str,
-    data: T,
-    warnings: Vec<String>,
-) {
-    let meta = query_meta(cfg, warnings);
-    crate::output::emit_clock_json(
-        command,
-        data,
-        meta.warnings,
-        meta.clock_regularity,
-        meta.clock_stopped,
-        meta.reset,
-    );
-}
-
 pub(super) fn limit_warning(limit: usize) -> String {
     format!("# WARNING: limit ({limit}) reached, output truncated")
-}
-
-pub(super) fn record_limit(cfg: &ExtractConfig, count: usize) -> Vec<String> {
-    let mut diagnostics = Diagnostics::default();
-    let warnings = limit_warnings(cfg, count, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    warnings
 }
 
 /// The JSON warnings for `count` results against the limit; the line a text
@@ -446,12 +368,6 @@ pub(super) fn no_signal_match(patterns: &[String], cache: &ColumnCache) -> Query
             .map(|pat| array_element_hint(pat))
             .collect(),
     }
-}
-
-/// Hard-fail for the total-miss case. Callers that owe consumers a JSON
-/// envelope emit it on stdout *before* calling this.
-pub(crate) fn exit_no_signal_match(patterns: &[String], cache: &ColumnCache) -> ! {
-    exit_with(&no_signal_match(patterns, cache))
 }
 
 /// True for patterns ending in a numeric element index — `words[56]`,

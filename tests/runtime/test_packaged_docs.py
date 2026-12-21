@@ -61,8 +61,8 @@ _EXTERNAL_AND_FENCED = (
         pytest.param(
             "[Setup](SETUP.md#first) [gateway](../internals/GATEWAY.md) "
             "[doctor](https://booley.dev/docs/doctor/#checks) "
-            "[Windows support](FEATURES.md#windows-support) "
-            '[`[models]`](SPECIALISTS.md "Specialists") done',
+            "[Windows support](INSTALL.md#windows-support) "
+            '[`[models]`](REVIEWER.md "Reviewer") done',
             f"Setup {MARKER} gateway {MARKER} doctor {MARKER} "
             f"Windows support {MARKER} `[models]` {MARKER} done",
             id="unshipped-docs-become-marked-plain-text",

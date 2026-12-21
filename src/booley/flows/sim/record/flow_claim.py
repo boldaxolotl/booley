@@ -107,18 +107,24 @@ class FlowClaim:
                 raise SimulationRecordCapacityError(
                     "the Flow could not drop its Memory Reservation before the item's claim"
                 )
-        document = manifest.document
-        workload = cast(Mapping[str, object], document["workload"])
-        recipe = cast(Mapping[str, object], workload["source_recipe"])
         build = (
             item["kind"] not in _SHARED_BUILD_KINDS
             or (store_root, cast(str, item["build_variant_id"])) not in self._settled
         )
+        return self._sizing.plan_work_item(self.item_request(manifest, item), build=build)
+
+    def item_request(
+        self, manifest: SimulationRecordManifest, item: Mapping[str, object]
+    ) -> JobRequest | None:
+        """What *item* runs, as the Resource History keys it; ``None`` when it cannot be mapped."""
+        document = manifest.document
+        workload = cast(Mapping[str, object], document["workload"])
+        recipe = cast(Mapping[str, object], workload["source_recipe"])
         selector = cast(Mapping[str, str], document["target"])["selector"]
         request = self._work_item_request(
             selector, work_item_test_runs(item), frozen_resource_flags(manifest)
         )
-        if request is not None:
-            # The frozen recipe is authoritative, also on a resume.
-            request = replace(request, pre_sim_commands=bool(recipe["pre_sim_commands"]))
-        return self._sizing.plan_work_item(request, build=build)
+        if request is None:
+            return None
+        # The frozen recipe is authoritative, also on a resume.
+        return replace(request, pre_sim_commands=bool(recipe["pre_sim_commands"]))

@@ -5,7 +5,8 @@ commit (oldest first), and the reported run last; a discovery run alone is its o
 Both views render from the runs' JSON alone (no store, repository or clock) out of one
 content model, so they hold the same facts in the same order: the state, the Run, the
 Waivers, the Re-grades, what Needs you, what is Fixed, what is non-blocking, the reviews not
-needed, and the changed files no Declared Review covers.
+needed, and the changed files no Declared Review covers. A verify run's Run section also
+lists the files changed since its discovery commit, by whether a review read them.
 
 A finding is blocking exactly when it was introduced, is still open in the reported run and
 is at or above its review's ``resolve`` (:func:`booley.specialists.reviewer.at_or_above`,
@@ -33,7 +34,17 @@ from booley.presentation.report_blocks import (
     paint,
     terminal_sections,
 )
-from booley.review.review_run import ERROR, NOT_NEEDED, NOTHING_TO_REVIEW, requested_base
+from booley.review.review_run import (
+    ERROR,
+    NOT_NEEDED,
+    NOTHING_TO_REVIEW,
+    PASS,
+    RECHECKED,
+    UNCOVERED,
+    UNREVIEWED,
+    requested_base,
+    unread_reason,
+)
 from booley.specialists.reviewer import at_or_above
 
 _SHORT = 12  # hex digits of a commit shown in the report
@@ -113,12 +124,20 @@ def _count(count: int, noun: str) -> str:
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
 
+def _unjudged(run: _Run) -> str:
+    """Why *run* did not judge the whole change; empty when it did."""
+    if any(review["outcome"] == ERROR for review in run["reviews"]):
+        return "a review failed"
+    # A passing run's unread changes are only unknown; its report is never rebuilt.
+    return unread_reason(run) if run["outcome"] != PASS else ""
+
+
 def _state(chain: Sequence[_Run], findings: Sequence[_Finding], *, stored: bool) -> Text:
     """Whether the reported commit is Reviewed, in words; the terminal also colours it."""
     run = chain[-1]
     needs = sum(finding.blocking for finding in findings)
-    if any(review["outcome"] == ERROR for review in run["reviews"]):
-        return Text("Not Reviewed: a review failed", "fail")
+    if unjudged := _unjudged(run):
+        return Text(f"Not Reviewed: {unjudged}", "fail")
     if needs:
         verb = "needs" if needs == 1 else "need"
         return Text(f"Not Reviewed: {_count(needs, 'finding')} {verb} you", "fail")
@@ -130,6 +149,23 @@ def _state(chain: Sequence[_Run], findings: Sequence[_Finding], *, stored: bool)
         why = " has a changed file since the Base" if run["reviews"] else ""
         return Text(f"Not Reviewed: nothing to review: no Declared Review{why}", "warn")
     return Text("Reviewed", "met")
+
+
+_SINCE_LINES: tuple[tuple[str, str, Tone | None], ...] = (
+    (RECHECKED, "re-checked", None),
+    (UNREVIEWED, "unreviewed", "fail"),
+    (UNCOVERED, "no Declared Review covers", "warn"),
+)
+
+
+def since_discovery_lines(run: _Run) -> list[Text]:
+    """The Run lines naming the files a verify run's fix commits changed; empty marks are left out."""
+    lines: list[Text] = []
+    for mark, words, tone in _SINCE_LINES:
+        files = [e["path"] for e in run.get("since_discovery", ()) if e["read"] == mark]
+        if files:
+            lines.append(Text(f"changed since discovery, {words}: {', '.join(files)}", tone))
+    return lines
 
 
 def _run_section(chain: Sequence[_Run]) -> Section:
@@ -145,6 +181,7 @@ def _run_section(chain: Sequence[_Run]) -> Section:
                 f"of `{_short(discovery['commit'])}`"
             )
         )
+        blocks.extend(since_discovery_lines(run))
     earlier = [earlier["run_id"] for earlier in chain[1:-1]]
     if earlier:
         blocks.append(Text(f"earlier verify Review Runs: {', '.join(earlier)}"))

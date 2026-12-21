@@ -1696,6 +1696,16 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
         for entry in (item.result or {}).get("evidence", [])
     }
     assert kinds == {"coverage_test_run", "coverage_record_manifest", "coverage_point_store"}
+    results = [
+        item.result
+        for path in (invocation / "targets").rglob("simulation.json")
+        for item in recover_simulation_checkpoint(path).items
+        if item.result is not None
+    ]
+    assert results
+    for result in results:
+        name = result["build_generation"]["generation"]
+        assert len(list((tmp_path / ".booley/build/edalize/sim").glob(f"*/g/{name}"))) == 1
 
 
 def _observations(node) -> list[dict]:

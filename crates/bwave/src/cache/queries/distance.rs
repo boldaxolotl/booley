@@ -492,7 +492,7 @@ pub(in crate::cache) fn distance_result(
         } else {
             0
         };
-        match collect_event_ticks(cache, pattern, value, start, sync_mode, &cfg, &grid, &bank) {
+        match collect_event_ticks(cache, pattern, value, start, sync_mode, &cfg, &grid, &bank)? {
             EventCollect::NoPatternMatch => {
                 Err(no_signal_match(std::slice::from_ref(pattern), cache))
             }

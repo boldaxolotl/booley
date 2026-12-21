@@ -440,8 +440,10 @@ Try:
   <...>/targets/<Target>/simulation.json` → one new attempt rerunning the
   whole batch (cross-check `validate_phase5.py` with that `simulation.json`
   after the resume and the copy). The same ordered
-  `test` array over MCP → authenticated artifact references, ≤32 observations, exact truncation
-  metadata, same exit code; keep the MCP run's report invocation directory and pass it to
+  `test` array over MCP → every Target's record carries authenticated artifact
+  references; a passing one adds observation counts matching the selected tests,
+  a non-passing one ≤32 observations with exact truncation metadata; same exit
+  code. Keep the MCP run's report invocation directory and pass it to
   `validate_phase5.py`.
 Look for: per-test rebuilds, cap overshoot, cross-attempt files, fail-fast omissions.
 

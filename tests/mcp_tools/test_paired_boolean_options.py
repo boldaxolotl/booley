@@ -7,14 +7,12 @@ default instead of being dropped.
 
 from __future__ import annotations
 
-import argparse
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from booley.flows.builtin_cli import build_parser
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.recipe import synthesis_recipe_snapshot
 from booley.mcp import catalog, catalog_worker
@@ -34,14 +32,17 @@ FLATTEN_HELP = "Flatten the hierarchy before tech-mapping (overrides the selecte
 
 @pytest.fixture
 def synth_args(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
-    """Call the ``synth`` MCP tool; return the arguments its Flow child parses."""
+    """Call the ``synth`` MCP tool; return the request its Flow child builds."""
     app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
     calls = mcp_runner_fake.install(monkeypatch)
 
-    def call(**arguments: Any) -> argparse.Namespace:
+    def call(**arguments: Any) -> Any:
         mcp_runner_fake.call(app, "synth", {"target": "t", **arguments})
-        command = calls.pop().cmd  # python -m <the Flow's module> <its arguments>
-        return build_parser(AsicSynthesizeFlow()).parse_args(command[3:])
+        command = calls.pop().cmd  # python -m <the built-in entry> <its arguments>
+        assert not [word for word in command if word.startswith("--no-")]
+        from booley.mcp import builtin_call
+
+        return builtin_call.prepare_call(command[3:])[1]
 
     return call
 
