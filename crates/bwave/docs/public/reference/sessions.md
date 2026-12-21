@@ -1,8 +1,7 @@
 # Sessions
 
 A session is a name, `@<alias>`, that points at a registered trace, so
-queries need no file path. Sessions belong to the Booley `bwave` wrapper;
-the native binary only takes a store path.
+queries need no file path.
 
 ## Using a session
 
@@ -14,7 +13,7 @@ bwave @dut value --at 500 -s "tb.dut.*"
 bwave list                 # no alias: the default session
 ```
 
-The wrapper only resolves an alias in that first position. `gui` and
+An alias is only resolved in that first position. `gui` and
 `markers` are wrapper commands and take the alias after their name, for
 example `bwave markers @dut set err_start 1234`.
 
