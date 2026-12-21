@@ -109,6 +109,15 @@ def _main(monkeypatch, capsys, *argv: str) -> str:
     return capsys.readouterr().out
 
 
+# Who resolves the session: the wrapper, or the native binary in one process.
+RESOLVERS = ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
+
+
+def _native(*args: str) -> subprocess.CompletedProcess[str]:
+    """Run the native binary itself; it reads the same temporary-directory store."""
+    return run_bounded_child([str(_native_bwave_binary()), *args])
+
+
 def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
     # bwave is container-only; mark the venue so the subprocess exercises the
     # query surface rather than dying on the host guard.
@@ -434,11 +443,21 @@ _NO_SESSION_HELP = [
         ({"dut": {"registered_at": "2026-05-14T12:00:00+00:00"}}, ["@dut", "list"], ["malformed"]),
         ({"dut": "not-an-object"}, ["@dut", "list"], ["malformed"]),
         ({"dut": {"trace": "/nonexistent/x.fst"}}, ["@dut", "list"], ["no longer exists"]),
+        (None, ["@", "list"], ["Empty alias '@'"]),
     ],
-    ids=["no-store", "unreadable", "unknown-alias", "no-trace-key", "non-object", "missing-trace"],
+    ids=[
+        "no-store",
+        "unreadable",
+        "unknown-alias",
+        "no-trace-key",
+        "non-object",
+        "missing-trace",
+        "empty-alias",
+    ],
 )
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_query_refuses_a_session_it_cannot_resolve(
-    session_file, fake_native, store, extra, messages
+    session_file, fake_native, store, extra, messages, resolver
 ):
     if isinstance(store, str):
         session_file.parent.mkdir(parents=True, exist_ok=True)
@@ -447,10 +466,15 @@ def test_query_refuses_a_session_it_cannot_resolve(
         write_sessions(store)
     fake_native.answer()
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=list(extra)))
+    if resolver == "native":
+        child = _native(*extra)
+        assert child.returncode == 1, child.stderr
+        message = child.stderr
+    else:
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_query(argparse.Namespace(extra=list(extra)))
+        message = str(exc.value)
 
-    message = str(exc.value)
     assert [text for text in messages if text not in message] == []
     assert fake_native.calls() == []
 
@@ -466,8 +490,9 @@ def test_query_refuses_a_session_it_cannot_resolve(
     ],
     ids=["old-data", "old-registration", "bad-timestamp"],
 )
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_query_warns_on_stale_trace_data(
-    tmp_path, capsys, fake_native, age_days, registered_at, warns
+    tmp_path, capsys, fake_native, age_days, registered_at, warns, resolver
 ):
     trace = tmp_path / "trace.fst"
     trace.write_bytes(MINIMAL_FST_BYTES)
@@ -476,9 +501,13 @@ def test_query_warns_on_stale_trace_data(
     overrides = {} if registered_at is None else {"registered_at": registered_at}
     write_sessions({"dut": _make_entry(str(trace), **overrides)})
 
-    assert _forwarded(fake_native, "@dut", "list")[:2] == ["list", str(trace)]
+    if resolver == "native":
+        err = _native("@dut", "list").stderr
+    else:
+        assert _forwarded(fake_native, "@dut", "list")[:2] == ["list", str(trace)]
+        err = capsys.readouterr().err
 
-    assert ("older than 24h" in capsys.readouterr().err) is warns
+    assert ("older than 24h" in err) is warns
 
 
 @pytest.mark.parametrize(
@@ -517,14 +546,16 @@ def test_stale_check_falls_back_to_the_registration_time(capsys, trace, register
     ],
     ids=["default", "alias", "explicit"],
 )
-def test_query_resolves_named_and_explicit_traces(stored, args, signal):
+@pytest.mark.parametrize("resolver", RESOLVERS)
+def test_query_resolves_named_and_explicit_traces(stored, args, signal, resolver):
     _ensure_bwave_fixture()
     trace = str(BWAVE.resolve())
     write_sessions(
         {alias: _make_entry(path.replace("{trace}", trace)) for alias, path in stored.items()}
     )
 
-    r = _query(*(arg.replace("{trace}", trace) for arg in args))
+    run = _native if resolver == "native" else _query
+    r = run(*(arg.replace("{trace}", trace) for arg in args))
 
     assert r.returncode == 0, r.stderr
     assert signal in r.stdout
