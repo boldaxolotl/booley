@@ -41,7 +41,7 @@ OWNED_PREFIXES = (
     "booley-specialist-ro-",
     "booley-coverage-analysis-",
     "booley-coverage-record-",
-    # Swept only, never created: leftovers of a Booley 0.4.0 coverage analysis.
+    # Swept only, never created: leftovers of an earlier Booley release.
     "booley-coverage-campaign-",
     "booley-developer-probe-",
 )

@@ -66,11 +66,6 @@ class TestSpecialistArgparse:
             args = ReviewSpecialist().parse_args(argv)
         assert (args.instruction, args.diff_ref) == (instruction, diff_ref)
 
-    @pytest.mark.parametrize("value", ["0", "-1", "1.5", "words"])
-    def test_max_turns_must_be_a_positive_integer(self, value: str):
-        with pytest.raises(SystemExit):
-            ReviewSpecialist().parse_args(["--max-turns", value])
-
     def test_hidden_options_do_not_accept_abbreviations(self):
         with pytest.raises(SystemExit):
             ReviewSpecialist().parse_args(["--transcript", "injected"])
@@ -256,76 +251,16 @@ def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
     assert capsys.readouterr().err.count(expected) == 1
 
 
-@pytest.mark.parametrize(
-    ("cli", "extra", "expected_exit", "expected_max_turns"),
-    [
-        pytest.param("codex", ("--max-turns", "1"), 2, None, id="codex-explicit"),
-        pytest.param(
-            "codex", ("--max-turns", "30"), 2, None, id="codex-explicit-matching-default"
-        ),
-        pytest.param("codex", (), EXIT_SUCCESS, 30, id="codex-omitted-default"),
-        pytest.param("claude", ("--max-turns", "5"), EXIT_SUCCESS, 5, id="claude-explicit"),
-    ],
-)
-def test_max_turns_handling_across_backends(
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-    per_cli_backends,
-    cli: str,
-    extra: tuple[str, ...],
-    expected_exit: int,
-    expected_max_turns: int | None,
-) -> None:
-    from booley.config.agent import AgentSettings
-
-    class DefaultTurnsSpecialist(ReviewSpecialist):
-        name = "reviewer"
-        default_max_turns = 30
-
-    _built, calls = per_cli_backends(AgentSettings(default_cli=cli))
-    result = _launch(DefaultTurnsSpecialist(), tmp_path, *extra)
-    err = capsys.readouterr().err
-
-    assert result.exit_code == expected_exit
-    if expected_exit == 2:
-        assert calls == []
-        assert "--max-turns is not supported on the codex Agent CLI" in result.report_text
-        assert "--max-turns is not supported on the codex Agent CLI" in err
-    else:
-        assert len(calls) == 1 and calls[0][1].max_turns == expected_max_turns
-
-
-@pytest.mark.parametrize("case", ["claude-not-logged-in", "claude-refused"])
-def test_max_turns_refused_when_model_list_falls_back_to_codex(
-    tmp_path: Path, per_cli_backends, logins, case: str
-) -> None:
-    if case == "claude-not-logged-in":
-        logins.update({"codex"})
-        _built, calls = per_cli_backends(_list_settings())
-    else:
-        logins.update({"claude", "codex"})
-        _built, calls = per_cli_backends(
-            _list_settings(), respond=_refuse_model("claude-opus-5-5")
-        )
-
-    result = _launch(_named("reviewer"), tmp_path, "--max-turns", "3")
-
-    assert result.exit_code == 2
-    assert not any(cli == "codex" for cli, _params in calls)
-    assert "--max-turns" in result.report_text and "codex" in result.report_text
-    assert "Diagnostic:" not in result.report_text
-    assert "ValueError" not in result.report_text
-
-
-def test_reviewer_multi_guide_max_turns_fallback_refuses_without_retry_or_diagnostic(
+def test_reviewer_run_on_claude_passes_no_turn_limit(
     tmp_path: Path, monkeypatch, per_cli_backends, logins
 ) -> None:
     import subprocess
 
+    from booley.config.agent import AgentSettings
     from booley.specialists.reviewer import ReviewerSpecialist
 
-    logins.update({"claude", "codex"})
-    _built, calls = per_cli_backends(_list_settings(), respond=_refuse_model("claude-opus-5-5"))
+    logins.update({"claude"})
+    _built, calls = per_cli_backends(AgentSettings(default_cli="claude"))
     subprocess.run(["git", "init", "-q"], cwd=tmp_path, check=True)
     (tmp_path / ".booley").mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
@@ -349,18 +284,11 @@ def test_reviewer_multi_guide_max_turns_fallback_refuses_without_retry_or_diagno
             "bugs",
             "--scope",
             "rtl/dut.sv",
-            "--max-turns",
-            "3",
         ]
     )
 
-    assert result.exit_code == 2
-    assert not any(cli == "codex" for cli, _params in calls)
-    report = result.outcome.report_text
-    assert "--max-turns is not supported on the codex Agent CLI" in report
-    assert "Diagnostic:" not in report
-    assert "retrying it once" not in report
-    assert not list((tmp_path / ".booley").rglob("*.log"))
+    assert calls, result.outcome.report_text
+    assert {(cli, params.max_turns) for cli, params in calls} == {("claude", None)}
 
 
 def _picked_at_launch(monkeypatch, venue=RuntimeLocation.HOST, **fields: Any):

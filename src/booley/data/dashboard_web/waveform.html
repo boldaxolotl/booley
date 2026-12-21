@@ -12,9 +12,8 @@
 <body>
 <main class="wave-main">
 <header id="wave-header" class="header wave-header" hidden>
-<span id="wave-trace" class="path"></span>
-<span id="wave-range" class="muted"></span>
-<span id="wave-cursor" class="wave-cursor muted"></span>
+<span id="wave-trace" class="wave-trace"></span>
+<button id="wave-trace-copy" class="wave-copy" type="button" title="Copy the full trace path" aria-label="Copy the full trace path">⧉</button>
 <div class="wave-controls">
 <button id="theme-toggle" type="button" data-theme-toggle aria-label="Switch to light theme" title="Switch to light theme">Light</button>
 <button id="wave-zoom-in" type="button" title="Zoom in (+)" aria-label="Zoom in" disabled>+</button>
@@ -29,6 +28,7 @@
 <div class="wave-labels"><div id="wave-corner" class="wave-corner"></div><div id="wave-names"></div></div>
 <div class="wave-values"><div id="wave-values-head" class="wave-corner">Value</div><div id="wave-values"></div></div>
 <div id="wave-plot" class="wave-plot"><canvas id="wave-canvas"></canvas></div>
+<div class="wave-readout"><span id="wave-range"></span><span id="wave-cursor" class="wave-cursor"></span></div>
 </section>
 </main>
 </body>

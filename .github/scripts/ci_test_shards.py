@@ -1,38 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministically balance and verify pytest shards."""
+"""Record and verify what each CI pytest shard selected."""
 
 from __future__ import annotations
 
 import argparse
 import hashlib
 import json
-import math
 import sys
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 
 class ShardError(ValueError):
     """Raised when shard inputs or evidence violate the CI contract."""
-
-
-@dataclass(frozen=True)
-class TimingModel:
-    default_seconds: float
-    tests: Mapping[str, float]
-
-
-def _positive_number(value: Any, *, field: str) -> float:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int | float)
-        or not math.isfinite(value)
-        or value <= 0
-    ):
-        raise ShardError(f"{field} must be a positive number")
-    return float(value)
 
 
 def _integer(value: Any, *, field: str, minimum: int) -> int:
@@ -62,58 +43,6 @@ def _sha256(value: Any, *, field: str) -> str:
     return digest
 
 
-def load_timings(path: Path | None) -> TimingModel:
-    """Load trusted historical durations used only to balance selected tests."""
-    if path is None or not path.exists():
-        return TimingModel(default_seconds=1.0, tests={})
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        raise ShardError(f"cannot read timing model {path}: {error}") from error
-    if not isinstance(payload, dict) or payload.get("schema") != 1:
-        raise ShardError("timing model must be a schema-1 object")
-    default = _positive_number(payload.get("default_seconds"), field="default_seconds")
-    raw_tests = payload.get("tests")
-    if not isinstance(raw_tests, dict):
-        raise ShardError("timing model tests must be an object")
-    tests = {
-        nodeid: _positive_number(duration, field=f"tests[{nodeid!r}]")
-        for nodeid, duration in raw_tests.items()
-        if isinstance(nodeid, str) and nodeid
-    }
-    if len(tests) != len(raw_tests):
-        raise ShardError("timing model test IDs must be non-empty strings")
-    return TimingModel(default_seconds=default, tests=tests)
-
-
-def assign_shards(
-    nodeids: Sequence[str], shard_count: int, timings: TimingModel, skipped: Collection[str] = ()
-) -> tuple[tuple[str, ...], ...]:
-    """Assign every unique node ID once using deterministic LPT balancing.
-
-    ``skipped`` node IDs do no work, so they add no load: they are spread round-robin in
-    node-ID order after the balanced assignment of the rest.
-    """
-    if shard_count < 1:
-        raise ShardError("shard_count must be positive")
-    if len(nodeids) != len(set(nodeids)):
-        raise ShardError("collected node IDs must be unique")
-    shards: list[list[str]] = [[] for _ in range(shard_count)]
-    loads = [0.0] * shard_count
-    skipped_ids = set(skipped)
-    weighted = sorted(
-        (nodeid for nodeid in nodeids if nodeid not in skipped_ids),
-        key=lambda nodeid: (-timings.tests.get(nodeid, timings.default_seconds), nodeid),
-    )
-    for nodeid in weighted:
-        index = min(range(shard_count), key=lambda candidate: (loads[candidate], candidate))
-        shards[index].append(nodeid)
-        loads[index] += timings.tests.get(nodeid, timings.default_seconds)
-    for position, nodeid in enumerate(sorted(skipped_ids & set(nodeids))):
-        shards[position % shard_count].append(nodeid)
-    return tuple(tuple(sorted(shard)) for shard in shards)
-
-
 def nodeid_digest(nodeids: Iterable[str]) -> str:
     """Return a stable digest for a set of collected node IDs."""
     payload = "".join(f"{nodeid}\n" for nodeid in sorted(nodeids)).encode()
@@ -123,23 +52,24 @@ def nodeid_digest(nodeids: Iterable[str]) -> str:
 def write_manifest(
     path: Path,
     *,
-    group: str,
     shard_index: int,
-    shards: Sequence[Sequence[str]],
-    all_nodeids: Sequence[str],
+    shard_count: int,
+    eligible: Sequence[str],
+    selected: Sequence[str],
+    durations_sha256: str | None,
 ) -> None:
     """Persist one shard's exact selection and the first shard's reference set."""
-    payload = {
+    payload: dict[str, Any] = {
         "schema": 1,
-        "group": group,
         "shard_index": shard_index,
-        "shard_count": len(shards),
-        "expected_count": len(all_nodeids),
-        "expected_sha256": nodeid_digest(all_nodeids),
-        "selected": list(shards[shard_index]),
+        "shard_count": shard_count,
+        "expected_count": len(eligible),
+        "expected_sha256": nodeid_digest(eligible),
+        "selected": sorted(selected),
+        "durations_sha256": durations_sha256,
     }
-    if shard_index == 0:
-        payload["expected"] = sorted(all_nodeids)
+    if shard_index == 1:
+        payload["expected"] = sorted(eligible)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
@@ -151,9 +81,8 @@ def _read_manifest(path: Path) -> dict[str, Any]:
         raise ShardError(f"cannot read manifest {path}: {error}") from error
     if not isinstance(payload, dict) or payload.get("schema") != 1:
         raise ShardError(f"{path} must contain a schema-1 object")
-    payload["group"] = _non_empty_string(payload.get("group"), field=f"{path}.group")
     payload["shard_index"] = _integer(
-        payload.get("shard_index"), field=f"{path}.shard_index", minimum=0
+        payload.get("shard_index"), field=f"{path}.shard_index", minimum=1
     )
     payload["shard_count"] = _integer(
         payload.get("shard_count"), field=f"{path}.shard_count", minimum=1
@@ -164,39 +93,43 @@ def _read_manifest(path: Path) -> dict[str, Any]:
     payload["expected_sha256"] = _sha256(
         payload.get("expected_sha256"), field=f"{path}.expected_sha256"
     )
+    if payload.get("durations_sha256") is not None:
+        _sha256(payload["durations_sha256"], field=f"{path}.durations_sha256")
     payload["selected"] = _nodeids(payload.get("selected"), field=f"{path}.selected")
     if "expected" in payload:
         payload["expected"] = _nodeids(payload["expected"], field=f"{path}.expected")
     return payload
 
 
-def verify_manifests(paths: Sequence[Path], *, group: str, shard_count: int) -> int:
-    """Prove a shard group covers its exact eligible node-ID set once."""
+def verify_manifests(paths: Sequence[Path], *, shard_count: int) -> int:
+    """Prove one leg's shards cover their exact eligible node-ID set once."""
     manifests = [_read_manifest(path) for path in paths]
-    matching = [manifest for manifest in manifests if manifest.get("group") == group]
-    indexes = {manifest.get("shard_index") for manifest in matching}
-    if indexes != set(range(shard_count)) or len(matching) != shard_count:
-        raise ShardError(f"{group} manifests must contain indexes 0..{shard_count - 1}")
-    if any(manifest.get("shard_count") != shard_count for manifest in matching):
-        raise ShardError(f"{group} manifests disagree about shard count")
-    reference = next(manifest for manifest in matching if manifest["shard_index"] == 0)
+    indexes = {manifest["shard_index"] for manifest in manifests}
+    if indexes != set(range(1, shard_count + 1)) or len(manifests) != shard_count:
+        raise ShardError(f"manifests must contain indexes 1..{shard_count}")
+    if any(manifest["shard_count"] != shard_count for manifest in manifests):
+        raise ShardError("manifests disagree about shard count")
+    reference = next(manifest for manifest in manifests if manifest["shard_index"] == 1)
     expected = reference.get("expected")
     if not isinstance(expected, list):
-        raise ShardError(f"{group} shard zero must carry the expected node IDs")
+        raise ShardError("shard one must carry the expected node IDs")
+    expected = cast("list[str]", expected)
     expected_count = len(expected)
-    if any(manifest["expected_count"] != expected_count for manifest in matching):
-        raise ShardError(f"{group} manifests disagree about the expected test count")
-    selected = [item for manifest in matching for item in manifest.get("selected", [])]
+    if any(manifest["expected_count"] != expected_count for manifest in manifests):
+        raise ShardError("manifests disagree about the expected test count")
+    selected = [item for manifest in manifests for item in manifest["selected"]]
     if len(selected) != len(set(selected)):
-        raise ShardError(f"{group} selected at least one node ID more than once")
+        raise ShardError("shards selected at least one node ID more than once")
     if set(selected) != set(expected):
         missing = len(set(expected) - set(selected))
         extra = len(set(selected) - set(expected))
-        raise ShardError(f"{group} shard union mismatch: missing={missing}, extra={extra}")
+        raise ShardError(f"shard union mismatch: missing={missing}, extra={extra}")
     digest = nodeid_digest(expected)
-    if any(manifest.get("expected_sha256") != digest for manifest in matching):
-        raise ShardError(f"{group} manifests disagree about the eligible node-ID set")
-    return len(expected)
+    if any(manifest["expected_sha256"] != digest for manifest in manifests):
+        raise ShardError("manifests disagree about the eligible node-ID set")
+    if len({manifest.get("durations_sha256") for manifest in manifests}) != 1:
+        raise ShardError("shards were balanced with different durations")
+    return expected_count
 
 
 def _manifest_paths(root: Path) -> list[Path]:
@@ -206,19 +139,14 @@ def _manifest_paths(root: Path) -> list[Path]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--root", type=Path, required=True)
-    parser.add_argument("--group", required=True)
     parser.add_argument("--shard-count", type=int, required=True)
     args = parser.parse_args()
     try:
-        count = verify_manifests(
-            _manifest_paths(args.root), group=args.group, shard_count=args.shard_count
-        )
+        count = verify_manifests(_manifest_paths(args.root), shard_count=args.shard_count)
     except ShardError as error:
         print(f"error: {error}", file=sys.stderr)
         return 2
-    print(
-        f"Verified {count} eligible tests exactly once across {args.shard_count} {args.group} shards"
-    )
+    print(f"Verified {count} eligible tests exactly once across {args.shard_count} shards")
     return 0
 
 

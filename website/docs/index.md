@@ -16,7 +16,8 @@ document: Booley product datasheet
       <p>Booley combines the speed of agentic workflows with strict,
       deterministic EDA checks and thorough reviews by engineers and LLMs.
       Agents get every tool hardware design needs, safely sandboxed. You get a
-      control panel to orchestrate them and metrics you can trust.</p>
+      control panel to orchestrate them and design metrics taken from the EDA
+      tools’ reports, not from an agent’s summary.</p>
     </section>
 
     <div class="order" aria-labelledby="order-h">
@@ -46,9 +47,10 @@ document: Booley product datasheet
         <dt>One command per job</dt>
         <dd>Simulate, synthesize, lint, build for FPGA: one short command each,
         for agents and humans, the same whichever EDA tool runs underneath
-        (built on open-source FuseSoC). Booley reads the numbers out of the
-        tool’s reports, so no agent spends tokens on ad-hoc scripts or misreads
-        a log.</dd>
+        (built on open-source <a
+        href="https://github.com/olofk/fusesoc">FuseSoC</a>). Booley reads the
+        numbers out of the tool’s reports, so no agent spends tokens on ad-hoc
+        scripts or misreads a log.</dd>
       </div>
       <div>
         <dt>Many agents at once</dt>
@@ -76,9 +78,9 @@ document: Booley product datasheet
         <dt>Waveform queries</dt>
         <dd>The agent asks questions of real simulation traces (“when did
         <code>data_o</code> equal <code>0xDEADBEEF</code>?”) and can open a
-        scoped waveform view for you in Booley UI. An agent can’t read a
-        waveform file on its own, and reasoning about a complex bug from the
-        code alone is error-prone.</dd>
+        scoped waveform view for you in Booley UI. Without these queries, an
+        agent can’t read a waveform file and has to reason about a complex bug
+        from the code alone, which is error-prone.</dd>
       </div>
       <div>
         <dt>Mutation testing</dt>
@@ -88,7 +90,7 @@ document: Booley product datasheet
       </div>
       <div>
         <dt>Independent reviewers</dt>
-        <dd>Reviewers that didn’t write the code follow guides written by
+        <dd>AI reviewers that didn’t write the code follow guides written by
         hardware engineers, covering common RTL bugs, style rules and typical
         optimization opportunities. They catch bugs and rule violations that
         deterministic EDA tools can’t.</dd>

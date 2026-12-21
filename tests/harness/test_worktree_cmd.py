@@ -17,7 +17,7 @@ import pytest
 from booley.core.booley_layout import layout_metadata
 from booley.core.worktree_lock import worktree_mutation_lock
 from booley.harness import booley as tlr
-from booley.harness import worktree_cmd
+from booley.harness import project_context, worktree_cmd
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -34,7 +34,10 @@ def test_worktree_requires_a_subcommand(capsys) -> None:
 
 def test_worktree_is_sandbox_only_and_project_bound(monkeypatch, capsys) -> None:
     assert tlr.COMMAND_LOCATIONS["worktree"] is tlr.CommandLocation.SESSION_RUNTIME
-    assert tlr.COMMAND_PROJECT_BINDINGS["worktree"] is tlr.ProjectBinding.REQUIRED
+    assert (
+        project_context.COMMAND_PROJECT_BINDINGS["worktree"]
+        is project_context.ProjectBinding.REQUIRED
+    )
     place(monkeypatch, RuntimeLocation.HOST)
 
     with pytest.raises(SystemExit) as exc:

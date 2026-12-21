@@ -58,6 +58,48 @@ def _run_probe(
     return json.loads(done.stdout)
 
 
+def _hatches(ops: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Each stroked clip region: its rects, stroke colour, and line properties."""
+    found = []
+    for i, op in enumerate(ops):
+        if op["op"] != "clip":
+            continue
+        end = next(j for j in range(i, len(ops)) if ops[j]["op"] == "restore")
+        block = ops[i:end]
+        strokes = [o["stroke"] for o in block if o["op"] == "stroke"]
+        if not strokes:
+            continue
+        begin = next(j for j in range(i, -1, -1) if ops[j]["op"] == "beginPath")
+        rects = [o["args"] for o in ops[begin:i] if o["op"] == "rect"]
+        starts = [o["args"] for o in block if o["op"] == "moveTo"]
+        ends = [o["args"] for o in block if o["op"] == "lineTo"]
+        left, right = min(r[0] for r in rects), max(r[0] + r[2] for r in rects)
+        height = rects[0][3]
+        found.append(
+            {
+                "rects": rects,
+                "stroke": strokes[0],
+                "plain": not any(o["op"] in ("setLineDash", "fill", "fillRect") for o in block),
+                "diagonal": all(
+                    b[0] - a[0] == height and a[1] - b[1] == height
+                    for a, b in zip(starts, ends, strict=True)
+                ),
+                "covers": starts[0][0] <= left - height + 5 and starts[-1][0] >= right - 5,
+            }
+        )
+    return found
+
+
+def _hatch(stroke: str, *rect: int) -> dict[str, Any]:
+    return {
+        "rects": [list(rect)],
+        "stroke": stroke,
+        "plain": True,
+        "diagonal": True,
+        "covers": True,
+    }
+
+
 def test_page_parses_the_shared_url_contract_fixture(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -150,9 +192,14 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
                     "/api/waveform/window": [{"status": 200, "body": wf.WINDOW}],
                     "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
+                "steps": [{"clickButton": "wave-trace-copy"}],
             },
             tmp_path / "probe",
         )
+        # The info answer sends no name, so the page falls back to the file name.
+        assert page_out["views"][0]["traceText"] == "dump 1.fst"
+        assert page_out["views"][0]["traceTitle"] == str(trace)
+        assert page_out["copied"] == [str(trace)] and page_out["traceCopyText"] == "Copied"
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
             "/api/waveform/scope",
             "/api/waveform/info",
@@ -230,7 +277,7 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
         tmp_path / "rich",
     )
     drawing = out["drawing"]
-    assert drawing["axis"][0]["label"].endswith("ps")
+    assert drawing["axis"][0]["label"] == "0.0 ns"
     bit_segs, bus_segs, real_segs = (row["segments"] for row in drawing["rows"])
     assert [(s["kind"], s.get("level"), s.get("state")) for s in bit_segs] == [
         ("bit", "0", "known"),
@@ -256,16 +303,17 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
     light_fills = {o["fill"] for o in out["renders"]["light"]}
     light_strokes = {o["stroke"] for o in out["renders"]["light"]}
     dark_fills = {o["fill"] for o in out["renders"]["dark"]}
-    assert {
-        "oklch(99.2% 0 0)",
-        "oklch(63.7% 0.237 25.331 / 0.14)",
-        "oklch(48.8% 0.217 264 / 0.35)",
-    } <= light_fills
-    assert {
-        "#000",
-        "oklch(63.7% 0.237 25.331 / 0.24)",
-        "oklch(57.1% 0.21 264 / 0.45)",
-    } <= dark_fills
+    assert {"oklch(99.2% 0 0)", "oklch(63.7% 0.237 25.331 / 0.14)"} <= light_fills
+    assert {"#000", "oklch(63.7% 0.237 25.331 / 0.24)"} <= dark_fills
+    # Dense stretches are unfilled, undashed row-colour diagonals, unlike steady, X, and Z.
+    for theme, known in (
+        ("light", "oklch(50.8% 0.118 165.612)"),
+        ("dark", "oklch(76.5% 0.177 163.223)"),
+    ):
+        assert _hatches(out["renders"][theme]) == [
+            _hatch(known, 350, 34, 50, 20),
+            _hatch(known, 400, 66, 50, 20),
+        ]
     assert {"oklch(63.7% 0.237 25.331)", "oklch(58% 0.16 70)"} <= light_strokes
     assert any(
         o["op"] == "setLineDash" and o["args"][0] == [4, 3] for o in out["renders"]["light"]
@@ -299,7 +347,7 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
         },
         tmp_path / "narrow",
     )["drawing"]
-    assert [t["label"] for t in narrow["axis"]] == ["1ns", "48ns"]
+    assert [t["label"] for t in narrow["axis"]] == ["1 ns", "48 ns"]
     glitch = _run_probe(
         assets,
         {
@@ -491,6 +539,14 @@ def _assert_rich_theme_renders(renders: dict[str, list[dict[str, object]]]) -> N
     assert "oklch(58% 0.20 55)" in light_strokes and "oklch(80% 0.18 75)" in dark_strokes
     assert "oklch(55% 0.16 255 / 0.11)" in {o["fill"] for o in renders["light"]}
     assert "oklch(70% 0.16 250 / 0.16)" in {o["fill"] for o in renders["dark"]}
+    for theme, green, blue in (
+        ("light", "oklch(49% 0.15 148)", "oklch(50% 0.19 255)"),
+        ("dark", "oklch(75% 0.18 148)", "oklch(73% 0.17 250)"),
+    ):
+        assert _hatches(renders[theme]) == [
+            _hatch(green, 350, 54, 50, 20),
+            _hatch(blue, 400, 110, 50, 20),
+        ]
 
 
 def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp_path):
@@ -531,9 +587,11 @@ def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp
         "leftEdge": True,
         "rightEdge": False,
     }
+    assert d.get("range") == "0.00 ns \u2013 1.00 ns"
     assert d["cursor"] == {
         "tick": "50",
-        "label": "500ps",
+        "label": "0.50 ns",
+        "exact": "500ps",
         "visible": True,
         "x": 250,
         "needsExact": False,
@@ -595,7 +653,8 @@ def _assert_off_window_and_u64_cursor(
         },
         tmp_path / "u64_cursor",
     )["drawing"]
-    assert u64_d["cursor"]["label"] == "9007199254740993ns"
+    assert u64_d["cursor"]["label"] == "9007199254740993 ns"
+    assert u64_d["cursor"]["exact"] == "9007199254740993ns"
     assert u64_d["rows"][0]["cursorValue"] == "1" and u64_d["cursor"]["needsExact"] is False
 
 
@@ -928,6 +987,51 @@ def _big(val: int | str) -> dict[str, str]:
     return {"$big": str(val)}
 
 
+@pytest.mark.parametrize(("inner_height", "top"), [(800, "56px"), (50, "32px")])
+def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(
+    world, tmp_path, inner_height, top
+):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    dense = _win_range(0, 100, cols=4, val="0")
+    dense["rows"][0]["changes"] = [{"tick": 25, "count": 7, "bits": "1", "value": "1"}]
+    over_dense, over_steady = {"x": 50, "y": 44}, {"x": 250, "y": 44}
+    steps: list[dict[str, Any]] = [
+        {"hover": over_dense},
+        {"hover": over_steady},
+        {"hover": over_dense},
+        {"leave": True},
+        {"hover": over_dense},
+        {"drag": {"fromX": 50, "toX": -50}},
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:100",
+            "width": 400,
+            "innerHeight": inner_height,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                "/api/waveform/window": [_ok(dense), _ok(_win_range(25, 125))],
+            },
+        },
+        tmp_path / "hover",
+    )
+    tips = [view["tip"] for view in out["views"][1:]]
+    shown = {"hidden": False, "text": "7 changes here; zoom in to see them", "top": top}
+    assert [tips[0], tips[2], tips[4]] == [shown, shown, shown]
+    assert [tips[1]["hidden"], tips[3]["hidden"], tips[5]["hidden"]] == [True, True, True]
+    windows = [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+    assert windows == ["0:100", "25:125"]
+
+
 def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -998,7 +1102,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
     ]
     assert [q["ticks"][0] for q in win_qs] == [f"{s}:{e}" for s, e in expected]
     assert all(q["columns"] == ["400"] for q in win_qs)
-    assert out["url"] == url and out["range"] == "0:1000" and out["dragging"] == ""
+    assert (
+        out["url"] == url
+        and out["range"] == "0.000 \u00b5s \u2013 1.000 \u00b5s"
+        and out["dragging"] == ""
+    )
 
 
 def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(world, tmp_path):
@@ -1056,7 +1164,7 @@ def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses
     pt_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"]
     assert len(win_f) == 4 and len(pt_f) == 5
     assert win_f[1]["aborted"] is True and win_f[2]["aborted"] is False
-    assert out["views"][3]["range"] == "150:250" and out["views"][4]["range"] == "150:250"
+    assert [out["views"][i]["range"] for i in (3, 4)] == ["150 ns \u2013 250 ns"] * 2
     assert out["views"][4]["errorHidden"] is False and out["views"][4]["viewHidden"] is False
     assert pt_f[0]["aborted"] is True and pt_f[1]["aborted"] is True
     assert out["views"][9]["values"][0]["text"] == "FRESH" and out["views"][9]["errorHidden"]
@@ -1119,7 +1227,8 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
     expected_labels = [[{"className": "wave-name", "text": "tb.data[7:0]", "state": None}]] * 2
     assert [v["text"] for v in out["views"][1]["values"]] == ["…", "…"]
     assert [lbl["parts"] for lbl in out["views"][1]["labels"]] == expected_labels
-    assert out["url"] == url and "25t" in out["cursorText"] and "250ps" in out["cursorText"]
+    assert out["url"] == url and out["cursorText"] == "Cursor: 0.25 ns"
+    assert out["cursorTitle"] == "Tick 25 (250ps)"
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
@@ -1380,6 +1489,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
     info = {
         "time_unit": "1ns",
         "end_tick": 100,
+        "trace_name": "uart \u00b7 trace.fst",
         "rows": [{"name": "tb.clk", "width": 1}, {"name": "tb.bus", "width": 8}],
     }
     w_init, w_added, w_nogrp, w_one = (
@@ -1484,8 +1594,11 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         assert live_resp.status_code == 200 and live_resp.json()["url"].startswith("/waveform?")
 
     # Added row updated drawing, cursor values, and offered link while keeping original URL intact.
+    assert out["views"][0]["traceText"] == "uart \u00b7 trace.fst"
+    assert out["views"][0]["traceTitle"] == str(trace)
     v_add = out["views"][2]
-    assert v_add["url"] == url and v_add["linkBarHidden"] is False
+    assert v_add["linkText"] == "View changed" and "/waveform" not in v_add["headerText"]
+    assert v_add["url"] == url and v_add["linkBarHidden"] is False and v_add["linkState"] == ""
     assert v_add["linkHref"].endswith(link_added) and v_add["linkCopyDisabled"] is False
     assert [v["text"] for v in v_add["values"]] == ["1", "55", "", "AA"]
     assert (
@@ -1503,6 +1616,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
         assert out["views"][idx]["errorHidden"] is False
     # Non-spillover invalid link URL shows link error with Copy disabled and does not inherit old link.
     assert [x["title"] for x in out["views"][12]["labels"]] == ["tb.clk", "tb.data[7:0]"]
+    assert out["views"][12]["linkHref"] == "" and out["views"][12]["linkState"] == "error"
     assert (
         out["views"][12]["linkCopyDisabled"] is True
         and "invalid waveform link" in out["views"][12]["linkStatus"].lower()
@@ -1811,55 +1925,75 @@ def _assert_inline_to_spillover(
     assert spill_out["views"][3]["labels"][-1]["title"] == long_sig
 
 
-def test_time_ruler_spaces_ticks_by_label_width_and_drops_colliding_labels(world, tmp_path):
+def _ruler(
+    assets: tuple[str, str], tmp_path: Path, window: tuple[int, int, int], unit: str
+) -> tuple[list[str], list[str], str]:
+    """Axis labels, drawn labels, and range label of a ruler whose drawn labels cannot overlap."""
+    start, end, width = window
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": unit, "end_tick": str(end), "rows": []},
+            # A JSON string, so ticks beyond 2^53 reach the page's own decoder intact.
+            "windowJson": f'{{"start":{start},"end":{end},"columns":1,"rows":[]}}',
+            "width": width,
+            "renderThemes": ["light"],
+        },
+        tmp_path / f"{start}-{end}-{width}-{unit}",
+    )
+    ops = out["renders"]["light"]
+    drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
+    boxes = [(x, x + len(text) * 6.6) for text, x in drawn]  # The probe measures 6.6 px a char.
+    assert all(left >= 2 and right <= width - 2 for left, right in boxes)
+    assert all(nxt[0] >= prev[1] + 8 for prev, nxt in itertools.pairwise(boxes))
+    return (
+        [t["label"] for t in out["drawing"]["axis"]],
+        [t for t, _ in drawn],
+        out["drawing"].get("range", ""),
+    )
+
+
+def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
-    char_w, gap = 6.6, 8  # The probe measures 6.6 px per character; labels keep 8 px apart.
-
-    def ruler(
-        start: int, end: int, width: int
-    ) -> tuple[list[str], list[str], set[tuple[str, float]]]:
-        out = _run_probe(
-            assets,
-            {
-                "mode": "drawing",
-                "info": {"time_unit": "1ps", "end_tick": end, "rows": []},
-                "windowData": {"start": start, "end": end, "columns": 1, "rows": []},
-                "width": width,
-                "renderThemes": ["light"],
-            },
-            tmp_path / f"{start}-{width}",
-        )
-        ops = out["renders"]["light"]
-        drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
-        boxes = [(x, x + len(text) * char_w) for text, x in drawn]
-        assert all(left >= 2 and right <= width - 2 for left, right in boxes)
-        assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
-        # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
-        lines = {
-            (o["stroke"], o["args"][0])
-            for o in ops
-            if o["op"] == "moveTo"
-            and o["stroke"] in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
-        }
-        return [t["label"] for t in out["drawing"]["axis"]], [t for t, _ in drawn], lines
-
-    # 16-character labels (~106 px) space ticks wider than the old fixed 90 px budget.
-    ticks, drawn, _ = ruler(10_000_000_000_000, 19_000_000_000_000, 900)
-    assert ticks == drawn == [f"{n}000000000000ps" for n in (10, 12, 14, 16, 18)]
-    # The issue's zoom: the right-edge label would crowd its neighbour, so only its text goes.
-    repro = (1_804_271_250, 3_007_118_750)
-    ticks, drawn, _ = ruler(*repro, 280)
-    assert ticks == ["2000000000ps", "2500000000ps", "3000000000ps"]
-    assert drawn == ticks[:2]
-    ticks, drawn, _ = ruler(*repro, 640)
-    assert ticks == [f"{n}00000000ps" for n in (20, 22, 24, 26, 28, 30)]
-    assert drawn == ticks[:-1]
-    # Too narrow for two labels: the first label stays; both ticks keep grid line and mark.
-    ticks, drawn, lines = ruler(*repro, 100)
-    assert ticks == ["2000000000ps", "3000000000ps"] and drawn == ["2000000000ps"]
-    assert {
-        (c, x)
-        for c in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
-        for x in (16.5, 99.5)
-    } <= lines
+    # (start end width unit, axis labels, how many leading labels are drawn or None, range label);
+    # "~" is an en dash and "^" a micro sign.
+    cases: list[tuple[str, str, int | None, str]] = [
+        ("0 300000000 280 1ps", "0 ^s,100 ^s,200 ^s,300 ^s", None, "0.000 ^s ~ 300.000 ^s"),
+        ("1804271250 3007118750 280 1ps", "2.0 ms,2.5 ms,3.0 ms", None, "1.804 ms ~ 3.007 ms"),
+        # A label that would crowd its neighbour loses its text but keeps its tick.
+        (
+            "1804271250 3007118750 640 1ps",
+            ",".join(f"{n / 10:.1f} ms" for n in range(19, 31)),
+            11,
+            "1.804 ms ~ 3.007 ms",
+        ),
+        ("0 600 280 1fs", "0.0 ps,0.2 ps,0.4 ps,0.6 ps", None, "0.000 ps ~ 0.600 ps"),
+        # Half up, carrying into the integer part.
+        ("999500 2999500 280 1ps", "1.0 ^s,1.5 ^s,2.0 ^s,2.5 ^s", None, "1.000 ^s ~ 3.000 ^s"),
+        # No round tick inside the window: the end labels keep the readout's precision.
+        ("5001 9101 60 1ps", "5.001 ns,9.101 ns", 1, "5.001 ns ~ 9.101 ns"),
+        # Beyond 2^53.
+        (
+            "9007199254740993 9007199255040993 280 1ps",
+            "9007199254800 ns,9007199255000 ns",
+            None,
+            "9007199254740.993 ns ~ 9007199255040.993 ns",
+        ),
+        # A unit the viewer cannot convert keeps raw ticks, even one named like an Object property.
+        (
+            "0 600 280 1constructor",
+            "0constructor,500constructor",
+            None,
+            "0constructor ~ 600constructor",
+        ),
+        ("0 600 280 2 weeks", ",".join(f"{n}t" for n in range(0, 601, 100)), 6, "0t ~ 600t"),
+    ]
+    for spec, axis_text, n_drawn, range_text in cases:
+        *window, unit = spec.split(maxsplit=3)
+        axis = axis_text.replace("^", "\u00b5").split(",")
+        want = (axis, axis[:n_drawn], range_text.replace("^", "\u00b5").replace("~", "\u2013"))
+        assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
+        if "300000000" in spec:
+            assert all(len(label) <= 8 for label in want[0])

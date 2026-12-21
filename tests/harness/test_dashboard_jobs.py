@@ -288,6 +288,7 @@ def test_standalone_job_lists_with_log_and_report(layout, monkeypatch, capsys):
     """A shell Flow run shows in the Dashboard with its own report."""
     from booley.flows.lint.flow import LintFlow
     from booley.harness import booley as cli
+    from booley.harness import endpoint_cmd
     from booley.mcp.registry import McpToolInfo
     from booley.runtime.endpoint_execution import EndpointOutcome
     from tests.flows.invocation_doubles import replace_run
@@ -299,8 +300,8 @@ def test_standalone_job_lists_with_log_and_report(layout, monkeypatch, capsys):
 
     info = McpToolInfo(name="lint", path="lint.py", description="lint", kind="flow")
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setattr(cli, "_discover_project_mcp_tools", lambda _root: [info])
-    monkeypatch.setattr(cli, "_load_mcp_tool_class", lambda _info: make_lint)
+    monkeypatch.setattr(endpoint_cmd, "_discover_project_mcp_tools", lambda _root: [info])
+    monkeypatch.setattr(endpoint_cmd, "load_mcp_tool_class", lambda _info: make_lint)
     monkeypatch.delenv("BOOLEY_RUN_ID", raising=False)
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
     parser = cli._build_parser()
