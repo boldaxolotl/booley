@@ -105,7 +105,7 @@ booley worktree prepare [PATH]           # give a worktree made with Git or Bool
 ```
 
 Run it in a container terminal. What it creates, checks, and keeps is in
-[Worktrees](WORKTREES.md).
+[Worktrees](USAGE.md#worktrees).
 
 ### Run a Flow or a Specialist · container
 
@@ -121,7 +121,7 @@ booley specialist reviewer --recheck <evidence.json> --waive <finding-id> "<reas
 
 Targets, options, exit codes, and results are in
 [Running Flows](FLOW_REFERENCE.md). Specialists are in
-[Specialists](SPECIALISTS.md), [Reviewer](REVIEWER.md), and
+[Specialists](FLOW_REFERENCE.md#specialists), [Reviewer](REVIEWER.md), and
 [Analyzing a Coverage Record](COVERAGE.md#analyzing-a-coverage-record). `booley cheat --flows`
 and `booley cheat --specialists` print both lists with their main options.
 
@@ -224,7 +224,7 @@ Every public command's user options, as `--help` prints them;
 | `--verbose, -v` | Show extra detail that the default report omits |
 | `--concise` | Hide successful check rows while preserving findings and final counts |
 | `--deep` | Run real sim/lint/synthesis smoke checks and FPGA implementation |
-| `--skip-agent-checks` | With --deep, skip agent credential inspection and the live Specialist provider authorization and memory probe |
+| `--skip-agent-checks` | With --deep, skip agent credential inspection and the live Specialist provider authorization and model access probes |
 
 ### `booley flow`
 
@@ -289,7 +289,7 @@ Compile and run the RTL simulation tests of one or more Targets and report pass 
 | `--coverage, --cov` | Collect a native Verilator Coverage Record for each selected Target. Default: off for new Simulation Records; resume restores the manifest's coverage policy and rejects this flag. |
 | `--no-waivers` | With --coverage, report raw coverage without applying approved waivers. When omitted, approved waivers apply on new coverage-collecting Simulation Records; resume restores the manifest's waiver policy and rejects this flag. |
 | `--mode {simulate,elab-only,elab-only-standalone}` | Execution mode: run tests, elaborate only, or elaborate then perform the standalone module sweep. When omitted, use simulate for new Simulation Records; on resume omission is required because the manifest owns the workload. |
-| `--test TEST_RUN` | Run only the named Test Runs: test, test+variant, test@seed, test+variant@seed, or test[+variant]@xN for N drawn seeds; a bare test means its default Test Variant; repeat the flag for more. With --coverage they run in sorted order, otherwise in the order given. When omitted, use the configured suite and skip policy; on resume the manifest owns test selection. Cannot combine with --tests-file or --resume-from. |
+| `--test TEST_RUN` | Run only the named Test Runs: test, test+variant, test@seed, test+variant@seed, or test[+variant]@xN for N drawn seeds; a bare test means its default Test Variant; repeat the flag for more. With --coverage the report lists them in sorted order, otherwise in the order given. When omitted, use the configured suite and skip policy; on resume the manifest owns test selection. Cannot combine with --tests-file or --resume-from. |
 | `--seed {N,random}` | Seed for every selected Test Run (1..2147483647), or 'random' to draw one seed per Test Run. When omitted, each Test Run uses the seed its --test names, else the Target's Default Seed. Cannot combine with a --test that names a seed, or with --resume-from. |
 | `--tests-file TESTS_FILE` | Read Test Run selectors from PATH, one per line; blanks and # comments ignored. When omitted, use --test or the configured suite and skip policy. Cannot combine with --test or --resume-from. |
 | `--resume-from SIMULATION_JSON` | Resume one exact Simulation Record simulation.json. When omitted, start a new Simulation Record; resumes ordinary, Cocotb, and coverage Simulation Records from unfinished work items. |

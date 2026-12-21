@@ -305,6 +305,7 @@ const snap = () => ({
   corner: byId('wave-corner').textContent,
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
+  cursorTitle: byId('wave-cursor').title,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,

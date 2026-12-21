@@ -1,0 +1,5 @@
+# constraints/{{ c.name }}.xdc — FPGA constraints for the `fpga_{{ c.name }}` Target.
+# Scaffolded for out-of-context implementation (no board pins). When targeting
+# a real board, add pin LOCs/IOSTANDARDs here and drop `out_of_context` from
+# [flows.fpga] in .booley/config/booley.toml.
+create_clock -name clk -period 10.000 [get_ports clk]

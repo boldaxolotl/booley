@@ -344,7 +344,7 @@ def test_an_interrupted_review_reports_its_cancel_and_prints_no_traceback(
     args = argparse.Namespace(
         revision="HEAD", base=None, target=None, json=False, verify=False, status=False, waive=[]
     )
-    with pytest.raises(booley_cli._CancelledRun):
+    with pytest.raises(booley_cli.CancelledRun):
         booley_cli._cmd_review(args, tmp_path)
     assert "interrupted; review cancelled" in capsys.readouterr().err
 
@@ -379,9 +379,10 @@ def test_reviewed_commit_skill_drives_booley_review() -> None:
         "Never run discovery again after verify",
         "Never edit the Declared Reviews",
         "Never call the commit Reviewed while verify left",
+        "Use only when the user asks for a reviewed commit; never start it on your own",
     ):
         assert phrase.lower() in text.lower()
-    assert "disable-model-invocation: true" in text
-    assert "allow_implicit_invocation: false" in (folder / "agents/openai.yaml").read_text(
+    assert "disable-model-invocation" not in text
+    assert "allow_implicit_invocation: true" in (folder / "agents/openai.yaml").read_text(
         encoding="utf-8"
     )

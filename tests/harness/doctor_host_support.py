@@ -1,20 +1,17 @@
 """A healthy Doctor host for a Project that lives in a real Git repository.
 
-It fakes Doctor's host and Sandbox commands, host inspection and child-process accounting.
+It fakes Doctor's host and Sandbox commands and host inspection.
 """
 
 from __future__ import annotations
 
-import itertools
 import re
 import subprocess
 from collections.abc import Callable
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
-from booley.harness import developer_probe
 from tests.git_command_fake import REAL_RUN
 from tests.harness.doctor_environment_support import patch_doctor_environment
 
@@ -60,18 +57,3 @@ def answer_doctor_commands(
         return answered if answered is not None else other_commands(command, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", run)
-
-
-def raise_child_peak_rss(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Child-process accounting reads a rising peak, so Doctor's memory probe measures.
-
-    ``resource`` is POSIX-only, so Windows would skip the probe's measurement.
-    """
-    peak = itertools.count(1024, 1024)
-    monkeypatch.setattr(
-        developer_probe,
-        "resource",
-        SimpleNamespace(
-            RUSAGE_CHILDREN=0, getrusage=lambda _who: SimpleNamespace(ru_maxrss=next(peak))
-        ),
-    )

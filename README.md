@@ -17,8 +17,6 @@ and blog.
 
 ## What it does
 
-The [Features page](https://booley.dev/docs/features/) is the complete feature reference.
-
 - **Sandboxed agents.** Agents run in the Booley Sandbox, a container that sees
   only your project, with internet access limited to the LLM provider. You can
   leave one running unattended on a long task; it can't touch the rest of your
@@ -114,7 +112,6 @@ For exact versions, provisioning, trace support, and platform constraints, see
 
 ## Documentation
 
-- [Features](https://booley.dev/docs/features/)
 - [Architecture](https://booley.dev/docs/architecture/)
 - [Setup](https://booley.dev/docs/setup/)
 - [Usage](https://booley.dev/docs/usage/)

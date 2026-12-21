@@ -5,7 +5,6 @@ from __future__ import annotations
 import functools
 import time
 from collections.abc import Callable, Mapping
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
@@ -94,6 +93,7 @@ class _CapturedBuild:
     artifacts: list[dict[str, object]]
     execution_ref: dict[str, object]
     build_execution: Mapping[str, object]
+    generation: Mapping[str, str]
 
 
 class SimulationRecordExecutor(RecordWorkExecutor):
@@ -209,6 +209,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
             captured.artifacts,
             captured.execution_ref,
             time.monotonic() - started,
+            generation=captured.generation,
         )
         cache = BundleVerificationCache()
         verify_bundle_in_place(bundle, result, directory, cache)
@@ -233,7 +234,9 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         artifacts = capture_bundle_evidence(
             group.artifact_paths, group.build_root, directory, workload
         )
-        return _CapturedBuild(artifacts, execution_ref, build_execution)
+        # After the capture, which refuses a build that authorized no image.
+        generation = group.pin_generation(directory)
+        return _CapturedBuild(artifacts, execution_ref, build_execution, generation)
 
     @staticmethod
     def _prepare_shared_launch(
@@ -277,22 +280,6 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         )
 
     def _run_ready_group(
-        self,
-        request: WorkExecutionRequest,
-        build_directory: Path,
-        run_cwd: Path,
-        spec: _LaunchSpec,
-    ) -> SimulationResult:
-        token = request.attempt_id.replace("-", "")
-        # Only a group that owns a runtime view has this method (the engine's PreparedOrdinaryGroup).
-        runtime_view: Callable[[Path, str], AbstractContextManager[Path]] | None = getattr(
-            spec.group, "runtime_view", None
-        )
-        view = runtime_view(run_cwd, token) if runtime_view is not None else nullcontext(run_cwd)
-        with view as effective_cwd:
-            return self._run_ready_group_in_view(request, build_directory, effective_cwd, spec)
-
-    def _run_ready_group_in_view(
         self,
         request: WorkExecutionRequest,
         build_directory: Path,

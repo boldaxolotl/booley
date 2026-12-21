@@ -5,7 +5,8 @@ Each Doctor run picks a random run name. A check of one Flow on one Target passe
 holds ``<key>/<run>.lock`` until the Doctor run ends, so a concurrent Doctor sees that
 folder as live and leaves it alone. When a check starts, it deletes the folders that
 ended Doctor runs left under its key; when it passes, warns, or is skipped, it deletes
-what its own Flow run added. A failed check keeps its folder, which its FAIL hint names.
+what its own Flow run added. A failed check keeps its folder, which its FAIL hint names;
+so does a passing lint smoke whose run the good self-test proof grades and fails (#8045).
 Every deletion is best effort: a failure leaves the folder for a later run.
 """
 

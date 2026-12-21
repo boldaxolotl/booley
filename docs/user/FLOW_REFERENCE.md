@@ -20,8 +20,9 @@ Booley ships five:
   RTL and check that your tests catch them.
 
 This page covers what they share: choosing Targets, common options, following
-a run, and reading the result. **Specialists**, the LLM agents that review code
-or explain coverage, have their own page: [Specialists](SPECIALISTS.md).
+a run, and reading the result. It also covers running
+[Specialists](#specialists), the LLM agents that review code or explain
+coverage.
 
 For everyday work [Usage](USAGE.md) is enough: the Developer Agent picks the
 Flow, Target, and options for you. Read on when you want to understand a
@@ -256,7 +257,9 @@ never deleted.
 Simulation keeps each Target's latest reusable build under
 `.booley/build/edalize/sim/` in the checkout for
 [build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
-deletes a build once a newer one replaces it or nothing can reuse it.
+deletes a build once a newer one replaces it or nothing can reuse it, but a
+build a kept Simulation run used stays until that run's report folder is
+deleted. A resumed run keeps its builds with the folder of the run it resumes.
 
 When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
 and `booley targets <name>` build folders under `.booley/build/edalize/` in the
@@ -267,9 +270,71 @@ them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
 Booley always keeps:
 
 - a folder a run is using;
+- a build a kept Simulation run used, and the folder holding it;
 - the folders of the Targets the starting Flow is about to run;
 - a folder it has not seen used before, which counts from the first Flow start
   that finds it.
 
 You can delete the whole `.booley/build/edalize/sim/` directory when no
 simulation is running. The next run rebuilds.
+
+## Specialists
+
+A **Specialist** is a helper (an LLM agent) that checks the Developer Agent's
+work for one focused task. Booley runs a Specialist as a separate agent with
+a fresh context. It didn't write the code and doesn't know the reasoning behind
+it, so it judges the code as it is, not as it was meant to be. Booley builds
+its brief (the Reviewer's from expert-written guides); the Developer Agent
+chooses the inputs, such as what to review and which spec to use, and can add
+notes of its own. Use a Specialist when you want a second opinion on RTL or
+tests. For a pass/fail verdict from an EDA tool, use a [Flow](#running-a-flow)
+instead. Checking that your tests catch planted bugs needs no LLM, so it is a
+Flow: [mutation testing](FLOW-MUTATION.md).
+
+Booley ships two:
+
+- **[Reviewer](REVIEWER.md)** reviews RTL or testbench code for one concern at
+  a time, such as bugs, protocol, or spec compliance.
+- **Coverage Analyst** explains a coverage report and suggests what to test
+  next. See [Analyzing a Coverage
+  Record](COVERAGE.md#analyzing-a-coverage-record).
+
+### Running a Specialist
+
+Ask the agent, for example:
+
+> Review the RTL for bugs.
+
+The agent replies with the findings and the path to the report.
+
+To run one yourself, in a container terminal:
+
+```bash
+booley specialist                             # list the Specialists
+booley specialist reviewer --help             # its options
+```
+
+Specialists accept `-C/--project`, `--report-dir`, and, where
+it applies, `--target`. Two options exist only on the command line:
+
+- `--max-turns N` caps the conversation length on Claude Code. Codex does not
+  support a turn limit, so passing `--max-turns` when the Specialist runs on
+  Codex is refused; use `--timeout` instead.
+- `--timeout DURATION` limits each model call, not the whole run, in the
+  format of a Flow's [`--timeout`](#common-options). A value below the
+  Specialist's minimum of 10 minutes is raised to it.
+
+Reports go to `build/mcp-tool-reports/` in the Booley Directory, or under
+`--report-dir`.
+
+### Configuring Specialists
+
+- Pin a Specialist to a model, and with it the Agent CLI it runs on, with
+  [`[models]`](CONFIG.md#model-selection-models). A model from the other vendor
+  misses different things than the one that wrote the code: with the Developer
+  Agent on Claude Code, `reviewer = "gpt-…"` runs the Reviewer on Codex.
+- Turn one off with
+  [`enabled = false`](CONFIG.md#flow-and-specialist-availability-enabled).
+
+If a Specialist misbehaves, report it as described in
+[When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

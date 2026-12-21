@@ -42,7 +42,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import selftest_overlay, trace_patch
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -476,23 +476,6 @@ class PreparedOrdinaryGroup:
         """Normalized build outcome after :meth:`compile`."""
         return self._build
 
-    @contextmanager
-    def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
-        """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not bad_selftest_requested(os.environ):
-            yield run_cwd
-            return
-        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
-        with selftest_overlay.managed_runtime_view(
-            self._handle.project_root,
-            booley_dir,
-            "sim",
-            run_cwd,
-            self._attempt.prepared.work_root.parent,
-            attempt_token,
-        ) as view:
-            yield view
-
     def prepared_source_entries(self) -> tuple[dict[str, object], ...]:
         """Return the canonical staged source closure produced by setup."""
         if project_compile_surface(self._compile_surface) != self._sources_before:
@@ -671,6 +654,12 @@ class PreparedOrdinaryGroup:
             compatibility_policy,
             self._started,
         )
+
+    def pin_generation(self, holder: Path) -> dict[str, str]:
+        """Pin this group's generation to *holder* while the build lease is held."""
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        return self._session.pin_generation(self._attempt.prepared, holder)
 
     def build_recovery_document(self) -> dict[str, object]:
         """Return the exact compiler process and normalized build for durability."""
@@ -1729,9 +1718,6 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if bad_selftest_requested(os.environ):
-        yield root / work.run_cwd
-        return
     own = own_run_cwd(root)
     if own is not None:
         fallback = _private_run_view_fallback(root)
@@ -1784,21 +1770,7 @@ def _build_own_run_directory(
         raise ValueError(str(exc)) from exc
 
 
-def _simulation_run_cwd(
-    root: Path,
-    work_root: Path,
-    *,
-    attempt_token: str | None = None,
-    configured_run_cwd: Path | None = None,
-) -> str:
-    if bad_selftest_requested(os.environ):
-        if attempt_token is None:
-            return "<attempt>"
-        return (
-            selftest_overlay.doctor_runtime_view_path(root, work_root.parent, attempt_token)
-            .relative_to(root)
-            .as_posix()
-        )
+def _simulation_run_cwd(root: Path, *, configured_run_cwd: Path | None = None) -> str:
     if configured_run_cwd is None:
         return _unfilled_view_run_cwd(root)
     try:
@@ -1887,12 +1859,7 @@ def prepare_simulation_work(
         raise SimulationBuildPreparationError(str(exc)) from exc
     return PreparedSimulationWork(
         build_dir=edam_layer.relpath_for_make(prepared.build_root, root),
-        run_cwd=_simulation_run_cwd(
-            root,
-            prepared.work_root,
-            attempt_token=identity.attempt_token,
-            configured_run_cwd=configured_run_cwd,
-        ),
+        run_cwd=_simulation_run_cwd(root, configured_run_cwd=configured_run_cwd),
         timeout_s=max(1, (options.timeout_ms or resolve_sim_timeout_ms(root)) // 1000),
         eda_tool=prepared.eda_tool,
         trace=trace,
@@ -1922,7 +1889,7 @@ def _preview_work(
     root = handle.project_root
     return PreparedSimulationWork(
         build_dir=rel,
-        run_cwd=_simulation_run_cwd(root, root / rel),
+        run_cwd=_simulation_run_cwd(root),
         timeout_s=max(1, execution._effective_timeout_ms(handle) // 1000),
         eda_tool=eda_tool,
         trace=execution._options.trace,
