@@ -122,7 +122,7 @@ function makeEl(tag, hidden, id = '') {
     tagName: String(tag || 'DIV').toUpperCase(),
     hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
     value: '', href: '', type: '', placeholder: '', parentNode: null,
-    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0,
+    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
     get id() { return elId; },
     set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
     setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
@@ -142,6 +142,16 @@ function makeEl(tag, hidden, id = '') {
     return c;
   };
   el.replaceChildren = (...kids) => { for (const k of kids) k.parentNode = el; el.children = [...kids]; };
+  el.closest = (selector) => {
+    const parts = selector.split(',').map((p) => p.trim());
+    const hit = (n) => parts.some((p) => {
+      if (p[0] === '.') return n.className.split(' ').includes(p.slice(1));
+      return p[0] === '#' ? n.id === p.slice(1) : n.tagName === p.toUpperCase();
+    });
+    let node = el;
+    while (node && !hit(node)) node = node.parentNode;
+    return node;
+  };
   if (elId) els[elId] = el;
   return el;
 }
@@ -184,6 +194,7 @@ if (scenario.shrinkPlotOnValues !== undefined) {
   };
 }
 const canvas = byId('wave-canvas');
+canvas.tagName = 'CANVAS';
 const ops = [];
 const ctx = makeCanvasCtx(ops);
 canvas.getContext = (kind) => (kind === '2d' ? ctx : null);
@@ -248,6 +259,7 @@ const mediaQuery = {
   addEventListener: (t, fn) => { if (t === 'change') mediaListeners.push(fn); },
 };
 const winObj = {
+  innerWidth: 1280,
   devicePixelRatio: scenario.dpr || 2,
   innerHeight: scenario.innerHeight || 800,
   addEventListener: (t, fn) => winListeners.push({ t, fn }),
@@ -264,8 +276,12 @@ const querySelector = (sel) => {
   return null;
 };
 
+const docListeners = [];
+const emitDoc = (t, evt) => docListeners.filter((l) => l.t === t).forEach((l) => l.fn({ preventDefault() {}, ...evt }));
+const addDocListener = (t, fn) => docListeners.push({ t, fn });
+
 const context = {
-  document: { getElementById: byId, querySelector, createElement: (tag) => makeEl(tag, false), documentElement: docEl },
+  document: { addEventListener: addDocListener, getElementById: byId, querySelector, createElement: (tag) => makeEl(tag, false), documentElement: docEl },
   window: winObj,
   navigator: {
     clipboard: {
@@ -313,6 +329,7 @@ const snap = () => ({
     text: c.textContent || c.children.map((k) => k.textContent).join(' '),
     title: c.title,
     color: c.dataset.color || null,
+    selected: c.dataset.selected === 'true',
     parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
   })),
   values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
@@ -351,7 +368,10 @@ const snap = () => ({
   linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
+  rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
 });
+
+const rowName = (index) => byId('wave-names').children.filter((c) => c.className === 'wave-label')[index].children[0];
 
 (async () => {
   vm.runInNewContext(source, context);
@@ -371,7 +391,14 @@ const snap = () => ({
       canvas._emit('wheel', { clientX: s.wheel.x, deltaY: s.wheel.deltaY, preventDefault() {} });
     } else if (s.clickButton !== undefined) {
       const btn = byId(s.clickButton);
-      if (!btn.disabled) btn._emit('click', { preventDefault() {} });
+      if (btn && !btn.disabled) { btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
+    } else if (s.clickRow !== undefined) {
+      const { index, ...keys } = s.clickRow;
+      emitDoc('click', { target: rowName(index), ...keys });
+    } else if (s.contextRow !== undefined) {
+      emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
+    } else if (s.clickEmpty) {
+      emitDoc('click', { target: mainEl });
     } else if (s.hover !== undefined) {
       canvas._emit('pointermove', { pointerId: 1, clientX: s.hover.x, clientY: s.hover.y });
     } else if (s.leave !== undefined) {
@@ -379,6 +406,7 @@ const snap = () => ({
     } else if (s.clickCanvas !== undefined) {
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
       emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+      emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
       const d = s.drag;
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
