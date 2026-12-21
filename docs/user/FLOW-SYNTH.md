@@ -360,14 +360,13 @@ warning, and the Crit path column reads `logical estimate`. The area and cell
 count leave out the buffers and larger cells that timing repair adds in
 physical mode.
 Use logical mode for quick area trends on large designs, and physical mode
-whenever timing matters. `--synth-mode logical` (MCP `synth_mode: "logical"`)
-runs one logical pass on a physical Target. Screen with it for area-only
-exploration. Run physical for timing, Fmax, changes on the critical path, and
-anything you measure or report. The run still needs the Target's SDC, ignores
-the Target's OpenROAD settings, and leaves its stored OpenROAD results
-untouched, so the next physical run of unchanged RTL still reuses them. With
+whenever timing matters. `--synth-mode logical` runs one logical pass on a
+physical Target. Screen with it for area-only exploration. Run physical for
+timing, Fmax, changes on the critical path, and anything you measure or report.
+The run still needs the Target's SDC and checks the Target's OpenROAD settings,
+but does not apply them; a physical run afterward is unaffected. With
 `--baseline`, the baseline runs logical too and a stored Measurement Run is
-not reused. `--synth-mode physical` on a logical Target is refused.
+not reused.
 
 ## Large memories
 
