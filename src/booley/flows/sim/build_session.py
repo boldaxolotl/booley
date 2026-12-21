@@ -440,17 +440,24 @@ def _seal_generation(root: Path) -> None:
 
     Windows folders stay as they are: their read-only attribute does not stop adding
     files and only gets in the way of deleting them. A link a build step left behind is
-    skipped: chmod would follow it out of the generation.
+    skipped: chmod would follow it out of the generation. A path with no write bit is
+    left alone, so pinning a sealed generation again does not touch its ctime, which a
+    coverage run launching from it compares.
     """
     for directory, _folders, files in os.walk(root, topdown=False):
         for name in files:
             path = Path(directory, name)
-            if path.is_symlink():
-                continue
-            path.chmod(stat.S_IMODE(path.stat().st_mode) & ~0o222)
+            if not path.is_symlink():
+                _clear_write_bits(path)
         if os.name != "nt":
-            folder = Path(directory)
-            folder.chmod(stat.S_IMODE(folder.stat().st_mode) & ~0o222)
+            _clear_write_bits(Path(directory))
+
+
+def _clear_write_bits(path: Path) -> None:
+    """Drop the write bits of *path* unless it has none."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o222:
+        path.chmod(mode & ~0o222)
 
 
 def simulation_build_slot(handle: TargetHandle, variant: str = "") -> Path:

@@ -283,10 +283,9 @@ Try:
   - Changed pinned build refusal: on a disposable checkout, read
     `build_generation.generation` from `build-result.json`, then modify the
     simulator executable in that generation under `.booley/build/edalize/sim/`
-    →
-    `--resume-from` and `--dry-run` exit 2 before any EDA launch naming a fresh
-    `booley flow sim ... --coverage` command, leaving `simulation.json` and the
-    attempt inventory unchanged.
+    → `--resume-from` and `--dry-run` exit 2 before any EDA launch naming a
+    fresh `booley flow sim ... --coverage` command, leaving `simulation.json`
+    and the attempt inventory unchanged.
   Cross-check with `validate_recovery.py` in
   `../../shared/coverage/simulation-record/`.
 Look for: number reuse, a completed Test Run that reruns, an unnecessary

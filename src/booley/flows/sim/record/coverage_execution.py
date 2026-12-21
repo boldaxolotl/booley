@@ -462,7 +462,7 @@ def verify_resumed_coverage_bundle(
     recovery: CheckpointRecovery,
     *,
     collector_check: Callable[[], SimulationBuildResult] | None = None,
-    pinned_root: Callable[[Mapping[str, str]], Path] | None = None,
+    pinned_root: Callable[[Mapping[str, str]], Path],
 ) -> None:
     """Verify a resumed per-Test-Run coverage record's original build before executing.
 
@@ -501,7 +501,7 @@ def verify_resumed_coverage_bundle(
     _verify_ready_coverage_bind(
         recovered.bundle, recovered.build_execution, collector_check if has_work else None
     )
-    if has_work and pinned_root is not None:
+    if has_work:
         _verify_pinned_build(recovered.bundle, recovered.result, pinned_root)
 
 

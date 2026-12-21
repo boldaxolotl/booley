@@ -13,8 +13,8 @@ Packaged release history starts at 0.2.7. For older changes, see
 
 - **Coverage resume from the pinned build.** `booley flow sim --resume-from`
   resumes a coverage run from the read-only build the run pinned. It refuses
-  coverage records written by Booley 0.6.0 or earlier, which pinned no build,
-  and prints the command for a fresh run.
+  coverage records written by Booley 0.6.0 or earlier whose build finished,
+  which pinned no build, and prints the command for a fresh run.
 
 ## 0.6.0 - 18 DEC 2026
 

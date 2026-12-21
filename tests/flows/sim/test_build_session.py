@@ -200,6 +200,20 @@ def test_sealing_a_generation_leaves_the_files_a_link_points_at(tmp_path: Path) 
     generation.chmod(0o700)
 
 
+def test_sealing_a_sealed_generation_again_changes_no_ctime(tmp_path: Path) -> None:
+    generation = tmp_path / "generation"
+    generation.mkdir()
+    (generation / "built.o").write_bytes(b"obj")
+    build_session._seal_generation(generation)  # pyright: ignore[reportPrivateUsage]
+    before = [path.stat().st_ctime_ns for path in (generation, generation / "built.o")]
+
+    build_session._seal_generation(generation)  # pyright: ignore[reportPrivateUsage]
+
+    after = [path.stat().st_ctime_ns for path in (generation, generation / "built.o")]
+    assert after == before
+    generation.chmod(0o700)
+
+
 def test_a_holder_outside_a_moved_checkout_keeps_its_generation(tmp_path: Path) -> None:
     before = tmp_path / "a"
     before.mkdir()
