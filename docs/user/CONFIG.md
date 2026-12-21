@@ -117,8 +117,9 @@ its tests run in parallel while their reservations fit; they run one at a time
 under `--coverage` or when attempts share a run directory. A physical-mode ASIC
 synthesis Job lowers its reservation to what OpenROAD needs once Yosys
 finishes. A Target's [Pre-Sim
-Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands) reserve as
-much as that Target's build until Booley has measured them.
+Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands) and the
+coverage merge reserve as much as that Target's build until Booley has measured
+them.
 
 If the kernel kills a Job for running out of memory because the Sandbox has
 used `[sandbox].memory` plus its
