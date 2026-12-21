@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import gc
 import html
 import json
 import os
@@ -2168,6 +2169,28 @@ def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
     assert "rtl/alu.sv" in page.split("Changed files no Declared Review covers", 1)[1]
 
 
+def _render_root_report_without_fs(monkeypatch: pytest.MonkeyPatch, doc: Any) -> Any:
+    from booley.harness.dashboard.web_job_report_runs import render_root_report
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("render_root_report must not probe or read the filesystem")
+
+    # Drain finalizers first: an unraisable-hook traceback under live guards crashes CI.
+    gc.collect()
+    with monkeypatch.context() as guard:
+        for obj, attr in (
+            (Path, "stat"),
+            (Path, "exists"),
+            (Path, "open"),
+            (Path, "read_bytes"),
+            (Path, "read_text"),
+            (os, "stat"),
+            (builtins, "open"),
+        ):
+            guard.setattr(obj, attr, _forbid)
+        return render_root_report("review", doc)
+
+
 def test_report_page_renders_review_reports(world, monkeypatch):
     sentinel = world.booley / "common" / "reviews" / ("a" * 40) / "20261008T100000-rev1.json"
     sentinel.parent.mkdir(parents=True, exist_ok=True)
@@ -2266,22 +2289,7 @@ def test_report_page_renders_review_reports(world, monkeypatch):
         and ">REVIEWED<" in pages["rev-ver-ok"].text
     )
 
-    from booley.harness.dashboard.web_job_report_runs import render_root_report
-
-    def _forbid(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("render_root_report must not probe or read the filesystem")
-
-    for obj, attr in (
-        (Path, "stat"),
-        (Path, "exists"),
-        (Path, "open"),
-        (Path, "read_bytes"),
-        (Path, "read_text"),
-        (os, "stat"),
-        (builtins, "open"),
-    ):
-        monkeypatch.setattr(obj, attr, _forbid)
-    view = render_root_report("review", verify_doc)
+    view = _render_root_report_without_fs(monkeypatch, verify_doc)
     assert view is not None and "F-FIX" in view.body_html
     assert view.body_html.index("<h2>Waivers</h2>") < view.body_html.index("<h2>Re-grades</h2>")
 
