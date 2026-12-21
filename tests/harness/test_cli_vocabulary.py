@@ -23,6 +23,7 @@ from booley.flows.cli_selection import (
 from booley.flows.endpoint_cli import human_endpoint_parser
 from booley.flows.lint.flow import LintFlow
 from booley.harness import booley as cli
+from booley.harness import project_context
 from booley.harness.endpoint_help import tail_project_selections
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
@@ -124,9 +125,12 @@ def test_recursive_command_inventory():
     found = list(routes(root_parser(frozenset(cli.GATED_COMMANDS.values()))))
     top = {route[0] for route, _ in found if len(route) == 1}
     assert "feedback" not in top
-    assert top == cli.COMMAND_PROJECT_BINDINGS.keys()
+    assert top == project_context.COMMAND_PROJECT_BINDINGS.keys()
     for route, parser in found:
-        if route and (cli.COMMAND_PROJECT_BINDINGS[route[0]] is cli.ProjectBinding.INDEPENDENT):
+        if route and (
+            project_context.COMMAND_PROJECT_BINDINGS[route[0]]
+            is project_context.ProjectBinding.INDEPENDENT
+        ):
             assert "--project" not in option_actions(parser)
         else:
             # `session prepare --project-root` stays: an earlier issued spec passes it.
@@ -140,6 +144,7 @@ def test_recursive_command_inventory():
         "cleanup": {"prepare", "preview", "apply"},
         "upgrade": {"status", "acknowledge"},
         "worktree": {"prepare"},
+        "setup": {"scan"},
     }
     actual = {route for route, _ in found if len(route) > 1 and route[0] in nested}
     expected = {
@@ -334,10 +339,8 @@ def test_tail_selection_ignores_payload_text():
 )
 def test_builtin_control_matrix(projects, options, expected):
     flow = LintFlow()
-    before = flow_schema(flow)
     request = parse_request(flow, ["--project", "../b", "--target", "demo", *options])
     assert request.work_dir == projects[1]
-    assert flow_schema(flow) == before
     assert request.timeout_ms == expected
     assert not any(key.startswith(("_cli_", "_console")) for key in vars(request))
 
@@ -464,6 +467,9 @@ def test_complete_specialist_schemas_are_compatible():
         endpoint = endpoint_class(info)()
         assert flow_schema(endpoint) == expected[info.name]
         human_endpoint_parser(endpoint)
+        assert flow_schema(endpoint) == expected[info.name]
+        # A built-in schema comes from its input model, not from the parser.
+        endpoint._parser.add_argument("--parser-only")
         assert flow_schema(endpoint) == expected[info.name]
 
 

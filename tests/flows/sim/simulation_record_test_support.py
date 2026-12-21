@@ -54,6 +54,8 @@ from booley.flows.sim.record.codec import (
     encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
+    ACCEPTANCE_FACTS_SCHEMA,
+    AcceptanceFacts,
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordOutcome,
@@ -62,7 +64,6 @@ from booley.flows.sim.record.coordinator import (
     WorkExecutionRequest,
 )
 from booley.flows.sim.record.coverage_execution import CoverageAggregateExecutor
-from booley.flows.sim.record.facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import (
     SimulationAttempt,
@@ -79,6 +80,7 @@ from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotT
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 from tests.booley_checkouts_support import commit_all, init_repo
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
@@ -600,6 +602,9 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             compile_count[0] += 1
             return SimpleNamespace(passed=True)
 
+        def pin_generation(self, holder):
+            return dict(FAKE_GENERATION)
+
         def build_recovery_document(self):
             return _build_execution()
 
@@ -671,6 +676,9 @@ class _TestGroup:
 
     def compile(self) -> SimpleNamespace:
         return SimpleNamespace(passed=True)
+
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self) -> dict[str, object]:
         return {
@@ -880,6 +888,9 @@ class _Group:
         self._counters["compile"] += 1
         return SimpleNamespace(passed=True)
 
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
+
     def build_recovery_document(self):
         return _build_execution()
 
@@ -1058,17 +1069,17 @@ def _forge_firing_identity(firing) -> None:
 def _observe_pre_sim_reads(monkeypatch):
     from collections import Counter
 
-    from booley.flows.sim.record import pre_sim_collection
+    from booley.flows.sim.record import pre_sim_evidence
 
     accesses = Counter()
-    read_sidecar = pre_sim_collection.read_bounded
+    read_sidecar = pre_sim_evidence.read_bounded
 
     def count_sidecar(path, **kwargs):
         accesses[path] += 1
         return read_sidecar(path, **kwargs)
 
     # No public result exposes how many times a recorded firing is read.
-    monkeypatch.setattr(pre_sim_collection, "read_bounded", count_sidecar)
+    monkeypatch.setattr(pre_sim_evidence, "read_bounded", count_sidecar)
     return accesses
 
 
@@ -1103,6 +1114,7 @@ class _FixedSizing:
     def __init__(self, claim: MemoryClaim) -> None:
         self.claim = claim
         self.warnings: list[str] = []
+        self.booley_dir: Path | None = None  # no Resource History to order items by
 
     def plan_work_item(self, _request: object, *, build: bool) -> Any:
         return _planned(self.claim)
@@ -1265,6 +1277,9 @@ class _ParallelGroup:
     def compile(self):
         self.state.compile_count += 1
         return SimpleNamespace(passed=True)
+
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
 
     def build_recovery_document(self):
         return _build_execution()

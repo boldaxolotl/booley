@@ -19,16 +19,15 @@ from booley.config.settings import BackendConfigError
 from booley.core.models import AgentCallParams
 from booley.runtime.agents import (
     AgentProviderError,
-    BackendConfig,
     TransientAPIError,
     UsageLimitError,
     get_backend_config,
     load_backend_config,
-    set_backend_config,
 )
 from booley.runtime.agents._claude_backend import ClaudeSDKBackend
 from booley.runtime.agents._codex_backend import CodexBackend
-from booley.runtime.agents._retry import MAX_API_RETRIES
+from booley.runtime.agents._composition import BackendConfig, set_backend_config
+from booley.runtime.agents._policy import MAX_API_RETRIES
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.claude_cli_fake import record_sdk_options, replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import (
@@ -327,31 +326,6 @@ async def test_cache_writes_are_tracked_and_billed_at_their_own_rate(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("capture", "expected"),
-    [(["ReportFindings"], {"ReportFindings": [{"n": 1}, {"n": 2}]}), (None, {})],
-    ids=["named", "nothing"],
-)
-async def test_capture_collects_only_named_tool_inputs_in_order(
-    monkeypatch, tmp_path, capture, expected
-):
-    result = await _claude(
-        monkeypatch,
-        tmp_path,
-        _assistant(
-            _tool_use("ReportFindings", {"n": 1}),
-            _tool_use("Read", {"file_path": "a.sv"}),
-            _tool_use("ReportFindings", None),
-        ),
-        _assistant(_tool_use("ReportFindings", {"n": 2})),
-        sdk_result("done"),
-        capture_agent_capability_calls=capture,
-    )
-
-    assert result.captured_agent_capability_calls == expected
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["stall", "stall-after-result", "progress"])
 async def test_idle_timeout_counts_from_the_last_stream_event(monkeypatch, tmp_path, case):
     # Total time of "progress" (about 0.5s) exceeds its timeout; every gap stays well under it.
@@ -573,6 +547,8 @@ async def test_codex_no_output_provider_failure_retries_only_transient_text(
     assert detail in str(raised.value)
     assert len(launches) == (MAX_API_RETRIES if retried else 1)
     assert sleep.await_count == len(launches) - 1
+    # Exponential backoff, never a fixed provider delay: 30 s, jittered by at most a quarter.
+    assert all(call.args[0] >= 22.5 for call in sleep.await_args_list)
     if not retried:
         assert raised.value.provider == "codex"
 

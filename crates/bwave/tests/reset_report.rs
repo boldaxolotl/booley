@@ -648,6 +648,133 @@ fn deassert_time_does_not_saturate_for_large_ticks() {
     assert_eq!(json["reset"]["deassert_time"], "20000000000000000000fs");
 }
 
+/// `a` and `b` stay 0; `c` and `d` rise at tick 5.
+fn stuck_store() -> (tempfile::TempDir, String) {
+    store(
+        &[("a", 1), ("b", 1), ("c", 1), ("d", 1)],
+        &[
+            (0, "0 a"),
+            (0, "0 b"),
+            (0, "0 c"),
+            (0, "0 d"),
+            (5, "1 c"),
+            (5, "1 d"),
+        ],
+        30,
+    )
+}
+
+/// `diff`, `stuck`, `sample`, and `find` interleave stdout and stderr in a fixed
+/// order when both go to one stream.
+#[test]
+fn queries_keep_stream_order() {
+    let (dir, fst) = stuck_store();
+    let reset = "# reset: none detected; no cycles skipped\n";
+    let limit = "# WARNING: limit (1) reached, output truncated\n";
+    for (command, args, expected) in [
+        (
+            "diff",
+            &["0", "2", "--limit", "1"][..],
+            format!(
+                "{reset}{limit}# diff cycle 0 vs 2\n\
+                 clk                                      @0=x            @2=1\n\
+                 # scope: tb\n\
+                 # 1 signal(s) differ\n"
+            ),
+        ),
+        (
+            "stuck",
+            &["--limit", "1"],
+            format!(
+                "{reset}{limit}# Stuck signals: 2 of 5 analyzed\n  \
+                 a  1-bit  stuck at 0  (100%, 3 cycles)\n"
+            ),
+        ),
+        (
+            "sample",
+            &["c", "1", "-s", "a", "-s", "b", "--limit", "1"],
+            format!(
+                "{reset}1 a 0\n# scope: tb\n# sample: 1 trigger signal(s)\n\
+                 {limit}# 1 trigger events\n"
+            ),
+        ),
+        (
+            "wave",
+            &["--async", "--limit", "1"],
+            format!(
+                "time  0\n clk  0\n   a  0\n   b  0\n   c  0\n   d  0\n# scope: tb\n{limit}# 5 signals, 1 columns\n"
+            ),
+        ),
+    ] {
+        let path = dir.path().join(format!("{command}.log"));
+        let file = std::fs::File::create(&path).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args([command, &fst])
+            .args(args)
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "{command}");
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(text, expected, "{command}");
+    }
+
+    // A short truncated `find` output: the warning precedes the buffered rows.
+    let combined = |fst: &str, limit: &str| {
+        let path = dir.path().join("find.log");
+        let file = std::fs::File::create(&path).unwrap();
+        let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["find", fst, "clk", "rising", "--async", "--limit", limit])
+            .stdout(file.try_clone().unwrap())
+            .stderr(file)
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(0), "find --limit {limit}");
+        std::fs::read_to_string(&path).unwrap()
+    };
+    assert_eq!(
+        combined(&fst, "1"),
+        format!("{limit}5 clk 1\n# scope: tb\n# 1 matches found\n")
+    );
+    // A long one: the warning lands where the row buffer stood, between the
+    // flushed rows and the buffered tail. 16373 ends the last whole row that
+    // two 8 KiB row buffers had handed to line-buffered stdout.
+    let (_long_dir, long) = store(&[("data", 1)], &[(0, "0 data")], 30000);
+    let mut rows: String = (0..1500)
+        .map(|i| format!("{} clk 1\n", 5 + 10 * i))
+        .collect();
+    rows.insert_str(16373, "# WARNING: limit (1500) reached, output truncated\n");
+    assert_eq!(
+        combined(&long, "1500"),
+        format!("{rows}# scope: tb\n# 1500 matches found\n")
+    );
+}
+
+/// A `wave` elision note larger than the 8 KiB stderr buffer goes out before
+/// the grid.
+#[test]
+fn oversized_wave_note_precedes_the_grid() {
+    let names: Vec<String> = (0..90).map(|i| format!("bus{i:0>100}")).collect();
+    let vars: Vec<(&str, u32)> = names.iter().map(|n| (n.as_str(), 100)).collect();
+    let high = format!("b{}", "1".repeat(100));
+    let events: Vec<String> = names.iter().map(|n| format!("{high} {n}")).collect();
+    let events: Vec<(u64, &str)> = events.iter().map(|e| (0, e.as_str())).collect();
+    let (dir, fst) = store(&vars, &events, 15);
+    let path = dir.path().join("wave.log");
+    let file = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["wave", &fst])
+        .stdout(file.try_clone().unwrap())
+        .stderr(file)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    let text = std::fs::read_to_string(&path).unwrap();
+    let head = "# reset: none detected; no cycles skipped\n# scope: tb\n# NOTE: values elided";
+    assert!(text.starts_with(head), "{text:.300}");
+}
+
 /// Stderr lines a text query prints fail the run when stderr is unwritable;
 /// lines shown in both output modes are dropped instead.
 #[cfg(target_os = "linux")]
@@ -662,6 +789,14 @@ fn unwritable_stderr_keeps_each_exit_code() {
     };
     for (command, args, code) in [
         ("signal", &["-s", "data"][..], 101),
+        // The `wave` scope and footer lines are dropped; its reset line and
+        // `--virtual` error are not.
+        ("wave", &[], 101),
+        ("wave", &["--async"], 0),
+        ("wave", &["--format", "json"], 0),
+        ("wave", &["--async", "--limit", "1", "--format", "json"], 0),
+        ("wave", &["-s", "nomatch", "--format", "json"], 2),
+        ("wave", &["--virtual", "v=nosuch"], 101),
         ("signal", &["-s", "data", "--async"], 101),
         ("signal", &["-s", "[oops", "--format", "json"], 101),
         (
@@ -674,6 +809,91 @@ fn unwritable_stderr_keeps_each_exit_code() {
         ("list", &[], 0),
         ("list", &["--format", "json"], 0),
         ("list", &["-s", "[oops"], 101),
+        // The `value` scope line and total-miss error are dropped; its other
+        // errors are not.
+        ("value", &["-s", "data", "--at", "1t", "--async"], 0),
+        ("value", &["-s", "data", "--at", "99t", "--async"], 101),
+        (
+            "value",
+            &["-s", "nomatch", "--at", "1t", "--async", "--format", "json"],
+            2,
+        ),
+        (
+            "value",
+            &[
+                "-s",
+                "data",
+                "--at",
+                "1t",
+                "--async",
+                "--virtual",
+                "v=nosuch",
+            ],
+            101,
+        ),
+        // `data` never rises here; `clk` rises at 5, 15, 25.
+        ("distance", &["clk", "rising", "--async"], 0),
+        (
+            "distance",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+        ),
+        ("distance", &["data", "rising", "--format", "json"], 101),
+        (
+            "distance",
+            &["clk", "rising", "--to", "data", "rising", "--async"],
+            101,
+        ),
+        (
+            "distance",
+            &[
+                "clk", "rising", "--to", "data", "rising", "--async", "--format", "json",
+            ],
+            0,
+        ),
+        // The `stats` scope line is dropped; its reset line panics.
+        ("stats", &[], 101),
+        ("stats", &["--async"], 0),
+        ("stats", &["-s", "nomatch", "--format", "json"], 2),
+        // The `sample` result and selection lines are dropped; its reset line
+        // and its trigger-miss and `--virtual` errors are not.
+        (
+            "sample",
+            &["clk", "rising", "-s", "data", "--async", "--limit", "1"],
+            0,
+        ),
+        (
+            "sample",
+            &["nomatch", "rising", "-s", "data", "--async"],
+            101,
+        ),
+        ("sample", &["clk", "rising", "-s", "nomatch", "--async"], 2),
+        (
+            "sample",
+            &[
+                "clk",
+                "rising",
+                "-s",
+                "data",
+                "--async",
+                "--virtual",
+                "v=nosuch",
+            ],
+            101,
+        ),
+        ("sample", &["clk", "rising", "-s", "data"], 101),
+        // `find` drops its scope line and summary; the text limit warning and
+        // the reset line panic.
+        ("find", &["clk", "rising", "--async"], 0),
+        (
+            "find",
+            &[
+                "clk", "rising", "--async", "--limit", "1", "--format", "json",
+            ],
+            0,
+        ),
+        ("find", &["data", "1"], 101),
+        ("find", &["nomatch", "1", "--async", "--format", "json"], 2),
     ] {
         let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
             .args([command, &fst])
@@ -684,4 +904,109 @@ fn unwritable_stderr_keeps_each_exit_code() {
             .unwrap();
         assert_eq!(status.code(), Some(code), "{command} {args:?}");
     }
+    // `diff`, `stuck`, `sample`, and `find` keep the stdout written before a failed
+    // stderr line.
+    let (_stuck_dir, stuck_fst) = stuck_store();
+    let clk = "clk                                      @0=0            @5=1\n";
+    let row = |name: &str| {
+        format!("{name}                                        @0=0            @5=1\n")
+    };
+    let diff = format!("# diff time 0 vs 5\n{clk}{}{}", row("c"), row("d"));
+    let truncated = format!("# diff time 0 vs 5\n{clk}");
+    let header = "# Stuck signals: 2 of 5 analyzed\n";
+    let stuck = format!(
+        "{header}  a  1-bit  stuck at 0  (100%, 30ns)\n  b  1-bit  stuck at 0  (100%, 30ns)\n"
+    );
+    for (command, args, code, stdout) in [
+        ("diff", &["0t", "5t", "--async"][..], 0, diff.as_str()),
+        (
+            "diff",
+            &["0t", "5t", "--async", "--limit", "1"],
+            101,
+            &truncated,
+        ),
+        ("diff", &["0t", "999t", "--async"], 101, ""),
+        ("stuck", &["--async"], 0, &stuck),
+        ("stuck", &["--async", "--limit", "1"], 101, header),
+        (
+            "sample",
+            &[
+                "clk", "rising", "-s", "a", "-s", "b", "--async", "--limit", "1",
+            ],
+            0,
+            "5 a 0\n",
+        ),
+        (
+            "find",
+            &["clk", "rising", "--async", "--limit", "1"],
+            101,
+            "5 clk 1\n",
+        ),
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args([command, &stuck_fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{command} {args:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            stdout,
+            "{command} {args:?}"
+        );
+    }
+
+    // The stdout written before the failed stderr line survives the panic.
+    let stdout_of = |args: &[&str]| {
+        let output = Command::new(env!("CARGO_BIN_EXE_bwave"))
+            .args(["distance", &fst])
+            .args(args)
+            .stderr(full())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(101), "{args:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        stdout_of(&["clk", "rising", "--async", "--limit", "1"]),
+        "# same-signal: clk rising\n@ 5 -> @ 15  d=10\n"
+    );
+    let empty: Value =
+        serde_json::from_str(&stdout_of(&["data", "rising", "--format", "json"])).unwrap();
+    assert_eq!(empty["data"]["count"], 0);
+}
+
+#[test]
+fn sync_distance_reports_on_stderr_before_its_rows() {
+    let (_dir, fst) = store(
+        &[("data", 1)],
+        &[
+            (0, "0 data"),
+            (10, "1 data"),
+            (20, "0 data"),
+            (30, "1 data"),
+            (40, "0 data"),
+            (50, "1 data"),
+        ],
+        60,
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("combined.txt");
+    let combined = std::fs::File::create(&path).unwrap();
+    let status = Command::new(env!("CARGO_BIN_EXE_bwave"))
+        .args(["distance", &fst, "data", "rising", "--limit", "1"])
+        .stdout(combined.try_clone().unwrap())
+        .stderr(combined)
+        .status()
+        .unwrap();
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "# reset: none detected; no cycles skipped\n\
+         # WARNING: limit (1) reached, output truncated\n\
+         # 2 pairs, unit: cycles\n\
+         # same-signal: data rising\n\
+         @ 2 -> @ 4  d=2\n"
+    );
 }

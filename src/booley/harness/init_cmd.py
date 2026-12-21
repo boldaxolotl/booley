@@ -1056,7 +1056,7 @@ def _build_setup_step_lines() -> tuple[tuple[str, str], ...]:
     heads = {
         "project": "Step 2 (project config)",
         **{flow: f"Step 2 ({flow.replace('_', ' ')})" for flow in SETUP_WIRED_FLOWS},
-        "agents": "Step 3 (AGENTS.md)",
+        "agents": "Step 2 (AGENTS.md)",
     }
     what = {
         "project": "records project name, sources, configs",
@@ -1349,13 +1349,13 @@ def _step_guidance_links(ctx: InitContext) -> None:
     targets a repo-local path valid on both host and runtime and falls back to a
     copy where Windows forbids symlinks. A tracked file that differs is kept.
 
-    Skipped before the guidance file exists (booley-setup Step 3 authors it).
+    Skipped before the guidance file exists (booley-setup Step 2 authors it).
     """
     ctx.step_banner("guidance links")
 
     booley_dir = BooleyPaths.for_init(ctx.project_root).checkout_dir
     if not booley_dir_parts.AGENTS_MD.under(booley_dir).is_file():
-        skip("no AGENTS.md yet — run the booley-setup skill (Step 3, guidance)")
+        skip("no AGENTS.md yet — run the booley-setup skill (Step 2, AGENTS.md)")
         ctx.record("guidance_links", "skip", "no guidance file")
         return
 

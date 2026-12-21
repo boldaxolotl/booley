@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import logging
 
+from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import HelpGroup, HelpOption
 
@@ -21,5 +22,5 @@ class LintArguments(BuiltinArguments):
     @staticmethod
     def add_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
-            "--scope", default="", help="Comma-separated file paths to filter warnings"
+            "--scope", default="", help=flow_inputs.field_help(flow_inputs.LintInput, "scope")
         )

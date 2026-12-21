@@ -4,3 +4,11 @@ select = "+test={name}"
 
 [sim_cocotb]
 tests = ["full", "smoke"]
+
+[kinds_icarus]
+tests = ["full"]
+select = "+test={name}"
+
+[kinds_verilator]
+tests = ["full"]
+select = "+test={name}"

@@ -1,8 +1,10 @@
-"""Deep execution boundary for one selected Simulation Target."""
+"""Deep execution boundary for one selected Simulation Target.
+
+It also parses the simulation wrapper's telemetry lines.
+"""
 
 from __future__ import annotations
 
-import hashlib
 import importlib.metadata
 import logging
 import os
@@ -40,7 +42,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import selftest_overlay, trace_patch
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -90,7 +92,7 @@ from booley.flows.sim.config import (
     run_view_cwd,
     unfilled_run_cwd,
 )
-from booley.flows.sim.coverage_patch import coverage_option_patch
+from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.custom_metrics import (
     CustomSimMetric,
     extract_custom_metrics,
@@ -149,11 +151,17 @@ from .contract import (
 )
 from .freshness import ArtifactValidationError, validate_fresh_artifact
 from .pre_sim import test_run_environment
-from .telemetry import parse_build_seconds, parse_run_seconds, process_resources
 
 _DEFAULT_CYCLE_SENTINEL = "[SIM_CYCLES]"
 logger = logging.getLogger(__name__)
 _CYCLE_COUNT_RE = re.compile(r"[0-9]+")
+_BUILD_MILLISECONDS_RE = re.compile(r"^BOOLEY_BUILD_MILLISECONDS: (\d+)$", re.MULTILINE)
+_RUN_STAGE_RE = re.compile(
+    r"^BOOLEY_RUN_STAGE token=[0-9a-f]+ rc=-?\d+ duration_ms=(\d+)$", re.MULTILINE
+)
+_SIM_CPU_RE = re.compile(
+    r"^BOOLEY_SIM_CPU_SECONDS: user=(\d+(?:\.\d+)?) system=(\d+(?:\.\d+)?)$", re.MULTILINE
+)
 # Fixed seconds added under --trace after the simulation timeout and the
 # conversion budget: FIFO closure, publishing the converted store, and reports.
 TRACE_CLEANUP_MARGIN_S = 90
@@ -468,23 +476,6 @@ class PreparedOrdinaryGroup:
         """Normalized build outcome after :meth:`compile`."""
         return self._build
 
-    @contextmanager
-    def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
-        """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not bad_selftest_requested(os.environ):
-            yield run_cwd
-            return
-        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
-        with selftest_overlay.managed_runtime_view(
-            self._handle.project_root,
-            booley_dir,
-            "sim",
-            run_cwd,
-            self._attempt.prepared.work_root.parent,
-            attempt_token,
-        ) as view:
-            yield view
-
     def prepared_source_entries(self) -> tuple[dict[str, object], ...]:
         """Return the canonical staged source closure produced by setup."""
         if project_compile_surface(self._compile_surface) != self._sources_before:
@@ -522,7 +513,7 @@ class PreparedOrdinaryGroup:
                     **({"source_path": source_path} if source_path is not None else {}),
                     "path": relative.as_posix(),
                     "bytes": len(raw),
-                    "sha256": "sha256:" + hashlib.sha256(raw).hexdigest(),
+                    "sha256": content_digest(raw),
                     "kind": "generated_input",
                 }
             )
@@ -663,6 +654,12 @@ class PreparedOrdinaryGroup:
             compatibility_policy,
             self._started,
         )
+
+    def pin_generation(self, holder: Path) -> dict[str, str]:
+        """Pin this group's generation to *holder* while the build lease is held."""
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        return self._session.pin_generation(self._attempt.prepared, holder)
 
     def build_recovery_document(self) -> dict[str, object]:
         """Return the exact compiler process and normalized build for durability."""
@@ -1504,7 +1501,7 @@ def _build_patch(
 ) -> tuple[OptionPatch | None, TraceMode]:
     """The launcher patch the build applies to the authored Target, and the trace mode."""
     if coverage is not None:
-        patch = coverage_option_patch(
+        patch = trace_patch.coverage_option_patch(
             handle, instrumentation=coverage.instrumentation, trace=trace
         )
     elif trace:
@@ -1721,9 +1718,6 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if bad_selftest_requested(os.environ):
-        yield root / work.run_cwd
-        return
     own = own_run_cwd(root)
     if own is not None:
         fallback = _private_run_view_fallback(root)
@@ -1776,21 +1770,7 @@ def _build_own_run_directory(
         raise ValueError(str(exc)) from exc
 
 
-def _simulation_run_cwd(
-    root: Path,
-    work_root: Path,
-    *,
-    attempt_token: str | None = None,
-    configured_run_cwd: Path | None = None,
-) -> str:
-    if bad_selftest_requested(os.environ):
-        if attempt_token is None:
-            return "<attempt>"
-        return (
-            selftest_overlay.doctor_runtime_view_path(root, work_root.parent, attempt_token)
-            .relative_to(root)
-            .as_posix()
-        )
+def _simulation_run_cwd(root: Path, *, configured_run_cwd: Path | None = None) -> str:
     if configured_run_cwd is None:
         return _unfilled_view_run_cwd(root)
     try:
@@ -1879,12 +1859,7 @@ def prepare_simulation_work(
         raise SimulationBuildPreparationError(str(exc)) from exc
     return PreparedSimulationWork(
         build_dir=edam_layer.relpath_for_make(prepared.build_root, root),
-        run_cwd=_simulation_run_cwd(
-            root,
-            prepared.work_root,
-            attempt_token=identity.attempt_token,
-            configured_run_cwd=configured_run_cwd,
-        ),
+        run_cwd=_simulation_run_cwd(root, configured_run_cwd=configured_run_cwd),
         timeout_s=max(1, (options.timeout_ms or resolve_sim_timeout_ms(root)) // 1000),
         eda_tool=prepared.eda_tool,
         trace=trace,
@@ -1914,7 +1889,7 @@ def _preview_work(
     root = handle.project_root
     return PreparedSimulationWork(
         build_dir=rel,
-        run_cwd=_simulation_run_cwd(root, root / rel),
+        run_cwd=_simulation_run_cwd(root),
         timeout_s=max(1, execution._effective_timeout_ms(handle) // 1000),
         eda_tool=eda_tool,
         trace=execution._options.trace,
@@ -2613,6 +2588,40 @@ def _output_tail(attempt: _Attempt, process: SubprocessResult, build_failed: boo
     combined = process.stdout + ("\n" + process.stderr if process.stderr else "")
     source = combined if build_failed or not process.stdout.strip() else process.stdout
     return attempt.project_paths.project_text("\n".join(source.strip().splitlines()[-50:]))
+
+
+def parse_build_seconds(output: str) -> float:
+    """Extract build wall time from the millisecond marker."""
+    milliseconds = _BUILD_MILLISECONDS_RE.search(output)
+    return int(milliseconds.group(1)) / 1000 if milliseconds else 0.0
+
+
+def parse_run_seconds(output: str) -> float | None:
+    """Extract the wrapper's high-resolution run-half duration, when present."""
+    matches = _RUN_STAGE_RE.findall(output)
+    return int(matches[-1]) / 1000 if matches else None
+
+
+def parse_sim_cpu_seconds(output: str) -> tuple[float, float] | None:
+    """Extract simulator-child user and system CPU seconds, when supported."""
+    matches = _SIM_CPU_RE.findall(output)
+    if not matches:
+        return None
+    user_s, system_s = matches[-1]
+    return float(user_s), float(system_s)
+
+
+def process_resources(output: str, process: SubprocessResult) -> dict[str, float | int | None]:
+    """Normalize process-tree and simulator-child resource observations."""
+    resources: dict[str, float | int | None] = {
+        "command_peak_rss_mb": process.peak_rss_mb,
+        "command_oom_kill_delta": process.oom_kill_delta,
+    }
+    cpu = parse_sim_cpu_seconds(output)
+    if cpu is not None:
+        resources["simulation_user_cpu_s"] = round(cpu[0], 6)
+        resources["simulation_system_cpu_s"] = round(cpu[1], 6)
+    return resources
 
 
 __all__ = ["PreparedOrdinaryGroup", "SimulationExecution"]

@@ -5,7 +5,7 @@ use crate::signal::compile_patterns;
 use crate::virtual_signal::resolve_virtual_definitions;
 use crate::ExtractConfig;
 
-use super::diagnostics::{explicit_glob, report_or_exit, Diagnostics, QueryError, Shown};
+use super::diagnostics::{explicit_glob, Diagnostics, QueryError, Shown};
 use super::grid::{cycle_base, sampled_cycle_window, window_outside_trace};
 use super::{tick_to_cycle, ColumnCache, SyncGrid};
 
@@ -84,11 +84,10 @@ fn alias_warnings(
 }
 
 /// Shared advisory metadata: analysis never changes a query's chosen mode.
+/// Writes nothing: the lines it would report are for text queries, which
+/// resolve their own config.
 pub fn clock_query_config(cache: &ColumnCache, original: &ExtractConfig) -> ExtractConfig {
-    let mut diagnostics = Diagnostics::default();
-    let cfg = resolve_clock_config(cache, original, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    cfg
+    resolve_clock_config(cache, original, &mut Diagnostics::default())
 }
 
 /// `clock_query_config` with its stderr lines collected.
@@ -224,14 +223,8 @@ pub fn reset_report(cache: &ColumnCache, with_reset: bool) -> ResetReport {
     }
 }
 
-pub(super) fn query_config(cache: &ColumnCache, original: &ExtractConfig) -> ExtractConfig {
-    let mut diagnostics = Diagnostics::default();
-    let result = resolve_query_config(cache, original, &mut diagnostics);
-    report_or_exit(&diagnostics, original.json_format, result)
-}
-
-/// `query_config` without side effects: the stderr lines go to `diagnostics`
-/// and a bad glob is returned, after the lines that precede it.
+/// The config a query runs with: the stderr lines go to `diagnostics` and a
+/// bad glob is returned, after the lines that precede it.
 pub(super) fn resolve_query_config(
     cache: &ColumnCache,
     original: &ExtractConfig,
@@ -311,7 +304,7 @@ fn literal_fit_warnings(
     let stored = &cache.signals[..cache.stored];
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
-    // A bad definition is reported, with exit code 2, by `resolve_virtuals`.
+    // A bad definition is rejected, with exit code 2, where `VirtualBank` is built.
     let resolved = resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths)
         .unwrap_or_default();
     let virtual_names: Vec<String> = resolved.iter().map(|v| v.name.clone()).collect();

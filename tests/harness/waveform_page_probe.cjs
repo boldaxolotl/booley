@@ -23,11 +23,14 @@ function parseCssPalettes(css) {
 }
 
 const PALETTES = parseCssPalettes(scenario.css);
+// Fixed monospace advance in px, so label widths are deterministic.
+const CHAR_WIDTH = 6.6;
+const measure = (text) => text.length * CHAR_WIDTH;
 
 function makeCanvasCtx(ops) {
   let dash = [];
   const ctx = { strokeStyle: '', fillStyle: '', lineWidth: 1, font: '', textAlign: 'start', textBaseline: 'alphabetic' };
-  const rec = (op, args) => ops.push({ op, args, stroke: ctx.strokeStyle, fill: ctx.fillStyle, dash: [...dash] });
+  const rec = (op, args) => ops.push({ op, args, stroke: ctx.strokeStyle, fill: ctx.fillStyle, dash: [...dash], align: ctx.textAlign });
   for (const name of ['clearRect', 'fillRect', 'strokeRect', 'moveTo', 'lineTo', 'fillText', 'rect', 'setTransform']) {
     ctx[name] = (...args) => rec(name, args);
   }
@@ -35,6 +38,7 @@ function makeCanvasCtx(ops) {
     ctx[name] = () => rec(name, []);
   }
   ctx.setLineDash = (d) => { dash = [...d]; rec('setLineDash', [dash]); };
+  ctx.measureText = (text) => ({ width: measure(text) });
   return ctx;
 }
 
@@ -60,7 +64,7 @@ if (scenario.mode === 'parse') {
     catch (err) { return { ok: false, error: err.message }; }
   });
   dump({ results });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 if (scenario.mode === 'drawing') {
@@ -71,7 +75,7 @@ if (scenario.mode === 'drawing') {
   const win = scenario.windowJson !== undefined ? parseWindowJson(scenario.windowJson) : scenario.windowData;
   const cursorWin = scenario.cursorWindowJson !== undefined ? parseWindowJson(scenario.cursorWindowJson) : (scenario.cursorWindow || null);
   const selOrCursor = scenario.selection !== undefined ? scenario.selection : (scenario.cursorTick !== undefined && scenario.cursorTick !== null ? BigInt(scenario.cursorTick) : null);
-  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin);
+  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin, measure);
   const renders = {};
   for (const theme of scenario.renderThemes || []) {
     activeTheme = theme;
@@ -80,7 +84,7 @@ if (scenario.mode === 'drawing') {
     renders[theme] = ops;
   }
   dump({ drawing, renders });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 if (scenario.mode === 'nav') {
@@ -92,7 +96,7 @@ if (scenario.mode === 'nav') {
     return { ok: true, value: fn(...args) };
   });
   dump({ results });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 class FakeAbortController {
@@ -297,6 +301,7 @@ const snap = () => ({
   corner: byId('wave-corner').textContent,
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
+  cursorTitle: byId('wave-cursor').title,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,

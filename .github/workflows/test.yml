@@ -327,6 +327,10 @@ jobs:
         working-directory: website
         run: mkdocs build --strict
 
+      - name: Check the build wrote llms.txt and llms-full.txt
+        working-directory: website/_build
+        run: test -s llms.txt && test -s llms-full.txt
+
   lint:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['lint']

@@ -1,11 +1,13 @@
 # Step 4 — Doctor (final audit)
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
-> with `booley-setup 4`. This step is a plain `booley doctor` in a container
-> terminal, plus one `booley host doctor` on the host.
+> with `booley-setup 4`. This step is one plain `booley doctor` and one
+> `booley doctor --deep` in a container terminal, plus one `booley host doctor`
+> on the host.
 
 Use this as the last Booley setup skill. The goal is a fully clean Doctor:
-zero failures and zero active (unwaived) warnings in every required invocation.
+zero failures and zero active (unwaived) warnings in the final host and deep
+invocations.
 An exit code of 0 is necessary but not sufficient because warnings do not change
 Doctor's exit code.
 
@@ -29,26 +31,45 @@ over that severity bug with a project waiver.
 
 ## Workflow
 
-1. Run `booley doctor` from the repository root.
+Recreating the Sandbox ends the session running this step. Before asking the
+user for it (item 5, or during calibration), record in plan §3
+`Step 4 status: pending, resume at item <N>` with the initial plain Doctor
+counts. A resume starts at that item: it never repeats the plain Doctor run or
+a completed calibration run, and it asks for the output of any host command the
+user already ran.
+
+1. Run `booley doctor` once, from the repository root. It is a diagnostic run
+   that lists the work, not the gate.
    When delegating this command to Codex non-interactively, use
    `codex exec --approve-for-me -- <prompt>` so a safe diagnostic command does
    not stall waiting for an approval UI. Do not combine `--approve-for-me`
    with an explicit `--sandbox` flag; the Codex CLI treats those modes as
    mutually exclusive.
-2. Read the output **unabridged** — never pipe doctor through `tail`/`head`:
+   Read the output **unabridged** — never pipe doctor through `tail`/`head`:
    the closing tables sit at the end, where `head` eats them, and a `·` SKIP
    next to a `✓` PASS can be the whole story (an enabled Flow whose Target can
    never resolve reads as PASS+SKIP, i.e. it will never actually run).
-3. Fix every `✗` FAIL and `!` WARN, using its `→` hint when present,
-   and re-run `booley doctor` until it exits 0 **and reports 0 warnings**. If a
-   warning describes a deliberate project constraint that cannot or should not
-   be changed, review and record a waiver as described below; do not merely
-   ignore it.
-4. During iteration, exercise an affected Flow and Target directly when a live
-   check is needed; reserve the full deep matrix for the final gate.
-5. **Commit `.booley/`** — see below.
+2. Fix every `✗` FAIL and `!` WARN, using its `→` hint when present. Confirm
+   each fix with the Flow, Target, or check that reported it; do not re-run the
+   whole plain Doctor. If a warning describes a deliberate project constraint
+   that cannot or should not be changed, review and record a waiver as
+   described below; do not merely ignore it. Two warnings are expected here and
+   are settled later in this step, not fixed or waived now:
+   `guidance.links-unhealthy` after Step 2 wrote `AGENTS.md` (the host visit
+   creates the links) and, with synthesis enabled, `sandbox.memory-unset`
+   (calibration sets it). With synthesis disabled, fix `sandbox.memory-unset`
+   now, from the Job peaks `booley resources` shows, as its `→` hint says.
+3. With synthesis enabled, run the
+   [memory calibration](#heaviest-synthesis-and-memory-calibration) below.
+4. **Commit `.booley/`** — see below, after recording the item 5 resume point.
    It precedes the final evidence runs, so Doctor sees the committed state.
-6. Run `booley host doctor` once on the **host**, from the Project Root. It
+   Commit again if a later item changes it.
+5. **The host visit**, from the Project Root on the host. Run `booley init`
+   when Step 2 authored or changed `AGENTS.md` (it creates the root links) or
+   `[sandbox].memory` changed (it reissues the Sandbox specification, without
+   which a rebuild is refused). If the memory limit changed, then recreate the
+   Sandbox with `booley session up --rebuild`. Run
+   `booley host doctor` once. It
    checks what the container cannot see: the install, Docker, the Sandbox Image
    and the Sandbox's setup. The host-session reminder is a PASS: Project Setup
    planning expects a Claude Code or Codex session on the host, while Booley
@@ -60,20 +81,18 @@ over that severity bug with a project waiver.
    the final report. A host-wide warning or failure (Host Bootstrap, the host
    clock) and another Project's unusable claim or journal file keep their
    severity: hand each to the user with its remedy.
-7. Run plain `booley doctor` **once more** in the container after the commit
-   and host findings are settled. Waiver changes must land before this
-   point.
-8. Run `booley doctor --deep` once in the container. This is the final deep
-   evidence over the exact configuration and waiver file being delivered.
+6. Run `booley doctor --deep` once in the container. It also runs every plain
+   check and is the final deep evidence over the exact configuration and waiver
+   file being delivered.
    Confirm the deep smoke and self-test lines actually **executed** — a SKIP on
    the line you were counting on (e.g. selftests skipped for a missing Sandbox)
    is not a pass. `--deep` resolves every Target and runs the smokes, so
    **minutes to tens of minutes is normal and it signals nothing on
    completion**: start it detached and poll it per SKILL.md → "Waiting on long
    runs" rather than standing by. If it finds a problem, diagnose and iterate
-   with the affected Flow and Target directly, settle the files, repeat the
-   applicable plain checks, and rerun deep Doctor only as the final evidence;
-   a failed attempt does not count as the one successful final run.
+   with the affected Flow and Target directly, settle and commit the files,
+   and rerun deep Doctor; a failed attempt does not count as the one
+   successful final run.
 
 ### `--deep` lines specific to setup completeness
 
@@ -83,15 +102,12 @@ over that severity bug with a project waiver.
   source-inspection path and probes Vivado. Deep Doctor runs a full
   implementation on each marked Target, which can take a long time; tell the
   user before launching it, and fix a failure like any other deep failure.
-- **fail-path self-test**: each verification Flow WARNs
-  `fail-path unvalidated` until its conventional project-owned bad fixture
-  exists. Doctor infers the good case from the first marked Doctor Target and
-  adds two lines — `good` must pass, `bad` must be *graded a failure*. For lint,
-  author a `lint_selftest_bad` Target in its own `.core`, mark it
-  `flow_options.booley.doctor_selftest: true`, and use an undeclared **RHS**
-  reference (an undeclared LHS is only an implicit-net warning). The marker
-  keeps the bad Target out of public listings and ordinary Flow selection while
-  Doctor retains access. For simulation, mirror deliberately faulty staged RTL,
+- **fail-path self-test**: Doctor infers the good case from the first marked
+  Doctor Target and adds two lines per verification Flow — `good` must pass,
+  `bad` must be *graded a failure*. Lint's bad case is built into Booley:
+  nothing to author. Simulation WARNs `fail-path unvalidated` until its
+  conventional project-owned bad fixture exists. For simulation, mirror
+  deliberately faulty staged RTL,
   firmware, or vectors under `.booley/config/selftest/sim/bad-overlay/` using
   each file's staged FuseSoC build-tree path (see
   [Step 2](2-project-config.md) for the `copyto` vs non-`copyto` path mapping);
@@ -105,19 +121,22 @@ over that severity bug with a project waiver.
 
 ### Heaviest synthesis and memory calibration
 
-When synthesis is enabled, the deep synthesis lines are not lightweight smokes:
-Doctor runs every Target whose `flow_options.booley.doctor` contains `synth`.
+This runs only when synthesis is enabled, as workflow item 3, before the deep
+gate. The deep synthesis lines are not lightweight smokes: Doctor runs every
+Target whose `flow_options.booley.doctor` contains `synth`.
 Mark the complete supported synthesis matrix; do not finish setup while an
 intended matrix member is unmarked.
 
-The run must reach a terminal, completed PPA report. After it passes, read the
-largest synthesis peak memory from `booley resources`, add 15% rounded-up
-headroom, and set `[sandbox].memory` to cover it plus the agents. Re-run plain
-Doctor, which warns while `[sandbox].memory` is unset, then recreate the
-Sandbox if the container limit changed and repeat the heaviest synthesis.
+Run each marked Target once with
+`booley flow synth --target <target> --quiet`. Each run must reach a terminal,
+completed PPA report. Then read the largest synthesis peak memory from
+`booley resources`, add 15% rounded-up headroom, and set `[sandbox].memory` to
+cover it plus the agents. The host visit applies a changed limit. The deep
+gate then runs over the calibrated config.
 
 - `termination = "oom"`: increase the container limit
-  when the host has capacity, recreate the Sandbox, and rerun. If the
+  when the host has capacity, recreate the Sandbox (`booley init`, then
+  `booley session up --rebuild`, both on the host), and rerun. If the
   host cannot provide the required memory, stop and report setup blocked; do
   not waive a target that the project claims to support.
 - `termination = "resource_killed"`: rc137/SIGKILL was observed without a
@@ -138,8 +157,7 @@ Sandbox if the container limit changed and repeat the heaviest synthesis.
 - Prefer Booley's own fix hint when present, for example `booley init` for
   stale MCP registration or missing project scaffolding.
 - For config parse/schema failures, edit `.booley/config/booley.toml`, the
-  `.core` design-description, or `.booley/config/tests.toml` minimally and
-  re-run doctor.
+  `.core` design-description, or `.booley/config/tests.toml` minimally.
 - For Flow dry-run or deep-check failures, inspect the report directory named
   by doctor, especially run.log, reports, stdout, and stderr. Fix the config
   or `.core` before changing RTL or waivers.
@@ -164,7 +182,7 @@ Fix those. A waiver is for a warning whose risk is understood and deliberately
 accepted by this project.
 
 Every warning ends with a dimmed, stable identity such as
-`flow.fail-path-unvalidated:lint`. Copy the check ID and, when shown, the exact
+`flow.fail-path-unvalidated:sim`. Copy the check ID and, when shown, the exact
 subject into one `[[waiver]]` entry:
 
 ```toml
@@ -172,8 +190,8 @@ version = 1
 
 [[waiver]]
 check = "flow.fail-path-unvalidated"
-subject = "lint"
-reason = "The lint fail path was proven by hand; the self-test fixture lands next sprint."
+subject = "sim"
+reason = "The sim fail path was proven by hand; the self-test fixture lands next sprint."
 expires = 2026-11-01
 ```
 
@@ -190,12 +208,13 @@ expires = 2026-11-01
 - A match prints a `~` row with a `→ reason:` hint and is counted separately. An expired
   entry is ignored and noted; the warning becomes active again. Re-review and
   edit or replace that exact entry if the risk is still accepted, or delete it
-  if the risk vanished—never append a duplicate `check`/`subject` pair. Run
-  `booley doctor --verbose` to find active waiver entries that do not match
+  if the risk vanished—never append a duplicate `check`/`subject` pair. Add
+  `--verbose` to the deep run to find active waiver entries that do not match
   anything, then remove them.
 
-After adding or changing a waiver, run the warning's original command again and
-read the output. The expected result is the exact finding changing from a `!` row
+After adding or changing a waiver, read the finding in the next Doctor run
+(`booley host doctor` or the deep gate). The expected result is the exact
+finding changing from a `!` row
 to a `~` row, never disappearing. Log it in the setup plan's deviation record
 only when it changes an approved decision; always include every final waiver in
 the user report.
@@ -230,33 +249,33 @@ versions them. Do this once, at the end, when the config has stopped moving.
   each ignores itself through its own `.gitignore` of `*`. If transient state
   slipped in, unstage it and fix the ignore file that missed it, because a
   committed `build/` or `common/` churns every run.
-- Commit, then rerun Doctor.
+- Commit.
 
 ## Setup captures
 
 The Doctor command owns its Flow output locations, so do not redirect them with
 invented environment variables. Write only setup-authored command captures and
-exit-code sidecars beneath the run's scratch root; nothing is registered. Flow
+exit-code sidecars beneath the setup scratch root; nothing is registered. Flow
 output, Job state, clean stamps, worktrees, and reusable
 `build/edalize` slots stay where Doctor writes them and are never removed by
-Step 7.
+cleanup.
 
 ## Final Report
 
-Setup is not complete while any doctor invocation exits nonzero **or reports an
-active warning**. Report to the
+Setup is complete when the final `booley host doctor` and the final
+`booley doctor --deep` both exit 0 **with zero active warnings**. Report to the
 user in the **onboarding voice** (SKILL.md): a newcomer does not know what a
 `!` warning, a waiver, or a `--deep` selftest is, so say in plain English what
 passed, which risks were explicitly accepted, and what they mean for using the
 project.
-Once all three final invocations are green:
+Once both are green:
 
-- Report the final pass/fail/warn/waived/note/skip counts separately for the
-  final container plain, container deep, and host plain commands, plus the files
-  changed.
+- Report the pass/fail/warn/waived/note/skip counts separately for the initial
+  container plain run (the starting point), the final container deep run, and
+  the host run, plus the files changed.
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
   permanent status. There must be no warning merely "left for later."
-- List each host finding left for the user in step 6, with its `→` remedy.
+- List each host finding left for the user in item 5, with its `→` remedy.
 - Set `status: complete` in `SETUP-PLAN.md`, and include the plan's §3
   deviation log plus (unattended mode) any `review`-flagged decision rows the
   user should audit.

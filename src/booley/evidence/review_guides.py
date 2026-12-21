@@ -34,7 +34,7 @@ class ReviewGuide:
 
 
 # The one declaration of which guides each ``(category, focus)`` review loads, in prompt order.
-# A review makes one model call per guide kind, in order of first appearance.
+# A review inlines every listed guide in one model call.
 REVIEW_GUIDES: dict[tuple[str, str], tuple[ReviewGuide, ...]] = {
     ("rtl", "bugs"): (
         ReviewGuide("checklist", "rtl/bugs-checklist.md"),

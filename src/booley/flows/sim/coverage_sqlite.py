@@ -22,13 +22,13 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256_and_size
 from booley.flows.artifact_durability import durable_in_place, fsync_directory
 from booley.runtime.regular_file import open_regular_nofollow
 
 from . import faults
 from .coverage_json import (
     MANIFEST_JSON,
+    SHA256_PREFIX,
     SQLITE_TEXT_JSON,
     content_digest,
     coverage_mapping_document,
@@ -74,6 +74,7 @@ from .coverage_record_types import (
     CoverageSourceClosure,
 )
 from .coverage_source_gaps import source_gap_paths
+from .record_files import read_bounded, stream_digest
 from .record_reports import report_link_ancestor
 
 SQLITE_POINT_STORE_SCHEMA = "booley.coverage-sqlite/v1"
@@ -466,7 +467,7 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
             staged.chmod(0o600)
         durable_in_place(staged)
         _validate_staged_sqlite(staged, coverage_record)
-        digest, size = file_sha256_and_size(staged)
+        size, digest = stream_digest(staged)
         faults.fault_point("after:coverage_sqlite_staged")
         try:
             os.link(staged, dest)
@@ -485,7 +486,7 @@ def write_coverage_sqlite(path: Path, coverage_record: CoverageRecord) -> Covera
     return CoverageSqliteReference(
         SQLITE_POINT_STORE_NAME,
         SQLITE_POINT_STORE_SCHEMA,
-        f"sha256:{digest}",
+        digest,
         size,
         len(coverage_record.points),
     )
@@ -593,18 +594,16 @@ def _decode_sqlite_ref(value: object, path: Path) -> CoverageSqliteReference:
 
 def _read_manifest_bytes(path: Path, *, max_manifest_bytes: int | None = None) -> bytes:
     limit = MAX_MANIFEST_BYTES if max_manifest_bytes is None else max_manifest_bytes
-    try:
-        with os.fdopen(_open_regular(path), "rb") as stream:
-            raw = stream.read(limit + 1)
-    except OSError as exc:
-        raise CoverageRecordStoreError(
-            "COV_PATH_UNSAFE", f"Cannot read Coverage Record manifest: {path}"
-        ) from exc
-    if len(raw) > limit:
-        raise CoverageRecordStoreError(
+    return read_bounded(
+        path,
+        limit=limit,
+        error=lambda _: CoverageRecordStoreError(
+            "COV_PATH_UNSAFE", f"Cannot open retained regular file: {path}"
+        ),
+        oversize=lambda _: CoverageRecordStoreError(
             "COV_MANIFEST_LIMIT", "Coverage Record manifest exceeds its size limit"
-        )
-    return raw
+        ),
+    )
 
 
 def _validate_manifest_bytes(
@@ -674,7 +673,7 @@ def _authenticate_sqlite_file(sqlite_path: Path, ref: CoverageSqliteReference) -
         raise CoverageRecordStoreError(
             "COV_PATH_UNSAFE", f"Cannot read SQLite point store: {sqlite_path}"
         ) from exc
-    if f"sha256:{hasher.hexdigest()}" != ref.sha256 or size != ref.bytes:
+    if SHA256_PREFIX + hasher.hexdigest() != ref.sha256 or size != ref.bytes:
         raise CoverageRecordStoreError(
             "COV_POINT_FORMAT", "SQLite point store digest or size mismatch"
         )

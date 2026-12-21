@@ -19,6 +19,7 @@ def attach_commands(
     *,
     error: Exception | None = None,
     before: Callable[[], None] | None = None,
+    result: runtime_attachment.ExecutionResult | None = None,
 ) -> list[tuple[Path, str, list[str], dict[str, Any]]]:
     """Stand in for the Sandbox attachment; return the `(root, container, command, kwargs)` it saw.
 
@@ -33,7 +34,7 @@ def attach_commands(
             before()
         if error is not None:
             raise error
-        return SimpleNamespace(exit_code=0)
+        return result or runtime_attachment.ExecutionResult(0, "terminal", True, "exited")
 
     monkeypatch.setattr(runtime_attachment, "run_command", run_command)
     return attached

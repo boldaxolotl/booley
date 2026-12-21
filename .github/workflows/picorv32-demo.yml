@@ -42,6 +42,7 @@ on:
       - "src/booley/core/**"
       - "src/booley/data/docker/**"
       - "src/booley/data/edalize/**"
+      - "src/booley/data/scaffold/**"
       - "src/booley/data/__init__.py"
       - "src/booley/eda/**"
       - "src/booley/evidence/**"

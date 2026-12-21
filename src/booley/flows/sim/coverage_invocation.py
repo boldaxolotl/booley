@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from types import MappingProxyType
 
-from booley.config.project_config import TargetFieldMap, lookup_target_section
+from booley.config.coverage_waiver_inputs import parse_coverage_waiver_config
+from booley.config.project_config import (
+    TargetFieldMap,
+    load_test_configuration_field,
+    lookup_target_section,
+)
+from booley.core import booley_dir_parts
+from booley.core.booley_dir import BooleyPaths
+from booley.core.boundary import require_dict
+from booley.core.config_paths import resolve_toml
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.test_runs import TestRun
 from booley.targets.catalog import PreparedTargetSelection, TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, immutable_mapping
 
+from .build_session import SimulationBuildSlotError, project_compile_surface
 from .coverage_json import FrozenJson, freeze_coverage_mapping
 from .coverage_policy import CoverageCriterion
 from .coverage_provenance import coverage_digest, coverage_source_closure
@@ -70,6 +81,27 @@ class CoverageProjectContext:
         )
 
 
+def coverage_project_context(root: Path) -> CoverageProjectContext:
+    data = BooleyPaths.for_checkout(root).checkout_dir
+    config_path = resolve_toml(data)
+    config = tomllib.loads(config_path.read_text()) if config_path.exists() else {}
+    flows = require_dict(config.get("flows", {}), field="flows")
+    sim = require_dict(flows.get("sim", {}), field="flows.sim")
+    if "coverage" in sim or "reset_included" in sim or "custom_main_hooks" in sim:
+        raise ValueError(
+            "Coverage Window/hook controls belong to Target flow_options.booley.coverage"
+        )
+    require_dict(config.get("coverage", {}), field="coverage")
+    waivers = parse_coverage_waiver_config(config)
+    return CoverageProjectContext(
+        root,
+        booley_dir_parts.CONFIG_FOLDER.under(data),
+        load_test_configuration_field(root, "tests"),
+        waiver_config=waivers,
+        skipped_tests=load_test_configuration_field(root, "skip"),
+    )
+
+
 @dataclass(frozen=True)
 class CoverageTargetPlan:
     """One resolved Target, before invocation paths or execution are allocated."""
@@ -84,6 +116,8 @@ class CoverageTargetPlan:
     criterion_key: str = ""
     collection_request: CoverageCollectionRequest | None = None
     source_closure: Mapping[str, FrozenJson] = field(default_factory=dict)
+    #: Preflight hashes of every compile input, including dependency ``.core`` files.
+    compile_surface: Mapping[str, str] = field(default_factory=dict)
     recipe_fingerprint: str = ""
     target_fingerprint: str = ""
     invocation_dir: Path | None = None
@@ -206,6 +240,7 @@ def _prepare_target(
         known_targets=tuple(DurableTargetIdentity(item.identity) for item in catalog.list()),
         collection_request=collection,
         source_closure=freeze_coverage_mapping(closure),
+        compile_surface=MappingProxyType(project_compile_surface(catalog.compile_inputs(handle))),
         rtl_candidates=rtl_module_candidates(inspection),
         recipe_fingerprint=coverage_digest(recipe),
         target_fingerprint=coverage_digest(
@@ -266,7 +301,7 @@ def prepare_coverage_invocation(
                 findings.append(finding)
             else:
                 targets.append(plan)
-        except (FuseSocError, ValueError, OSError) as exc:
+        except (FuseSocError, SimulationBuildSlotError, ValueError, OSError) as exc:
             findings.append(_finding("COV_TARGET_INVALID", f"{token}: {exc}"))
     return CoveragePreflightResult(
         None if findings else CoverageInvocationPlan(tuple(targets)), tuple(findings)

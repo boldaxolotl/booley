@@ -95,7 +95,7 @@ def test_a_valid_environment_renders_shell_safe_exports(value: str):
 
 
 def test_preview_of_a_valid_variant_environment_is_shell_safe(tmp_path):
-    from booley.flows.sim.execution import SelectedTestRuns
+    from booley.flows.sim.execution.contract import SelectedTestRuns
     from tests.flows.sim.test_test_run_launch import _inspection, _preview, _project
 
     root = _project(

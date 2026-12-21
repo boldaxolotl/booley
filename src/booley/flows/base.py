@@ -31,16 +31,15 @@ from booley.core.directories import make_directories
 from booley.core.sharing_retry import replace_file
 from booley.flows import builtin_cli, endpoint_cli, endpoint_reporting, job_resources
 from booley.flows.cli_arguments import BuiltinArguments
-from booley.flows.cli_help import SurfaceHelp
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.endpoint_context import EndpointContext
 from booley.flows.endpoint_state import EndpointState
+from booley.flows.flow_inputs import TARGET_HELP
 from booley.flows.invocation import requested_timeout_ms, resolve_timeout_ms
 from booley.flows.job_estimates import JobRequest
 from booley.flows.job_resources import JobResourceMonitor
 from booley.flows.prepared_invocation import OrdinaryRunInvocation, PreparedInvocation
 from booley.flows.request import FlowRequest
-from booley.fusesoc.projected_core_cleanup import sweep_leftovers
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -575,8 +574,29 @@ class FlowMechanics:
 class BooleyFlow(FlowMechanics, EndpointContext):
     """Source-compatible Custom Flow extension with its historical CLI hooks.
 
-    A Custom Flow implements ``_build_command`` and ``_interpret_result``, or
-    overrides ``_run``.
+    A Custom Flow registers its arguments in ``_add_args`` and implements
+    ``_build_command`` and ``_interpret_result``; one that needs more than one
+    subprocess overrides ``_run`` instead. An empty command fails with
+    ``EXIT_ERROR``, "No command to execute". The base owns the timeout,
+    process-tree cleanup, and output capture, and points Python bytecode and
+    pytest caches at runtime storage, so a Flow must not depend on cache files
+    in the source checkout. ``booley.flows.flow_config.flow_section(name,
+    work_dir)`` returns the ``[flows.<name>]`` table.
+
+    Class attributes:
+
+    - ``target_required`` (default ``True``): require ``--target`` on the CLI and
+      ``target`` in the MCP schema. Set ``False`` when the Flow runs both with and
+      without a Target; ``self.args.target`` is then ``""`` when omitted.
+    - ``accepts_target`` (default ``True``): register ``--target``. Set ``False``
+      for a Flow that never operates on a Target, so callers cannot pass a stray
+      one; ``self.args`` then has no ``target``.
+    - ``non_persisting_dry_run`` (default ``False``): when ``True`` and
+      ``self.args.dry_run`` is truthy, skip Job admission, ``build/`` creation,
+      Flow-start state cleanup, and ``report.json``.
+
+    ``--dry-run`` is not inherited. Register it in ``_add_args`` (it then appears
+    over MCP as ``dry_run``) and handle it in ``_build_command`` or ``_run``.
     """
 
     def _memory_admitted(self) -> bool:
@@ -658,17 +678,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
     conventional_families: ClassVar[frozenset[str]] = frozenset()
 
     target_required: bool = False
-    target_help: str = SurfaceHelp(
-        "FuseSoC .core Target name(s) this run applies to. The CLI flag may be "
-        "repeated or its value comma-separated; MCP accepts one comma-separated string. "
-        "List available Targets with `booley targets`. When omitted, exactly one "
-        "eligible Target is selected and announced; zero or multiple eligible Targets "
-        "fail and list the eligible Targets.",
-        cli=(
-            "FuseSoC .core Target name(s) to run. Repeat the flag or separate names "
-            "with commas. List available Targets with `booley targets`."
-        ),
-    )
+    target_help: str = TARGET_HELP
 
     def __init__(self) -> None:
         self._start_invocation()
@@ -946,16 +956,7 @@ class BuiltinFlow(FlowMechanics, EndpointState, Generic[RequestT]):
             self._timeout_ms()
         except BoundaryError as exc:
             return EndpointOutcome(exit_code=EXIT_ERROR, report_text=f"ERROR: {exc}")
-        if not self.args.dry_run:  # a dry run persists nothing; Doctor's plain checks are dry runs
-            self._sweep_leftovers()
         return None
-
-    def _sweep_leftovers(self) -> None:
-        """Delete what older Booley versions left in the Project; a failure only warns."""
-        try:
-            sweep_leftovers(Path(self.args.work_dir))
-        except OSError as exc:
-            logger.warning("Could not remove files older Booley versions left: %s", exc)
 
     def _get_timeout(self) -> int:
         """Return the active work-unit budget in whole seconds."""

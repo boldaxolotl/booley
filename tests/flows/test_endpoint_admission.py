@@ -128,8 +128,10 @@ def _build_harness(kind: str, runtime: Path, monkeypatch: pytest.MonkeyPatch) ->
         monkeypatch.setattr(flow, "run_prepared_simulation", run_prepared_simulation)
 
         def prepare() -> None:
-            from booley.flows.sim.flow import PreparedSimulationEndpoint
-            from booley.flows.sim.record_invocation import SimulationRecordInvocation
+            from booley.flows.sim.flow import (
+                PreparedSimulationEndpoint,
+                SimulationRecordInvocation,
+            )
             from tests.flows.invocation_doubles import prepare_as
 
             invocation = SimulationRecordInvocation(
@@ -646,7 +648,7 @@ def test_over_budget_job_result_carries_the_memory_warning(
 ) -> None:
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import SimulationRecordInvocation
 
     # A 2,000 MiB peak is a 2,500 MiB estimate against the 1,000 MiB budget.
     _seed_history(memory_runtime, ("a", 2000))
@@ -713,10 +715,10 @@ def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) 
         assert context.memory_sizing.warnings == []
 
 
-def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
+def test_reviewer_reserves_fixed_memory_for_one_call(
     memory_runtime: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Reviewer reserves 512 MiB times guide fan-out as an ordinary claim before execution (AC1)."""
+    """Reviewer reserves 512 MiB, for its one call, as an ordinary claim before execution."""
     from booley.specialists.reviewer import ReviewerSpecialist
     from tests.memory_budget_support import pin_budget
 
@@ -728,8 +730,8 @@ def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
 
     cases = [
         (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "spec"], 512.0),
-        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 1024.0),
-        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 1024.0),
+        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 512.0),
+        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 512.0),
         (["--recheck", "prior.json"], 512.0),
     ]
     for args, expected_mb in cases:
@@ -1131,7 +1133,7 @@ def _sized_harness(
     """A harness whose Job is sized from the Resource History: 400 MiB, reserving 500 MiB."""
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
-    from booley.flows.sim.record_invocation import SimulationRecordInvocation
+    from booley.flows.sim.flow import SimulationRecordInvocation
 
     _seed_history(memory_runtime, ("demo", 400))
     sized = lambda _self: (JobRequest(flow="synth", target="demo"),)  # noqa: E731

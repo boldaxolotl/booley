@@ -13,7 +13,7 @@ skim `../../shared/mutation/RUNBOOK.md` before area 1.
   the hand-written oracle beside it in `../../shared/mutation/expected.json`.
 - Tools/host needs: the issued Sandbox with Icarus, Verilator and cocotb; no
   agent CLI credentials are needed. The Flow uses no model.
-- Budget: 8 h total: 375 area minutes plus 105 contingency. Areas run in
+- Budget: 8 h total: 420 area minutes plus 60 contingency. Areas run in
   priority order; log areas not reached as skipped. Run areas sequentially.
   Rerun on Windows only when asked.
 
@@ -21,8 +21,8 @@ skim `../../shared/mutation/RUNBOOK.md` before area 1.
 Follow RUNBOOK.md "Staging": a fresh disposable Project (add it to
 `resources.md`), initialized through the public route, `config/tests.toml`
 installed in the resolved Booley Directory, fixture and initialized files
-committed. Run both baselines first; a failing baseline is a finding, and the
-closest manual state replaces the skipped area.
+committed. Run all four baselines first; a failing baseline is a finding, and
+the closest manual state replaces the skipped area.
 
 ## Mission-specific rules
 - Fixture bytes, the registry and `expected.json` are fixed. A mismatch
@@ -33,8 +33,9 @@ closest manual state replaces the skipped area.
 - Every fault works on a run-owned copy; save the failed output, then restore
   from RUNBOOK.md "Fault files".
 - Run `sim_icarus` by default. Run the one exhaustive `sim_cocotb` run in area
-  2; other areas use `sim_icarus` or a `--scope` subset on `sim_cocotb`, because
-  each Verilator Mutant builds and costs far more.
+  2 and the `kinds_verilator` runs in area 3; other areas use `sim_icarus` or a
+  `--scope` subset on `sim_cocotb`, because each Verilator Mutant builds and
+  costs far more.
 - Follow the doc, not the code. When the report and `docs/user/FLOW-MUTATION.md`
   disagree, that is the finding; say which one you believe.
 
@@ -76,7 +77,34 @@ Try:
 Look for: a missing or extra site, a decoy mutated, a Mutant that does not
 match the report text, deletion text that no longer parses.
 
-### 3. mut-selection — Picking and `--count auto` (~35 min)
+### 3. mut-kinds — Every Mutant kind, and Verilator drops (~45 min)
+Intent: each kind in the doc's operator table plants its documented Mutant, and
+a Verilator Target drops exactly the Mutants whose C++ equals the baseline's or
+a kept Mutant's.
+Try:
+- `--target kinds_icarus --count 34`; compare `mutation-specs.md` with
+  `kinds.operators` as in area 2: unary removal, reduction swaps, operand
+  drops, the `>>>` exchange, the sign cast, enum members with wrap-around, the
+  concatenation swap, the initializer literal, and the `~k` port connection.
+  No `kinds.decoys` entry is mutated. The tally equals
+  `kinds.totals.icarus_exhaustive`: the `MASK` drop is the one survivor, and
+  the equivalent-Mutant note appears.
+- `--target kinds_verilator --count 34`: the run's `report.json` lists the
+  `MASK` drop under `equivalent_dropped` and one Mutant of each
+  `duplicate_pairs` entry under `duplicate_dropped`, naming the other as the
+  one it duplicates (map IDs to sites with the `kinds_icarus` run's
+  `mutation-specs.md`: same scope, same IDs). The report lists none of the
+  three, states that 31 were scored, and has no survivor; the tally equals
+  `kinds.totals.verilator_exhaustive`. Record the Verilator version from the
+  manifest.
+- Compare that version with the one RUNBOOK.md names. If the drops differ,
+  rebuild the Mutants by hand and diff their generated C++ before you call it
+  a bug.
+Look for: a kind missing or extra, a decoy mutated, a drop on an Icarus
+Target, a dropped Mutant listed in the report or scored, a short count the
+report does not explain.
+
+### 4. mut-selection — Picking and `--count auto` (~35 min)
 Intent: selection follows the documented round-robin and sizing.
 Try:
 - `--count 6` takes one Mutant per operator in `operator_order`; `--count 7`
@@ -93,7 +121,7 @@ Try:
 Look for: a wrong operator order, an `auto` count off the oracle, a silent
 shortfall.
 
-### 4. mut-scoring — Tally, threshold and verdict (~50 min)
+### 5. mut-scoring — Tally, threshold and verdict (~50 min)
 Intent: the verdict follows detected counts and the threshold rule.
 Try:
 - Exhaustive `sim_icarus` run: the tally equals `totals.exhaustive`,
@@ -112,7 +140,7 @@ report or the result detail, a Mutant that does not build scored,
 the equivalent note on a run without survivors, an exit code off the verdict
 table.
 
-### 5. mut-timeouts — The hanging Mutant (~40 min)
+### 6. mut-timeouts — The hanging Mutant (~40 min)
 Intent: a Mutant that never finishes counts as detected and says why.
 Try:
 - `--scope rtl/handshake.sv --count 1` on `sim_icarus` and `sim_cocotb`: the
@@ -125,7 +153,7 @@ Try:
 Look for: a hang that stalls the whole run, a timeout counted as not detected
 or as an error, a limit that ignores the baseline.
 
-### 6. mut-scope — What `--scope` accepts (~35 min)
+### 7. mut-scope — What `--scope` accepts (~35 min)
 Intent: the default scope is the Target's own RTL and `--scope` only narrows it.
 Try:
 - The default scope equals `default_scope`: no testbench, vendored or generated
@@ -139,7 +167,7 @@ Try:
 Look for: a rejected entry that still builds, a wrong exit code, a vendored or
 generated file in the default scope.
 
-### 7. mut-failures — Baselines and bad input (~50 min)
+### 8. mut-failures — Baselines and bad input (~50 min)
 Intent: no verdict is invented when the run cannot give one.
 Try:
 - `faults/tests-baseline-fail.toml`: `ERROR`, exit 2, no Mutant run.
@@ -155,7 +183,7 @@ Look for: one inconclusive Mutant (a cocotb run with no result line, a compile
 failure outside the build step) turning a whole run into `ERROR`, a Mutant
 that fails to build counted as detected.
 
-### 8. mut-removed — Retired names fail with a fix hint (~25 min)
+### 9. mut-removed — Retired names fail with a fix hint (~25 min)
 Intent: retired names fail clearly and leave nothing behind.
 Try:
 - `booley flow mutation --steer x` and `--regen-lock` are rejected by the
@@ -168,7 +196,7 @@ Try:
 Look for: a retired flag that is silently accepted, a hint that names a surface
 that does not exist.
 
-### 9. cleanup — Mutation cleanup (~15 min)
+### 10. cleanup — Mutation cleanup (~15 min)
 Reap simulators, restore fault files and the registry, and release the fixture
 Project and its resources in `resources.md`.
 

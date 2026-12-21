@@ -320,7 +320,7 @@ _CLI_VERSION_ALLOWED = (
     "src/booley/data/docker/agent-clis-package.json",
     "src/booley/data/docker/agent-clis-package-lock.json",
     "src/booley/config/gateway.py",
-    "src/booley/runtime/agents/_text_only.py",
+    "src/booley/runtime/agents/_codex_backend.py",
     "docs/internals/GATEWAY.md",
     "CHANGELOG.md",
     "changelog.d/",  # entries become CHANGELOG.md text at release
@@ -405,15 +405,17 @@ case "$1" in
   --version) echo "t3 v9.9.9";;
   policy) test -z "$T3_REFUSE" || exit 77;;
 esac
-# VERSION = "1.2.3.4"
+# {browser}
 """
+_MINIFIED_BROWSER = "WK=`1.2.3.4`,bbe={linux64:{bytes:0x7df8ec9}}"
 _SANDBOX_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local/|etc/t3code))")
 _AGENT_CLI_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local(?:/|\b)|var/lib/|root/))")
 
 
 def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
+    browser = _MINIFIED_BROWSER if case == "minified" else 'VERSION = "1.2.3.4"'
     files: dict[str, tuple[bytes, int]] = {
-        "t3-9.9.9-linux-x64/t3": (_T3_STUB.encode(), 0o755),
+        "t3-9.9.9-linux-x64/t3": (_T3_STUB.format(browser=browser).encode(), 0o755),
         "t3-9.9.9-linux-x64/node_modules/@transcribe-cpp/index.js": (
             b"module.exports = {};\n",
             0o644,
@@ -442,7 +444,7 @@ def _write_t3code_fixture_tarball(tarball: Path, case: str) -> None:
 
 @pytest.mark.skipif(os.name == "nt", reason="the build steps need a POSIX shell")
 @pytest.mark.parametrize(
-    "case", ["good", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
+    "case", ["good", "minified", "checksum", "policy-refused", "missing-gnu", "unexpected-musl"]
 )
 def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> None:
     """Run the shipped install and policy steps against a fixture manifest and tarball."""
@@ -489,13 +491,14 @@ def test_t3code_install_verifies_the_manifest_pin(tmp_path: Path, case: str) -> 
     checked = installed and run(policy) == 0
     assert (installed, checked) == {
         "good": (True, True),
+        "minified": (True, True),
         "checksum": (False, False),
         "policy-refused": (True, False),
         "missing-gnu": (False, False),
         "unexpected-musl": (False, False),
     }[case]
     assert (root / "opt/t3code").exists() == (case != "checksum")
-    if case == "good":
+    if case in ("good", "minified"):
         url = (tmp_path / "url").read_text().strip()
         assert url.endswith("/v9.9.9/t3-9.9.9-linux-x64.tar.gz")
         assert f"1 policy check {policy_file}" in (tmp_path / "t3.log").read_text().splitlines()
@@ -1037,6 +1040,74 @@ def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
         "verible-verilog-format",
         "verible-verilog-lint",
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+@pytest.mark.parametrize(
+    ("dockerfile_name", "marker", "tool", "job_flag", "ref_name"),
+    [
+        pytest.param("base", "Building Yosys", "cmake", "--parallel ", "YOSYS_REF", id="yosys"),
+        pytest.param("base", "Building Icarus", "make", "-j", "ICARUS_REF", id="icarus"),
+        pytest.param("riscv", "Building Spike", "make", "-j", "SPIKE_REF", id="spike"),
+        pytest.param("wheel", "cargo build", "cargo", "--jobs ", None, id="bwave"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("cpus", "mem_kib", "jobs"),
+    [
+        pytest.param(4, 67108864, 4, id="few-cpus"),
+        pytest.param(24, 16252928, 7, id="memory-bound"),
+        pytest.param(8, 1572864, 1, id="floor"),
+    ],
+)
+def test_source_compiles_bound_jobs_by_cpus_and_memory(
+    tmp_path: Path,
+    dockerfile_name: str,
+    marker: str,
+    tool: str,
+    job_flag: str,
+    ref_name: str | None,
+    cpus: int,
+    mem_kib: int,
+    jobs: int,
+) -> None:
+    """Issue #7754: one job per CPU, at most one per 2 GiB of MemTotal, at least one."""
+    dockerfile = (_DOCKER_DIR / f"Dockerfile.{dockerfile_name}").read_text(encoding="utf-8")
+    body = next(
+        i.value
+        for i in logical_instructions(dockerfile)
+        if i.keyword == "RUN" and marker in i.value
+    )
+    root, stubs, meminfo = tmp_path / "root", tmp_path / "stubs", tmp_path / "meminfo"
+    (root / "tmp").mkdir(parents=True)
+    stubs.mkdir()
+    meminfo.write_bytes(f"MemTotal:       {mem_kib} kB\n".encode())
+    _write_stub(stubs, "nproc", f"echo {cpus}")
+    _write_stub(stubs, "apt-get", "exit 0")
+    _write_stub(stubs, "booley-retry", 'exec "$@"')
+    _write_stub(
+        stubs,
+        "git",
+        'case "$1" in init) mkdir -p "$2"; : > "$2/autoconf.sh"; '
+        'echo "#!/bin/sh" > "$2/configure"; chmod +x "$2/configure";; '
+        'rev-parse) echo "$REF";; esac',
+    )
+    build = PathToolFake(stubs, tool)
+    if tool == "cmake":
+        build.answer("--build", returncode=97)  # configure succeeds, the compile stops
+        build.answer()
+    else:
+        build.answer(returncode=97)
+    env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"}
+    if ref_name:
+        env[ref_name] = env["REF"] = dockerfile_syntax.argument_default(dockerfile, ref_name)
+    script = _REWRITE_PATHS.sub(str(root), body).replace("/proc/meminfo", str(meminfo))
+
+    result = run_bounded_child(["sh", "-c", script], env=env, check=False)
+
+    assert result.returncode == 97, result.stderr
+    assert f" {job_flag}{jobs} " in f" {' '.join(build.calls()[-1].args)} "
+    assert f"Using {jobs} compiler jobs" in result.stdout
 
 
 def _setup_spike_build_stubs(

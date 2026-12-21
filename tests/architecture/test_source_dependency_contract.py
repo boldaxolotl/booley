@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.sim import record
+from booley.flows.sim import execution, record
 from booley.flows.sim.record import codec, model
 from tests.architecture import booley_contract, import_graph, test_private_name_ratchet
 from tests.architecture import contract as contract_module
@@ -41,12 +41,25 @@ _SIMULATION_RECORD_SCAN = "simulation-record-storage-types"
 _TARGET_SCAN = "target-mechanics"
 _RECORD_PACKAGE_IMPORT_SCAN = "simulation-record-package-imports"
 _FUNCTION_SCAN = "defined-functions"
+_EXECUTION_PACKAGE_IMPORT_SCAN = "simulation-execution-package-imports"
+_EXECUTION_PACKAGE = "booley.flows.sim.execution"
+_SIMULATION_PACKAGE = "booley.flows.sim"
 _RETIRED_REEXPORT_SHIM_SCAN = "retired-reexport-shim-imports"
 _RETIRED_SHIM_SHORTS = (
     "eda.config",
     "flows.execution",
+    "flows.sim.coverage_acceptance",
+    "flows.sim.coverage_flow_context",
+    "flows.sim.coverage_patch",
     "flows.sim.coverage_point_query",
+    "flows.sim.coverage_progress",
     "flows.sim.coverage_record_store",
+    "flows.sim.execution.pre_sim_reporting",
+    "flows.sim.execution.pre_sim_turn",
+    "flows.sim.execution.telemetry",
+    "flows.sim.record.facts",
+    "flows.sim.record.pre_sim_collection",
+    "flows.sim.record_invocation",
     "flows.synth.profiles",
     "harness.setup.plan",
     "runtime.checkout_role",
@@ -77,6 +90,7 @@ def production_source() -> SourceTreeAnalysis:
             _SIMULATION_RECORD_SCAN: _simulation_record_storage_scan,
             _TARGET_SCAN: _target_mechanics_scan,
             _RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports,
+            _EXECUTION_PACKAGE_IMPORT_SCAN: _simulation_execution_package_imports,
             _FUNCTION_SCAN: _defined_functions,
             _RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan,
         },
@@ -657,6 +671,19 @@ def _simulation_record_package_imports(module: SourceModule, tree: ast.Module) -
     ]
 
 
+def _simulation_execution_package_imports(module: SourceModule, tree: ast.Module) -> list[str]:
+    """Names a module outside Simulation imports from the execution package."""
+    if module.name == _SIMULATION_PACKAGE or module.name.startswith(f"{_SIMULATION_PACKAGE}."):
+        return []
+    return [
+        alias.name
+        for node in ast.walk(tree)
+        if isinstance(node, ast.ImportFrom)
+        and _resolved_import_from(module.name, module.is_package, node) == _EXECUTION_PACKAGE
+        for alias in node.names
+    ]
+
+
 def _defined_functions(_module: SourceModule, tree: ast.Module) -> list[str]:
     return [
         node.name
@@ -679,6 +706,15 @@ def test_simulation_record_package_exports_only_names_something_imports(
     }
 
     assert sorted(set(record.__all__) - imported) == []
+
+
+def test_simulation_execution_package_exports_only_what_other_packages_import(
+    production_source: SourceTreeAnalysis,
+) -> None:
+    """D42 makes the package the interface other packages use; an export needs such a user."""
+    imported = set(production_source.findings(_EXECUTION_PACKAGE_IMPORT_SCAN))
+
+    assert sorted(set(execution.__all__) - imported) == []
 
 
 def test_contract_docstring_names_only_existing_functions(
@@ -1479,6 +1515,7 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
     {
         "claude_cli_fake.py",
         "codex_cli_fake.py",
+        "conftest.py",
         "harness/test_agent.py",
         "harness/test_agent_backend.py",
         "harness/test_auth_policy.py",
@@ -1487,17 +1524,25 @@ _AGENTS_TEST_INTERNAL_ALLOWLIST = frozenset(
         "harness/test_cost.py",
         "harness/test_developer_probe_isolation.py",
         "harness/test_doctor.py",
+        "harness/test_doctor_deep_execution.py",
         "harness/test_gateway_auth_reporting.py",
+        "harness/test_gateway_model_pin.py",
+        "harness/test_mcp_config.py",
         "harness/test_prompt_artifacts.py",
         "harness/test_text_only_agent.py",
         "harness/test_transcript_rotation.py",
         "harness/test_web_isolation.py",
         "mcp_tools/test_coverage_analyst.py",
+        "mcp_tools/test_reviewer_recheck.py",
         "mcp_tools/test_specialist.py",
+        "runtime/test_agent_errors.py",
+        "runtime/test_agent_execution.py",
         "runtime/test_codex_gateway_per_cli.py",
         "runtime/test_codex_gateway_spawn.py",
         "runtime/test_execution_ports.py",
         "runtime/test_private_codex_home_contract.py",
+        "smoke/test_codex_text_only_smoke.py",
+        "test_mcp_server.py",
     }
 )
 
@@ -1532,6 +1577,19 @@ def test_agents_subpackage_owns_agent_modules_behind_narrow_facade(
     ]
     assert not external_internal_imports, (
         f"Production code imports internal {_AGENTS_PREFIX} submodules: {external_internal_imports}"
+    )
+
+    used_outside = {
+        name
+        for dep in production_source.dependencies
+        if not (dep.source == _AGENTS_PREFIX or dep.source.startswith(f"{_AGENTS_PREFIX}."))
+        and dep.target == _AGENTS_PREFIX
+        for name in dep.names
+    }
+    assert set(exported) == used_outside, (
+        f"{_AGENTS_PREFIX} __all__ must list exactly the names production code outside it imports: "
+        f"unused={sorted(set(exported) - used_outside)}, "
+        f"missing={sorted(used_outside - set(exported))}"
     )
 
     test_internal = _files_importing_internal_subpackage_submodules(_TESTS_ROOT, _AGENTS_PREFIX)

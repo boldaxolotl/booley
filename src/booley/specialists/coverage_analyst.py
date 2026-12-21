@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from claude_agent_sdk import ClaudeSDKError
+from pydantic import BaseModel, Field
 
 from booley.core.boundary import require_dict
 from booley.core.models import AgentCallParams, AgentResult
@@ -30,7 +31,7 @@ from booley.flows.sim.coverage_evidence import decode_coverage_evidence_audit
 from booley.flows.sim.coverage_point_query_contract import CoveragePointQuery
 from booley.flows.sim.coverage_record import CoverageRecord
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
-from booley.flows.sim.record.projection import SIMULATION_PROJECTION_SCHEMA
+from booley.flows.sim.record import SIMULATION_PROJECTION_SCHEMA
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.terminal_progress import sanitize
 from booley.mcp.base import EXIT_ERROR, EXIT_SUCCESS, McpToolResult
@@ -51,9 +52,18 @@ from booley.runtime.owned_scratch import owned_tempdir
 
 from .coverage_analysis import CoverageAnalysisReport, CoverageAnalyzer, CoverageModelResult
 from .coverage_analysis_schema import coverage_analysis_model_schema
-from .specialist import Specialist
+from .specialist import INSTRUCTION_HELP, Specialist
 
 logger = logging.getLogger(__name__)
+
+_RECORD_HELP = "Exact canonical coverage.json path"
+
+
+class CoverageAnalystInput(BaseModel):
+    """The ``coverage_analyst`` inputs served over MCP."""
+
+    record: str = Field(description=_RECORD_HELP)
+    instruction: str = Field("", description=INSTRUCTION_HELP)
 
 
 class _CoverageProviderError(Exception):
@@ -95,9 +105,7 @@ class CoverageAnalystSpecialist(Specialist):
         super().__init__()
 
     def _add_agent_args(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--record", type=Path, required=True, help="Exact canonical coverage.json path"
-        )
+        parser.add_argument("--record", type=Path, required=True, help=_RECORD_HELP)
 
     def coverage_analyst(
         self, coverage_record: Path, instruction: str = ""
@@ -262,7 +270,7 @@ class CoverageAnalystSpecialist(Specialist):
 
     def _run(self) -> McpToolResult:
         try:
-            report = self._analyze_path(self.args.record, self.args.instruction)
+            report = self._analyze_path(Path(self.args.record), self.args.instruction)
         except ContextExhaustedError as exc:
             return McpToolResult(
                 exit_code=EXIT_ERROR,

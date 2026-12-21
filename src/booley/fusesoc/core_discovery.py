@@ -1,7 +1,7 @@
 """Discover and read the project's authored ``.core`` files.
 
-Finds every authored ``.core`` under the Project Root (skipping build trees,
-the Booley Directory, and projected cores), reads one into a YAML document,
+Finds every authored ``.core`` under the Project Root (skipping build trees
+and the Booley Directory), reads one into a YAML document,
 detects static setup hazards, fingerprints the set into the Target catalog's snapshot id, plans
 the core library FuseSoC setup scans, and reads per-Target fields from a core
 document. Data-only: no FuseSoC CLI runs here.
@@ -19,8 +19,8 @@ from typing import Any
 import yaml
 from fusesoc.utils import yaml_read as fusesoc_yaml_read
 
+from booley.core import doctor_selftest
 from booley.core.booley_dir import BOOLEY_DIR_NAME
-from booley.fusesoc.projected_core_cleanup import PROJECTED_CORE_PREFIX
 from booley.targets.domain import FuseSocError
 from booley.targets.selection import vlnv_key as _vlnv_key
 
@@ -135,9 +135,21 @@ def discover_cores(project_root: Path | str) -> list[Path]:
     FuseSoC's own library-scanner convention, so vendored third-party cores
     (with their unresolvable deps and colliding Target names) stay out of the
     project's selectable Targets.
+
+    Doctor's lint fail-path self-test also gets its packaged cores, listed last.
     """
     root = Path(project_root)
-    return sorted(_scan_core_root(root, root / BOOLEY_DIR_NAME))
+    cores = sorted(_scan_core_root(root, root / BOOLEY_DIR_NAME))
+    for extra in _doctor_fixture_roots():
+        cores += sorted(_scan_core_root(extra, extra / BOOLEY_DIR_NAME))
+    return cores
+
+
+def _doctor_fixture_roots() -> tuple[Path, ...]:
+    """Return the packaged cores roots this process's Doctor self-test adds."""
+    if not doctor_selftest.lint_fixture_requested(os.environ):
+        return ()
+    return (doctor_selftest.lint_fixture_root(),)
 
 
 def target_snapshot_id(project_root: Path | str) -> str:
@@ -209,7 +221,10 @@ def _core_library_ignored_dirs(root: Path) -> frozenset[str]:
 def prepare_core_library_plan(project_root: Path | str) -> CoreLibraryPlan:
     """Describe the FuseSoC library view for one Project."""
     root = Path(project_root).resolve()
-    return CoreLibraryPlan((root,), (_core_library_ignored_dirs(root),))
+    extra = _doctor_fixture_roots()
+    return CoreLibraryPlan(
+        (root, *extra), (_core_library_ignored_dirs(root), *(frozenset[str]() for _ in extra))
+    )
 
 
 def core_setup_hazards(project_root: Path | str) -> list[CoreSetupHazard]:
@@ -312,8 +327,6 @@ def _scan_core_root(root: Path, skip: Path) -> list[Path]:
         for name in filenames:
             if not name.endswith(".core"):
                 continue
-            if name.startswith(PROJECTED_CORE_PREFIX):
-                continue  # generated view; authoritative copy is scanned separately
             cores.append(directory / name)
     return cores
 

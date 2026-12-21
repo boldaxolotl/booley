@@ -27,7 +27,7 @@ A fresh Windows has no Python, only Microsoft Store shortcuts named `python`
 and `py`. Install Python first, for example with
 `winget install Python.Python.3.13`, then open a new terminal. You need no
 Ubuntu and no EDA tools on Windows; see
-[Windows support](FEATURES.md#windows-support).
+[Windows support](#windows-support).
 
 </details>
 
@@ -80,6 +80,13 @@ during the build (47 GiB with RISC-V). The finished image takes about 4 GB
 too full; it never deletes images, caches, or your data. Set
 `BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1` on one command to skip the check.
 
+**Memory.** A local image build that compiles EDA tools from source needs
+about 2 GiB of memory per compiler job. Verilator always compiles with 4
+jobs. The other compile steps run one job per CPU, but no more jobs than the
+memory Docker sees allows at 2 GiB each, and at least one; with less memory
+they use fewer jobs and take longer. On Windows, that memory is the memory of
+Docker Desktop's WSL2 VM.
+
 **Build time.** A local image build can take over an hour.
 Booley stops a build after 7200 seconds (2 hours); set
 `BOOLEY_IMAGE_BUILD_TIMEOUT` to a larger number of seconds to allow more.
@@ -88,7 +95,7 @@ Booley stops a build after 7200 seconds (2 hours); set
 <summary>On Windows</summary>
 
 A local image build can take longer on Windows. See
-[Windows support](FEATURES.md#windows-support).
+[Windows support](#windows-support).
 
 </details>
 
@@ -98,6 +105,20 @@ A local image build can take longer on Windows. See
 record it (the only edit Booley makes to that file), or write the file yourself
 and run Host Bootstrap again. See
 [Host configuration](SANDBOX.md#host-configuration-configtoml).
+
+## Windows support
+
+Most open-source EDA tools are built for Linux, and building Verilator or Yosys
+on Windows is a project of its own. Booley runs from a native Windows checkout
+with Docker Desktop: every EDA tool runs inside the Sandbox, so you don't build
+them on Windows or install Ubuntu. A WSL-hosted checkout is an optional
+advanced workflow, not a requirement.
+
+EDA runs can be slower than on Linux, because the container reads your
+checkout through a Windows bind mount, and local image builds take longer.
+The `fpga` Flow doesn't run on Windows: it needs a Vivado installed on a Linux
+host; see
+[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
 
 ## Next
 

@@ -19,7 +19,6 @@ from typing import Any, Protocol, cast
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.directories import make_directories
-from booley.core.file_hash import file_sha256
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim.backends.shared import RunTerminationKind, SimulationFailureKind
 from booley.flows.sim.build_session import (
@@ -29,6 +28,10 @@ from booley.flows.sim.build_session import (
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
 from booley.flows.sim.coverage_json import FrozenJson, content_digest
+from booley.flows.sim.coverage_provenance import (
+    CoverageSourceDriftError,
+    validate_coverage_sources,
+)
 from booley.flows.sim.coverage_record import CoverageFinding, CoverageRun
 from booley.flows.sim.coverage_sqlite import SQLITE_POINT_STORE_NAME
 from booley.flows.sim.coverage_transaction import (
@@ -53,7 +56,7 @@ from booley.flows.sim.execution.freshness import (
     ArtifactValidationError,
     validate_fresh_artifact,
 )
-from booley.flows.sim.record_files import record_reference
+from booley.flows.sim.record_files import record_reference, stream_digest
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
@@ -163,10 +166,14 @@ class _CapturingExecution:
     """Capture the exact collector-built simulator before its first run."""
 
     def __init__(
-        self, delegate: AuthenticatedSimulationExecutionPort, ready: Callable[[float], _Launch]
+        self,
+        delegate: AuthenticatedSimulationExecutionPort,
+        ready: Callable[[float], _Launch],
+        check_sources: Callable[[], None],
     ):
         self._delegate = delegate
         self._ready = ready
+        self._check_sources = check_sources
         self.launch: _Launch | None = None
         self.build_result: SimulationBuildResult | None = None
         self.build_elapsed = 0.0
@@ -178,11 +185,14 @@ class _CapturingExecution:
             return self._build_and_capture(request)
 
     def _build_and_capture(self, request: SimulationBuildRequest) -> SimulationBuildResult:
+        self._check_sources()
         started = time.monotonic()
         try:
             result = self._delegate.build(request)
         except OSError as exc:
             result = SimulationBuildResult(False, str(exc), infrastructure_error=True)
+        # Whatever the build's verdict, it must have compiled what Preflight fingerprinted.
+        self._check_sources()
         self.build_elapsed = time.monotonic() - started
         self.build_result = result
         if result.success and result.collector == PINNED_VERILATOR:
@@ -197,6 +207,24 @@ class _CapturingExecution:
 
     def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
         return self._delegate.command(request)
+
+
+def _source_drift_refusal(plan: CoverageTargetPlan) -> None:
+    """Refuse a coverage Job whose Target changed between Preflight and its build."""
+    try:
+        validate_coverage_sources(plan)
+    except CoverageSourceDriftError as exc:
+        raise CoverageAggregateError(
+            str(exc),
+            {
+                "target": plan.handle.selector,
+                "passed": None,
+                "simulation": "not_run",
+                "collection": "infrastructure_error",
+                "evaluation": "not_requested" if plan.criterion is None else "blocked",
+                "changed_source": exc.path,
+            },
+        ) from exc
 
 
 def _raise_if_coverage_aborted(
@@ -667,6 +695,7 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             lambda elapsed: _capture_shared_coverage_ready(
                 request, directory, attempt, execution, elapsed, captured_doc
             ),
+            check_sources=lambda: _source_drift_refusal(self._plan(request)),
         )
         with _carried_failures():
             _, failure = build_collection(self._collection_request(request), capturing)
@@ -806,7 +835,13 @@ def _capture_shared_coverage_ready(
     )
     artifacts = capture_bundle_evidence(paths, source_root, directory, request_workload(request))
     result, bundle = publish_ready_build_result(
-        request, directory, attempt, artifacts, execution_ref, elapsed
+        request,
+        directory,
+        attempt,
+        artifacts,
+        execution_ref,
+        elapsed,
+        generation=execution.pin_generation(directory),
     )
     return _Launch(verified_before_launch(directory, result, bundle), ())
 
@@ -1144,7 +1179,7 @@ def _verified_kept_file(root: Path, relative: str, digest: str) -> Path:
     except ArtifactValidationError as exc:
         error.__cause__ = exc
         raise _LaunchCarrierError(str(error)) from error
-    if f"sha256:{file_sha256(evidence.path)}" != digest:
+    if stream_digest(evidence.path)[1] != digest:
         raise _LaunchCarrierError(str(error)) from error
     return evidence.path
 

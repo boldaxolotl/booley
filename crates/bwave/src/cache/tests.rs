@@ -13,13 +13,20 @@ use super::grid::{
     checked_cycle_base, edge_on_multi_bit_only, sampled_event_runs, sampled_events,
     union_cycle_runs, value_at_tick,
 };
-use super::queries::diff::resolve_time_to_tick;
-use super::queries::distance::{distance_summary, pair_summary, sampled_pair_segments};
+use super::queries::diff::{diff_result, resolve_time_to_tick};
+use super::queries::distance::{
+    distance_result, distance_summary, pair_summary, sampled_pair_segments, DistanceResult,
+};
+use super::queries::find::{find_result, FindResult};
 use super::queries::list::{list_result, ListResult};
-use super::queries::stats::scan_stats;
+use super::queries::sample::sample_result;
+use super::queries::snapshot::{value_result, ValueResult};
+use super::queries::stats::{scan_stats, stats_result};
+use super::queries::stuck::stuck_result;
 use super::queries::trace::{signal_result, SignalResult};
-use super::render::{render, QueryResult};
-use super::streams::{resolve_radix_map, stored_scope_prefix};
+use super::queries::wave::{wave_result, WaveResult};
+use super::render::{render, Failed, QueryResult, TextResult};
+use super::streams::{resolve_radix_map, resolve_streams, stored_scope_prefix};
 use super::*;
 #[test]
 fn time_token_phase_checked_grid_overflow() {
@@ -362,7 +369,7 @@ $enddefinitions $end
     assert_eq!(cache.signals[0].group_id, cache.signals[1].group_id);
     assert_ne!(cache.signals[0].group_id, cache.signals[2].group_id);
     // '*' keeps the LAST alias of each group plus the distinct signal
-    let matched = cache.match_signals(&["*".to_string()]);
+    let matched = cache.match_signals(&["*".to_string()]).expect("valid glob");
     assert_eq!(matched.len(), 2);
     assert_eq!(cache.signals[matched[0]].name, "tb.sig_b");
     assert_eq!(cache.signals[matched[1]].name, "tb.other");
@@ -532,6 +539,7 @@ fn relative_glob_selects_list_tree_signals() {
     let names = |pattern: &str| -> Vec<String> {
         cache
             .match_signals(&[pattern.to_string()])
+            .expect("valid glob")
             .into_iter()
             .map(|i| cache.signals[i].name.clone())
             .collect()
@@ -891,11 +899,17 @@ b0001 !
         ],
         ..Default::default()
     };
-    let bank = VirtualBank::new(&cache, &cfg);
+    let bank = VirtualBank::try_new(&cache, &cfg).expect("valid virtuals");
     assert_eq!(bank.names(), &["helper".to_string(), "v".to_string()]);
     assert!(bank.entries.get().is_none());
 
-    let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+    let selection = resolve_streams(
+        &cache,
+        &bank,
+        &["tb.bus".into(), "v".into()],
+        &mut Diagnostics::default(),
+    )
+    .expect("valid patterns");
     assert_eq!(selection.streams.len(), 2);
     let stored_stream = selection.streams[0];
     let virtual_stream = selection.streams[1];
@@ -989,8 +1003,14 @@ bzzzz !
         ],
         ..Default::default()
     };
-    let bank = VirtualBank::new(&cache, &cfg);
-    let selection = select_streams(&cache, &bank, &["tb.bus".into(), "v".into()], false);
+    let bank = VirtualBank::try_new(&cache, &cfg).expect("valid virtuals");
+    let selection = resolve_streams(
+        &cache,
+        &bank,
+        &["tb.bus".into(), "v".into()],
+        &mut Diagnostics::default(),
+    )
+    .expect("valid patterns");
 
     assert_eq!(
         evaluate_streams_at_tick(&cache, &selection.streams, 10, Some(10)),
@@ -1343,6 +1363,508 @@ fn list_result_renders_text_and_json() {
 }
 
 #[test]
+fn value_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let run = |cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<ValueResult, Failed<ValueResult>> =
+            value_result(&cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "clk"]),
+        signal_radixes: vec![("data".to_string(), Radix::Dec)],
+        at_time: Some(2),
+        at_str: Some("2".to_string()),
+        at_time_is_cycle: true,
+        ..Default::default()
+    };
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert!(diagnostics.lines(true).is_empty());
+    let result = result.ok().expect("valid query");
+    let rows = format!(
+        "# Snapshot at cycle 2\n{:<40} = 1\n{:<40} = 10\n",
+        "clk", "data[7:0]"
+    );
+    assert_eq!(rendered(result, false), (rows, String::new()));
+
+    cfg.json_format = true;
+    let (out, err) = rendered(run(&cfg).1.ok().expect("valid query"), true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "value");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "tb",
+            "mode": "sync",
+            "at": 2,
+            "at_unit": "cycle",
+            "target_tick": 25,
+            "sample_tick": 25,
+            "time_label": "cycle 2",
+            "signals": [
+                {"name": "clk", "value": "1"},
+                {"name": "data[7:0]", "value": "A"},
+            ],
+        })
+    );
+    assert_eq!(json["warnings"], serde_json::json!([]));
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+    assert_eq!(json["clock_regularity"]["clock"], "tb.clk");
+
+    cfg.patterns = owned(&["nomatch"]);
+    cfg.at_time = Some(1);
+    cfg.at_str = Some("1".to_string());
+    // A total miss is an error that still carries the empty JSON result.
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = run(&cfg).1
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let (out, err) = rendered(*empty, true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "scope_prefix": "",
+            "mode": "sync",
+            "at": 1,
+            "at_unit": "cycle",
+            "target_tick": 0,
+            "sample_tick": null,
+            "time_label": "",
+            "signals": [],
+        })
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!(["no signals match pattern"])
+    );
+    cfg.patterns = owned(&["data"]);
+    cfg.at_time = Some(9);
+    cfg.at_str = Some("9".to_string());
+    let (diagnostics, result) = run(&cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    assert_eq!(
+        result.err().expect("past the end").error.lines(),
+        [
+            "ERROR: value time 9 is beyond simulation range",
+            "HINT: did you mean --at 9t --async? In sync mode, --at selects a clock cycle \
+             (0..2). Simulation time range: 15ns..30ns",
+        ]
+    );
+
+    cfg.async_mode = true;
+    cfg.at_time_is_cycle = false;
+    let error_lines = |cfg: &ExtractConfig| run(cfg).1.err().expect("query error").error.lines();
+    for (time, line) in [
+        (-1, "ERROR: value time -1 is outside simulation range"),
+        (99, "ERROR: value time 99 is beyond simulation range"),
+    ] {
+        cfg.at_time = Some(time);
+        cfg.at_str = Some(time.to_string());
+        assert_eq!(error_lines(&cfg), [line]);
+    }
+
+    cfg.virtual_defs = owned(&["v=nosuch"]);
+    assert_eq!(
+        error_lines(&cfg),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+}
+
+/// `tb.clk` rises every 10ns up to 75ns; the 100-bit `tb.bus` drops from all
+/// ones to 1 at 40ns.
+const WAVE_VCD: &str = "\
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$var wire 100 # bus [99:0] $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+b1111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111111 #
+#5
+1!
+#10
+0!
+#15
+1!
+#20
+0!
+#25
+1!
+#30
+0!
+#35
+1!
+#40
+0!
+b0000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001 #
+#45
+1!
+#50
+0!
+#55
+1!
+#60
+0!
+#65
+1!
+#70
+0!
+#75
+1!
+";
+
+#[test]
+fn wave_result_renders_text_and_json() {
+    let cache = build_cache(WAVE_VCD);
+    let base = ExtractConfig {
+        wave_mode: true,
+        patterns: owned(&["*"]),
+        ..Default::default()
+    };
+    let run = |cache: &ColumnCache, cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<WaveResult, QueryError> = wave_result(cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let text = |cache: &ColumnCache, cfg: &ExtractConfig| {
+        rendered(run(cache, cfg).1.expect("valid query"), false)
+    };
+    let json = |cache: &ColumnCache, cfg: &ExtractConfig| {
+        let cfg = ExtractConfig {
+            json_format: true,
+            ..cfg.clone()
+        };
+        let (out, err) = rendered(run(cache, &cfg).1.expect("valid query"), true);
+        let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+        assert_eq!(json["command"], "wave");
+        (json, err)
+    };
+    let note = "# NOTE: values elided to 24 chars (bus[99:0]) \u{2014} use `value --at CYCLE` \
+                or `signal` for full width\n";
+
+    // Elided cells in text, raw values in JSON.
+    assert_eq!(
+        run(&cache, &base).0.lines(false),
+        ["# reset: none detected; no cycles skipped"]
+    );
+    let (out, err) = text(&cache, &base);
+    assert_eq!(
+        out,
+        concat!(
+            "    cycle                         1                         2                         3                         4  5  6  7  8\n",
+            "      clk                         1                         1                         1                         1  1  1  1  1\n",
+            "bus[99:0]  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  1  1  1  1\n",
+        )
+    );
+    assert_eq!(err, format!("# scope: tb\n{note}# 2 signals, 8 columns\n"));
+    let (envelope, err) = json(&cache, &base);
+    assert_eq!(err, "# scope: tb\n");
+    let data = &envelope["data"];
+    assert_eq!(data["mode"], "sync");
+    assert_eq!(
+        data["columns"],
+        serde_json::json!(["1", "2", "3", "4", "5", "6", "7", "8"])
+    );
+    assert_eq!(
+        data["ticks"],
+        serde_json::json!([5, 15, 25, 35, 45, 55, 65, 75])
+    );
+    assert_eq!(data["names"], serde_json::json!(["clk", "bus[99:0]"]));
+    assert_eq!(data["values"][1][0], "F".repeat(25));
+    assert_eq!(data["values"][1][4], "1");
+
+    // RLE keeps the marker's column.
+    let rle = ExtractConfig {
+        wave_rle: true,
+        markers: vec![("go".to_string(), 3)],
+        ..base.clone()
+    };
+    let (out, err) = text(&cache, &rle);
+    assert_eq!(
+        out,
+        concat!(
+            "                                                                 go      \n",
+            "    cycle                            1                            3     5\n",
+            "      clk                          1×2                          1×2   1×4\n",
+            "bus[99:0]   FFFFFFFFFFF..FFFFFFFFFFF×2   FFFFFFFFFFF..FFFFFFFFFFF×2   1×4\n",
+        )
+    );
+    assert_eq!(err, format!("# scope: tb\n{note}# 2 signals, 3 columns\n"));
+    // JSON ignores RLE: every column, raw values.
+    let data = &json(&cache, &rle).0["data"];
+    assert_eq!(data["columns"].as_array().map(Vec::len), Some(8));
+    assert_eq!(data["values"][1][0], "F".repeat(25));
+
+    // An async marker adds a column where nothing changes.
+    let marked = ExtractConfig {
+        async_mode: true,
+        markers: vec![("q".to_string(), 12)],
+        ..base.clone()
+    };
+    let (out, _) = text(&cache, &marked);
+    assert_eq!(
+        out,
+        concat!(
+            "                                                                                                                q                                                                                                                                                                  \n",
+            "     time                         0                         5                        10                        12                        15                        20                        25                        30                        35  40  45  50  55  60  65  70  75\n",
+            "      clk                         0                         1                         0                         0                         1                         0                         1                         0                         1   0   1   0   1   0   1   0   1\n",
+            "bus[99:0]  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF  FFFFFFFFFFF..FFFFFFFFFFF   1   1   1   1   1   1   1   1\n",
+        )
+    );
+    let (envelope, _) = json(&cache, &marked);
+    assert_eq!(envelope["data"]["mode"], "async");
+    assert_eq!(envelope["data"]["columns"][3], "12");
+    assert_eq!(envelope["data"]["ticks"][3], 12);
+
+    // An empty window reports before the envelope.
+    let empty = ExtractConfig {
+        time_min: 50,
+        time_max: Some(60),
+        ..base.clone()
+    };
+    let no_data = "# scope: tb\n# No data in range\n";
+    assert_eq!(text(&cache, &empty), (String::new(), no_data.to_string()));
+    let (envelope, err) = json(&cache, &empty);
+    assert_eq!(err, no_data);
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({"mode": "sync", "columns": [], "ticks": [], "names": [], "values": []})
+    );
+    assert_eq!(envelope["warnings"], serde_json::json!([]));
+
+    // The long-wave hint and the column limit.
+    let mut vcd = String::from(
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+         $upscope $end\n$enddefinitions $end\n",
+    );
+    for half in 0..420 {
+        vcd.push_str(&format!("#{}\n{}!\n", 5 * half, half % 2));
+    }
+    let long = build_cache(&vcd);
+    let hint =
+        |n: usize| format!("# hint: {n} columns \u{2014} pass --rle to collapse identical runs\n");
+    let (_, err) = text(&long, &base);
+    assert_eq!(
+        err,
+        format!("# scope: tb\n{}# 1 signals, 210 columns\n", hint(210))
+    );
+    assert_eq!(json(&long, &base).1, "# scope: tb\n");
+
+    let limit = |n: usize| format!("# WARNING: limit ({n}) reached, output truncated");
+    let cut = ExtractConfig {
+        async_mode: true,
+        max_lines: 300,
+        ..base.clone()
+    };
+    let (envelope, err) = json(&long, &cut);
+    assert_eq!(err, format!("# scope: tb\n{}\n{}", limit(300), hint(300)));
+    assert_eq!(envelope["warnings"], serde_json::json!([]));
+
+    let cut = ExtractConfig {
+        max_lines: 205,
+        ..base.clone()
+    };
+    let diagnostics = run(&long, &cut).0;
+    assert!(diagnostics.lines(false).contains(&limit(205).as_str()));
+    assert!(diagnostics.lines(true).is_empty());
+    let (envelope, err) = json(&long, &cut);
+    assert_eq!(err, "# scope: tb\n");
+    assert_eq!(envelope["warnings"], serde_json::json!([]));
+
+    let miss = ExtractConfig {
+        patterns: owned(&["nosuch"]),
+        ..base.clone()
+    };
+    assert!(matches!(
+        run(&cache, &miss).1,
+        Err(QueryError::NoSignalMatch { .. })
+    ));
+}
+
+#[test]
+fn find_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let run = |cfg: &ExtractConfig| {
+        let mut diagnostics = Diagnostics::default();
+        let result: Result<FindResult, Failed<FindResult>> =
+            find_result(&cache, cfg, &mut diagnostics);
+        (diagnostics, result)
+    };
+    let text = |cfg: &ExtractConfig| rendered(run(cfg).1.ok().expect("valid query"), false);
+    let json = |cfg: &ExtractConfig| {
+        let cfg = ExtractConfig {
+            json_format: true,
+            ..cfg.clone()
+        };
+        let (out, err) = rendered(run(&cfg).1.ok().expect("valid query"), true);
+        assert_eq!(err, "");
+        let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+        assert_eq!(json["command"], "find");
+        json
+    };
+    let pair = |out: &str, err: &str| (out.to_string(), err.to_string());
+
+    let rising = ExtractConfig {
+        find_pattern: Some("clk".to_string()),
+        find_value: Some("rising".to_string()),
+        async_mode: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&rising),
+        pair(
+            "5 clk 1\n15 clk 1\n25 clk 1\n",
+            "# scope: tb\n# 3 matches found\n"
+        )
+    );
+    let first = ExtractConfig {
+        first_match: true,
+        ..rising.clone()
+    };
+    assert_eq!(text(&first), pair("5 clk 1\n", "# scope: tb\n"));
+    let data = json(&first)["data"].clone();
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["first_only"], true);
+    assert_eq!(
+        data["matches"],
+        serde_json::json!([{"time": 5, "name": "clk", "value": "1"}])
+    );
+    let count = ExtractConfig {
+        count_only: true,
+        ..rising.clone()
+    };
+    assert_eq!(text(&count), pair("3\n", "# scope: tb\n"));
+    let data = json(&count)["data"].clone();
+    assert_eq!(data["count"], 3);
+    assert_eq!(data["matches"], serde_json::json!([]));
+    assert_eq!(data["count_only"], true);
+
+    let truncated = ExtractConfig {
+        max_lines: 1,
+        ..rising.clone()
+    };
+    assert_eq!(
+        text(&truncated),
+        pair(
+            "5 clk 1\n",
+            "# WARNING: limit (1) reached, output truncated\n\
+             # scope: tb\n# 1 matches found\n"
+        )
+    );
+    let envelope = json(&truncated);
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({
+            "scope_prefix": "tb",
+            "pattern": "clk",
+            "value": "rising",
+            "mode": "async",
+            "unit": "tick",
+            "count": 1,
+            "matches": [{"time": 5, "name": "clk", "value": "1"}],
+            "truncated": true,
+            "first_only": false,
+            "last_only": false,
+            "count_only": false,
+        })
+    );
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["# WARNING: limit (1) reached, output truncated"])
+    );
+
+    // Text shows the chosen radix, JSON the raw value.
+    let last = ExtractConfig {
+        find_pattern: Some("data".to_string()),
+        find_value: Some("A".to_string()),
+        signal_radixes: vec![("data".to_string(), Radix::Dec)],
+        last_match: true,
+        ..Default::default()
+    };
+    assert_eq!(run(&last).0.lines(false), [RESET_LINE]);
+    assert_eq!(text(&last), pair("cycle 2 data[7:0] 10\n", "# scope: tb\n"));
+    let data = json(&last)["data"].clone();
+    assert_eq!(
+        data["matches"],
+        serde_json::json!([{"time": 2, "name": "data[7:0]", "value": "A"}])
+    );
+    assert_eq!(data["count"], 1);
+    assert_eq!(data["unit"], "cycle");
+    assert_eq!(data["last_only"], true);
+
+    let none = ExtractConfig {
+        find_pattern: Some("data".to_string()),
+        find_value: Some("C8".to_string()),
+        ..Default::default()
+    };
+    assert_eq!(
+        text(&none),
+        pair(
+            "",
+            "# scope: tb\n# No matches found; 1 cycle skipped before reset deasserts \
+             (--with-reset to include)\n# NOTE: C8 was never held in this window\n"
+        )
+    );
+    let envelope = json(&none);
+    assert_eq!(envelope["data"]["count"], 0);
+    assert_eq!(envelope["data"]["matches"], serde_json::json!([]));
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["C8 was never held in this window"])
+    );
+
+    // A total miss is an error that still carries the empty JSON result.
+    let miss = ExtractConfig {
+        find_pattern: Some("nosuch".to_string()),
+        find_value: Some("1".to_string()),
+        json_format: true,
+        ..Default::default()
+    };
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = run(&miss).1
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let (out, err) = rendered(*empty, true);
+    assert_eq!(err, "");
+    let envelope: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(
+        envelope["data"],
+        serde_json::json!({
+            "scope_prefix": "",
+            "pattern": "nosuch",
+            "value": "1",
+            "mode": "sync",
+            "unit": "tick",
+            "count": 0,
+            "matches": [],
+            "truncated": false,
+            "first_only": false,
+            "last_only": false,
+            "count_only": false,
+        })
+    );
+    assert_eq!(
+        envelope["warnings"],
+        serde_json::json!(["no signals match pattern 'nosuch'"])
+    );
+}
+
+#[test]
 fn signal_result_renders_text_and_json() {
     let cache = build_cache(BASIC_VCD);
     let mut cfg = ExtractConfig {
@@ -1488,4 +2010,613 @@ fn signal_text_rows_continue_after_a_failed_write() {
     let error = render(result, false, &mut out, &mut Vec::new()).expect_err("first row fails");
     assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
     assert_eq!(out.written, b"2 data[7:0] A\n");
+}
+
+/// The clock stops from 50ns to 85ns and `rstn` deasserts at 15ns.
+const DISTANCE_VCD: &str = "\
+$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! clk $end\n\
+$var wire 1 \" rstn $end\n$var wire 1 # pulse $end\n$var wire 1 $ ack $end\n\
+$var wire 8 % bus [7:0] $end\n$upscope $end\n$enddefinitions $end\n\
+#0\n0!\n0\"\n0#\n0$\nb0 %\n#5\n1!\n#10\n0!\n#15\n1!\n1\"\n#20\n0!\n\
+#25\n1!\n1#\n#30\n0!\n0#\n#35\n1!\n1$\n#40\n0!\n0$\n#45\n1!\n1#\n\
+#50\n0!\n0#\n#85\n1!\n1$\n#90\n0!\n0$\n#95\n1!\n";
+
+/// Run `distance` in process, as `run_signal` does.
+fn run_distance(cache: &ColumnCache, cfg: &ExtractConfig) -> (Diagnostics, String, String) {
+    let mut diagnostics = Diagnostics::default();
+    let result: DistanceResult =
+        distance_result(cache, cfg, &mut diagnostics).expect("valid query");
+    let (out, err) = rendered(result, cfg.json_format);
+    (diagnostics, out, err)
+}
+
+fn distance_cfg(a: (&str, &str), b: Option<(&str, &str)>) -> ExtractConfig {
+    let event = |(pattern, value): (&str, &str)| (pattern.to_string(), value.to_string());
+    ExtractConfig {
+        distance_a: Some(event(a)),
+        distance_b: b.map(event),
+        ..Default::default()
+    }
+}
+
+fn distance_envelope(out: &str) -> serde_json::Value {
+    let json: serde_json::Value = serde_json::from_str(out).expect("JSON envelope");
+    assert_eq!(json["command"], "distance");
+    json
+}
+
+/// A stderr whose reader is gone.
+struct Closed;
+
+impl std::io::Write for Closed {
+    fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+        Err(std::io::ErrorKind::BrokenPipe.into())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[test]
+fn distance_footer_failure_ends_only_a_sync_run() {
+    let cache = build_cache(DISTANCE_VCD);
+    let mut cfg = distance_cfg(("pulse", "rising"), None);
+    for async_mode in [false, true] {
+        cfg.async_mode = async_mode;
+        let result =
+            distance_result(&cache, &cfg, &mut Diagnostics::default()).expect("valid query");
+        let rendering = std::panic::AssertUnwindSafe(|| {
+            render(result, false, &mut Vec::new(), &mut Closed).expect("stdout is writable");
+        });
+        assert_eq!(std::panic::catch_unwind(rendering).is_err(), !async_mode);
+    }
+}
+
+#[test]
+fn distance_result_renders_text_and_json() {
+    let cache = build_cache(DISTANCE_VCD);
+    let limit = "# WARNING: limit (1) reached, output truncated";
+
+    // Sync pairs, across the stopped clock.
+    let mut cfg = distance_cfg(("pulse", "rising"), Some(("ack", "rising")));
+    let header = "# A: pulse rising -> B: ack rising\n";
+    let (diagnostics, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+    assert_eq!(
+        out,
+        format!("{header}@ 2 -> @ 3  d=1\n@ 4 -> @ 8  d=4 cycles (3 stopped)\n")
+    );
+    assert_eq!(err, "# 2 pairs, unit: cycles\n");
+
+    // A failed stdout row does not stop the later rows or the footer.
+    let result = distance_result(&cache, &cfg, &mut Diagnostics::default()).expect("valid query");
+    let (mut failing, mut err) = (FailsOnce::default(), Vec::new());
+    let error = render(result, false, &mut failing, &mut err).expect_err("header fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(
+        failing.written,
+        b"@ 2 -> @ 3  d=1\n@ 4 -> @ 8  d=4 cycles (3 stopped)\n"
+    );
+    assert_eq!(err, b"# 2 pairs, unit: cycles\n");
+
+    cfg.json_format = true;
+    let (_, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(err, "");
+    let json = distance_envelope(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "unit": "cycles",
+            "count": 2,
+            "pairs": [
+                {"from": 2, "to": 3, "elapsed": 1, "stopped_cycles": 0},
+                {"from": 4, "to": 8, "elapsed": 4, "stopped_cycles": 3},
+            ],
+            "summary": "count=2  min=1  max=4  mean=2.5  median=2.5",
+            "stopped_cycles": 3,
+            "truncated": false,
+        })
+    );
+    assert_eq!(json["warnings"], serde_json::json!([]));
+
+    cfg.json_format = false;
+    cfg.stats_mode = true;
+    let (_, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(
+        out,
+        format!("{header}count=2  min=1  max=4  mean=2.5  median=2.5  stopped_cycles=3\n")
+    );
+    assert_eq!(err, "");
+
+    // Async pairs over the limit.
+    cfg.stats_mode = false;
+    cfg.async_mode = true;
+    cfg.max_lines = 1;
+    let (diagnostics, out, err) = run_distance(&cache, &cfg);
+    assert!(diagnostics.lines(false).is_empty(), "{diagnostics:?}");
+    assert_eq!(out, format!("{header}@ 25 -> @ 35  d=10\n"));
+    assert_eq!(err, format!("{limit}\n# 2 pairs, unit: ticks\n"));
+
+    cfg.json_format = true;
+    let (_, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(err, "");
+    let json = distance_envelope(&out);
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "unit": "ticks",
+            "count": 2,
+            "pairs": [{"from": 25, "to": 35, "elapsed": 10, "stopped_cycles": 0}],
+            "summary": "count=2  min=10  max=40  mean=25.0  median=25.0",
+            "stopped_cycles": 0,
+            "truncated": true,
+        })
+    );
+    assert_eq!(json["warnings"], serde_json::json!([limit]));
+
+    // Same-signal with a single event.
+    let mut cfg = distance_cfg(("rstn", "rising"), None);
+    cfg.async_mode = true;
+    let (_, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(
+        out,
+        "# same-signal: rstn rising\n# no pairs found (need at least 2 events, found 1)\n"
+    );
+    assert_eq!(err, "");
+
+    // Event A never occurs: text reports it through the diagnostics only, JSON
+    // writes the line after the envelope.
+    let mut cfg = distance_cfg(("bus", "FF"), None);
+    let never = "# distance: pattern 'bus' matched but value 'FF' never occurred";
+    let (diagnostics, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(diagnostics.lines(false), [RESET_LINE, never]);
+    assert_eq!((out.as_str(), err.as_str()), ("", ""));
+
+    cfg.json_format = true;
+    let (diagnostics, out, err) = run_distance(&cache, &cfg);
+    assert!(diagnostics.lines(true).is_empty(), "{diagnostics:?}");
+    let data = &distance_envelope(&out)["data"];
+    assert_eq!(
+        (&data["count"], &data["unit"]),
+        (&0.into(), &"cycles".into())
+    );
+    assert_eq!(err, format!("{never}\n"));
+
+    // Event B never occurs, then a multi-bit edge on B.
+    let mut cfg = distance_cfg(("pulse", "rising"), Some(("bus", "FF")));
+    let (diagnostics, out, _) = run_distance(&cache, &cfg);
+    assert_eq!(
+        diagnostics.lines(false),
+        [RESET_LINE, "# distance: no events found for bus FF"]
+    );
+    assert_eq!(out, "");
+    cfg.json_format = true;
+    let (_, _, err) = run_distance(&cache, &cfg);
+    assert_eq!(err, "");
+
+    let mut cfg = distance_cfg(("pulse", "rising"), Some(("bus", "rising")));
+    cfg.async_mode = true;
+    cfg.json_format = true;
+    let (_, out, err) = run_distance(&cache, &cfg);
+    assert_eq!(err, "");
+    let json = distance_envelope(&out);
+    assert_eq!(
+        (&json["data"]["count"], &json["data"]["unit"]),
+        (&0.into(), &"ticks".into())
+    );
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "distance: signal(s) matched 'bus' but edge keyword 'rising' only fires on 1-bit \
+             signals; use a Verilog literal value ('hN / 'dN / 'bN) for multi-bit signals."
+        ])
+    );
+
+    // Errors.
+    let cfg = distance_cfg(("pulse", "rising"), Some(("nomatch", "1")));
+    let result = distance_result(&cache, &cfg, &mut Diagnostics::default());
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+
+    let mut cfg = distance_cfg(("pulse", "rising"), None);
+    cfg.virtual_defs = owned(&["broken"]);
+    let mut diagnostics = Diagnostics::default();
+    let error = distance_result(&cache, &cfg, &mut diagnostics)
+        .err()
+        .expect("bad virtual");
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --virtual 'broken': virtual signal definition must contain '=': broken"]
+    );
+}
+
+#[test]
+fn stats_result_renders_text_and_json() {
+    let cache = build_cache(BASIC_VCD);
+    let mut cfg = ExtractConfig {
+        patterns: owned(&["data", "nomatch"]),
+        signal_radixes: vec![("data".into(), Radix::Dec)],
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = stats_result(&cache, &cfg, &mut diagnostics)
+        .ok()
+        .expect("valid query");
+    assert_eq!(diagnostics.lines(false)[0], RESET_LINE);
+    let (out, err) = rendered(result, false);
+    assert!(out.starts_with("# clock: tb.clk (auto-detected"), "{out}");
+    assert!(
+        out.ends_with(
+            "# Simulation: 15ns, 3 cycles (10ns period)\n# 1 signals analyzed\n\n\
+             data[7:0]  8-bit;  1 transitions;  2 unique values;\n\n\
+             Toggle coverage: 25%\nValue coverage: 1%\n\n\
+             0: 67% (2 clocked, 0 stopped cycles)\n\
+             10: 33% (1 clocked, 0 stopped cycles)\n\n"
+        ),
+        "{out}"
+    );
+    assert_eq!(err, "# scope: tb\n");
+
+    cfg.json_format = true;
+    let result = stats_result(&cache, &cfg, &mut Diagnostics::default())
+        .ok()
+        .expect("valid query");
+    let (out, err) = rendered(result, true);
+    assert_eq!(err, "");
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["command"], "stats");
+    assert_eq!(
+        json["data"],
+        serde_json::json!({
+            "simulation_ns": 15,
+            "total_ticks": 15,
+            "total_cycles": 3,
+            "clock_period_ns": 10,
+            "signals": [{
+                "name": "tb.data[7:0]",
+                "width": 8,
+                "transitions": 1,
+                "toggle_pct": 25.0,
+                "value_pct": 0.78125,
+                "value_hist": {"'d0": 1, "'d10": 1},
+                "time_in_state_ticks": {"'d0": 10, "'d10": 5},
+                "time_in_state_ns": {"'d0": 10, "'d10": 5},
+                "time_in_state_clocked_cycles": {"'d0": 2, "'d10": 1},
+                "time_in_state_stopped_cycles": {},
+            }],
+        })
+    );
+    assert_eq!(
+        json["warnings"][0],
+        "no signals match 'nomatch' — filter dropped"
+    );
+    assert_eq!(json["reset"]["signal"], "tb.rstn");
+
+    // Async: durations instead of cycles; the limit line is text-only.
+    let cfg = ExtractConfig {
+        patterns: owned(&["*"]),
+        explicit_selectors: true,
+        async_mode: true,
+        max_lines: 1,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = stats_result(&cache, &cfg, &mut diagnostics)
+        .ok()
+        .expect("valid query");
+    assert!(diagnostics.lines(false).is_empty());
+    assert_eq!(
+        rendered(result, false),
+        (
+            "# Simulation: 30ns\n# 3 signals analyzed\n\n\
+             clk  1-bit;  6 transitions;  2 unique values;\n\n\
+             Toggle coverage: 100%\nValue coverage: 100%\n\n\
+             0: 50% (15ns)\n1: 50% (15ns)\n\n"
+                .to_string(),
+            "# WARNING: limit (1) reached, output truncated\n# scope: tb\n".to_string()
+        )
+    );
+
+    // A bad virtual definition is an error after the collected context lines.
+    let cfg = ExtractConfig {
+        virtual_defs: owned(&["bad"]),
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let Err(Failed { error, json: None }) = stats_result(&cache, &cfg, &mut diagnostics) else {
+        panic!("bad virtual");
+    };
+    assert!(matches!(error, QueryError::BadVirtual { .. }));
+    assert_eq!(diagnostics.lines(false), [RESET_LINE]);
+
+    // A total miss is an error that still carries the empty JSON result.
+    let cfg = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        explicit_selectors: true,
+        ..Default::default()
+    };
+    let Err(Failed {
+        error,
+        json: Some(empty),
+    }) = stats_result(&cache, &cfg, &mut Diagnostics::default())
+    else {
+        panic!("total miss");
+    };
+    assert!(matches!(error, QueryError::NoSignalMatch { .. }));
+    let json: serde_json::Value = serde_json::from_str(&rendered(*empty, true).0).expect("JSON");
+    assert_eq!(json["data"]["signals"], serde_json::json!([]));
+    assert_eq!(json["data"]["total_cycles"], 3);
+    assert_eq!(
+        json["warnings"],
+        serde_json::json!([
+            "no signals match pattern(s) 'nomatch' (3 signals in store; try `bwave list` \
+             or a broader -s glob); bare names match the end of the full path; use \
+             `*name*` to match a substring"
+        ])
+    );
+}
+
+/// `clk` toggles every 5ns to 30; `a` and `b` stay 0; `c` and `d` rise at 5.
+const STUCK_VCD: &str = "$timescale 1ns $end\n$scope module tb $end\n\
+    $var wire 1 ! clk $end\n$var wire 1 \" a $end\n$var wire 1 # b $end\n\
+    $var wire 1 $ c $end\n$var wire 1 % d $end\n\
+    $upscope $end\n$enddefinitions $end\n\
+    #0\n0!\n0\"\n0#\n0$\n0%\n#5\n1!\n1$\n1%\n#10\n0!\n#15\n1!\n#20\n0!\n\
+    #25\n1!\n#30\n0!\n";
+
+const NO_RESET: &str = "# reset: none detected; no cycles skipped";
+const LIMIT_ONE: &str = "# WARNING: limit (1) reached, output truncated\n";
+
+/// What a text-only result writes to stdout and stderr.
+fn rendered_text<R: TextResult>(result: &R) -> (String, String) {
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    result
+        .write_text(&mut out, &mut err)
+        .expect("in-memory writers");
+    let text = |bytes| String::from_utf8(bytes).expect("UTF-8 output");
+    (text(out), text(err))
+}
+
+#[test]
+fn diff_result_renders_text() {
+    let cache = build_cache(STUCK_VCD);
+    let cfg = ExtractConfig {
+        max_lines: 1,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = diff_result(&cache, &cfg, (0, 2), &mut diagnostics).expect("valid query");
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    let out = "# diff cycle 0 vs 2\n\
+               clk                                      @0=x            @2=1\n";
+    let err = format!("{LIMIT_ONE}# scope: tb\n# 1 signal(s) differ\n");
+    assert_eq!(rendered_text(&result), (out.to_string(), err.clone()));
+
+    // A failed stdout write is returned, and the stderr lines are still written.
+    let mut lines = Vec::new();
+    let error = result
+        .write_text(&mut FailsOnce::default(), &mut lines)
+        .expect_err("header fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(lines, err.as_bytes());
+
+    let same = diff_result(&cache, &cfg, (1, 1), &mut Diagnostics::default()).expect("valid query");
+    assert_eq!(
+        rendered_text(&same),
+        (
+            "# diff cycle 1 vs 1\n# no differences found\n".to_string(),
+            "# scope: tb\n".to_string()
+        )
+    );
+
+    for points in [(99, 0), (0, 99)] {
+        let mut diagnostics = Diagnostics::default();
+        let Err(error) = diff_result(&cache, &cfg, points, &mut diagnostics) else {
+            panic!("{points:?} is beyond the trace");
+        };
+        assert!(matches!(error, QueryError::InvalidInput(_)), "{error:?}");
+        assert_eq!(
+            error.lines(),
+            ["ERROR: --diff: time 99 is beyond simulation range"]
+        );
+        assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    }
+
+    let miss = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        ..Default::default()
+    };
+    let result = diff_result(&cache, &miss, (0, 2), &mut Diagnostics::default());
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+}
+
+#[test]
+fn stuck_result_renders_text() {
+    let cache = build_cache(STUCK_VCD);
+    let cfg = ExtractConfig {
+        max_lines: 1,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = stuck_result(&cache, &cfg, &mut diagnostics).expect("valid query");
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    let out = "# Stuck signals: 2 of 5 analyzed\n  a  1-bit  stuck at 0  (100%, 3 cycles)\n";
+    assert_eq!(
+        rendered_text(&result),
+        (out.to_string(), LIMIT_ONE.to_string())
+    );
+
+    // A failed stdout write is returned, and the later writes still happen.
+    let (mut failing, mut lines) = (FailsOnce::default(), Vec::new());
+    let error = result
+        .write_text(&mut failing, &mut lines)
+        .expect_err("header fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(failing.written, &out.as_bytes()[out.find("  a").unwrap()..]);
+    assert_eq!(lines, LIMIT_ONE.as_bytes());
+
+    let cfg = ExtractConfig {
+        async_mode: true,
+        find_stuck: Some("0".into()),
+        ..Default::default()
+    };
+    let result = stuck_result(&cache, &cfg, &mut Diagnostics::default()).expect("valid query");
+    let out = "# Stuck signals: 2 of 5 analyzed (filter: 0)\n\
+               \x20 a  1-bit  stuck at 0  (100%, 30ns)\n\
+               \x20 b  1-bit  stuck at 0  (100%, 30ns)\n";
+    assert_eq!(rendered_text(&result), (out.to_string(), String::new()));
+
+    let miss = ExtractConfig {
+        patterns: owned(&["nomatch"]),
+        ..Default::default()
+    };
+    let result = stuck_result(&cache, &miss, &mut Diagnostics::default());
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+}
+
+#[test]
+fn sample_result_renders_text() {
+    let cache = build_cache(STUCK_VCD);
+    let cfg = |patterns: &[&str], count_only| ExtractConfig {
+        patterns: owned(patterns),
+        sample_at_value: Some("1".into()),
+        max_lines: 1,
+        count_only,
+        ..Default::default()
+    };
+    let mut diagnostics = Diagnostics::default();
+    let result = sample_result(&cache, &cfg(&["a", "b"], false), "c", &mut diagnostics)
+        .expect("valid query");
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+    let out = "1 a 0\n";
+    // The event cut by the limit is counted.
+    let head = "# scope: tb\n# sample: 1 trigger signal(s)\n";
+    let err = format!("{head}{LIMIT_ONE}# 1 trigger events\n");
+    assert_eq!(rendered_text(&result), (out.to_string(), err.clone()));
+
+    // A failed stdout write is returned, and the stderr lines are still written.
+    let mut lines = Vec::new();
+    let error = result
+        .write_text(&mut FailsOnce::default(), &mut lines)
+        .expect_err("row fails");
+    assert_eq!(error.kind(), std::io::ErrorKind::WouldBlock);
+    assert_eq!(lines, err.as_bytes());
+
+    let count = sample_result(&cache, &cfg(&["a"], true), "c", &mut Diagnostics::default())
+        .expect("valid query");
+    assert_eq!(rendered_text(&count), ("3\n".to_string(), head.to_string()));
+
+    // Under --count a watched miss is no error.
+    let count = sample_result(
+        &cache,
+        &cfg(&["nomatch"], true),
+        "c",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    assert_eq!(
+        rendered_text(&count),
+        (
+            "3\n".to_string(),
+            "# sample: 1 trigger signal(s)\n".to_string()
+        )
+    );
+
+    let mut diagnostics = Diagnostics::default();
+    let Err(error) = sample_result(&cache, &cfg(&["a"], false), "nomatch", &mut diagnostics) else {
+        panic!("no trigger signal matches");
+    };
+    assert!(matches!(error, QueryError::InvalidInput(_)), "{error:?}");
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --sample: no signals match trigger pattern 'nomatch'"]
+    );
+    assert_eq!(diagnostics.lines(false), [NO_RESET]);
+
+    let result = sample_result(
+        &cache,
+        &cfg(&["nomatch"], false),
+        "c",
+        &mut Diagnostics::default(),
+    );
+    assert!(matches!(result, Err(QueryError::NoSignalMatch { .. })));
+
+    let bad_virtual = ExtractConfig {
+        virtual_defs: owned(&["v=nosuch"]),
+        ..cfg(&["a"], false)
+    };
+    let result = sample_result(&cache, &bad_virtual, "v", &mut Diagnostics::default());
+    let Err(error) = result else {
+        panic!("the virtual definition is bad");
+    };
+    assert_eq!(
+        error.lines(),
+        ["ERROR: --virtual 'v=nosuch': virtual 'v': no signal matches 'nosuch'"]
+    );
+
+    // An edge keyword on a multi-bit trigger ends with a note.
+    let multi_bit = ExtractConfig {
+        patterns: owned(&["clk"]),
+        sample_at_value: Some("rising".into()),
+        async_mode: true,
+        ..Default::default()
+    };
+    let result = sample_result(
+        &build_cache(BASIC_VCD),
+        &multi_bit,
+        "data",
+        &mut Diagnostics::default(),
+    )
+    .expect("valid query");
+    let (out, err) = rendered_text(&result);
+    assert_eq!(out, "");
+    assert!(
+        err.ends_with(
+            "# 0 trigger events\n# sample: signal(s) matched 'data' but edge keyword \
+             'rising' only fires on 1-bit signals; use a Verilog literal value \
+             ('hN / 'dN / 'bN) for multi-bit signals.\n"
+        ),
+        "{err}"
+    );
+}
+
+/// The radix collision line goes to stderr around the `diff` scope line's
+/// buffer: a scope that overflows the buffer gets there first, without its
+/// newline, which `writeln!` leaves buffered.
+#[test]
+fn diff_radix_warning_keeps_its_place_around_the_scope() {
+    // One FST scope name is short, so the long scope is a deep hierarchy.
+    for depth in [1, 30] {
+        let name = "t".repeat(400);
+        let vcd = STUCK_VCD
+            .replace(
+                "$scope module tb $end\n",
+                &format!("$scope module {name} $end\n").repeat(depth),
+            )
+            .replace("$upscope $end\n", &"$upscope $end\n".repeat(depth));
+        let cache = build_cache(&vcd);
+        let scope = vec![name; depth].join(".");
+        let cfg = ExtractConfig {
+            patterns: owned(&["c"]),
+            signal_radixes: vec![("c".into(), Radix::Hex), ("c".into(), Radix::Dec)],
+            ..Default::default()
+        };
+        let result =
+            diff_result(&cache, &cfg, (0, 2), &mut Diagnostics::default()).expect("valid query");
+
+        let scope_line = format!("# scope: {scope}");
+        let collision = format!(
+            "# WARNING: signal '{scope}.c' matched by multiple -s patterns with different \
+             radixes ([Hex, Dec]); using last: Dec\n"
+        );
+        let ordered = if depth == 1 {
+            format!("{collision}{scope_line}\n")
+        } else {
+            format!("{scope_line}{collision}\n")
+        };
+        let (_, err) = rendered_text(&result);
+        assert_eq!(err, format!("{ordered}# 1 signal(s) differ\n"));
+    }
 }

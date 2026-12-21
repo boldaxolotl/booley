@@ -514,6 +514,31 @@ def test_handle_setup_does_not_resolve_selector_again(
     assert command[-3:] == ["--target", "lint_private", "acme:ip:alpha:1.0"]
 
 
+def test_builtin_lint_fixture_is_visible_only_to_its_self_test(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    vlnv = "booley:doctor:lint_fail_fixture:0"
+    selectors = doctor_selftest.LINT_FIXTURE_SELECTORS
+    for kind in (None, "good", doctor_selftest.BAD_KIND):
+        monkeypatch.delenv(doctor_selftest.INTERNAL_KIND_ENV, raising=False)
+        if kind is not None:
+            monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, kind)
+        catalog = TargetCatalog.build(project)
+        assert vlnv not in {handle.vlnv for handle in catalog.list(include_rejected=True)}
+        for selector in selectors.values():
+            with pytest.raises(UnknownTargetError):
+                catalog.select(selector)
+
+    monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.LINT_FIXTURE_KIND)
+    catalog = TargetCatalog.build(project)
+    for family, selector in selectors.items():
+        handle = catalog.select(selector, for_flow="lint")
+        assert (handle.vlnv, handle.eda_tool, handle.doctor_private) == (vlnv, family, True)
+        command = target_setup.setup_command_for_handle(handle, build_root=project / "build")
+        roots = [command[i + 1] for i, arg in enumerate(command) if arg == "--cores-root"]
+        assert str(doctor_selftest.lint_fixture_root()) in roots
+
+
 @pytest.mark.parametrize("eda_tool", ["verible", "veriblelint"])
 @pytest.mark.parametrize("missing", [False, True])
 def test_mixed_lint_unfiltered_conditional_inputs_control(tmp_path, eda_tool, missing):
@@ -858,23 +883,6 @@ def test_closure_and_inspect_exclude_outside_root_symlinked_dependency(tmp_path:
     handle = catalog.select("sim")
     assert catalog.inspect(handle).toplevel == "top"
     assert catalog.core_closure([handle]) == frozenset({(project / "top.core").resolve()})
-
-
-def test_closure_and_inspect_exclude_leftover_projected_core(tmp_path: Path) -> None:
-    (tmp_path / "top.sv").write_bytes(b"module top; endmodule\n")
-    (tmp_path / "dep.sv").write_bytes(b"module dep; endmodule\n")
-    (tmp_path / "top.core").write_bytes(
-        b"CAPI=2:\nname: acme:lib:top:0\nfilesets: {rtl: {files: [top.sv], depend: [acme:lib:dep]}}\n"
-        b"targets: {sim: {flow: sim, flow_options: {tool: verilator}, filesets: [rtl], toplevel: top}}\n"
-    )
-    (tmp_path / ".booley-projected-dep.core").write_bytes(
-        b"CAPI=2:\nname: acme:lib:dep:0\nfilesets: {rtl: {files: [dep.sv]}}\n"
-        b"targets: {default: {filesets: [rtl]}}\n"
-    )
-    catalog = TargetCatalog.build(tmp_path)
-    handle = catalog.select("sim")
-    assert catalog.inspect(handle).toplevel == "top"
-    assert catalog.core_closure([handle]) == frozenset({(tmp_path / "top.core").resolve()})
 
 
 def test_inspect_with_sim_dependencies_does_not_scale_quadratically(

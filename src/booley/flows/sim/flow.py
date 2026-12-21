@@ -26,7 +26,7 @@ from booley.core.boundary import BoundaryError
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
-from booley.flows import state_retention
+from booley.flows import flow_inputs, state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -50,7 +50,6 @@ from booley.flows.sim.config import (
     resolve_sim_trace_convert_timeout_ms,
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
-from booley.flows.sim.coverage_progress import CoverageProgress
 from booley.flows.sim.custom_metrics import CustomSimMetric, load_custom_sim_metrics
 from booley.flows.sim.live_progress import (
     LiveProgressSink,
@@ -59,7 +58,6 @@ from booley.flows.sim.live_progress import (
     publish_checkpoint,
 )
 from booley.flows.sim.record.run_directory_sweep import sweep_dead_run_directories
-from booley.flows.sim.record_invocation import SimulationRecordInvocation
 from booley.flows.sim.record_reports import sim_result_card_links
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.verilator_coverage import AuthenticatedSimulationExecutionPort
@@ -82,15 +80,15 @@ from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
-from .coverage_transaction import coverage_evaluation_digest, freeze_coverage_evaluation
-from .elab_only import ElabOnlyMixin
-from .execution import (
-    SelectedTestRuns,
-    SimulationExecution,
-    SimulationOptions,
-    SimulationPreview,
-    SimulationSelection,
+from .coverage_provenance import coverage_preflight_digest
+from .coverage_transaction import (
+    CoverageProgress,
+    coverage_evaluation_digest,
+    freeze_coverage_evaluation,
 )
+from .elab_only import ElabOnlyMixin
+from .execution import SimulationExecution, SimulationOptions
+from .execution.contract import SelectedTestRuns, SimulationPreview, SimulationSelection
 from .execution.engine import TRACE_CLEANUP_MARGIN_S, simulation_target_slots
 from .execution.record_executor import SimulationRecordExecutor
 from .flow_resume import SimulationRecordResumeMixin
@@ -229,6 +227,22 @@ class OrdinarySimulationRecordPlanning:
 _DEFAULT_TIMEOUT_MS = default_timeout_ms("sim")
 
 
+@dataclass(frozen=True)
+class SimulationRecordInvocation(PreparedInvocation):
+    """A Simulation run whose Targets were prepared and authorized before admission."""
+
+    flow: SimulateFlow
+    prepared: PreparedSimulationEndpoint
+
+    borrows_admission: ClassVar[bool] = True
+
+    def run(self, admission: object | None) -> EndpointOutcome:
+        return self.flow.run_prepared_simulation(self.prepared, admission)
+
+    def job_requests(self) -> tuple[JobRequest, ...] | None:
+        return self.flow.simulation_record_job_requests(self.prepared)
+
+
 class SimulateFlow(
     ElabOnlyMixin,
     SimulationRecordResumeMixin,
@@ -237,6 +251,8 @@ class SimulateFlow(
     BuiltinFlow[SimRequest],
 ):
     """Run RTL simulation for one or more Targets."""
+
+    target_help: str = flow_inputs.SIM_TARGET_HELP
 
     def __init__(
         self,
@@ -764,9 +780,9 @@ class SimulateFlow(
         return result
 
     def _prepare_coverage(self) -> EndpointOutcome | None:
-        from booley.flows.sim.coverage_flow_context import coverage_project_context
         from booley.flows.sim.coverage_invocation import (
             CoverageInvocationRequest,
+            coverage_project_context,
             prepare_coverage_invocation,
         )
 
@@ -1154,6 +1170,7 @@ class SimulateFlow(
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
             evaluation_sha256=coverage_evaluation_digest(plan),
+            coverage_preflight_sha256=coverage_preflight_digest(plan),
             recorded_run_cwd=self._resumed_run_cwd,
         )
 
@@ -1440,18 +1457,38 @@ class SimulateFlow(
         if invocation is None:
             return
         views = [SimulationRecordOutcomeView(outcome) for outcome in outcomes]
-        completed = [view.target.selector for view in views]
+        self._publish_progress(
+            targets,
+            [view.target.selector for view in views],
+            simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            phase=phase,
+            complete=complete,
+        )
+
+    def _publish_progress(
+        self,
+        targets: Sequence[str],
+        completed: Sequence[str],
+        detail: dict[str, Any],
+        *,
+        phase: str,
+        complete: bool,
+    ) -> None:
+        """Publish one `progress.json` checkpoint of the invocation's record."""
+        invocation = self.reserve_invocation_dir()
+        if invocation is None:
+            return
         payload = progress_document(
             flow=self.name,
             run_id=os.environ.get("BOOLEY_RUN_ID", ""),
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            detail=detail,
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
-            raise ValueError("Simulation Record progress complete and phase disagree")
+            raise ValueError("sim progress complete and phase disagree")
         publish_checkpoint(invocation / "progress.json", payload)
 
     def _preview_ordinary_simulation_records(

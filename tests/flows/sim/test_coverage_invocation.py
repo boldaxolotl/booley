@@ -47,7 +47,7 @@ def _criterion(tests: tuple[str, ...] | None) -> CoverageCriterion:
 
 def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypatch):
     from booley.core.booley_dir import BooleyPaths
-    from booley.flows.sim import coverage_flow_context
+    from booley.flows.sim import coverage_invocation
 
     checkout = tmp_path / "checkout"
     local_project_data = checkout / ".booley"
@@ -56,9 +56,9 @@ def test_coverage_context_prefers_checkout_local_project_data(tmp_path, monkeypa
     unrelated.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(unrelated))
     assert BooleyPaths.from_ambient().checkout_dir == unrelated.resolve()
-    monkeypatch.setattr(coverage_flow_context, "load_test_configuration_field", lambda *_args: {})
+    monkeypatch.setattr(coverage_invocation, "load_test_configuration_field", lambda *_args: {})
 
-    context = coverage_flow_context.coverage_project_context(checkout)
+    context = coverage_invocation.coverage_project_context(checkout)
 
     assert context.project_data_repository == local_project_data / "config"
 
@@ -239,3 +239,95 @@ def test_default_request_keeps_context_waiver_config(tmp_path: Path) -> None:
     context = _gated_context(tmp_path)
     result = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), context)
     assert result.plan.targets[0].waiver_config == context.waiver_config
+
+
+def test_coverage_preflight_digest_binds_closure_and_target_definition(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_provenance import coverage_preflight_digest
+
+    result = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), project(tmp_path))
+    assert result.plan is not None
+    plan = result.plan.targets[0]
+    assert {"counter.core", "rtl/counter.sv"} <= set(plan.compile_surface)
+    digest = coverage_preflight_digest(plan)
+    for changed in (
+        replace(plan, source_closure={"rtl": (), "testbench": ()}),
+        replace(plan, target_fingerprint="sha256:" + "0" * 64),
+        replace(plan, compile_surface={}),
+    ):
+        assert coverage_preflight_digest(changed) != digest
+
+
+@pytest.mark.parametrize(
+    ("break_project", "path"),
+    [
+        pytest.param(lambda root: (root / "rtl/counter.sv").unlink(), "rtl/counter.sv", id="gone"),
+        pytest.param(
+            lambda root: (root / "counter.core").write_bytes(b"\xff\xfe\x81"),
+            "counter.core",
+            id="undecodable-core",
+        ),
+    ],
+)
+def test_drift_names_the_changed_path(tmp_path: Path, break_project, path: str) -> None:
+    from booley.flows.sim.coverage_provenance import (
+        CoverageSourceDriftError,
+        validate_coverage_sources,
+    )
+
+    result = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), project(tmp_path))
+    assert result.plan is not None
+    plan = result.plan.targets[0]
+    validate_coverage_sources(plan)
+    break_project(tmp_path)
+
+    with pytest.raises(CoverageSourceDriftError) as refused:
+        validate_coverage_sources(plan)
+
+    assert refused.value.path == path
+
+
+def test_drift_to_a_symlinked_source_names_the_source(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_provenance import (
+        CoverageSourceDriftError,
+        validate_coverage_sources,
+    )
+
+    result = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), project(tmp_path))
+    assert result.plan is not None
+    source = tmp_path / "rtl/counter.sv"
+    source.rename(tmp_path / "rtl/real.sv")
+    try:
+        source.symlink_to("real.sv")
+    except OSError:
+        pytest.skip("symlinks are unavailable")
+
+    with pytest.raises(CoverageSourceDriftError) as refused:
+        validate_coverage_sources(result.plan.targets[0])
+
+    assert refused.value.path == "rtl/counter.sv"
+
+
+def test_drift_that_leaves_the_target_unresolvable_names_its_core(tmp_path: Path) -> None:
+    from booley.flows.sim.coverage_provenance import (
+        CoverageSourceDriftError,
+        validate_coverage_sources,
+    )
+
+    context = project(tmp_path)
+    (tmp_path / "dep.core").write_bytes(b"CAPI=2:\nname: acme:demo:dep:1\n")
+    core = tmp_path / "counter.core"
+    core.write_text(
+        core.read_text(encoding="utf-8").replace(
+            "file_type: systemVerilogSource\n",
+            "file_type: systemVerilogSource\n    depend: ['acme:demo:dep:1']\n",
+        ),
+        encoding="utf-8",
+    )
+    result = prepare_coverage_invocation(CoverageInvocationRequest(("sim_0",)), context)
+    assert result.plan is not None
+    (tmp_path / "dep.core").unlink()
+
+    with pytest.raises(CoverageSourceDriftError) as refused:
+        validate_coverage_sources(result.plan.targets[0])
+
+    assert refused.value.path == "counter.core"

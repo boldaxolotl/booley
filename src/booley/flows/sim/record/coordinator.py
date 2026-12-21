@@ -1,4 +1,7 @@
-"""Serial durable coordinator behind the small Simulation Record seam."""
+"""Serial durable coordinator behind the small Simulation Record seam.
+
+It also owns the immutable acceptance facts it builds from Simulation Records.
+"""
 
 from __future__ import annotations
 
@@ -12,7 +15,9 @@ from typing import Literal, Protocol, cast
 
 from booley.core import boundary
 from booley.core.booley_dir import BooleyPaths
+from booley.evidence.fields import ACCEPTANCE_FACTS_SCHEMA_V2
 from booley.flows.endpoint_admission import AdmissionContext
+from booley.flows.job_estimates import JobRequest
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
 from booley.flows.sim.coverage_json import content_digest
@@ -27,12 +32,14 @@ from booley.flows.sim.coverage_reference import (
 )
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
+from booley.flows.sim.record_files import document_digest
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     report_link_ancestor,
     simulation_record_invocation_lock,
     target_report_directory,
 )
+from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_limit_oom_killed,
@@ -55,7 +62,6 @@ from .codec import (
     canonical_json_bytes,
     reads_simulation_record_documents,
 )
-from .facts import ACCEPTANCE_FACTS_SCHEMA, AcceptanceFacts
 from .flow_claim import FlowClaim, WorkItemRequest
 from .model import (
     AssertionObservation,
@@ -69,13 +75,14 @@ from .model import (
     SimulationResult,
     StrictGrade,
     aggregate_grade,
+    freeze_json,
     grade_observations,
 )
 from .planning import manifest_digest, verify_workload
-from .pre_sim_collection import collect_pre_sim_firings
 from .pre_sim_evidence import (
     PreSimFiring,
     PreSimFiringDecoder,
+    collect_pre_sim_firings,
     encode_pre_sim_firing,
     pre_sim_reference,
 )
@@ -89,7 +96,37 @@ from .run_directory import (
     target_run_key,
 )
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
+from .start_order import longest_first
 from .test_run_binding import observation_test_runs
+
+# v2 names the Test Run and its fingerprint of every observation and of every
+# prerequisite's baseline ``cycle_observation`` (ADR 0072). It is the only
+# version written.
+ACCEPTANCE_FACTS_SCHEMA = ACCEPTANCE_FACTS_SCHEMA_V2
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceFacts:
+    """Facts built from records checked at their read boundaries and use sites.
+
+    The document is deep-frozen once; nothing re-validates or decodes it.
+    """
+
+    document: Mapping[str, object]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self, "document", cast(Mapping[str, object], freeze_json(self.document))
+        )
+
+    @property
+    def sha256(self) -> str:
+        """``sha256:`` digest of the canonical bytes without their trailing newline."""
+        return document_digest(self.document)
+
+    def canonical_bytes(self) -> bytes:
+        """Sorted, compact UTF-8 JSON with one trailing newline."""
+        return canonical_json_bytes(self.document)
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,8 +676,37 @@ class SimulationRecord:
             scheduler = self._scheduler(
                 capacity, store, manifest, project_root, invocation, request
             )
-            scheduler.run(phase)
+            scheduler.run(self._start_order(capacity, request.admission, manifest, phase))
             self._raise_if_cancelled(request)
+
+    def _start_order(
+        self,
+        capacity: SimulationRecordCapacity,
+        admission: AdmissionContext,
+        manifest: SimulationRecordManifest,
+        items: Sequence[Mapping[str, object]],
+    ) -> Sequence[Mapping[str, object]]:
+        """The order to start *items* in: longest expected first when several lanes run them.
+
+        Manifest order when one lane runs them, or when an item or the Resource History
+        cannot be read: the order only shortens the wall-clock time.
+        """
+        flow_claim, sizing = self._flow_claim, admission.memory_sizing
+        if flow_claim is None or sizing is None or sizing.booley_dir is None:
+            return items
+        if not capacity.managed or capacity.max_lanes <= 1 or len(items) <= 1:
+            return items
+        requests: list[JobRequest] = []
+        for item in items:
+            item_request = flow_claim.item_request(manifest, item)
+            if item_request is None:
+                return items
+            requests.append(item_request)
+        try:
+            records = resource_history.load_records(sizing.booley_dir)
+        except (OSError, ValueError):
+            return items
+        return longest_first(items, requests, records)
 
     def _scheduler(
         self, capacity, store, manifest, project_root, invocation, request
@@ -1395,6 +1461,7 @@ def _new_uuid() -> str:
 
 
 __all__ = [
+    "AcceptanceFacts",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",

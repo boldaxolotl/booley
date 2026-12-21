@@ -20,6 +20,7 @@ from booley.measurement.run_document import SCHEMA
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
+    NOTHING_TO_REVIEW,
     OPEN,
     PASS,
     SCHEMA_VERSION,
@@ -121,6 +122,7 @@ def _write_review(
     *,
     markdown: str | None = "# Review\n",
     older: bool = False,
+    requested: str | None = None,
 ) -> Path:
     doc = {
         "schema_version": SCHEMA_VERSION,
@@ -129,6 +131,7 @@ def _write_review(
         "finished_at": "2026-12-19T00:00:00Z",
         "commit": commit,
         "outcome": outcome,
+        "base": {"commit": "b" * 40, "requested": requested},
         "reviews": [],
     }
     if older:  # an earlier record's separate Booley Directory commit
@@ -314,6 +317,8 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
         # Flag on, but HEAD's latest run is open and only pre-base runs are clean
         (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
         anc_md.with_suffix(".json").unlink()
+        _write_review(world.booley, anc, "r3-req", PASS, requested="b" * 40)
+        _write_review(world.booley, anc, "r1-none", NOTHING_TO_REVIEW)
         assert "review" not in _snapshot(client, world.wt)["header"]
         # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
         anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n", older=True)

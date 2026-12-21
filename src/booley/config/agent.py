@@ -22,7 +22,7 @@ from booley.config.sandbox import SANDBOX_IMAGE, project_sandbox_image
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict
-from booley.core.config_paths import resolve_toml
+from booley.core.config_paths import BooleyTomlError, read_booley_toml, resolve_toml
 from booley.core.sandbox_detection import inside_session_runtime
 from booley.targets.flow_names import RETIRED_SPECIALIST_TO_FLOW
 
@@ -133,7 +133,7 @@ def unknown_models_key_message(name: str) -> str:
 
 
 # Built-in models. Every Specialist takes the same default per Agent CLI; the internal
-# model serves Booley's own calls (Doctor memory probe), never a Specialist.
+# model serves Booley's own calls (Doctor provider probe), never a Specialist.
 _DEFAULT_SPECIALIST_MODEL = {"claude": "claude-opus-5-5", "codex": "gpt-6.1-sol"}
 _INTERNAL_MODEL = {"claude": "claude-sonnet-5-5", "codex": "gpt-6-luna"}
 # Default Codex Specialist reasoning effort when [models] codex_effort is unset.
@@ -157,6 +157,9 @@ class BackendConfigError(RuntimeError):
     for (the old codex default surfaced as a mystery 401 from an
     unauthenticated Codex call).
     """
+
+    #: ``[models]`` is invalid, as opposed to ``[agent]`` or the environment.
+    in_models: bool = False
 
     def __init__(self, message: str, *, fix: str = "") -> None:
         super().__init__(message)
@@ -801,7 +804,11 @@ def settings_from_data(
         logger.warning("booley.toml [models] is not a table; ignoring")
         models = {}
     pin = _gateway_pin(offered, policies)
-    specialist_models, codex_effort = _parse_models(models, default_cli)
+    try:
+        specialist_models, codex_effort = _parse_models(models, default_cli)
+    except BackendConfigError as exc:
+        exc.in_models = True
+        raise
     return AgentSettings(
         default_cli=default_cli,
         default_picked_at_launch=True,
@@ -864,14 +871,9 @@ def _project_toml_in(base: Path) -> dict[str, Any]:
 
 def _read_toml(path: Path) -> dict[str, Any] | None:
     """The parsed toml at *path*, or ``None`` when it is missing or unreadable."""
-    import tomllib
-
-    if not path.is_file():
-        return None
     try:
-        with path.open("rb") as f:
-            return tomllib.load(f)
-    except (OSError, ValueError) as e:
+        return read_booley_toml(path)
+    except (OSError, BooleyTomlError) as e:
         logger.warning("Failed to read agent config from %s: %s", path, e)
         return None
 
@@ -1083,20 +1085,15 @@ def _project_declared_agent(
     project_root: Path, *, booley_dir: Path | None = None, keep_retired_auth: bool = False
 ) -> DeclaredAgent:
     """Read and validate the ``[agent]`` section of a Project's ``booley.toml``."""
-    import tomllib
-
     if booley_dir is None:
         booley_dir = BooleyPaths.for_authoritative_root(project_root).checkout_dir
     path = _resolve_booley_toml(booley_dir)
-    data: dict[str, Any] = {}
-    if path.exists():
-        try:
-            with path.open("rb") as stream:
-                data = tomllib.load(stream)
-        except (OSError, ValueError) as exc:
-            raise BackendConfigError(
-                "cannot read Project credential policy; repair booley.toml"
-            ) from exc
+    try:
+        data = read_booley_toml(path) or {}
+    except (OSError, BooleyTomlError) as exc:
+        raise BackendConfigError(
+            "cannot read Project credential policy; repair booley.toml"
+        ) from exc
     agent = data.get("agent", {})
     if not isinstance(agent, dict):
         raise BackendConfigError("booley.toml [agent] must be a table")

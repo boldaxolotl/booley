@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.models import AgentCallParams
-from booley.runtime.agents import prepare_codex_text_only
+from booley.runtime.agents._codex_backend import prepare_codex_text_only
 
 
 def test_text_only_catalog_removes_model_supplied_tools_and_ambient_servers(tmp_path):

@@ -1,13 +1,14 @@
 ---
 name: booley-setup
-description: Perform design-aware Project Setup after Host Bootstrap and Project Initialization — plan first (feasibility + decision grill → SETUP-PLAN.md, Step 0), then execute gate-free (config, AGENTS.md, doctor audit — Steps 2–4). Phase-detects from the plan file; also runs a single step on request, or `new` for a from-scratch (`init --scaffold`) project with a lightweight grill. Post-gate Step 5 optionally cross-checks Booley's results against the repo's native build system; Step 6 reports findings; Step 7 removes the run's scratch root.
+description: Perform design-aware Project Setup after Host Bootstrap and Project Initialization — plan first (feasibility + decision grill → SETUP-PLAN.md, Step 0), then execute gate-free (config and AGENTS.md in Step 2, doctor audit in Step 4). Phase-detects from the plan file; also runs a single step on request, or `new` for a from-scratch (`init --scaffold`) project with a lightweight grill. Post-gate Step 5 optionally cross-checks Booley's results against the repo's native build system; `--report` adds Step 6, which reports findings.
 ---
 
-# Booley setup (plan → execute, Steps 0–7, + optional parity)
+# Booley setup (plan → execute, Steps 0–6, + optional parity)
 
-This skill owns Booley setup from **Step 0 (plan)** through **Step 7 (cleanup)**,
-plus an **optional post-gate Step 5 (parity)** for projects that want their
-Booley results cross-checked against the repo's native build system.
+This skill owns Booley setup from **Step 0 (plan)** through the **Step 4
+gate**, plus an **optional post-gate Step 5 (parity)** for projects that want
+their Booley results cross-checked against the repo's native build system, and
+**Step 6 (findings)** in [report mode](#report-mode). Step numbers skip 3.
 The parts outside it are installation and Host Bootstrap in
 the install guide at https://booley.dev/docs/install/ (host doc, not shipped),
 followed by Project Initialization with `booley init` in SETUP.md (host doc,
@@ -33,21 +34,19 @@ without interruption.
 | --- | --- | --- | --- | --- |
 | 0 | **Plan** — feasibility + decision grill → `SETUP-PLAN.md`. | host | yes (lightweight in `new` mode) | `steps/0-plan.md` |
 | 1 | **Environment** — planned image + `booley init` re-run. | host | only if the plan changes the sandbox image | (execution phase, below) |
-| 2 | **Project config** — `.core`, `tests.toml`, `booley.toml`. | container; validate via `booley doctor` | yes | `steps/2-project-config.md` |
-| 3 | **AGENTS.md** — Project-level guidance for Developer Agents. | container; file edits only | yes | `steps/3-agents-md.md` |
-| 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | container terminal (+ one host run) | yes | `steps/4-doctor.md` |
+| 2 | **Project config** — `.core`, `tests.toml`, `booley.toml`, `AGENTS.md`. | container; validate via `booley doctor` | yes | `steps/2-project-config.md` |
+| 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | container terminal (+ one host visit) | yes | `steps/4-doctor.md` |
 | 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | container | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
-| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | container | yes | `steps/6-findings.md` |
-| 7 | **Cleanup** — preview and remove the run's scratch root. | container | yes | `steps/7-cleanup.md` |
+| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | container | only with `--report` | `steps/6-findings.md` |
 
-Step 4 is the gate: setup is not complete until plain `booley doctor` and
-`booley doctor --deep` both exit 0 **and report zero active (unwaived)
-warnings**. A deliberate project constraint may use a reviewed
-`.booley/config/doctor-waivers.toml` entry following Step 4's rules; an ignored
-warning may not. **Steps 5–7 are post-gate** — Step 5
-validates the finished setup against the native build system, Step 6 reports on
-the run; Step 7 performs bounded cleanup. These steps do not block the gate (see
-`steps/5-parity.md`, `steps/6-findings.md`, `steps/7-cleanup.md`).
+Step 4 is the gate: setup is not complete until the final
+`booley doctor --deep` and `booley host doctor` both exit 0 **and report zero
+active (unwaived) warnings**. A deliberate project constraint may use a
+reviewed `.booley/config/doctor-waivers.toml` entry following Step 4's rules;
+an ignored warning may not. **Steps 5–6 are post-gate** — Step 5 validates the
+finished setup against the native build system, and Step 6 reports on the run.
+These steps do not block the gate (see `steps/5-parity.md`,
+`steps/6-findings.md`).
 
 ## The plan file
 
@@ -57,6 +56,8 @@ refers to its parts:
 
 - **`status:`** — `draft` → `approved` | `auto-approved` → `executing` →
   `complete`. Drives phase detection.
+- **`Report:`** — `true` in [report mode](#report-mode), else `false`; a
+  plan without the field reads as `false`.
 - **§1 Feasibility** — the per-flow verdict table plus determinant evidence.
 - **§2 Decision sheet** — numbered decision rows
   (row 7 is the sandbox image), each with a plain-English label,
@@ -64,14 +65,19 @@ refers to its parts:
   **resolution mode**, confidence, and evidence (resolution and
   confidence are separate columns — see `steps/0-plan.md`, "How a row
   resolves") — followed by the **execution-time checks** list: planned
-  verifications that need the sandbox, run by Steps 2–4 as they are reached.
-- **§3 Approval & deviations** — the approval record, and the deviation log
-  that execution appends to.
+  verifications that need the sandbox, run by Steps 2 and 4 as they are
+  reached.
+- **§3 Approval & deviations** — the approval record, the deviation log that
+  execution appends to, and a status list (`pending | done | skipped`) for the
+  execution Steps.
 
 ## Invocation and phase detection
 
 Read `$ARGUMENTS`, then `.booley/common/SETUP-PLAN.md` (if present) to find
-where setup stands:
+where setup stands. `$ARGUMENTS` may carry `--report`, alone or with `new`;
+strip it first, then read what is left. `--report` sets `Report: true` (Step 0
+writes it, or update the existing plan); without `--report` the recorded value
+stays, so the in-container resume stays in report mode.
 
 - **Empty `$ARGUMENTS`** → phase-detect from the plan's `status`:
   - **No plan file, or `draft`** → run **Step 0 (plan)** — `steps/0-plan.md`.
@@ -80,27 +86,32 @@ where setup stands:
     must be confirmed by the user instead.
   - **`approved` or `auto-approved`** → set `status: executing` and run the
     **execution phase** (below).
-  - **`executing`** → resume execution at the first step not yet reported done
-    in the plan's §3.
+  - **`executing`** → resume execution at the first Step whose §3 status is
+    `pending`; with none pending, finish the remaining execution items. A plan
+    from an older version also lists numbers 3 and 7: a pending 3 means Step
+    2's [`AGENTS.md` section](steps/2-project-config.md#2e-agentsmd-row-15),
+    and 7 is ignored.
   - **`complete`** → nothing to do; tell the user and offer the step selector
-    for re-runs.
+    for re-runs. With `--report` on a `Report: false` plan, run Step 6 and
+    then cleanup.
 - **`new`** (or `greenfield`) → **greenfield mode** for a from-scratch
   project — read `steps/new-greenfield.md` and follow it. It starts on the
   **host** after plain `booley init`: the skill asks the design choices and
   runs `booley init --scaffold` itself, then hands into the container for the
   shared steps.
-- **A step selector** (a number `0`–`7`, or a name like `plan`, `doctor`,
-  `project-config`, `agents-md`, `parity`, `findings`, `cleanup`) → run **only that step**,
-  then stop. Use this
-  to re-run or resume one step. If `SETUP-PLAN.md` exists, the step consumes
-  it as usual; if not, ask the user for just the decisions that step needs —
+- **A step selector** (`0`, `1`, `2`, `4`, `5`, `6`, or a name like `plan`,
+  `project-config`, `doctor`, `parity`, `findings`) → run **only that step**,
+  then stop. Selecting Step 6 turns report mode on. Use this to re-run or
+  resume one step. If `SETUP-PLAN.md` exists, the step consumes it as usual;
+  if not, ask the user for just the decisions that step needs —
   do not force a full plan for a one-step re-run.
 
 ## Host or container?
 
 Steps 0–1 run on the **host** — the plan is written before anything runs in
 the Sandbox. Greenfield mode's grill and `booley init --scaffold` are host
-steps too. Steps 2–4 run **inside the Sandbox**, normally in a T3 Code thread
+steps too. Steps 2 and 4 run **inside the Sandbox** (Step 4 also has one host
+visit), normally in a T3 Code thread
 on the main checkout (item 3 of the
 [execution phase](#execution-phase-after-an-approved-plan) gets there). There,
 each step edits files in the
@@ -129,7 +140,7 @@ execution.
 
 ## Running a step
 
-1. Read the step file under `steps/` (numbered `0-…` … `7-…`). (Step 1 has no
+1. Read the step file under `steps/` (numbered `0-…` … `6-…`). (Step 1 has no
    `steps/` file — it is described in the execution phase below.)
 2. **Delegate the step's work to a sub-agent** (Task MCP tool) whenever the step
    is more than a couple of commands — config authoring and the doctor
@@ -143,16 +154,47 @@ execution.
    waits for a notification that never comes.
 3. Run the plan's §2 execution-time checks as the step reaches the artifacts
    they verify.
-4. **Record observations as they happen** — see below. This is part of running a
-   step, not something Step 6 reconstructs afterwards.
+4. Record the Step's §3 status when it finishes: `done`, or `skipped` when the
+   plan does not need it.
+5. In [report mode](#report-mode), **record observations as they happen**.
 
-## Recording observations
+## Setup scratch
 
-Once `booley cleanup prepare` creates the run root at the end of Step 0 Part D,
-every step records friction, workarounds, and first-try wins in the run's
-scratch notes under `.booley/build/setup/<run-id>/notes.md` (with the step name,
-command, observed output, and expected result). Hold Step 0 observations until
-`prepare` runs; never create `.booley/build/setup/<run-id>/` manually.
+Every setup-authored capture, exit-code sidecar, probe, conversion, and
+Developer Agent note goes beneath one **setup scratch root**,
+`.booley/build/setup/<id>/`. The `booley cleanup` CLI owns it and its path
+safety: never create it by hand, and never write `rm`, `git clean`, or another
+deletion command.
+
+- **Default mode:** the ID is `current`. Step 0 Part D runs
+  `booley cleanup prepare --run-id current` and records nothing in the plan. If
+  `prepare` refuses there because an unfinished earlier run left that root, run
+  `booley cleanup apply --run-id current` first.
+- **Report mode:** Step 0 Part D runs `booley cleanup prepare`, which picks a
+  random ID; record the **Run ID** and **Scratch root** in §3.
+- **Turning report mode on** after a default-mode plan was written: keep the
+  `current` root (prepare it if it is gone) and record `Run ID: current`, its
+  Scratch root, and pending Step 6 status in §3. Notes start there; Step 6
+  says that the earlier Steps have no notes.
+
+A resume reuses the root. A Step that finds none prepares it the same way.
+
+## Report mode
+
+`Report: true` runs every default Step and adds only these:
+
+- observation notes in the scratch root (below);
+- the evidence snapshot under [Delivered Flow results](#delivered-flow-results);
+- Step 6, which writes `SETUP-REPORT.md`;
+- the run-ID record for `booley cleanup` in §3: Run ID, Scratch root, and Final
+  disposition.
+
+### Recording observations
+
+Once the scratch root exists (end of Step 0 Part D), every step records
+friction, workarounds, and first-try wins in
+`.booley/build/setup/<run-id>/notes.md` (with the step name, command, observed
+output, and expected result). Hold Step 0 observations until then.
 
 Two rules, and the second is the one that gets skipped:
 
@@ -184,8 +226,7 @@ ends. Parking on "standing by" is never a correct state: if you are waiting, you
 are polling.
 
 - **Start it detached.** Run the command in the background with stdout and
-  stderr redirected beneath the current run's scratch root,
-  created by `booley cleanup prepare`. A
+  stderr redirected beneath the [setup scratch root](#setup-scratch). A
   foreground call that outlives your own MCP tool timeout loses the output and
   reads as a hang.
 - **Know the bound before you start.** Most Flow work uses
@@ -228,8 +269,9 @@ missing from the image, a target doesn't resolve):
 Every step that surfaces something to the user — the plan and its grill
 (Step 0), the config draft (Step 2), the doctor findings (Step 4) — is
 **first-run onboarding: assume the reader is new to Booley.** Lead with a
-concise plain-English explanation before the artifact, define each Booley term
-from `GLOSSARY.md` verbatim the first time it appears, and name the evidence
+concise plain-English explanation before the artifact, explain each Booley term
+in plain English the first time it appears and link its packaged doc
+(`/booley-docs/<PAGE>.md`), and name the evidence
 behind every decision. This is a communication rule, not a decision rule: it
 changes how legibly a step explains itself, never *what* it does. Step 0's
 grill leans hardest on it — a user who does not yet speak Booley still has to
@@ -257,32 +299,39 @@ plain-English reason it matters.
    this skill again there. Unattended, with nobody to do that: run
    `booley session up --rebuild` yourself and run each later in-Sandbox command
    with `booley session enter -- <command>`.
-4. **Steps 2 → 4 in order**, per the plan: finish config, AGENTS.md, then the
-   doctor gate.
-5. After the Step 4 gate is green, set `status: complete` and write the final
-   report: what was built, the §3 deviation log, and (unattended) the
-   `review`-flagged decisions the user should audit. Flow claims follow the
-   Delivered Flow results contract below and appear after Step 6 renders the report.
+4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,
+   then the doctor gate.
+5. After the Step 4 gate is green, set `status: complete` and give the final
+   summary in chat: what was configured, the Doctor counts, every waiver, the
+   §3 deviation log, the `review`-flagged decisions the user should audit
+   (including synthesis left disabled), and host findings. State only Flow
+   results that a run showed, never success inferred from config. In report
+   mode, Flow claims follow the Delivered Flow results contract below and
+   appear after Step 6 renders the report.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate to diff Booley against the
    repo's native flow where the EDA tools match. It produces
-   `.booley/common/PARITY-REPORT.md` and a note in the final report; it never
+   `.booley/common/PARITY-REPORT.md` and a note in the final summary; it never
    blocks completion and does not change `status`. Parity is the richest source
    of real Booley findings in the whole run — a number that differs from the
-   native flow's is about as unambiguous as evidence gets — so record every
-   discrepancy in the run's scratch notes, not just the ones you can explain.
-7. **Step 6 — findings.** Always: `steps/6-findings.md` triages the run's
-   scratch notes, writes `.booley/common/SETUP-REPORT.md`, and invokes
+   native flow's is about as unambiguous as evidence gets — so report every
+   discrepancy (in report mode also in the scratch notes), not just the ones
+   you can explain.
+7. **Step 6 — findings.** Report mode only: `steps/6-findings.md` triages the
+   run's scratch notes, writes `.booley/common/SETUP-REPORT.md`, and invokes
    `/booley-feedback` only when the user explicitly asks to draft a GitHub
    issue. Post-gate and non-blocking.
-8. **Step 7 — cleanup.** Always: `steps/7-cleanup.md` previews and applies the
-   approved retention mode after the report exists. It removes only the
-   current run's marked scratch root and does nothing for a plan without a
-   run ID.
+8. **Cleanup.** Always last: `booley cleanup apply --run-id <id>`, where `<id>`
+   is the §3 Run ID when recorded, else `current`. It removes only that marked
+   scratch root; evidence under `.booley/common/` stays. Exit codes: 0 removed
+   or already gone, 1 kept (fix the named permission or lock and retry), 2
+   refused with nothing deleted. A kept or refused result is reported and never
+   fails setup. In report mode, record the outcome under **Final disposition**.
 
 ## Delivered Flow results
 
-This contract applies to port and greenfield setup, in SETUP-REPORT and the final
+Report mode only. This contract applies to port and greenfield setup, in
+SETUP-REPORT and the final
 summary. Keep requested choices separate from delivered evidence. Cite every Flow
 result claim to its completed numbered `<Flow>/<N>/report.json` with literal field
 paths and values: `target`, `eda_tool`, `exit_code`, `passed`, and the applicable
@@ -310,12 +359,12 @@ without blocking post-gate reporting.
 
 Before scratch cleanup, snapshot the cited reports and required linked artifacts
 into `common/setup-evidence/<run-id>/` in the resolved Booley Directory
-(`.booley/` by default), where `<run-id>` is the run ID in the plan's §3
-Execution ledger, recording original path, source digest and cited field paths.
+(`.booley/` by default), where `<run-id>` is the Run ID in the plan's §3,
+recording original path, source digest and cited field paths.
 The Booley Directory's ignore rules exclude `common/setup-evidence/`, so Git
 ignores the copies. Cite the retained copies in the report and summary, keeping
 original paths as provenance. That directory lies outside the run's scratch
-root, so Step 7 does not remove it.
+root, so cleanup does not remove it.
 
 Step 6 writes one Delivered Flow results section inside `.booley/common/SETUP-REPORT.md`
 (or the root `SETUP-REPORT.md` when an enclosing port workflow selects it); the
@@ -379,7 +428,6 @@ fileset/target, `tests.toml`, sentinels, or an advanced setup, it links to
 the Booley user docs: `/booley-docs/CONFIG.md` for Project-wide `booley.toml`
 settings, `/booley-docs/TARGETS.md` for `.core` files, `/booley-docs/TESTS.md`
 for `tests.toml`, the per-Flow pages (`/booley-docs/FLOW-SIM.md` for sentinels),
-and `/booley-docs/SANDBOX.md` for the Sandbox image. Bundled templates live at this skill's root:
-`../SETUP_PLAN_TEMPLATE.md`, `../BOOLEY_TEMPLATE.toml`,
-`../TESTS_TEMPLATE.toml`, `../CORE_TEMPLATE.yaml`, `../AGENTS_TEMPLATE.md`
-(paths relative to the step files in `steps/`).
+and `/booley-docs/SANDBOX.md` for the Sandbox image. Bundled templates live at
+this skill's root: `SETUP_PLAN_TEMPLATE.md`, `BOOLEY_TEMPLATE.toml`,
+`TESTS_TEMPLATE.toml`, `CORE_TEMPLATE.yaml`, `AGENTS_TEMPLATE.md`.

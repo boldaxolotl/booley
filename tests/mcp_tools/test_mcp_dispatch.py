@@ -20,7 +20,15 @@ from mcp import MCPError
 from mcp.types import INVALID_PARAMS, CallToolResult
 
 from booley.flows import progress_lifecycle
-from booley.mcp import _bootstrap, catalog, catalog_worker, endpoint_process, job_lifecycle
+from booley.mcp import (
+    _bootstrap,
+    _job_dispatch,
+    catalog,
+    catalog_worker,
+    endpoint_process,
+    job_lifecycle,
+    job_results,
+)
 from booley.mcp.base import McpTool
 from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
@@ -503,6 +511,35 @@ def test_detached_job_is_polled_to_its_result(
         assert polled.structured_content["passed"] is True
 
 
+_COVERAGE_EDIT_WARNING = (
+    "Editing this Target's `.core`, RTL or testbench sources before its coverage build "
+    "has compiled invalidates the run; to be safe, wait until the simulation is running, "
+    "or, if you cannot tell, until the Job finishes."
+)
+
+
+def _assert_handoff_context(calls, expected_work_dir, expected_root):
+    for text, args in calls:
+        lines = text.splitlines()
+        assert expected_work_dir in lines and expected_root in lines
+        if "target" in args:
+            assert f"Target: {args['target']}" in lines
+        else:
+            assert "Target:" not in text
+
+
+def _with_checkpoint(tmp_path, first_args, again_args):
+    """Write the coverage checkpoint a ``resume_from`` case names and point both calls at it."""
+    if "resume_from" not in first_args:
+        return first_args, again_args
+    checkpoint = tmp_path / first_args["resume_from"]
+    checkpoint.write_text(
+        json.dumps({"checkpoint": {"workload": {"coverage": True}}}), encoding="utf-8"
+    )
+    args = {"resume_from": str(checkpoint)}
+    return args, args
+
+
 @pytest.mark.parametrize(
     ("tool", "first_args", "again_args", "attached", "inline_wait_large", "concurrent_first"),
     [
@@ -542,6 +579,24 @@ def test_detached_job_is_polled_to_its_result(
             False,
             id="specialist-wait-zero",
         ),
+        pytest.param(
+            "sim",
+            {"target": "a", "coverage": True},
+            {"target": "a", "coverage": True},
+            True,
+            False,
+            False,
+            id="coverage",
+        ),
+        pytest.param(
+            "sim",
+            {"resume_from": "simulation.json"},
+            {"resume_from": "simulation.json"},
+            True,
+            False,
+            False,
+            id="coverage-resume",
+        ),
     ],
 )
 def test_resubmit_joins_only_an_identical_live_job(
@@ -558,8 +613,10 @@ def test_resubmit_joins_only_an_identical_live_job(
     """The server never refuses a memory-admitted call; it joins only an identical live Job."""
     if inline_wait_large:
         monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    first_args, again_args = _with_checkpoint(tmp_path, first_args, again_args)
     started, release = asyncio.Event(), asyncio.Event()
     calls = mcp_runner_fake.install(monkeypatch, started=started, gate=release)
+    polled: list[str] = []
 
     async def scenario():
         if concurrent_first:
@@ -573,6 +630,7 @@ def test_resubmit_joins_only_an_identical_live_job(
             return first_payload, again_payload
         first_payload = await asyncio.wait_for(app(tool, first_args, None, None), hang_guard_s())
         again_payload = await asyncio.wait_for(app(tool, again_args, None, None), hang_guard_s())
+        polled.append(_text(await _poll(app, _run_id_from(_text(first_payload)))))
         release.set()
         for payload in (first_payload, again_payload):
             await _poll(app, _run_id_from(_text(payload)), hang_guard_s())
@@ -595,13 +653,11 @@ def test_resubmit_joins_only_an_identical_live_job(
         return
     assert first_payload.structured_content is None
     assert (_run_id_from(again) == _run_id_from(first)) is attached
-    for text, args in ((first, first_args), (again, again_args)):
-        lines = text.splitlines()
-        assert expected_work_dir in lines and expected_root in lines
-        if "target" in args:
-            assert f"Target: {args['target']}" in lines
-        else:
-            assert "Target:" not in text
+    _assert_handoff_context(
+        ((first, first_args), (again, again_args)), expected_work_dir, expected_root
+    )
+    warned = "coverage" in first_args or "resume_from" in first_args
+    assert [_COVERAGE_EDIT_WARNING in text for text in (first, again, *polled)] == [warned] * 3
 
 
 @pytest.mark.parametrize("status", [jobrec.STATUS_RUNNING, jobrec.STATUS_DONE])
@@ -998,6 +1054,48 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
+_PRE_SIM_COUNTS = {"pre_sim_total": 1, "pre_sim_current": 1, "pre_sim_preview_truncated": False}
+_SIM_STUB = {"grade": "pass", "simulation_record_id": "record-1"}
+_FULL_SIM = {
+    "flow": "sim",
+    "passed": True,
+    "detail": {
+        **_PRE_SIM_COUNTS,
+        "pre_sim_lines": ["PRE-SIM ok"],
+        "pre_sim_runs": [{"output": "ok"}],
+        "records": {"sim": {**_SIM_STUB, "observations": [{"test": "t"}]}},
+    },
+}
+
+
+@pytest.mark.parametrize("entry", ["sim", "booley_poll"])
+def test_sim_completion_sends_the_trimmed_report(app, monkeypatch, tmp_path, entry):
+    """The completion is trimmed; the report on disk stays whole."""
+    reports = tmp_path / "runtime" / "flow-reports"
+    stored = reports / "sim" / "1" / "report.json"
+
+    def store(run_id: str) -> None:
+        _write_report_files(reports, {"sim/1/report.json": {**_FULL_SIM, "run_id": run_id}})
+
+    async def child(_cmd, *, env, **_kwargs):
+        store(env["BOOLEY_RUN_ID"])
+        return (0, "DONE", "", False)
+
+    if entry == "sim":
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+        mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+        payload = mcp_runner_fake.call(app, "sim", {"target": "sim"})
+    else:
+        _write_job("sim-i", **_FINISHED)
+        store("sim-i")
+        payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
+
+    assert payload.structured_content["reports"][0]["detail"] == {
+        **_PRE_SIM_COUNTS,
+        "records": {"sim": _SIM_STUB},
+    }
+    assert json.loads(stored.read_text(encoding="utf-8"))["detail"] == _FULL_SIM["detail"]
+
 
 @pytest.mark.parametrize(
     ("nested", "pid", "prior", "report_s", "status", "exit_code"),
@@ -1090,7 +1188,7 @@ _PARTIAL = {"partial": True, "completed_targets": ["a"]}
         pytest.param(
             {"pid": os.getpid()},
             {"sim/2/progress.json": _CHECKPOINT},
-            _PARTIAL,
+            None,
             id="running-checkpoint",
         ),
     ],
@@ -1107,10 +1205,6 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
 
     payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i", "wait_seconds": 0})
 
-    if shown is None:
-        assert payload.structured_content is None
-        return
-    assert shown.items() <= payload.structured_content["reports"][0].items()
     if "pid" in record:
         text = _text(payload)
         lines = text.splitlines()
@@ -1118,7 +1212,10 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
-        assert set(payload.structured_content) == {"reports"}
+    if shown is None:
+        assert payload.structured_content is None
+        return
+    assert shown.items() <= payload.structured_content["reports"][0].items()
 
 
 def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypatch, tmp_path):
@@ -1193,7 +1290,7 @@ def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypat
     for text in (handoff_text, _text(polled_payload)):
         lines = text.splitlines()
         assert f"work_dir: {wt}" in lines and "Target: a,b" in lines and expected_root in lines
-    assert set(polled_payload.structured_content) == {"reports"}
+    assert polled_payload.structured_content is None
     assert f"report_root: {explicit_dir}" in rep_text.splitlines()
     assert f"report_root: {rec_root / 'flow-reports'}" in lint_text.splitlines()
 
@@ -1527,3 +1624,111 @@ def test_server_supervisor_writes_job_log(tmp_path, logged):
         assert list(tmp_path.iterdir()) == []
     else:
         assert log.read_text(encoding="utf-8").splitlines() == ["to-agent"]
+
+
+def _coverage_checkpoint(path: Path, content: bytes) -> Path:
+    path.write_bytes(content)
+    return path
+
+
+@pytest.mark.parametrize(
+    ("argv", "warned"),
+    [
+        pytest.param(["flow", "sim", "--cov"], True, id="cli-alias"),
+        pytest.param(["flow", "sim", "--", "--coverage"], False, id="after-separator"),
+        pytest.param(["flow", "sim", "--resume-from={covered}"], True, id="resume-equals"),
+        pytest.param(["flow", "sim", "--resume-from", "{plain}"], False, id="resume-plain"),
+        pytest.param(["flow", "sim", "--resume-from", "{missing}"], False, id="resume-missing"),
+        pytest.param(["flow", "sim", "--resume-from", "{broken}"], False, id="resume-broken"),
+        pytest.param(["flow", "sim", "--resume-from", "{huge}"], False, id="resume-oversized"),
+    ],
+)
+def test_running_text_warns_only_for_coverage_jobs(tmp_path, argv, warned):
+    covered = b'{"checkpoint": {"workload": {"coverage": true}}}'
+    checkpoints = {
+        "covered": _coverage_checkpoint(tmp_path / "covered.json", covered),
+        "plain": _coverage_checkpoint(tmp_path / "plain.json", covered.replace(b"true", b"false")),
+        "missing": tmp_path / "missing.json",
+        "broken": _coverage_checkpoint(tmp_path / "broken.json", b"{"),
+        "huge": _coverage_checkpoint(tmp_path / "huge.json", covered + b" " * (1024 * 1024)),
+    }
+    record = jobrec.JobRecord(
+        run_id=f"sim-warning-{tmp_path.name}",
+        endpoint="sim",
+        started_at="2026-01-01T00:00:00Z",
+        timeout_s=60,
+        argv=[item.format(**checkpoints) for item in argv],
+    )
+
+    text = _job_dispatch.format_job_running("sim", record.run_id, record=record)
+
+    assert (_COVERAGE_EDIT_WARNING in text) is warned
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "message"),
+    [
+        pytest.param(
+            "reviewer",
+            {"spec": "a.md", "spec_text": "b"},
+            "spec_text",
+            id="reviewer-spec-and-spec-text",
+        ),
+        pytest.param(
+            "mutation", {"target": "a", "count": "many"}, "count", id="mutation-count-word"
+        ),
+        pytest.param(
+            "sim",
+            {"target": "a", "no_waivers": True},
+            "no_waivers requires coverage",
+            id="sim-no-waivers-without-coverage",
+        ),
+    ],
+)
+def test_model_invalid_builtin_call_is_refused_before_any_process(
+    app, monkeypatch, tool, arguments, message
+):
+    calls = mcp_runner_fake.install(monkeypatch)
+
+    payload = asyncio.run(app(tool, arguments, None, None))
+
+    assert payload.is_error
+    assert _text(payload).startswith("Invalid tool arguments")
+    assert message in _text(payload)
+    assert calls == []
+    assert jobrec.list_records(root=session_jobs_dir()) == []
+
+
+# The literal command forms are the durable record format a server upgrade must match.
+_LEGACY_SIM = ["python", "-m", "booley.flows.sim.flow", "--target", "a"]
+
+
+@pytest.mark.parametrize(
+    ("recorded", "arguments"),
+    [
+        pytest.param(_LEGACY_SIM, {"target": "a"}, id="legacy-argv"),
+        pytest.param(
+            _LEGACY_SIM, {"target": "a", "dry_run": False}, id="legacy-argv-explicit-default"
+        ),
+        pytest.param(
+            ["python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", '{"target":"a"}'],
+            {"target": "a"},
+            id="builtin-call",
+        ),
+    ],
+)
+def test_call_attaches_to_a_live_job_of_either_command_form(app, monkeypatch, recorded, arguments):
+    calls = mcp_runner_fake.install(monkeypatch)
+    # No /proc entry owns this PID, so the record's argv cannot be contradicted
+    # and the Job reads as live.
+    for module in (job_results, _job_dispatch):
+        alive = lambda pid: pid == _FAKE_CHILD_PID  # noqa: E731 — keeps the patch on one line
+        monkeypatch.setattr(module, "is_pid_alive", alive)  # boundary: process table
+    _write_job("live-job", argv=recorded, pid=_FAKE_CHILD_PID)
+
+    text = _text(asyncio.run(app("sim", arguments, None, None)))
+
+    assert calls == []
+    assert [record.run_id for record in jobrec.list_records(session_jobs_dir())] == ["live-job"]
+    assert text.startswith("RUNNING")
+    assert "live-job" in text

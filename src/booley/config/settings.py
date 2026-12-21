@@ -7,14 +7,13 @@ Submodules own their concerns; this facade re-exports for backward compat:
 from __future__ import annotations
 
 import logging
-import tomllib
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from booley.core.boundary import BoundaryError, is_str_list, require_dict, require_int
-from booley.core.config_paths import resolve_booley_toml
+from booley.core.config_paths import BooleyTomlError, read_booley_toml, resolve_booley_toml
 
 logger = logging.getLogger(__name__)
 
@@ -38,20 +37,12 @@ from .agent import (  # noqa: F401 — re-exported as public API of configuratio
 def _load_booley_toml(project_root: Path) -> dict:
     """Load ``booley.toml`` (or legacy ``pipeline.toml``) and return the full parsed dict."""
     toml_path = resolve_booley_toml(project_root)
-    if not toml_path.exists():
-        return {}
     try:
-        import tomllib  # type: ignore[import-not-found]
-    except ImportError:  # pragma: no cover
-        logger.warning("tomllib unavailable; ignoring %s", toml_path)
-        return {}
-    try:
-        with toml_path.open("rb") as f:
-            data = tomllib.load(f)
-    except (OSError, tomllib.TOMLDecodeError) as e:
+        data = read_booley_toml(toml_path)
+    except (OSError, BooleyTomlError) as e:
         logger.warning("Failed to load %s: %s", toml_path, e)
         return {}
-    if not isinstance(data, dict):
+    if data is None:
         return {}
     from booley.config.eda import parse_eda_config
     from booley.config.flow_enablement import refuse_protected_inputs
@@ -138,11 +129,8 @@ class RetentionConfig:
         A ``booley.toml`` that cannot be read or parsed raises: its age is never guessed.
         """
         toml_path = resolve_booley_toml(project_root)
-        if not toml_path.exists():
-            return cls()
         try:
-            with toml_path.open("rb") as file:
-                data = tomllib.load(file)
-        except (OSError, tomllib.TOMLDecodeError) as exc:
+            data = read_booley_toml(toml_path)
+        except (OSError, BooleyTomlError) as exc:
             raise RetentionConfigError(f"cannot read {toml_path}: {exc}") from exc
-        return cls.parse(data)
+        return cls() if data is None else cls.parse(data)

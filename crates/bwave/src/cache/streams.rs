@@ -6,7 +6,7 @@ use crate::format::{format_value_with_radix, Radix};
 use crate::signal::{compile_patterns, match_signal};
 use crate::ExtractConfig;
 
-use super::diagnostics::{explicit_glob, Diagnostics, Shown};
+use super::diagnostics::{explicit_glob, Diagnostics, QueryError, Shown};
 use super::ColumnCache;
 
 use std::borrow::Cow;
@@ -23,16 +23,19 @@ pub struct VirtualEntry {
     pub transitions: Vec<(u64, String)>,
 }
 
-fn resolve_virtuals(cache: &ColumnCache, cfg: &ExtractConfig) -> Vec<ResolvedVirtual> {
+fn resolve_virtuals(
+    cache: &ColumnCache,
+    cfg: &ExtractConfig,
+) -> Result<Vec<ResolvedVirtual>, QueryError> {
     let stored = &cache.signals[..cache.stored];
     let signal_names: Vec<String> = stored.iter().map(|s| s.name.clone()).collect();
     let signal_widths: Vec<u32> = stored.iter().map(|s| s.width).collect();
-    resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths).unwrap_or_else(
-        |error| {
-            eprintln!("ERROR: --virtual '{}': {}", error.definition, error.message);
-            std::process::exit(2);
-        },
-    )
+    resolve_virtual_definitions(&cfg.virtual_defs, &signal_names, &signal_widths).map_err(|error| {
+        QueryError::BadVirtual {
+            definition: error.definition,
+            message: error.message,
+        }
+    })
 }
 
 fn build_virtual_entries(cache: &ColumnCache, resolved: &[ResolvedVirtual]) -> Vec<VirtualEntry> {
@@ -72,8 +75,8 @@ fn build_virtual_entries(cache: &ColumnCache, resolved: &[ResolvedVirtual]) -> V
 
 /// Query-scoped store for resolved virtual signals.
 ///
-/// Validates `--virtual` definitions eagerly (so invalid expressions exit 2
-/// before any query output) while deferring full transition materialization
+/// Validates `--virtual` definitions eagerly (so an invalid expression is
+/// reported before any query output) while deferring full transition materialization
 /// until a stream-based traversal actually requests transitions.
 pub(crate) struct VirtualBank {
     resolved: Vec<ResolvedVirtual>,
@@ -82,21 +85,22 @@ pub(crate) struct VirtualBank {
 }
 
 impl VirtualBank {
-    pub(crate) fn new(cache: &ColumnCache, cfg: &ExtractConfig) -> Self {
+    /// A bad definition is returned.
+    pub(super) fn try_new(cache: &ColumnCache, cfg: &ExtractConfig) -> Result<Self, QueryError> {
         if cfg.virtual_defs.is_empty() {
-            return Self {
+            return Ok(Self {
                 resolved: Vec::new(),
                 names: Vec::new(),
                 entries: OnceLock::new(),
-            };
+            });
         }
-        let resolved = resolve_virtuals(cache, cfg);
+        let resolved = resolve_virtuals(cache, cfg)?;
         let names = resolved.iter().map(|v| v.name.clone()).collect();
-        Self {
+        Ok(Self {
             resolved,
             names,
             entries: OnceLock::new(),
-        }
+        })
     }
 
     pub(crate) fn names(&self) -> &[String] {
@@ -258,13 +262,14 @@ pub(crate) struct StreamSelection<'a> {
     pub(crate) warnings: Vec<String>,
 }
 
-pub(crate) fn select_streams<'a>(
+/// The streams `patterns` select; the selection lines go to `diagnostics`.
+pub(super) fn resolve_streams<'a>(
     cache: &'a ColumnCache,
     bank: &'a VirtualBank,
     patterns: &[String],
-    report: bool,
-) -> StreamSelection<'a> {
-    let selection = cache.select_signals_with_names(patterns, bank.names(), report);
+    diagnostics: &mut Diagnostics,
+) -> Result<StreamSelection<'a>, QueryError> {
+    let selection = cache.select_signals(patterns, bank.names(), diagnostics)?;
     let mut streams = Vec::with_capacity(selection.stored.len() + selection.extra.len());
     streams.extend(
         selection
@@ -278,24 +283,21 @@ pub(crate) fn select_streams<'a>(
             .into_iter()
             .map(|idx| SignalStream::virtual_signal(cache, bank, idx)),
     );
-    StreamSelection {
+    Ok(StreamSelection {
         streams,
         warnings: selection.warnings,
-    }
+    })
 }
 
-pub(crate) fn select_target_streams<'a>(
+/// Every stored and virtual stream one event pattern matches; a bad glob is
+/// returned.
+pub(super) fn resolve_target_streams<'a>(
     cache: &'a ColumnCache,
     bank: &'a VirtualBank,
     pattern: &str,
-) -> Vec<SignalStream<'a>> {
-    let matchers = match compile_patterns(&[pattern.to_string()], cache.scope_prefix()) {
-        Ok(m) => m,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            std::process::exit(2);
-        }
-    };
+) -> Result<Vec<SignalStream<'a>>, QueryError> {
+    let matchers = compile_patterns(&[pattern.to_string()], cache.scope_prefix())
+        .map_err(QueryError::BadPattern)?;
     let mut seen = std::collections::HashSet::new();
     let mut streams: Vec<SignalStream<'a>> = cache
         .signals
@@ -312,7 +314,7 @@ pub(crate) fn select_target_streams<'a>(
             .filter(|(_, name)| match_signal(name, &matchers))
             .map(|(idx, _)| SignalStream::virtual_signal(cache, bank, idx)),
     );
-    streams
+    Ok(streams)
 }
 
 pub(super) fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {
@@ -324,16 +326,18 @@ pub(super) fn stored_scope_prefix(streams: &[SignalStream<'_>]) -> String {
     crate::signal::common_scope_prefix(&all_names)
 }
 
-pub(super) fn build_radix_map_for_streams(
+/// `resolve_radix_map` over the stored signals among `streams`.
+pub(super) fn resolve_stream_radix_map(
     cache: &ColumnCache,
     streams: &[SignalStream<'_>],
     cfg: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
 ) -> (HashMap<usize, Radix>, Vec<String>) {
     let stored: Vec<usize> = streams
         .iter()
         .filter_map(SignalStream::stored_index)
         .collect();
-    build_radix_map(cache, &stored, cfg)
+    resolve_radix_map(cache, &stored, cfg, diagnostics)
 }
 
 pub(super) fn prefetch_streams(cache: &ColumnCache, streams: &[SignalStream<'_>], tick_max: u64) {
@@ -404,18 +408,6 @@ pub(crate) fn value_in_window<'a>(
     } else {
         &transitions[end - 1].1
     }
-}
-
-/// `resolve_radix_map` with its collision lines printed to stderr.
-pub(super) fn build_radix_map(
-    cache: &ColumnCache,
-    matched: &[usize],
-    cfg: &ExtractConfig,
-) -> (HashMap<usize, Radix>, Vec<String>) {
-    let mut diagnostics = Diagnostics::default();
-    let resolved = resolve_radix_map(cache, matched, cfg, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    resolved
 }
 
 /// Build a radix map: signal_index → Radix, from cfg.signal_radixes.

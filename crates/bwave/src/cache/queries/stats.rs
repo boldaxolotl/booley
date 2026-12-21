@@ -1,16 +1,18 @@
 use std::collections::HashMap;
-use std::io::{self, BufWriter, Write};
+use std::io::{self, Write};
 
 use serde::Serialize;
 
-use crate::format::format_value_with_radix;
+use crate::format::{format_as_verilog_literal, format_value_with_radix};
+use crate::output::{EnvelopeMeta, JsonStatsEntry, StatsData};
 use crate::ExtractConfig;
 
-use super::super::config::{query_config, query_reset_deassert_tick};
-use super::super::diagnostics::{emit_query_json, no_match_message, record_limit};
+use super::super::config::{query_reset_deassert_tick, resolve_query_config};
+use super::super::diagnostics::{limit_warnings, no_match_message, no_signal_match, Diagnostics};
 use super::super::grid::{observation_boundaries, sampled_cycle_window};
-use super::super::streams::build_radix_map_for_streams;
-use super::super::{exit_no_signal_match, ColumnCache, SignalStream, SyncGrid, VirtualBank};
+use super::super::render::{print_or_exit, query_meta, Failed, QueryResult};
+use super::super::streams::resolve_radix_map;
+use super::super::{ColumnCache, SignalStream, SyncGrid, VirtualBank};
 
 /// Compute value coverage: unique values observed / 2^width.
 fn compute_value_pct(n_unique: usize, width: u32) -> f64 {
@@ -209,97 +211,119 @@ fn sampled_occupancy(
     (clocked, stopped)
 }
 
-/// Run stats query from cache.
-pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
-    let resolved_cfg = query_config(cache, cfg);
-    let cfg = &resolved_cfg;
-    let bank = VirtualBank::new(cache, cfg);
-    let matched = cache.match_signals(&cfg.patterns);
+/// A ranked signal of a `stats` result, with its display radix and its
+/// clocked and stopped cycle occupancy.
+pub(in crate::cache) struct StatsRow {
+    entry: CacheStatsEntry,
+    /// The `-s` radix of the stored signal of this name; text shows raw
+    /// values without one, JSON hex literals.
+    radix: Option<crate::format::Radix>,
+    clocked: Occupancy,
+    stopped: Occupancy,
+}
+
+/// A `stats` query's result.
+pub(in crate::cache) struct StatsResult {
+    /// The clock verdict line text mode writes first; `None` in async mode.
+    verdict: Option<String>,
+    /// Sync mode with a clock: occupancy counts sampled cycles.
+    sampled_mode: bool,
+    simulation_ns: i64,
+    total_ticks: u64,
+    total_cycles: Option<u64>,
+    clock_period_ticks: u64,
+    clock_period_ns: Option<i64>,
+    timescale_exponent: Option<i8>,
+    ticks_to_ns: f64,
+    /// Every analyzed signal, before `--limit`.
+    analyzed: usize,
+    /// The ranked signals `--limit` keeps.
+    rows: Vec<StatsRow>,
+    /// The text `--limit` line, written after the header.
+    limit_line: Option<String>,
+    meta: EnvelopeMeta,
+}
+
+/// Run `stats` without writing anything: the stderr lines go to
+/// `diagnostics`. A total miss still owes JSON consumers the empty result.
+pub(in crate::cache) fn stats_result(
+    cache: &ColumnCache,
+    original: &ExtractConfig,
+    diagnostics: &mut Diagnostics,
+) -> Result<StatsResult, Failed<StatsResult>> {
+    let cfg = &resolve_query_config(cache, original, diagnostics)?;
+    let bank = VirtualBank::try_new(cache, cfg)?;
+    let matched = cache
+        .select_signals(&cfg.patterns, &[], diagnostics)?
+        .stored;
     let mut streams: Vec<SignalStream<'_>> = matched
         .iter()
         .map(|&idx| SignalStream::stored(cache, idx))
         .collect();
     streams.extend((0..bank.len()).map(|idx| SignalStream::virtual_signal(cache, &bank, idx)));
-
-    let mut json_warnings = if cfg.json_format {
-        cache
-            .select_signals_with_names(&cfg.patterns, bank.names(), false)
-            .warnings
-    } else {
-        Vec::new()
+    let reset_start = query_reset_deassert_tick(cache, cfg).unwrap_or(0);
+    let window = stats_window(cache, cfg, reset_start);
+    let total_ticks = window.1.saturating_sub(window.0);
+    let mut result = StatsResult {
+        verdict: (!cfg.async_mode)
+            .then(|| {
+                cfg.clock_regularity
+                    .as_ref()
+                    .map(crate::clock::verdict_text)
+            })
+            .flatten(),
+        sampled_mode: !cfg.async_mode && cache.clock_period_ticks > 0,
+        simulation_ns: (total_ticks as f64 * cache.ticks_to_ns) as i64,
+        total_ticks,
+        total_cycles: stats_total_cycles(cache, cfg, total_ticks),
+        clock_period_ticks: cache.clock_period_ticks,
+        clock_period_ns: (cache.clock_period_ticks > 0)
+            .then_some((cache.clock_period_ticks as f64 * cache.ticks_to_ns) as i64),
+        timescale_exponent: cache.timescale_exponent,
+        ticks_to_ns: cache.ticks_to_ns,
+        analyzed: streams.len(),
+        rows: Vec::new(),
+        limit_line: None,
+        meta: query_meta(cfg, Vec::new()),
     };
-
-    let sync_mode = !cfg.async_mode;
-    let reset_deassert_tick = query_reset_deassert_tick(cache, cfg);
-    let reset_start = reset_deassert_tick.unwrap_or(0);
-    let (effective_start, window_end) = stats_window(cache, cfg, reset_start);
-    let total_ticks = window_end.saturating_sub(effective_start);
-    let total_ns = (total_ticks as f64 * cache.ticks_to_ns) as i64;
-
     if streams.is_empty() {
-        if cfg.json_format {
-            // JSON consumers (coverage_analyst) still get a parseable empty
-            // envelope on stdout; the exit code carries the failure.
-            let total_cycles = stats_total_cycles(cache, cfg, total_ticks);
-            let clock_period_ns = if cache.clock_period_ticks > 0 {
-                Some((cache.clock_period_ticks as f64 * cache.ticks_to_ns) as i64)
-            } else {
-                None
-            };
-            emit_query_json(
-                cfg,
-                "stats",
-                crate::output::StatsData::<crate::output::JsonStatsEntry> {
-                    simulation_ns: total_ns,
-                    total_ticks,
-                    total_cycles,
-                    clock_period_ns,
-                    signals: Vec::new(),
-                },
-                vec![no_match_message(&cfg.patterns, cache)],
-            );
-        }
-        exit_no_signal_match(&cfg.patterns, cache);
+        // JSON consumers (coverage_analyst) still get a parseable empty
+        // envelope on stdout; the exit code carries the failure.
+        let error = no_signal_match(&cfg.patterns, cache);
+        result.meta = query_meta(cfg, vec![no_match_message(&cfg.patterns, cache)]);
+        return Err(Failed {
+            error,
+            json: Some(Box::new(result)),
+        });
     }
-    let (radix_map, radix_warnings) = build_radix_map_for_streams(cache, &streams, cfg);
-    json_warnings.extend(radix_warnings);
-    let stdout = io::stdout();
-    let mut out = BufWriter::new(stdout.lock());
-    let stderr = io::stderr();
-    let mut err = BufWriter::new(stderr.lock());
+    let mut warnings = cache
+        .select_signals(&cfg.patterns, bank.names(), &mut Diagnostics::default())?
+        .warnings;
+    let (radix_map, radix_warnings) = resolve_radix_map(cache, &matched, cfg, diagnostics);
+    warnings.extend(radix_warnings);
+    let mut rows = scan_rows(cache, cfg, &streams, window, &radix_map);
+    let mut limit = Diagnostics::default();
+    warnings.extend(limit_warnings(cfg, rows.len(), &mut limit));
+    result.limit_line = limit.lines(false).first().map(|line| line.to_string());
+    rows.truncate(cfg.max_lines);
+    result.rows = rows;
+    result.meta = query_meta(cfg, warnings);
+    Ok(result)
+}
 
-    if !cfg.json_format && !cfg.async_mode {
-        if let Some(verdict) = &cfg.clock_regularity {
-            let _ = writeln!(out, "{}", crate::clock::verdict_text(verdict));
-        }
-    }
-    // Header (skip in JSON mode — JSON output is self-describing)
-    if !cfg.json_format {
-        let total_time = crate::format::format_tick_time(total_ticks, cache.timescale_exponent);
-        if sync_mode && cache.clock_period_ticks > 0 {
-            let total_cycles = stats_total_cycles(cache, cfg, total_ticks).unwrap_or(0);
-            let period =
-                crate::format::format_tick_time(cache.clock_period_ticks, cache.timescale_exponent);
-            let _ = writeln!(
-                out,
-                "# Simulation: {}, {} cycles ({} period)",
-                total_time, total_cycles, period
-            );
-        } else {
-            let _ = writeln!(out, "# Simulation: {}", total_time);
-        }
-        let _ = writeln!(out, "# {} signals analyzed", streams.len());
-        let _ = writeln!(out, "");
-    }
-
+/// The ranked rows of `streams` in the `start..=end` tick window.
+fn scan_rows(
+    cache: &ColumnCache,
+    cfg: &ExtractConfig,
+    streams: &[SignalStream<'_>],
+    (start, end): (u64, u64),
+    radix_map: &HashMap<usize, crate::format::Radix>,
+) -> Vec<StatsRow> {
+    let reset_deassert_tick = query_reset_deassert_tick(cache, cfg);
     // VCD file-order at the deassert tick determines which events count.
     // The cache stores a flag indicating whether clock came before reset
     // at the deassert tick. Signals sharing clock's data_offset use > T
     // when clock_before_reset is true; all others use >= T.
-    let mut entries: Vec<CacheStatsEntry> = Vec::with_capacity(streams.len());
-    let mut occupancy: HashMap<String, _> = HashMap::with_capacity(streams.len());
-
-    // Find clock signal data_offset for boundary disambiguation
     let clock_group_id: Option<u64> = if reset_deassert_tick.is_some() {
         cache
             .signals
@@ -309,16 +333,17 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
     } else {
         None
     };
-
-    for stream in &streams {
+    let mut entries = Vec::with_capacity(streams.len());
+    let mut occupancy: HashMap<String, _> = HashMap::with_capacity(streams.len());
+    for stream in streams {
         let transitions = stream.transitions();
         let strict_boundary = stream.is_clock_group(clock_group_id)
             && cache.clock_before_reset_at_deassert
-            && reset_deassert_tick == Some(effective_start);
+            && reset_deassert_tick == Some(start);
         entries.push(scan_stats(
             &transitions,
-            effective_start,
-            window_end,
+            start,
+            end,
             strict_boundary,
             stream.initial_value(),
             stream.name().to_string(),
@@ -329,116 +354,93 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
             sampled_occupancy(cache, cfg, &transitions),
         );
     }
-
-    // Sort by transitions descending
+    // A virtual signal named like a stored one takes the stored radix.
+    let radixes: HashMap<&str, _> = streams
+        .iter()
+        .filter_map(|s| Some((s.name(), *radix_map.get(&s.stored_index()?)?)))
+        .collect();
     entries.sort_by(|a, b| b.transitions.cmp(&a.transitions).then(a.name.cmp(&b.name)));
+    entries
+        .into_iter()
+        .map(|entry| {
+            let (clocked, stopped) = occupancy[&entry.name].clone();
+            StatsRow {
+                radix: radixes.get(entry.name.as_str()).copied(),
+                entry,
+                clocked,
+                stopped,
+            }
+        })
+        .collect()
+}
 
-    json_warnings.extend(record_limit(cfg, entries.len()));
-    entries.truncate(cfg.max_lines);
-
-    // JSON output mode — wrap in envelope and return early.
-    // v0.2 bugfix: keys are now Verilog literals (matching the text-mode
-    // rendering), and `time_in_state` is renamed to `time_in_state_ticks`
-    // with a companion `_ns` map. Previously keys were raw cache values
-    // ("3", "ff") and the unit on the duration map was ticks but not in
-    // the name, which let callers confuse it with nanoseconds.
-    if cfg.json_format {
-        use crate::format::format_as_verilog_literal;
-        let total_cycles = stats_total_cycles(cache, cfg, total_ticks);
-        let clock_period_ns = if cache.clock_period_ticks > 0 {
-            Some((cache.clock_period_ticks as f64 * cache.ticks_to_ns) as i64)
-        } else {
-            None
-        };
-
-        // Build name→sig_idx lookup so we can resolve the per-signal radix
-        // for histogram key formatting. Virtuals default to Hex.
-        let name_to_idx: HashMap<&str, usize> = streams
+// JSON histogram keys are Verilog literals (hex unless `-s` sets a radix), so
+// each key names its own radix.
+fn json_entry(result: &StatsResult, row: &StatsRow) -> JsonStatsEntry {
+    let e = &row.entry;
+    let radix = row.radix.unwrap_or(crate::format::Radix::Hex);
+    let literals = |map: &mut dyn Iterator<Item = (&String, &u64)>| {
+        map.map(|(k, v)| (format_as_verilog_literal(k, e.width, radix), *v))
+            .collect::<std::collections::BTreeMap<String, u64>>()
+    };
+    let time_in_state_ticks = literals(&mut e.time_in_state.iter());
+    let time_in_state_ns = (result.ticks_to_ns > 0.0).then(|| {
+        time_in_state_ticks
             .iter()
-            .filter_map(|stream| stream.stored_index().map(|i| (stream.name(), i)))
-            .collect();
+            .map(|(k, ticks)| (k.clone(), (*ticks as f64 * result.ticks_to_ns) as i64))
+            .collect()
+    });
+    // Present on the grid of sync mode with a clock, even when empty.
+    let sampled = result.sampled_mode;
+    JsonStatsEntry {
+        name: e.name.clone(),
+        width: e.width,
+        transitions: e.transitions,
+        toggle_pct: e.toggle_pct,
+        value_pct: e.value_pct,
+        value_hist: literals(&mut e.value_hist.iter()),
+        time_in_state_ticks,
+        time_in_state_ns,
+        time_in_state_clocked_cycles: sampled.then(|| literals(&mut row.clocked.iter())),
+        time_in_state_stopped_cycles: sampled.then(|| literals(&mut row.stopped.iter())),
+    }
+}
 
-        let json_entries: Vec<crate::output::JsonStatsEntry> = entries
-            .iter()
-            .map(|e| {
-                let radix = name_to_idx
-                    .get(e.name.as_str())
-                    .and_then(|i| radix_map.get(i).copied())
-                    .unwrap_or(crate::format::Radix::Hex);
-                let value_hist: std::collections::BTreeMap<String, u64> = e
-                    .value_hist
-                    .iter()
-                    .map(|(k, v)| (format_as_verilog_literal(k, e.width, radix), *v))
-                    .collect();
-                let time_in_state_ticks: std::collections::BTreeMap<String, u64> = e
-                    .time_in_state
-                    .iter()
-                    .map(|(k, v)| (format_as_verilog_literal(k, e.width, radix), *v))
-                    .collect();
-                let time_in_state_ns = if cache.ticks_to_ns > 0.0 {
-                    Some(
-                        time_in_state_ticks
-                            .iter()
-                            .map(|(k, ticks)| {
-                                (k.clone(), (*ticks as f64 * cache.ticks_to_ns) as i64)
-                            })
-                            .collect(),
-                    )
-                } else {
-                    None
-                };
-                crate::output::JsonStatsEntry {
-                    name: e.name.clone(),
-                    width: e.width,
-                    transitions: e.transitions,
-                    toggle_pct: e.toggle_pct,
-                    value_pct: e.value_pct,
-                    value_hist,
-                    time_in_state_ticks,
-                    time_in_state_ns,
-                    time_in_state_clocked_cycles: (!cfg.async_mode && cache.clock_period_ticks > 0)
-                        .then(|| {
-                            occupancy[&e.name]
-                                .0
-                                .iter()
-                                .map(|(v, n)| (format_as_verilog_literal(v, e.width, radix), *n))
-                                .collect()
-                        }),
-                    time_in_state_stopped_cycles: (!cfg.async_mode && cache.clock_period_ticks > 0)
-                        .then(|| {
-                            occupancy[&e.name]
-                                .1
-                                .iter()
-                                .map(|(v, n)| (format_as_verilog_literal(v, e.width, radix), *n))
-                                .collect()
-                        }),
-                }
-            })
-            .collect();
-
-        emit_query_json(
-            cfg,
-            "stats",
-            crate::output::StatsData {
-                simulation_ns: total_ns,
-                total_ticks,
-                total_cycles,
-                clock_period_ns,
-                signals: json_entries,
-            },
-            json_warnings,
+fn write_header(result: &StatsResult, out: &mut dyn Write) {
+    if let Some(verdict) = &result.verdict {
+        let _ = writeln!(out, "{}", verdict);
+    }
+    let total_time = crate::format::format_tick_time(result.total_ticks, result.timescale_exponent);
+    if result.sampled_mode {
+        let period =
+            crate::format::format_tick_time(result.clock_period_ticks, result.timescale_exponent);
+        let _ = writeln!(
+            out,
+            "# Simulation: {}, {} cycles ({} period)",
+            total_time,
+            result.total_cycles.unwrap_or(0),
+            period
         );
-        return;
+    } else {
+        let _ = writeln!(out, "# Simulation: {}", total_time);
     }
+    let _ = writeln!(out, "# {} signals analyzed", result.analyzed);
+    let _ = writeln!(out, "");
+}
 
-    // Common scope prefix
-    let all_names: Vec<String> = entries.iter().map(|e| e.name.clone()).collect();
+/// Write the text rows; return the common scope they were shown under.
+fn write_rows(result: &StatsResult, out: &mut dyn Write) -> Option<String> {
+    let (sampled_mode, total_ticks) = (result.sampled_mode, result.total_ticks);
+    let all_names: Vec<String> = result.rows.iter().map(|r| r.entry.name.clone()).collect();
     let prefix = crate::signal::common_scope_prefix(&all_names);
-    if !prefix.is_empty() {
-        let _ = writeln!(err, "# scope: {}", &prefix[..prefix.len() - 1]);
-    }
 
-    for entry in &entries {
+    for StatsRow {
+        entry,
+        radix: sig_radix,
+        clocked,
+        stopped,
+    } in &result.rows
+    {
         let dname = if !prefix.is_empty() && entry.name.starts_with(&prefix) {
             &entry.name[prefix.len()..]
         } else {
@@ -464,16 +466,9 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }
         let _ = writeln!(out, "");
 
-        let (clocked, stopped) = &occupancy[&entry.name];
-        let sampled_mode = sync_mode && cache.clock_period_ticks > 0;
         if (sampled_mode && (!clocked.is_empty() || !stopped.is_empty()))
             || (!entry.time_in_state.is_empty() && total_ticks > 0)
         {
-            // Look up radix for this signal (find by name since entries are sorted)
-            let sig_radix = matched
-                .iter()
-                .find(|&&i| cache.signals[i].name == entry.name)
-                .and_then(|&i| radix_map.get(&i).copied());
             let mut states = entry.time_in_state.clone();
             if sampled_mode {
                 for value in clocked.keys().chain(stopped.keys()) {
@@ -498,7 +493,7 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                     continue;
                 }
                 let dval = match sig_radix {
-                    Some(r) => format_value_with_radix(val, entry.width, r),
+                    Some(r) => format_value_with_radix(val, entry.width, *r),
                     None => (*val).clone(),
                 };
                 let pct_str = if pct < 1.0 {
@@ -516,7 +511,7 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
                         stopped.get(*val).copied().unwrap_or(0)
                     );
                 } else {
-                    let duration = crate::format::format_tick_time(t, cache.timescale_exponent);
+                    let duration = crate::format::format_tick_time(t, result.timescale_exponent);
                     let _ = writeln!(out, "{}: {}% ({})", dval, pct_str, duration);
                 }
             }
@@ -526,7 +521,50 @@ pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
         }
         let _ = writeln!(out, "");
     }
+    (!prefix.is_empty()).then(|| prefix[..prefix.len() - 1].to_string())
+}
 
-    let _ = out.flush();
-    let _ = err.flush();
+impl QueryResult for StatsResult {
+    const COMMAND: &'static str = "stats";
+    type Data = StatsData<JsonStatsEntry>;
+    const TEXT_STDERR_PANICS: bool = false;
+
+    fn write_text(&self, out: &mut dyn Write, err: &mut dyn Write) -> io::Result<()> {
+        write_header(self, out);
+        if let Some(line) = &self.limit_line {
+            // Panics on failure as `eprintln!` does; unwinding still flushes
+            // the header from the caller's buffered stdout.
+            if let Err(error) = writeln!(err, "{line}") {
+                panic!("failed printing to stderr: {error}");
+            }
+        }
+        let scope = write_rows(self, out);
+        // The rows go out before the scope line, which is written even when
+        // they could not be.
+        let flushed = out.flush();
+        let scope = match scope {
+            Some(scope) => writeln!(err, "# scope: {scope}"),
+            None => Ok(()),
+        };
+        flushed.and(scope)
+    }
+
+    fn into_json(self) -> (Self::Data, EnvelopeMeta) {
+        let signals = self.rows.iter().map(|row| json_entry(&self, row)).collect();
+        let data = StatsData {
+            simulation_ns: self.simulation_ns,
+            total_ticks: self.total_ticks,
+            total_cycles: self.total_cycles,
+            clock_period_ns: self.clock_period_ns,
+            signals,
+        };
+        (data, self.meta)
+    }
+}
+
+/// Run stats query from cache.
+pub fn stats_from_cache(cache: &ColumnCache, cfg: &ExtractConfig) {
+    let mut diagnostics = Diagnostics::default();
+    let result = stats_result(cache, cfg, &mut diagnostics);
+    print_or_exit(&diagnostics, cfg.json_format, result);
 }

@@ -348,7 +348,11 @@ def _strip_transcript_dir(argv: list[str]) -> list[str]:
 
 
 def _find_attachable_job(
-    name: str, cmd: list[str], *, roots: tuple[Path, ...] | None = None
+    name: str,
+    cmd: list[str],
+    legacy_cmd: list[str] | None = None,
+    *,
+    roots: tuple[Path, ...] | None = None,
 ) -> str | None:
     """run_id of a live (running or queued) job matching endpoint + argv, or None.
 
@@ -356,16 +360,17 @@ def _find_attachable_job(
     job may have been submitted by a previous server generation. Liveness is
     judged by ``derive_status`` (PID + deadline + argv identity), so a stale
     record cannot capture the new submit. Argv is compared modulo the
-    per-call ``--transcript-dir`` (see ``_strip_transcript_dir``).
+    per-call ``--transcript-dir`` (see ``_strip_transcript_dir``), with *cmd*
+    or with *legacy_cmd*, the form an older server recorded for the same call.
     """
-    wanted = _strip_transcript_dir(cmd)
+    wanted = [_strip_transcript_dir(form) for form in (cmd, legacy_cmd) if form is not None]
     newest: jobrec.JobRecord | None = None
     for rec in (
         rec
         for root in (job_roots() if roots is None else roots)
         for rec in jobrec.list_records(root=root)
     ):
-        if rec.endpoint != name or _strip_transcript_dir(rec.argv) != wanted:
+        if rec.endpoint != name or _strip_transcript_dir(rec.argv) not in wanted:
             continue
         if rec.status != jobrec.STATUS_RUNNING:
             continue
@@ -451,5 +456,7 @@ class JobRepository:
     def progress(self, run_id: str) -> dict[str, Any] | None:
         return _running_progress(run_id, repository=self)
 
-    def find_attachable(self, name: str, cmd: list[str]) -> str | None:
-        return _find_attachable_job(name, cmd, roots=self.roots())
+    def find_attachable(
+        self, name: str, cmd: list[str], legacy_cmd: list[str] | None = None
+    ) -> str | None:
+        return _find_attachable_job(name, cmd, legacy_cmd, roots=self.roots())

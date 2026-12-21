@@ -1611,6 +1611,7 @@ def _rev_entry(
         "outcome": outcome,
         "introduced": intro or [],
         "error": error,
+        "targets": [],
     }
     if pre is not None:
         entry["pre_existing"] = pre
@@ -1937,7 +1938,9 @@ def _measure_doc(
     }
 
 
-def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+def _review_discovery_doc(
+    *, clean: bool = False, xss: str = "", requested: str | None = None
+) -> dict[str, Any]:
     s = f"-{xss}" if xss else ""
     reviews = (
         [_rev_entry("rtl", "bugs", "pass", pre=[])]
@@ -1962,15 +1965,18 @@ def _review_discovery_doc(*, clean: bool = False, xss: str = "") -> dict[str, An
         "kind": "discovery",
         "run_id": f"disc-1{s}",
         "commit": "a" * 40,
-        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "message": f"Edit alu{s}\n\nBody detail{s}.",
         "rules_changed": [],
+        "changed_files": [],
         "reviews": reviews,
         "outcome": "pass" if clean else "error",
     }
 
 
-def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
+def _review_verify_doc(
+    *, clean: bool = False, xss: str = "", requested: str | None = None
+) -> dict[str, Any]:
     s = f"-{xss}" if xss else ""
     waivers = [
         {"finding_id": "F-WOK", "accepted": True, "justification": f"safe{s}", "ruling": "ok"},
@@ -2027,9 +2033,10 @@ def _review_verify_doc(*, clean: bool = False, xss: str = "") -> dict[str, Any]:
         "kind": "verify",
         "run_id": f"ver-1{s}",
         "commit": "c" * 40,
-        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": None},
+        "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "discovery": {"commit": "a" * 40, "run_id": "20261008T100000-rev1"},
         "commits": ["d" * 40, "c" * 40],
+        "since_discovery": [{"path": "rtl/alu.sv", "read": "re-checked"}],
         "message": f"Fix findings{s}\n\nVerify body{s}.",
         "rules_changed": [],
         "reviews": reviews,
@@ -2100,6 +2107,44 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     )
     older_html = pages["meas-older"].text
     assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
+
+
+def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
+    """#7925, #7927, #7935: unread changes, a requested Base or no review never show Reviewed."""
+    asked = "b" * 40
+    _write_root_job(
+        world, "rev-disc-req", "review", _review_discovery_doc(clean=True, requested=asked)
+    )
+    _write_root_job(
+        world, "rev-ver-req", "review", _review_verify_doc(clean=True, requested=asked)
+    )
+    empty = _review_discovery_doc(clean=True)
+    empty.update(reviews=[], outcome="nothing-to-review", changed_files=["rtl/alu.sv"])
+    _write_root_job(world, "rev-disc-none", "review", empty)
+    unread = _review_verify_doc(clean=True)
+    unread.update(
+        outcome="unreviewed-changes", since_discovery=[{"path": "rtl/b.sv", "read": "unreviewed"}]
+    )
+    _write_root_job(world, "rev-ver-unread", "review", unread)
+    older = _review_verify_doc(clean=True)
+    older.pop("since_discovery", None)  # published by an earlier release
+    _write_root_job(world, "rev-ver-older", "review", older)
+
+    pages = _fetch_reports(world, monkeypatch)
+    page = pages.pop("rev-ver-unread").text
+    assert "report-banner-fail" in page and ">REVIEWED<" not in page
+    assert "Not Reviewed: fix commits changed files no review read: rtl/b.sv" in page
+    assert "changed since discovery, unreviewed: rtl/b.sv" in page
+    page = pages.pop("rev-ver-older").text
+    assert "report-banner-warn" in page and ">REVIEWED<" not in page
+    assert "does not record what its fix commits changed" in page
+    for name, page in pages.items():
+        assert "report-banner-warn" in page.text and ">REVIEWED<" not in page.text, name
+        if name != "rev-disc-none":
+            assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
+    page = pages["rev-disc-none"].text
+    assert "Not Reviewed: nothing to review: no Declared Review" in page
+    assert "rtl/alu.sv" in page.split("Changed files no Declared Review covers", 1)[1]
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):

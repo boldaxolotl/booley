@@ -1,4 +1,8 @@
-"""OpenAI Codex CLI backend implementation."""
+"""OpenAI Codex CLI backend implementation.
+
+Includes the live usage bridge for the Console status bar (:class:`CodexLiveUsage`)
+and the text-only composition (:func:`prepare_codex_text_only`).
+"""
 
 from __future__ import annotations
 
@@ -11,9 +15,9 @@ import logging
 import os
 import shutil
 import threading
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anyio
 
@@ -24,37 +28,37 @@ from booley.config.gateway import (
     GatewayConfigError,
     gateway_settings_from_env,
 )
+from booley.config.pricing import estimate_cost
+from booley.core.boundary import as_dict, as_int, require_dict, require_list
 from booley.core.directories import make_directories
 from booley.core.models import AgentArtifactPaths, AgentCallParams, AgentResult
 from booley.core.sandbox_detection import container_marker_file, inside_session_runtime
 from booley.runtime.gateway_token import gateway_token_for, refresh_gateway_token
+from booley.runtime.mcp_config import generate_codex_config
 from booley.runtime.owned_scratch import mark_owned, remove_owned, scratch_root
 from booley.runtime.pid import capture_process_identity
 
-from ._codex_live_usage import CodexLiveUsage
-from ._codex_transcript_md import parse_codex_events, write_codex_markdown
-from ._cost import estimate_cost, format_usage_log
-from ._errors import (
+from ._artifacts import (
+    adjacent_artifact_paths,
+    parse_codex_events,
+    transcript_path_for_attempt,
+    transcript_path_for_label,
+    write_codex_markdown,
+    write_prompt_artifacts,
+)
+from ._backend_shared import (
+    call_with_retries,
+    classify_provider_failure,
+    credential_problem,
+    recover_structured_output,
+)
+from ._policy import (
     AgentAuthError,
     AgentProviderError,
     AgentTimeoutError,
-    ContextExhaustedError,
-    TransientAPIError,
-    UsageLimitError,
+    format_usage_log,
     is_auth_failure,
-    is_context_exhausted,
-    is_model_refusal,
     is_usage_limit,
-    model_unavailable_error,
-)
-from ._json_extract import extract_json
-from ._prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
-from ._retry import (
-    MAX_API_RETRIES,
-    compute_backoff,
-    is_transient_error,
-    transcript_path_for_attempt,
-    transcript_path_for_label,
 )
 
 logger = logging.getLogger(__name__)
@@ -163,35 +167,6 @@ def _codex_transcript_prompt(params: AgentCallParams) -> str | None:
     )
 
 
-def _codex_extract_structured(output: str) -> tuple[dict | None, bool]:
-    """Extract structured JSON from Codex output, preferring the last message.
-
-    Multi-turn Codex sessions may emit intermediate agent_messages before the
-    final corrected answer.  When multiple segments exist, try the last one
-    first (the final answer), then fall back to earlier segments.
-
-    Returns (structured_dict_or_None, is_fallback).
-    """
-    try:
-        return json.loads(output), False
-    except (json.JSONDecodeError, ValueError):
-        pass
-
-    segments = [s.strip() for s in output.split("\n\n") if s.strip()]
-    if len(segments) > 1:
-        for segment in reversed(segments):
-            try:
-                return json.loads(segment), True
-            except (json.JSONDecodeError, ValueError):
-                pass
-            extracted = extract_json(segment)
-            if extracted is not None:
-                return extracted, True
-
-    extracted = extract_json(output)
-    return extracted, True
-
-
 def _codex_write_transcript(events: list[dict], transcript_path: Path | None) -> None:
     """Write raw JSONL events to transcript file."""
     if transcript_path is None or not events:
@@ -200,9 +175,6 @@ def _codex_write_transcript(events: list[dict], transcript_path: Path | None) ->
     with transcript_path.open("w", encoding="utf-8") as f:
         for event in events:
             f.write(json.dumps(event, default=str) + "\n")
-
-
-_transcript_path_for_attempt = transcript_path_for_attempt
 
 
 class CodexBackend:
@@ -236,9 +208,15 @@ class CodexBackend:
         return "Codex"
 
     def health_check(self) -> str | None:
-        from booley.runtime import auth_token
-
-        plan = auth_token.credential_plan(auth_token.APP_CODEX, self._auth_mode)
+        # Resolved before the PATH check, so a failing credential lookup is never hidden.
+        problem = credential_problem(
+            "codex",
+            self._auth_mode,
+            api_key_message=(
+                "[agent] auth = 'api_key' but no OPENAI_API_KEY is exported or stored — "
+                "export it, run `booley auth --cli codex`, or switch auth"
+            ),
+        )
         codex_bin = shutil.which("codex")
         if codex_bin is None:
             return "Codex CLI not found on PATH (npm i -g @openai/codex)"
@@ -248,18 +226,7 @@ class CodexBackend:
             except GatewayConfigError as exc:
                 return str(exc)
             return None
-        if self._auth_mode == "api_key" and plan.selected is None:
-            return (
-                "[agent] auth = 'api_key' but no OPENAI_API_KEY is exported or stored — "
-                "export it, run `booley auth --cli codex`, or switch auth"
-            )
-        if self._auth_mode == "subscription" and plan.selected is None:
-            fix = auth_token.missing_credential_fix(auth_token.APP_CODEX, self._auth_mode)
-            return (
-                "[agent] auth = 'subscription' but codex is not signed in inside the Sandbox "
-                f"— {fix}"
-            )
-        return None
+        return problem
 
     async def call(self, params: AgentCallParams, **kwargs: Any) -> AgentResult:
         on_event = kwargs.pop("on_event", None)
@@ -269,45 +236,25 @@ class CodexBackend:
             params.prompt, params.system_prompt, params.disallowed_agent_capabilities
         )
 
-        last_exc: Exception | None = None
-        transient_failures = 0
-        refresh_available = self._auth_mode == GATEWAY_AUTH and _gateway_token_command_active()
-        # One launch slot beyond MAX_API_RETRIES is reserved for the token refresh.
-        for launch in range(1, MAX_API_RETRIES + 2):
-            try:
-                result = await self._call_once(
-                    params,
-                    full_prompt=full_prompt,
-                    transcript_path=_transcript_path_for_attempt(params.transcript_path, launch),
-                    on_event=on_event,
-                    on_start=on_start,
-                )
-            except (UsageLimitError, ContextExhaustedError):
-                raise
-            except AgentAuthError as exc:
-                if not refresh_available:
-                    raise
-                refresh_available = False
-                last_exc = exc
-                logger.warning(
-                    "Codex gateway rejected the token; re-running %s once",
-                    GATEWAY_TOKEN_COMMAND_ENV,
-                )
-                # Off the event loop: the cache lock may be held by a running command.
-                await anyio.to_thread.run_sync(refresh_gateway_token)
-            except TransientAPIError as exc:
-                last_exc = exc
-                transient_failures += 1
-                if transient_failures >= MAX_API_RETRIES:
-                    break
-                backoff = compute_backoff(transient_failures)
-                _log_transient_retry(transient_failures, exc, backoff)
-                await anyio.sleep(backoff)
-            else:
-                _log_agent_done(tag, result)
-                return result
+        async def attempt_once(launch: int) -> AgentResult:
+            return await self._call_once(
+                params,
+                full_prompt=full_prompt,
+                transcript_path=transcript_path_for_attempt(params.transcript_path, launch),
+                on_event=on_event,
+                on_start=on_start,
+            )
 
-        raise last_exc or AgentProviderError("Codex agent exhausted retries", provider="codex")
+        refresh = (
+            _rerun_token_command
+            if self._auth_mode == GATEWAY_AUTH and _gateway_token_command_active()
+            else None
+        )
+        result = await call_with_retries(
+            attempt_once, provider="Codex", honor_retry_after=False, refresh_credential=refresh
+        )
+        _log_agent_done(tag, result)
+        return result
 
     async def _call_once(
         self,
@@ -487,8 +434,6 @@ def _populate_private_codex_home(
     auth_mode: str = "subscription",
 ) -> None:
     """Regenerate one destination config and link the existing native credential."""
-    from booley.runtime.mcp_config import generate_codex_config
-
     config_path = codex_dir / "config.toml"
     existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
     gateway_url = None
@@ -590,23 +535,21 @@ def _log_agent_done(tag: str, result: AgentResult) -> None:
     )
 
 
-def _log_transient_retry(failures: int, exc: Exception, backoff: float) -> None:
-    """Log a transient Codex failure that will be retried after *backoff* seconds."""
-    logger.warning(
-        "Codex transient error (attempt %d/%d): %s -- retrying in %.0fs",
-        failures,
-        MAX_API_RETRIES,
-        exc,
-        backoff,
-    )
-
-
 def _gateway_token_command_active() -> bool:
     """Whether the gateway's token comes from ``BOOLEY_GATEWAY_TOKEN_COMMAND``."""
     try:
         return gateway_settings_from_env().token_command is not None
     except GatewayConfigError:
         return False
+
+
+async def _rerun_token_command() -> None:
+    """Refresh the gateway token after the gateway rejected it."""
+    logger.warning(
+        "Codex gateway rejected the token; re-running %s once", GATEWAY_TOKEN_COMMAND_ENV
+    )
+    # Off the event loop: the cache lock may be held by a running command.
+    await anyio.to_thread.run_sync(refresh_gateway_token)
 
 
 def _with_command_token(env: dict[str, str] | None, token: str) -> dict[str, str]:
@@ -667,8 +610,6 @@ async def _codex_spawn(
         env.pop("OPENAI_API_KEY", None)
 
     if params.text_only:
-        from ._text_only import prepare_codex_text_only
-
         cmd, env = prepare_codex_text_only(cmd, params, dict(os.environ), auth_mode=auth_mode)
         if auth_mode == "subscription":
             env.pop("OPENAI_API_KEY", None)
@@ -916,31 +857,364 @@ def _codex_check_errors(
             _raise_for_codex_detail(detail, prefix=f"Codex exit code {returncode}", model=model)
 
 
-def _raise_for_codex_detail(detail: str, *, prefix: str, model: str) -> None:
+def _raise_for_codex_detail(detail: str, *, prefix: str, model: str) -> NoReturn:
     """Classify an error string and raise the appropriate exception."""
-    if is_usage_limit(detail):
-        raise UsageLimitError(detail, provider="codex")
-    if is_context_exhausted(detail):
-        raise ContextExhaustedError(detail, provider="codex")
-    # Before the transient check: a refusal body can contain digits like "500".
-    if is_model_refusal(detail):
-        raise model_unavailable_error(model, "codex", detail)
-    if is_auth_failure(detail) and _gateway_token_command_active():
-        raise AgentAuthError(f"{prefix}: {detail}", provider="codex")
-    if is_transient_error(RuntimeError(detail)):
-        raise TransientAPIError(f"{prefix}: {detail}", retry_after=10)
-    raise AgentProviderError(f"{prefix}: {detail}", provider="codex")
+    message = f"{prefix}: {detail}"
+
+    def gateway_auth_error(text: str) -> AgentAuthError | None:
+        if is_auth_failure(text) and _gateway_token_command_active():
+            return AgentAuthError(message, provider="codex")
+        return None
+
+    error = classify_provider_failure(
+        detail,
+        provider="codex",
+        model=model,
+        transient_message=message,
+        transient_retry_after=10,
+        provider_check=gateway_auth_error,
+    )
+    raise error or AgentProviderError(message, provider="codex")
 
 
 def _codex_resolve_structured(
     output_format: dict[str, Any] | None, output: str
 ) -> tuple[dict | None, bool]:
-    """Resolve structured output from Codex response."""
+    """Resolve structured output from Codex response.
+
+    Multi-turn sessions may emit intermediate agent_messages before the final
+    answer, so when the whole output is not JSON its messages are tried last to
+    first, then the whole text.
+    """
     if output_format is None or not output:
         return None, False
-    structured, structured_fallback = _codex_extract_structured(output)
-    if structured_fallback and structured is not None:
-        logger.info("Codex structured output recovered via last-segment extraction")
-    elif structured is None:
-        logger.warning("Codex structured output: JSON extraction failed")
-    return structured, structured_fallback
+    try:
+        return json.loads(output), False
+    except (json.JSONDecodeError, ValueError):
+        pass
+    segments = [s.strip() for s in output.split("\n\n") if s.strip()]
+    candidates = segments[::-1] if len(segments) > 1 else []
+    return recover_structured_output(
+        [*candidates, output], provider="Codex", whole_json_first=True
+    )
+
+
+# ----------------------------------------------------------------------------
+# Live Codex usage bridge for the Console status bar.
+#
+# ``codex exec --json`` reports usage only when the whole turn completes.  Codex
+# also persists the richer event stream used by its TUI, including cumulative
+# ``token_count`` snapshots after each model response.  The bridge below tails that
+# stream when available and degrades to the public ``turn.completed`` event.
+# ----------------------------------------------------------------------------
+
+_POLL_INTERVAL_S = 0.1
+
+
+class CodexLiveUsage:
+    """Convert cumulative Codex snapshots into Console usage deltas."""
+
+    def __init__(
+        self, model: str, on_event: Callable[[dict], None] | None, session_root: Path | None
+    ) -> None:
+        self._model = model
+        self._on_event = on_event
+        self._session_root = session_root
+        self._totals = (0, 0, 0)
+        self._context = (0, None)
+        self._stop = asyncio.Event()
+        self._watch_task: asyncio.Task | None = None
+
+    def start(self, thread_id: str) -> None:
+        """Start tailing the rollout belonging to *thread_id*."""
+        if not self._on_event or not self._session_root or self._watch_task:
+            return
+        self._watch_task = asyncio.create_task(self._watch_rollout(thread_id))
+
+    def completed(self, usage: object) -> None:
+        """Consume the public end-of-turn usage as a fallback/final correction."""
+        values = as_dict(usage, default={}) or {}
+        self._emit_snapshot(
+            as_int(values.get("input_tokens"), 0) or 0,
+            as_int(values.get("cached_input_tokens"), 0) or 0,
+            as_int(values.get("output_tokens"), 0) or 0,
+        )
+
+    async def close(self) -> None:
+        """Stop the rollout tail after draining its final complete records."""
+        self._stop.set()
+        if self._watch_task is not None:
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._watch_task
+
+    def _emit_snapshot(
+        self,
+        input_tokens: int,
+        cached_tokens: int,
+        output_tokens: int,
+        *,
+        context_tokens: int | None = None,
+        context_limit: int | None = None,
+    ) -> None:
+        old_in, old_cached, old_out = self._totals
+        if input_tokens < old_in or cached_tokens < old_cached or output_tokens < old_out:
+            logger.debug("Ignoring regressive Codex usage snapshot")
+            return
+        delta = (input_tokens - old_in, cached_tokens - old_cached, output_tokens - old_out)
+        context = (
+            (context_tokens or 0, context_limit) if context_tokens is not None else self._context
+        )
+        if not any(delta) and context == self._context:
+            return
+        self._totals = (input_tokens, cached_tokens, output_tokens)
+        self._context = context
+        event = {
+            "type": "usage",
+            "output_tokens": delta[2],
+            "cost_usd": estimate_cost(self._model, delta[0], delta[1], delta[2]),
+        }
+        if context_tokens is not None:
+            event["context_tokens"] = context_tokens
+        if context_limit is not None:
+            event["context_limit"] = context_limit
+        try:
+            assert self._on_event is not None
+            self._on_event(event)
+        except Exception:  # display callback must not abort a paid turn
+            logger.debug("Codex live usage callback failed", exc_info=True)
+
+    async def _watch_rollout(self, thread_id: str) -> None:
+        path = await self._find_rollout(thread_id)
+        if path is None:
+            return
+        position = 0
+        while not self._stop.is_set():
+            position = self._read_rollout(path, position)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=_POLL_INTERVAL_S)
+        self._read_rollout(path, position)
+
+    async def _find_rollout(self, thread_id: str) -> Path | None:
+        assert self._session_root is not None
+        pattern = f"rollout-*{thread_id}.jsonl"
+        while not self._stop.is_set():
+            matches = list(self._session_root.glob(f"*/*/*/{pattern}"))
+            if matches:
+                return max(matches, key=lambda path: path.stat().st_mtime_ns)
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stop.wait(), timeout=_POLL_INTERVAL_S)
+        return None
+
+    def _read_rollout(self, path: Path, position: int) -> int:
+        try:
+            with path.open("r", encoding="utf-8") as stream:
+                stream.seek(position)
+                while line := stream.readline():
+                    if not line.endswith("\n"):
+                        break
+                    position = stream.tell()
+                    self._consume_rollout_line(line)
+        except OSError:
+            logger.debug("Codex rollout read failed: %s", path, exc_info=True)
+        return position
+
+    def _consume_rollout_line(self, line: str) -> None:
+        try:
+            record = as_dict(json.loads(line), default={}) or {}
+        except json.JSONDecodeError:
+            return
+        payload = as_dict(record.get("payload"), default={}) or {}
+        if record.get("type") != "event_msg" or payload.get("type") != "token_count":
+            return
+        info = as_dict(payload.get("info"), default={}) or {}
+        total = as_dict(info.get("total_token_usage"), default={}) or {}
+        last = as_dict(info.get("last_token_usage"), default={}) or {}
+        self._emit_snapshot(
+            as_int(total.get("input_tokens"), 0) or 0,
+            as_int(total.get("cached_input_tokens"), 0) or 0,
+            as_int(total.get("output_tokens"), 0) or 0,
+            context_tokens=as_int(last.get("input_tokens"), 0) or 0,
+            context_limit=as_int(info.get("model_context_window")),
+        )
+
+
+# ----------------------------------------------------------------------------
+# Fail-closed Codex composition with no built-in execution capabilities.
+#
+# The pinned Codex (``data/docker/agent-clis-package.json``) registers
+# apply_patch from model metadata independently of shell feature flags. A private
+# exact-model catalog removes that metadata; explicit startup overrides remove the
+# remaining tool registration gates. No user/project MCP configuration or skills
+# are inherited into the empty analysis workspace.
+# The catalog entry is generated, not read from the models cache, under the
+# gateway policy (that cache comes from the native login the policy excludes) and
+# whenever the cache lacks the model.
+# ----------------------------------------------------------------------------
+
+# Booley's system prompt already arrives in the stdin prompt.
+_GATEWAY_BASE_INSTRUCTIONS = (
+    "Follow the instructions in the user message. Use only the tools offered to you."
+)
+
+_DISABLED_FEATURES = (
+    "shell_tool",
+    # Redundant with agents.enabled=false on Codex >= 0.145; kept for older host CLIs,
+    # where it is the only switch for the V1 subagent tools.
+    "multi_agent",
+    "multi_agent_v2",
+    "apps",
+    "plugins",
+    "tool_suggest",
+    "view_image",
+    "js_repl",
+    "code_mode",
+    "code_mode_only",
+    "memories",
+    "image_generation",
+    "exec_permission_approvals",
+    "request_permissions_tool",
+    "deferred_executor",
+    "current_time_reminder",
+    "sleep_tool",
+    "token_budget",
+    "goals",
+)
+
+
+def prepare_codex_text_only(
+    command: list[str],
+    params: AgentCallParams,
+    environment: Mapping[str, str],
+    *,
+    auth_mode: str = "subscription",
+) -> tuple[list[str], dict[str, str]]:
+    """Build an isolated invocation config; a model absent from the cache gets a generated entry."""
+    original = Path(
+        environment.get("CODEX_HOME") or Path(environment.get("HOME", str(Path.home()))) / ".codex"
+    )
+    # Fails loud, naming the variable, before any file is written.
+    gateway_url = gateway_settings_from_env(environment).url if auth_mode == GATEWAY_AUTH else None
+    selected = None if gateway_url else _cached_model(original, params.model)
+    if selected is None:
+        if not gateway_url:
+            logger.warning(
+                "Codex models cache lacks %r; using Booley's generated tool-free catalog entry",
+                params.model,
+            )
+        selected = _generated_model(params.model, params.reasoning_effort)
+    private = Path(params.cwd) / ".text-only-codex"
+    private.mkdir(exist_ok=True, mode=0o700)
+    catalog = _write_catalog(private, selected)
+    from booley.runtime.auth_token import link_codex_auth
+
+    link_codex_auth(original / "auth.json", private / "auth.json", auth_mode)
+    if params.nested_mcp_tools or gateway_url:
+        _write_config(private, params, gateway_url)
+    env = {**environment, "CODEX_HOME": str(private)}
+    settings = [
+        f"model_catalog_json={json.dumps(str(catalog))}",
+        'web_search="disabled"',
+        "agents.enabled=false",
+        "tools.update_plan.enabled=false",
+        "tools.experimental_request_user_input.enabled=false",
+        "project_doc_max_bytes=0",
+        *[f"features.{feature}=false" for feature in _DISABLED_FEATURES],
+    ]
+    overrides = [part for setting in settings for part in ("-c", setting)]
+    return [*command[:-1], "--skip-git-repo-check", *overrides, command[-1]], env
+
+
+def _write_catalog(private: Path, selected: Mapping[str, object]) -> Path:
+    """Write the one-model catalog with every tool capability forced off."""
+    model = {
+        **selected,
+        "shell_type": "disabled",
+        "apply_patch_tool_type": None,
+        "experimental_supported_tools": [],
+        "tool_mode": "direct",
+        "node_repl_disabled": True,
+        "supports_search_tool": False,
+    }
+    catalog = private / "model-catalog.json"
+    catalog.write_text(json.dumps({"models": [model]}), encoding="utf-8")
+    return catalog
+
+
+def _write_config(private: Path, params: AgentCallParams, gateway_url: str | None) -> None:
+    """Write ``config.toml``: the nested MCP server (if any) and, under the gateway, its provider."""
+    nested_env = {
+        **(params.nested_mcp_env or {}),
+        "BOOLEY_NESTED_AGENT": "1",
+        "BOOLEY_NESTED_MCP_TOOLS": ",".join(params.nested_mcp_tools or ()),
+    }
+    config_path = private / "config.toml"
+    existing = config_path.read_text(encoding="utf-8") if config_path.exists() else None
+    config_path.write_text(
+        generate_codex_config(
+            extra_env=nested_env,
+            existing_config=existing,
+            gateway_url=gateway_url,
+            gateway_cwd=str(private),
+            booley_server=bool(params.nested_mcp_tools),
+        ),
+        encoding="utf-8",
+    )
+
+
+def _generated_model(name: str, effort: str | None) -> dict[str, object]:
+    """Catalog entry for *name* when the gateway or a cache without it supplies none.
+
+    Mirrors the pinned Codex's ``model_info_from_slug`` (the fallback for an
+    unknown slug) with three deviations: the tool fields (forced off by
+    ``_write_catalog``), the reasoning levels (the configured *effort*), and a
+    short ``base_instructions`` instead of Codex's coding-agent prompt. Every
+    field without a serde default in ``ModelInfo`` is present.
+    """
+    return {
+        "slug": name,
+        "display_name": name,
+        "description": None,
+        "supported_reasoning_levels": (
+            [{"effort": effort, "description": effort}] if effort else []
+        ),
+        **({"default_reasoning_level": effort} if effort else {}),
+        "visibility": "none",
+        "supported_in_api": True,
+        "priority": 99,
+        "availability_nux": None,
+        "upgrade": None,
+        "support_verbosity": False,
+        "default_verbosity": None,
+        "truncation_policy": {"mode": "bytes", "limit": 10_000},
+        "context_window": 272_000,
+        "max_context_window": 272_000,
+        "effective_context_window_percent": 95,
+        "base_instructions": _GATEWAY_BASE_INSTRUCTIONS,
+    }
+
+
+def _cached_model(original: Path, name: str) -> dict[str, object] | None:
+    """The cache's entry for *name*, or None when the cache is absent or lacks the model.
+
+    An unreadable, malformed or ambiguous cache is a fault, not a missing model.
+    """
+    try:
+        data = require_dict(
+            json.loads((original / "models_cache.json").read_text(encoding="utf-8"))
+        )
+        matches = [
+            model
+            for model in require_list(data.get("models"))
+            if isinstance(model, dict) and model.get("slug") == name
+        ]
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            "Text-only analysis requires the exact model in the Codex models cache; refresh Codex model metadata first"
+        ) from exc
+    if len(matches) > 1:
+        raise ValueError(
+            "Text-only analysis requires exactly one exact model in the Codex models cache"
+        )
+    return matches[0] if matches else None

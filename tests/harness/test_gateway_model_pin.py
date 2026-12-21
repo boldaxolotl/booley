@@ -2,15 +2,13 @@
 
 from __future__ import annotations
 
-from types import SimpleNamespace
-
 import pytest
 
 from booley.config import agent as agent_config
 from booley.config.agent import load_agent_settings, set_agent_settings
 from booley.config.gateway import GatewayConfigError
 from booley.harness import developer_probe
-from booley.runtime.agents import set_backend_config
+from booley.runtime.agents._composition import set_backend_config
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
 from booley.specialists.reviewer import ReviewerSpecialist
 from tests.agent_call_fake import install_agent
@@ -103,9 +101,7 @@ def test_developer_probe_uses_gateway_model(project, monkeypatch):
     monkeypatch.setattr(developer_probe, "configure_agent_call", lambda params: params)
 
     with pytest.raises(developer_probe.ProbeError):
-        developer_probe.measure_developer_rss(
-            project, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
-        )
+        developer_probe.probe_model_access(project, None)
 
     call = agent.calls[0]
     assert (call.model, call.reasoning_effort, call.agent_cli) == (pin, "low", "codex")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
@@ -229,7 +230,7 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
         tmp_path / "rich",
     )
     drawing = out["drawing"]
-    assert drawing["axis"][0]["label"].endswith("ps")
+    assert drawing["axis"][0]["label"] == "0.0 ns"
     bit_segs, bus_segs, real_segs = (row["segments"] for row in drawing["rows"])
     assert [(s["kind"], s.get("level"), s.get("state")) for s in bit_segs] == [
         ("bit", "0", "known"),
@@ -293,12 +294,12 @@ def test_drawing_data_covers_bit_bus_xz_and_many_changes_columns(world, tmp_path
         {
             "mode": "drawing",
             "info": {"time_unit": "1ns", "end_tick": 48, "rows": []},
-            "windowData": {"start": 1, "end": 48, "columns": 250, "rows": []},
-            "width": 250,
+            "windowData": {"start": 1, "end": 48, "columns": 60, "rows": []},
+            "width": 60,
         },
         tmp_path / "narrow",
     )["drawing"]
-    assert [t["label"] for t in narrow["axis"]] == ["1ns", "48ns"]
+    assert [t["label"] for t in narrow["axis"]] == ["1 ns", "48 ns"]
     glitch = _run_probe(
         assets,
         {
@@ -530,9 +531,11 @@ def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp
         "leftEdge": True,
         "rightEdge": False,
     }
+    assert d.get("range") == "0.00 ns \u2013 1.00 ns"
     assert d["cursor"] == {
         "tick": "50",
-        "label": "500ps",
+        "label": "0.50 ns",
+        "exact": "500ps",
         "visible": True,
         "x": 250,
         "needsExact": False,
@@ -594,7 +597,8 @@ def _assert_off_window_and_u64_cursor(
         },
         tmp_path / "u64_cursor",
     )["drawing"]
-    assert u64_d["cursor"]["label"] == "9007199254740993ns"
+    assert u64_d["cursor"]["label"] == "9007199254740993 ns"
+    assert u64_d["cursor"]["exact"] == "9007199254740993ns"
     assert u64_d["rows"][0]["cursorValue"] == "1" and u64_d["cursor"]["needsExact"] is False
 
 
@@ -997,7 +1001,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
     ]
     assert [q["ticks"][0] for q in win_qs] == [f"{s}:{e}" for s, e in expected]
     assert all(q["columns"] == ["400"] for q in win_qs)
-    assert out["url"] == url and out["range"] == "0:1000" and out["dragging"] == ""
+    assert (
+        out["url"] == url
+        and out["range"] == "0.000 \u00b5s \u2013 1.000 \u00b5s"
+        and out["dragging"] == ""
+    )
 
 
 def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(world, tmp_path):
@@ -1055,7 +1063,7 @@ def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses
     pt_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"]
     assert len(win_f) == 4 and len(pt_f) == 5
     assert win_f[1]["aborted"] is True and win_f[2]["aborted"] is False
-    assert out["views"][3]["range"] == "150:250" and out["views"][4]["range"] == "150:250"
+    assert [out["views"][i]["range"] for i in (3, 4)] == ["150 ns \u2013 250 ns"] * 2
     assert out["views"][4]["errorHidden"] is False and out["views"][4]["viewHidden"] is False
     assert pt_f[0]["aborted"] is True and pt_f[1]["aborted"] is True
     assert out["views"][9]["values"][0]["text"] == "FRESH" and out["views"][9]["errorHidden"]
@@ -1118,7 +1126,8 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
     expected_labels = [[{"className": "wave-name", "text": "tb.data[7:0]", "state": None}]] * 2
     assert [v["text"] for v in out["views"][1]["values"]] == ["…", "…"]
     assert [lbl["parts"] for lbl in out["views"][1]["labels"]] == expected_labels
-    assert out["url"] == url and "25t" in out["cursorText"] and "250ps" in out["cursorText"]
+    assert out["url"] == url and out["cursorText"] == "Cursor: 0.25 ns"
+    assert out["cursorTitle"] == "Tick 25 (250ps)"
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
@@ -1808,3 +1817,77 @@ def _assert_inline_to_spillover(
     assert spill_out["views"][3]["errorHidden"] is True
     assert fresh_rec in spill_out["views"][3]["linkHref"]
     assert spill_out["views"][3]["labels"][-1]["title"] == long_sig
+
+
+def _ruler(
+    assets: tuple[str, str], tmp_path: Path, window: tuple[int, int, int], unit: str
+) -> tuple[list[str], list[str], str]:
+    """Axis labels, drawn labels, and range label of a ruler whose drawn labels cannot overlap."""
+    start, end, width = window
+    out = _run_probe(
+        assets,
+        {
+            "mode": "drawing",
+            "info": {"time_unit": unit, "end_tick": str(end), "rows": []},
+            # A JSON string, so ticks beyond 2^53 reach the page's own decoder intact.
+            "windowJson": f'{{"start":{start},"end":{end},"columns":1,"rows":[]}}',
+            "width": width,
+            "renderThemes": ["light"],
+        },
+        tmp_path / f"{start}-{end}-{width}-{unit}",
+    )
+    ops = out["renders"]["light"]
+    drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
+    boxes = [(x, x + len(text) * 6.6) for text, x in drawn]  # The probe measures 6.6 px a char.
+    assert all(left >= 2 and right <= width - 2 for left, right in boxes)
+    assert all(nxt[0] >= prev[1] + 8 for prev, nxt in itertools.pairwise(boxes))
+    return (
+        [t["label"] for t in out["drawing"]["axis"]],
+        [t for t, _ in drawn],
+        out["drawing"].get("range", ""),
+    )
+
+
+def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    # (start end width unit, axis labels, how many leading labels are drawn or None, range label);
+    # "~" is an en dash and "^" a micro sign.
+    cases: list[tuple[str, str, int | None, str]] = [
+        ("0 300000000 280 1ps", "0 ^s,100 ^s,200 ^s,300 ^s", None, "0.000 ^s ~ 300.000 ^s"),
+        ("1804271250 3007118750 280 1ps", "2.0 ms,2.5 ms,3.0 ms", None, "1.804 ms ~ 3.007 ms"),
+        # A label that would crowd its neighbour loses its text but keeps its tick.
+        (
+            "1804271250 3007118750 640 1ps",
+            ",".join(f"{n / 10:.1f} ms" for n in range(19, 31)),
+            11,
+            "1.804 ms ~ 3.007 ms",
+        ),
+        ("0 600 280 1fs", "0.0 ps,0.2 ps,0.4 ps,0.6 ps", None, "0.000 ps ~ 0.600 ps"),
+        # Half up, carrying into the integer part.
+        ("999500 2999500 280 1ps", "1.0 ^s,1.5 ^s,2.0 ^s,2.5 ^s", None, "1.000 ^s ~ 3.000 ^s"),
+        # No round tick inside the window: the end labels keep the readout's precision.
+        ("5001 9101 60 1ps", "5.001 ns,9.101 ns", 1, "5.001 ns ~ 9.101 ns"),
+        # Beyond 2^53.
+        (
+            "9007199254740993 9007199255040993 280 1ps",
+            "9007199254800 ns,9007199255000 ns",
+            None,
+            "9007199254740.993 ns ~ 9007199255040.993 ns",
+        ),
+        # A unit the viewer cannot convert keeps raw ticks, even one named like an Object property.
+        (
+            "0 600 280 1constructor",
+            "0constructor,500constructor",
+            None,
+            "0constructor ~ 600constructor",
+        ),
+        ("0 600 280 2 weeks", ",".join(f"{n}t" for n in range(0, 601, 100)), 6, "0t ~ 600t"),
+    ]
+    for spec, axis_text, n_drawn, range_text in cases:
+        *window, unit = spec.split(maxsplit=3)
+        axis = axis_text.replace("^", "\u00b5").split(",")
+        want = (axis, axis[:n_drawn], range_text.replace("^", "\u00b5").replace("~", "\u2013"))
+        assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
+        if "300000000" in spec:
+            assert all(len(label) <= 8 for label in want[0])

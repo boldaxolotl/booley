@@ -8,11 +8,21 @@ names a retired client or omits the T3 Code relay.
 
 import html
 import importlib.util
+import json
 import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
-from booley.runtime.docs_links import SITE_URL
-from tests.docs.test_links import _destination_failure, _repository_path
+import pytest
+
+from booley.runtime.docs_links import SITE_DOCS, SITE_URL, USER_DOCS
+from tests.docs.test_links import (
+    _destination_failure,
+    _markdown_anchors,
+    _repository_path,
+    _text_destinations,
+)
+from tests.docs.test_user_docs import _hook
 
 ROOT = Path(__file__).resolve().parent.parent
 WEBSITE = ROOT / "website"
@@ -255,13 +265,96 @@ def test_site_workflow_runs_when_a_published_doc_changes():
         assert not uncovered, f"pages.yml {event} paths miss {uncovered}"
 
 
-def test_goal_mode_url_redirects_to_the_metric_driven_development_guide():
-    """The retired /docs/goal-mode/ URL still resolves: a static page sends readers to the guide."""
+@pytest.mark.parametrize(
+    ("slug", "file", "default", "expected"),
+    [
+        ("goal-mode", "METRIC-DRIVEN-DEVELOPMENT.md", "../metric-driven-development/", {}),
+        (
+            "features",
+            None,
+            "../../",
+            {
+                "#windows-support": "../install/#windows-support",
+                "#job-admission": "../config/#jobs--concurrency-jobs",
+                "#independent-specialists": "../flow-reference/#specialists",
+            },
+        ),
+        (
+            "specialists",
+            "FLOW_REFERENCE.md",
+            "../flow-reference/#specialists",
+            {
+                "#running-a-specialist": "../flow-reference/#running-a-specialist",
+                "#configuring-specialists": "../flow-reference/#configuring-specialists",
+            },
+        ),
+        (
+            "worktrees",
+            "USAGE.md",
+            "../usage/#worktrees",
+            {
+                "#preparing-a-worktree": "../usage/#preparing-a-worktree",
+                "#removing-a-worktree": "../usage/#removing-a-worktree",
+            },
+        ),
+    ],
+    ids=["goal-mode", "features", "specialists", "worktrees"],
+)
+def test_retired_doc_url_redirects_to_its_new_home(slug, file, default, expected):
+    """A retired /docs/<slug>/ URL still resolves, and an old heading link lands on that heading."""
     from booley.runtime.docs_links import SITE_DOCS, docs_url
 
-    redirect = (WEBSITE / "docs/docs/goal-mode/index.html").read_text(encoding="utf-8")
-    assert '<meta http-equiv="refresh" content="0; url=../metric-driven-development/">' in redirect
-    canonical = docs_url("METRIC-DRIVEN-DEVELOPMENT.md")
+    redirect = (WEBSITE / f"docs/docs/{slug}/index.html").read_text(encoding="utf-8")
+    assert f'<meta http-equiv="refresh" content="0; url={default}">' in redirect
+    canonical = docs_url(file) if file else SITE_URL
     assert f'<link rel="canonical" href="{canonical}">' in redirect
-    assert "metric-driven-development" in {doc.slug for doc in SITE_DOCS}
-    assert "goal-mode" not in {doc.slug for doc in SITE_DOCS}
+    assert slug not in {doc.slug for doc in SITE_DOCS}
+    script = re.search(
+        r'const moved = (\{.*?\});\s*location\.replace\(moved\[location\.hash\] \|\| "([^"]+)"\)',
+        redirect,
+        re.S,
+    )
+    moved = json.loads(script.group(1)) if script else {}
+    assert moved == expected
+    assert script is None or script.group(2) == default
+    docs = {doc.slug: doc for doc in SITE_DOCS}
+    for target in (default, *moved.values()):
+        page, _, anchor = target.partition("#")
+        if page == "../../":
+            continue  # the home page
+        doc = docs[page.removeprefix("../").strip("/")]
+        assert not anchor or anchor in _markdown_anchors(ROOT / doc.path), target
+
+
+def test_llms_files_list_published_docs_at_resolving_absolute_urls(tmp_path: Path):
+    """llms.txt lists every published doc and llms-full.txt carries the user docs, all resolving."""
+    _hook().write_llms_files(tmp_path, "One-line summary.")
+    index = (tmp_path / "llms.txt").read_text(encoding="utf-8")
+    full = (tmp_path / "llms-full.txt").read_text(encoding="utf-8")
+
+    assert index.startswith("# Booley\n\n> One-line summary.\n")
+    listing = index[index.index("\n## ") :].splitlines()
+    item = re.compile(r"- \[[^\]]+\]\(\S+\)")
+    assert all(not line or line.startswith("## ") or item.fullmatch(line) for line in listing)
+
+    for text in (index, full):
+        assert "`main`" in text[: text.index(f"{SITE_URL}docs/")]
+        failures = []
+        for url in _text_destinations(text):
+            target = _repository_path(ROOT / "README.md", url)
+            if not urlsplit(url).scheme or (target and _destination_failure(target, url)):
+                failures.append(url)
+        assert not failures
+
+    listed = {
+        _repository_path(ROOT / "README.md", url)
+        for url in _text_destinations(index)
+        if url.startswith(f"{SITE_URL}docs/")
+    }
+    assert listed == {(ROOT / doc.path).resolve() for doc in SITE_DOCS}
+    positions = [f"\n{full}".index(f"\n{heading}\n") for heading in _h1s()]
+    assert positions == sorted(positions)
+
+
+def _h1s() -> list[str]:
+    return [(ROOT / doc.path).read_text(encoding="utf-8").splitlines()[0] for doc in USER_DOCS]

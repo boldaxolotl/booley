@@ -54,8 +54,8 @@ from booley.harness.setup.guidance_links import ensure_guidance_links
 from booley.measurement.run_key import MeasurementKey
 from booley.measurement.run_store import MeasurementStore
 from booley.presentation import colors
-from booley.runtime import agents as runtime_agents
 from booley.runtime import auth_token, doctor_stamp, sandbox_apply, sandbox_spec
+from booley.runtime.agents import _composition as agent_composition
 from booley.runtime.commit_export import configured_submodule_paths
 from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
@@ -523,7 +523,13 @@ def test_doctor_deep_runs_first_config_without_dry_run(tmp_path, monkeypatch):
     result = run_doctor(tmp_path, deep=True)
 
     assert result.exit_code == 0
-    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 6
+    assert len([c for c in calls if any(p.startswith("booley.flows.") for p in c)]) == 7
+    lint_selftest = [
+        call[call.index("--target") + 1]
+        for call in calls
+        if "booley.flows.lint" in call and "--dry-run" not in call
+    ][-2:]
+    assert lint_selftest == ["lint_fast", doctor_selftest.LINT_FIXTURE_SELECTORS["verilator"]]
     dry, deep = [call for call in calls if "booley.flows.sim" in call]
     for argv in (dry, deep):
         assert argv[:3] == [sys.executable, "-m", "booley.flows.sim"]
@@ -590,8 +596,8 @@ def test_doctor_deep_surfaces_synthesis_warning_verdict(tmp_path, monkeypatch, c
     run_line = "  ▸  synth deep check [synth_fast] (real EDA run; timeout"
     assert output.index(run_line) < output.index(warn_row)
     assert (
-        "Agent-backed checks: 2 agent calls, 101 input tokens (0 cached), 6 output tokens, "
-        "cost $0.0010." in output
+        "Agent-backed checks: 2 agent calls, 200 input tokens (0 cached), 10 output tokens, "
+        "cost $0.0020." in output
     )
     assert doctor_stamp.load_stamp(booley_dir) is None
 
@@ -618,20 +624,13 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
     _healthy_doctor_backend(monkeypatch)
     set_venue(monkeypatch)
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
-    rss_calls, model_calls = [], []
-
-    def measure(root):
-        rss_calls.append(root)
-        return developer_probe.ProbeMeasurement(
-            _GIB, True, developer_probe.ProbeUsage(1, 0, 1, 0.0)
-        )
+    model_calls = []
 
     def probe(_root, model, **_kw):
         model_calls.append(model)
         return developer_probe.ProbeUsage(1, 0, 1, 0.0)
 
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe, raising=False)
+    monkeypatch.setattr(developer_probe, "probe_model_access", probe)  # boundary: provider call
     run_doctor(tmp_path, deep=deep)
     output = capsys.readouterr().out
     assert ("run `booley doctor --deep`" in output) is not deep
@@ -641,7 +640,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
         "Specialist provider live authorization check completed successfully" in output
     ) is deep
     # Plain Doctor never calls a model; deep Doctor probes each distinct Specialist model.
-    assert rss_calls == ([tmp_path] if deep else [])
+    assert model_calls.count(None) == (1 if deep else 0)
     assert bool(model_calls) is deep
 
 
@@ -714,10 +713,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
         raise AssertionError("agent check should have been skipped")
 
     # The public owners the skipped checks would call: any call here means a check ran.
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", unexpected_agent_check)
-    monkeypatch.setattr(
-        developer_probe, "probe_model_access", unexpected_agent_check, raising=False
-    )
+    monkeypatch.setattr(developer_probe, "probe_model_access", unexpected_agent_check)
     monkeypatch.setattr(auth_token, "credential_plan", unexpected_agent_check)
     monkeypatch.setattr(agents_mod, "get_backend_config", unexpected_agent_check)
 
@@ -729,10 +725,7 @@ def test_doctor_skip_agent_checks_omits_credentials_and_live_probe(tmp_path, mon
     assert rc == 0
     assert "agent credential checks skipped by --skip-agent-checks" in output
     assert "worker backend health check skipped by --skip-agent-checks" in output
-    assert (
-        "Specialist provider authorization and memory probe skipped by --skip-agent-checks"
-        in output
-    )
+    assert "Specialist provider authorization probe skipped by --skip-agent-checks" in output
     assert "no agent call ran" in output
     assert "run `booley doctor --deep`" not in output
     assert doctor_stamp.load_stamp(booley_dir) is None
@@ -1000,10 +993,10 @@ def test_deep_timeout_honors_configured_timeout_ms(
 
 # Functions that return the WHOLE parsed booley.toml (not one section), so a
 # `.get("x")` chained straight onto a call to one of them names a top-level
-# table. Only two exist; a third would have to be added here, but the
-# "no call sites found" guard below catches a wholesale rename. These names are read from
+# table. A new root loader must be added here; the "no call sites found" guard
+# below catches a wholesale rename. These names are read from
 # production source on purpose (the repository-text scan of #4359), not called.
-_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config"})
+_ROOT_TOML_LOADERS = frozenset({"_load_booley_toml", "load_rtl_config", "read_booley_toml"})
 
 
 def _is_root_load(node: ast.AST) -> bool:
@@ -1170,11 +1163,9 @@ class TestKnownTablesMatchLiveConfig:
     @pytest.mark.parametrize("fpga_part", [None, "xc7a35tcpg236-1"])
     def test_scaffolded_booley_toml_is_fully_recognized(self, asic, fpga_part):
         """`booley init --scaffold` must not write a table its own doctor warns about."""
-        # Private on purpose: the scaffold's TOML text is also read by name from production
-        # source (the repository-text scan of #4359).
-        from booley.harness.setup.scaffold import ScaffoldChoices, _booley_toml
+        from booley.harness.setup.scaffold import ScaffoldChoices, scaffold_files
 
-        body = _booley_toml(
+        body = scaffold_files(
             ScaffoldChoices(
                 name="my_ip",
                 sim_eda_tool="verilator",
@@ -1183,7 +1174,7 @@ class TestKnownTablesMatchLiveConfig:
                 asic=asic,
                 fpga_part=fpga_part,
             )
-        )
+        )[".booley/config/booley.toml"]
 
         emitted = set(tomllib.loads(body))
         assert emitted <= project_schema.KNOWN_BOOLEY_TOML_TABLES, (
@@ -2237,7 +2228,7 @@ _INFRA_STDERR = (
                 (Severity.FAIL, f"{_BAD_CASE} FALSE-PASSED (exit 0) on a known-bad design"),
             ],
             (),
-            ("{overlay_dir}", "verdict"),
+            ("{overlay_dir}", "verdict", "`file_type: user` entry with `copyto`"),
             ("QA-4", "QA-5", "stale artifact"),
         ),
         (
@@ -2327,34 +2318,6 @@ _INFRA_STDERR = (
             ("{overlay_dir}", "non-empty regular files only", "no symlinks"),
             ("copyto", "src/", "QA-4", "QA-5", "lint"),
         ),
-        (
-            {"good": 0, "bad": 2},
-            "Simulation Record execution failed: could not stage Doctor runtime view: Permission denied\n",
-            [
-                (Severity.PASS, f"{_GOOD_CASE} passes"),
-                (
-                    Severity.FAIL,
-                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
-                ),
-            ],
-            ("could not stage Doctor runtime view: Permission denied",),
-            ("Doctor runtime view", "[flows.sim].run_cwd"),
-            ("copyto", "src/", "QA-4", "QA-5", "lint"),
-        ),
-        (
-            {"good": 0, "bad": 2},
-            "Simulation Record execution failed: could not remove Doctor runtime view /work/view: Permission denied\n",
-            [
-                (Severity.PASS, f"{_GOOD_CASE} passes"),
-                (
-                    Severity.FAIL,
-                    f"{_BAD_CASE} returned an infra error (exit 2) instead of a graded failure",
-                ),
-            ],
-            ("could not remove Doctor runtime view /work/view: Permission denied",),
-            ("Doctor runtime view", "[flows.sim].run_cwd"),
-            ("copyto", "src/", "QA-4", "QA-5", "lint"),
-        ),
     ],
     ids=[
         "good-fails-bad-false-passes",
@@ -2364,8 +2327,6 @@ _INFRA_STDERR = (
         "good-timeout",
         "bad-overlay-unmatched",
         "bad-overlay-config",
-        "bad-overlay-runtime-error",
-        "bad-overlay-runtime-cleanup-error",
     ],
 )
 def test_deep_selftest_grades_each_fail_path(
@@ -2472,19 +2433,13 @@ def test_deep_selftest_runs_in_place_inside_the_sandbox(tmp_path, monkeypatch, c
         assert text.rstrip().splitlines()[-1] == f"  ▸  {case} (real EDA run; timeout 1h 20m)"
 
 
-def _rusage(*kib: int):
-    """A ``getrusage`` stand-in reporting the child peak RSS *kib* readings in turn."""
-    readings = iter([SimpleNamespace(ru_maxrss=value) for value in kib])
-    return lambda _who: next(readings)
-
-
 class TestDeveloperProbe:
-    """doctor --deep measures the developer memory term."""
+    """doctor --deep's provider authorization probe."""
 
     @pytest.fixture
     def probe_backend(self, monkeypatch):
         """Patch the backend config the probe reads; return ``install_agent`` for its script."""
-        from booley.runtime.agents import _config as config_mod
+        from booley.runtime.agents import _composition as config_mod
 
         class _Cfg:
             def __init__(self):
@@ -2497,7 +2452,7 @@ class TestDeveloperProbe:
             def cli_for_model_id(self, model):
                 return None
 
-        monkeypatch.setattr(config_mod, "load_backend_config", lambda root: None)
+        monkeypatch.setattr(config_mod, "load_backend_config", lambda root, **_kw: None)
         monkeypatch.setattr(config_mod, "get_backend_config", _Cfg)
         return lambda script: install_agent(monkeypatch, script)
 
@@ -2505,7 +2460,7 @@ class TestDeveloperProbe:
         self, tmp_path, monkeypatch, probe_backend
     ):
         """#5931: a first import of the agent-call module under the fake must not keep it."""
-        spec = importlib.util.find_spec("booley.runtime.agents._dispatch")
+        spec = importlib.util.find_spec("booley.runtime.agents")
         first_import = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(first_import)
         monkeypatch.undo()
@@ -2516,27 +2471,26 @@ class TestDeveloperProbe:
                 calls.append(params)
                 return AgentResult(output="OK")
 
-        runtime_agents.set_backend_config(
-            runtime_agents.BackendConfig(AgentSettings(), _Recorder())
+        agent_composition.set_backend_config(
+            agent_composition.BackendConfig(AgentSettings(), _Recorder())
         )
         try:
             params = AgentCallParams(prompt="p", model="m", cwd=str(tmp_path))
             asyncio.run(first_import.call_agent(params))
         finally:
-            runtime_agents.set_backend_config(None)
+            agent_composition.set_backend_config(None)
         assert calls == [params]
 
     @pytest.mark.parametrize(
         ("row", "expected", "summary"),
         [
             (
-                "measured",
+                "authorized",
                 [
-                    (Severity.PASS, "provider CLI peak RSS measured: 2g"),
                     (
                         Severity.PASS,
                         "Specialist provider live authorization check completed successfully",
-                    ),
+                    )
                 ],
                 "2 agent calls, 1,334 input tokens (1,000 cached), 61 output tokens, cost $0.0041.",
             ),
@@ -2545,7 +2499,7 @@ class TestDeveloperProbe:
                 [
                     (
                         Severity.SKIP,
-                        "Specialist provider memory probe skipped - probe agent failed: no auth",
+                        "Specialist provider authorization probe skipped - probe agent failed: no auth",
                     )
                 ],
                 "no agent call ran (0 tokens, $0.00).",
@@ -2578,7 +2532,7 @@ class TestDeveloperProbe:
                 " usage unknown for 1 failed call.",
             ),
         ],
-        ids=["measured", "limitation", "agent-failure", "unknown-usage"],
+        ids=["authorized", "limitation", "agent-failure", "unknown-usage"],
     )
     def test_deep_probe_outcomes(self, tmp_path, monkeypatch, capsys, row, expected, summary):
         runtime_setup(tmp_path, monkeypatch)
@@ -2594,24 +2548,22 @@ class TestDeveloperProbe:
             ),
         }
 
-        def measure(_root):
+        def probe(_root, model, **_kw):
+            if model is not None:  # the Specialist model access probes
+                return developer_probe.ProbeUsage(100, 0, 5, 0.001)
             printed_before_call.append(capsys.readouterr().out)
             if row in errors:
                 raise errors[row]
-            return developer_probe.ProbeMeasurement(
-                2 * _GIB, True, developer_probe.ProbeUsage(1234, 1000, 56, 0.0031)
-            )
+            return developer_probe.ProbeUsage(1234, 1000, 56, 0.0031)
 
-        monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
+        monkeypatch.setattr(
+            developer_probe, "probe_model_access", probe
+        )  # boundary: provider call
 
         result = run_doctor(tmp_path, deep=True, record_clean=True)
 
         output = colors.strip_ansi(capsys.readouterr().out)
-        probe_findings = [
-            f
-            for f in result.findings
-            if "provider CLI peak RSS" in f.message or "Specialist provider" in f.message
-        ]
+        probe_findings = [f for f in result.findings if "Specialist provider" in f.message]
         assert [(f.severity, f.message) for f in probe_findings] == expected
         assert f"Agent-backed checks: {summary}" in output
         if row in {"agent-failure", "unknown-usage"}:
@@ -2624,11 +2576,11 @@ class TestDeveloperProbe:
             assert record is not None
             assert "agent.developer-probe" in record.reasons
             assert "unidentified-failure" not in record.reasons
-        if row == "measured":
+        if row == "authorized":
             # Issue #885: the running-step line precedes the (slow) provider call.
             announced = colors.strip_ansi(printed_before_call[0]).rstrip().splitlines()[-1]
             assert announced.startswith(
-                "  ▸  provider-backed check: Specialist provider memory and authorization probe ("
+                "  ▸  provider-backed check: Specialist provider authorization probe ("
             )
 
     def test_usage_limit_row_names_the_limit_and_reset_without_auth_advice(
@@ -2642,12 +2594,6 @@ class TestDeveloperProbe:
         _deep_synth_writes_complete_report(monkeypatch, tmp_path / ".booley")
 
         use_real_developer_probes(monkeypatch)
-        measure = developer_probe.measure_developer_rss
-        monkeypatch.setattr(
-            developer_probe,
-            "measure_developer_rss",
-            lambda root, **_: measure(root, getrusage=_rusage(0, 0)),
-        )
 
         result = run_doctor(tmp_path, deep=True)
 
@@ -2655,10 +2601,11 @@ class TestDeveloperProbe:
         assert [(f.severity, f.message) for f in rows] == [
             (
                 Severity.SKIP,
-                f"Specialist provider memory probe skipped - probe agent failed: {FAR_RESET_MESSAGE}",
+                f"Specialist provider authorization probe skipped - provider probe failed: {FAR_RESET_MESSAGE}",
             )
         ]
-        assert "auth" not in f"{rows[0].message} {rows[0].fix}".lower()
+        detail = rows[0].message.removeprefix("Specialist provider authorization probe skipped")
+        assert "auth" not in f"{detail} {rows[0].fix}".lower()
 
     def test_long_check_announcement_flushes_stdout(self, monkeypatch):
         events: list[str] = []
@@ -2700,6 +2647,17 @@ class TestDeveloperProbe:
         assert loaded.sandbox == agent_settings.SandboxConfig()
         assert dict(loaded.specialist_models) == {}
 
+    def test_probe_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
+        from booley.runtime import agents as config_mod
+
+        def boom(_root, **_kw):
+            raise RuntimeError("no backend configured")
+
+        monkeypatch.setattr(config_mod, "load_backend_config", boom)
+        with pytest.raises(developer_probe.ProbeError, match="no backend") as excinfo:
+            developer_probe.probe_model_access(tmp_path, None)
+        assert excinfo.value.agent_called is False
+
     @pytest.mark.parametrize("outcome", ["accepted", "refused", "timeout"])
     def test_probe_model_access_grades_the_provider_answer(self, tmp_path, monkeypatch, outcome):
         from booley.config.agent import AgentSettings
@@ -2740,65 +2698,6 @@ class TestDeveloperProbe:
             assert isinstance(excinfo.value.__cause__, ModelUnavailableError)
         else:
             assert excinfo.value.usage.input_tokens == 7  # a timeout never reads as acceptance
-
-    @pytest.mark.parametrize("site", ["call", "rusage", "timeout", "no_rss"])
-    def test_measure_post_call_errors_carry_usage(self, tmp_path, probe_backend, site):
-        from booley.core.models import AgentResult
-
-        probe_backend(
-            RuntimeError("dead backend")
-            if site == "call"
-            else AgentResult(output="OK", input_tokens=10, timed_out=site == "timeout")
-        )
-        calls = {"n": 0}
-
-        def getrusage(_who):
-            calls["n"] += 1
-            if calls["n"] == 2 and site == "rusage":
-                raise OSError("no accounting")
-            return SimpleNamespace(ru_maxrss=0 if site == "no_rss" else 100_000)
-
-        with pytest.raises(developer_probe.ProbeError) as excinfo:
-            developer_probe.measure_developer_rss(tmp_path, getrusage=getrusage)
-        assert excinfo.value.agent_called is True
-        if site == "call":
-            assert excinfo.value.usage is None
-        else:
-            assert excinfo.value.usage.input_tokens == 10
-
-    def test_measure_pre_call_error_reports_no_agent_call(self, tmp_path, monkeypatch):
-        from booley.runtime import agents as config_mod
-
-        def boom(_root):
-            raise RuntimeError("no backend configured")
-
-        monkeypatch.setattr(config_mod, "load_backend_config", boom)
-        with pytest.raises(developer_probe.ProbeError, match="no backend") as excinfo:
-            developer_probe.measure_developer_rss(tmp_path)
-        assert excinfo.value.agent_called is False
-
-    @pytest.mark.parametrize(
-        ("readings", "peak_kib", "exact"),
-        [((100_000, 300_000), 300_000, True), ((400_000, 400_000), 400_000, False)],
-        ids=["delta", "upper-bound"],
-    )
-    def test_measure_reports_the_child_rss_delta(
-        self, tmp_path, probe_backend, readings, peak_kib, exact
-    ):
-        """Without a delta (an earlier child was bigger) the peak is a safe upper bound."""
-        from booley.core.models import AgentResult
-
-        agent = probe_backend(
-            AgentResult(
-                output="OK", input_tokens=120, cached_tokens=30, output_tokens=7, cost_usd=0.0031
-            )
-        )
-        measurement = developer_probe.measure_developer_rss(tmp_path, getrusage=_rusage(*readings))
-        assert measurement.peak_rss_bytes == peak_kib * 1024
-        assert measurement.exact is exact
-        assert measurement.usage == developer_probe.ProbeUsage(120, 30, 7, 0.0031)
-        assert agent.calls[0].max_turns == 1  # a 1-turn trivial probe, no tools
-        assert agent.calls[0].allowed_agent_capabilities == []
 
 
 # =============================================================
@@ -3737,39 +3636,6 @@ def test_init_fix_hints_name_where_to_run_init(
 
     (missing,) = _warnings(result, "fusesoc.worktree-core-shadow").values()
     assert where in missing
-
-
-@pytest.mark.parametrize("case", ["leftovers", "foreign", "non-utf8"])
-def test_doctor_ignores_files_older_versions_left(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
-) -> None:
-    """Leftover copies and their state change no Doctor row; an unreadable core is still named."""
-    cores = {f".booley/config/cores/{n}.core": f"CAPI=2:\nname: ::{n}:0\n" for n in ("a", "b")}
-    booley_dir = _core_project(tmp_path, monkeypatch, cores)
-    owned = b"CAPI=2:\n# Booley stealth core projection: .booley/config/cores/c.core\n"
-    leftover = tmp_path / ".booley-projected-c.core"
-    if case != "foreign":
-        leftover.write_bytes(owned)
-        (booley_dir / "tmp" / "fusesoc-isolated-cores").mkdir(parents=True)
-        (booley_dir / "build" / "edalize" / "lint" / "x" / "core-mirror").mkdir(parents=True)
-    if case == "foreign":
-        leftover = tmp_path / ".booley-projected-b.core"
-        leftover.write_bytes(b"CAPI=2:\nname: ::b:0\n")
-    if case == "non-utf8":
-        (tmp_path / "a.core").write_bytes(b"CAPI=2:\nname: ::a:\xff\n")
-    before = leftover.read_bytes()
-
-    result = run_doctor(tmp_path)
-
-    messages = finding_messages(result)
-    assert not [m for m in messages if "projection" in m.lower() or ".booley-projected-" in m]
-    assert not [
-        m for m in messages if m.startswith(("Flow dry-runs skipped", ".core audit skipped"))
-    ]
-    assert "lint dry-run [lint_fast] passed" in messages
-    assert leftover.read_bytes() == before
-    unreadable = [m for m in messages if ".core schema a.core: could not read .core" in m]
-    assert len(unreadable) == (case == "non-utf8")
 
 
 def test_doctor_notes_retired_gitignore_patterns_without_project_gitignore_warning(
@@ -5539,7 +5405,7 @@ def test_doctor_config_migration_relocates_configured_waiver_directory(
     tmp_path, monkeypatch, case
 ):
     """Doctor relocates or flags configured project_data_repository waiver directories."""
-    from booley.flows.sim.coverage_flow_context import coverage_project_context
+    from booley.flows.sim.coverage_invocation import coverage_project_context
     from booley.flows.sim.coverage_waivers import CoverageRepositoryRoots, load_approved_waiver_set
 
     root = _layout_project(tmp_path, monkeypatch)

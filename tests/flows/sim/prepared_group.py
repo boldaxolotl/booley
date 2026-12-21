@@ -12,12 +12,12 @@ from __future__ import annotations
 
 import shutil
 import tempfile
-import uuid
 from collections.abc import Callable
 from pathlib import Path
 
 from booley.flows.sim.config import configured_run_cwd
-from booley.flows.sim.execution import SimulationExecution, SimulationTargetOutcome
+from booley.flows.sim.execution import SimulationExecution
+from booley.flows.sim.execution.contract import SimulationTargetOutcome
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.runtime_inputs import materialize_simulation_record_runtime_inputs
 from booley.targets.domain import TargetHandle
@@ -90,25 +90,18 @@ def run_prepared_group(
             bundle,
             copy_build_root=copy_build_root,
         )
-    # Like a record, launch from the configured source cwd, not group.work.run_cwd:
-    # under a Doctor fail-path run the latter already names the attempt's view.
+    # Like a record, launch from the configured source cwd, not group.work.run_cwd.
     cwd = (handle.project_root / (configured_run_cwd(handle.project_root) or ".")).resolve()
     # Simulation Record planning declares each copyto destination as its own source path.
     declarations = [
         {"declaration_id": name, "source_artifact_path": name, "destination": name}
         for name in runtime_inputs
     ]
-    # Mirror the record order: Doctor runtime view outside, inputs inside it.
-    with (
-        group.runtime_view(cwd, uuid.uuid4().hex) as view,
-        materialize_simulation_record_runtime_inputs(
-            bundle_root=bundle,
-            attempt_root=attempt_root,
-            run_cwd=Path(view),
-            declarations=declarations,
-            owned_run_directory=False,
-        ),
+    with materialize_simulation_record_runtime_inputs(
+        bundle_root=bundle,
+        attempt_root=attempt_root,
+        run_cwd=cwd,
+        declarations=declarations,
+        owned_run_directory=False,
     ):
-        return group.launch_bundle(
-            bundle, attempt_root.resolve() / "execution-evidence", Path(view)
-        )
+        return group.launch_bundle(bundle, attempt_root.resolve() / "execution-evidence", cwd)

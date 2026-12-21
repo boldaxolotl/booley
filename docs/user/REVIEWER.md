@@ -1,14 +1,14 @@
 # Reviewer
 
-The **Reviewer** is a [Specialist](SPECIALISTS.md) that reads your RTL or
-testbench code and reports the problems it finds, graded CRITICAL, MAJOR, or
-MINOR. It looks for problems that deterministic EDA tools can't judge because
-they depend on the design's intent: RTL that doesn't match its spec, protocol
-and clock-domain-crossing (CDC) mistakes, security weaknesses, and tests that
-pass without checking anything. Each review covers one focus, so it looks hard
-at one kind of problem instead of skimming for everything at once. It reads
-code and never edits it. For a pass/fail verdict from an EDA tool, use a
-[Flow](FLOW_REFERENCE.md) instead.
+The **Reviewer** is a [Specialist](FLOW_REFERENCE.md#specialists) that reads
+your RTL or testbench code and reports the problems it finds, graded CRITICAL,
+MAJOR, or MINOR. It looks for problems that deterministic EDA tools can't judge
+because they depend on the design's intent: RTL that doesn't match its spec,
+protocol and clock-domain-crossing (CDC) mistakes, security weaknesses, and
+tests that pass without checking anything. Each review covers one focus, so it
+looks hard at one kind of problem instead of skimming for everything at once.
+It reads code and never edits it. For a pass/fail verdict from an EDA tool, use
+a [Flow](FLOW_REFERENCE.md) instead.
 
 ## Choosing a focus
 
@@ -25,31 +25,27 @@ code and never edits it. For a pass/fail verdict from an EDA tool, use a
 The `bugs` review skips problems your [Lint](FLOW-LINT.md) Targets already
 report, so run lint alongside it.
 
-A `bugs`, `protocol`, or `security` review runs two searches side by side: one
-checks the code against a list of known patterns, the other hunts by tracing
-scenarios. The `bugs` hunt traces scenarios such as reset, back-to-back
-operations, and full or empty states; the `protocol` hunt traces stalls,
-back-pressure, aborts, and clock or reset domain crossings through each
-interface; the `security` hunt traces attacker-controlled inputs, debug and test
-access, resets, and error and fault paths. An `optimization` review pairs its
-checklist with a hunt for redundant, oversized, or critical-path logic and
-registers that could share storage. Each reports the findings of both searches
-and merges findings the two searches report at the same file and line. It uses
-about twice the model time and tokens of one search. A search that fails runs
-once more; if it fails again, the whole review is an error instead of a partial
-result.
+A `bugs`, `protocol`, or `security` review gives one search two methods: a
+checklist of known patterns and a hunt that traces scenarios. The `bugs` hunt
+traces scenarios such as reset, back-to-back operations, and full or empty
+states. The `protocol` hunt traces stalls, back-pressure, aborts, and clock or
+reset domain crossings through each interface. The `security` hunt traces
+attacker-controlled inputs, debug and test access, resets, and error and fault
+paths. An `optimization` review pairs its checklist with a hunt for redundant,
+oversized, or critical-path logic and registers that could share storage. A
+failed review is an error, never a partial result.
 
-A testbench `quality` review runs two searches the same way: the checklist for
-the testbench language (SystemVerilog, cocotb or C/C++), and a hunt that traces
-how each test decides pass or fail, looking for paths where a test passes
-without checking the DUT. The hunt follows the pass and fail messages and
-trace files your project configures. Expect about twice the model time and
-tokens of the checklist alone.
+A testbench `quality` review works the same way. It has the checklist for the
+testbench language (SystemVerilog, cocotb or C/C++). It also has a hunt that
+traces how each test decides pass or fail, looking for paths where a test
+passes without checking the DUT. The hunt follows the pass and fail messages
+and trace files your project configures.
 
 A review sees only one side of the RTL/testbench split. A testbench review
 never reads the RTL, so it judges the tests against the spec rather than
 against what the RTL happens to do.
-[Features](FEATURES.md#independent-specialists) explains why this matters.
+This helps catch bugs where the RTL and the tests share one misreading of the
+spec. An RTL review likewise never reads the testbench.
 
 ## Running a review
 
@@ -196,4 +192,5 @@ booley specialist reviewer --category rtl --focus spec --scope rtl/fifo.sv --spe
 | `--waive <finding ID> "<reason>"` | With `--recheck` only: [propose a waiver](#checking-your-fixes) for an open finding. Repeat it for more findings. A reason that starts with `-` is not accepted. |
 | `--dry-run` | Preview the call without running the review: lists the checks it would run; a `bugs`, `protocol`, `security`, `optimization` or testbench `quality` review shows two. |
 
-The options every Specialist shares are in [Specialists](SPECIALISTS.md#running-a-specialist).
+The options every Specialist shares are in
+[Running a Specialist](FLOW_REFERENCE.md#running-a-specialist).

@@ -222,7 +222,7 @@ def test_poll_and_cancel_use_the_submit_root_after_the_env_moves(
     started = asyncio.Event()
 
     async def child(cmd: list[str], **_kwargs: object) -> tuple[int, str, str, bool]:
-        target = cmd[cmd.index("--target") + 1]
+        target = jobrec.target_arg(cmd)
         if target == "live":
             started.set()
         await gates[target].wait()

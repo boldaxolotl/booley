@@ -14,12 +14,8 @@ import pytest
 
 from booley.core.models import AgentCallParams
 from booley.mcp.base import EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agents import (
-    AgentAuthError,
-    AgentTimeoutError,
-    TransientAPIError,
-    UsageLimitError,
-)
+from booley.runtime.agents import AgentTimeoutError, TransientAPIError, UsageLimitError
+from booley.runtime.agents._policy import AgentAuthError
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.specialist import Specialist
 from tests.adapter_call_support import adapter_call
@@ -150,7 +146,7 @@ def per_cli_backends(monkeypatch):
     ``respond(params)`` replaces the default approving reply (it may raise).
     """
     from booley.core.models import AgentResult
-    from booley.runtime.agents import _config as agent_config
+    from booley.runtime.agents import _composition as agent_config
 
     built: list[tuple[str, str]] = []
     calls: list[tuple[str, AgentCallParams]] = []
@@ -233,11 +229,13 @@ def test_model_call_timeout_is_raised_to_the_minimum(
 
 
 def test_reviewer_dry_run_prints_timeout_clamp_notice_once(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch, logins
 ) -> None:
+    """A dry run invokes no Specialist, so it succeeds with nothing signed in."""
     from booley.specialists.reviewer import ReviewerSpecialist
 
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")  # offers a CLI a real run would refuse
     (tmp_path / ".booley").mkdir()
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.delenv("_BOOLEY_CLI_INVOCATION_ORIGIN", raising=False)
@@ -430,41 +428,126 @@ def test_unpinned_specialist_runs_on_the_first_usable_cli(
     assert result.detail["specialist_model"] == {"model": model, "agent_cli": cli}
 
 
+_CLAUDE_SIGN_IN = "claude: run 'Sign in to Claude' in T3 Code"
+_CODEX_SIGN_IN = "codex: run 'Sign in to Codex' in T3 Code"
+_CODEX_PIN = {"reviewer": "gpt-6.1-sol"}
+_CODEX_PIN_NAMED = "`[models] reviewer` = 'gpt-6.1-sol'"
+
+
+@dataclasses.dataclass(frozen=True)
+class _Launch:
+    """One row of the launch credential check: the settings, sign-ins and expected refusal."""
+
+    refusal: tuple[str, ...] = ()  # fragments of the refusal; empty when the run proceeds
+    default_cli: str | None = None  # None: the launch picks the default
+    policy: dict[str, str] = dataclasses.field(default_factory=dict)
+    models: dict[str, Any] = dataclasses.field(default_factory=dict)
+    logged_in: frozenset[str] = frozenset()
+    venue: RuntimeLocation = RuntimeLocation.HOST
+
+
 @pytest.mark.parametrize(
-    ("pin", "logged_in", "venue"),
+    "case",
     [
-        pytest.param("gpt-6.1-sol", {"claude"}, RuntimeLocation.HOST, id="pinned-codex-unusable"),
-        pytest.param(None, set(), RuntimeLocation.HOST, id="nothing-usable"),
-        # A hand-written Sandbox with no BOOLEY_AGENT_APP offers no Agent CLI.
-        pytest.param(None, {"claude"}, RuntimeLocation.HAND_WRITTEN_SANDBOX, id="nothing-offered"),
+        pytest.param(
+            _Launch(("claude Agent CLI", _CLAUDE_SIGN_IN), default_cli="claude"),
+            id="named-claude-subscription",
+        ),
+        pytest.param(
+            _Launch(("codex Agent CLI", _CODEX_PIN_NAMED, _CODEX_SIGN_IN), models=_CODEX_PIN),
+            id="pinned-codex-subscription",
+        ),
+        pytest.param(_Launch((_CLAUDE_SIGN_IN, _CODEX_SIGN_IN)), id="nothing-usable"),
+        pytest.param(
+            _Launch(("export OPENAI_API_KEY",), policy={"codex": "api_key"}, models=_CODEX_PIN),
+            id="codex-api-key",
+        ),
+        pytest.param(
+            _Launch(("BOOLEY_GATEWAY_URL",), policy={"codex": "gateway"}, models=_CODEX_PIN),
+            id="codex-gateway",
+        ),
+        pytest.param(
+            # A list entry whose CLI this Sandbox does not offer never counts, signed in or not.
+            _Launch(
+                ("`[models] reviewer` = ('claude-opus-5-5', 'gpt-6-luna')", _CLAUDE_SIGN_IN),
+                models={"reviewer": ("claude-opus-5-5", "gpt-6-luna")},
+                logged_in=frozenset({"codex"}),
+                venue=RuntimeLocation.HAND_WRITTEN_SANDBOX,
+            ),
+            id="list-unoffered-codex",
+        ),
+        pytest.param(
+            _Launch(default_cli="claude", logged_in=frozenset({"claude"})), id="signed-in"
+        ),
+        pytest.param(_Launch(default_cli="claude", policy={"claude": "visitor"}), id="visitor"),
     ],
 )
-def test_unusable_cli_fails_the_launch_before_any_call(
-    tmp_path: Path, monkeypatch, per_cli_backends, logins, pin, logged_in, venue
+def test_launch_credential_check_runs_before_admission(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins, case: _Launch
 ) -> None:
-    from booley.runtime import auth_token
+    """A run with no usable credential is refused before the report root and admission."""
+    from booley.config.agent import AgentSettings
+    from booley.config.gateway import GATEWAY_FORWARDED_ENV
 
-    logins.update(logged_in)
-    models = {"reviewer": pin} if pin else {}
+    for name in (*GATEWAY_FORWARDED_ENV, "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
+    place(monkeypatch, case.venue)
+    logins.update(case.logged_in)
+    fields: dict[str, Any] = {"auth": case.policy, "specialist_models": case.models}
+    settings = (
+        AgentSettings(default_picked_at_launch=True, **fields)
+        if case.default_cli is None
+        else AgentSettings(default_cli=case.default_cli, **fields)
+    )
+    _built, calls = per_cli_backends(settings)
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    if not case.refusal:
+        assert result.exit_code == EXIT_SUCCESS
+        assert [cli for cli, _params in calls] == ["claude"]
+        return
+    assert (calls, result.exit_code) == ([], 2)
+    # The report root is prepared after the start-up gate and written only after admission.
+    assert not (tmp_path / "reports").exists()
+    assert [part for part in case.refusal if part not in result.report_text] == []
+    assert "codex login" not in result.report_text
+
+
+def test_no_offered_cli_still_fails_at_the_call(
+    tmp_path: Path, monkeypatch, per_cli_backends, logins
+) -> None:
+    """A Sandbox offering no Agent CLI is no credential failure: it still fails at the call."""
+    logins.add("claude")
     for name in ("BOOLEY_AGENT_APP", "BOOLEY_AGENT_CLIS", "BOOLEY_PRIMARY_AUTH"):
         monkeypatch.delenv(name, raising=False)
-    settings = _picked_at_launch(monkeypatch, venue, specialist_models=models)
+    # A hand-written Sandbox with no BOOLEY_AGENT_APP offers no Agent CLI.
+    settings = _picked_at_launch(monkeypatch, RuntimeLocation.HAND_WRITTEN_SANDBOX)
     _built, calls = per_cli_backends(settings)
 
     result = _launch(_named("reviewer"), tmp_path)
 
     assert calls == []
     assert result.exit_code == 2
-    report = result.report_text
-    assert report.startswith("reviewer failed: AgentAuthError: ")
-    codex_fix = auth_token.missing_credential_fix("codex", "subscription")
-    if pin:
-        assert "`[models] reviewer`" in report and codex_fix in report
-    elif venue is RuntimeLocation.HOST:
-        assert auth_token.missing_credential_fix("claude", "subscription") in report
-        assert codex_fix in report
-    else:
-        assert "this Sandbox offers no Agent CLI" in report
+    assert result.report_text.startswith("reviewer failed: AgentAuthError: ")
+    assert "this Sandbox offers no Agent CLI" in result.report_text
+
+
+@pytest.mark.usefixtures("per_cli_backends")  # its Sandbox and watchdog seams
+def test_invalid_agent_settings_still_fail_in_the_run(tmp_path: Path, monkeypatch) -> None:
+    """Invalid ``[agent]`` values are reported by the run, not by the credential check."""
+    config = tmp_path / "booley" / "config"
+    config.mkdir(parents=True)
+    (config / "booley.toml").write_bytes(b'[agent]\nauth = "bogus"\n')
+    monkeypatch.setenv("BOOLEY_DIR", str(config.parent))
+
+    result = _launch(_named("reviewer"), tmp_path)
+
+    assert result.exit_code == 2
+    assert result.report_text.startswith("reviewer failed: BackendConfigError:")
+    assert (tmp_path / "reports").exists()
 
 
 @pytest.mark.parametrize(
@@ -490,33 +573,12 @@ def test_visitor_bearer_token_makes_claude_usable(
     assert [cli for cli, _params in calls] == (["claude"] if runs else [])
 
 
-def test_gateway_pin_without_gateway_settings_names_the_missing_setting(
-    tmp_path: Path, monkeypatch, per_cli_backends, logins
-) -> None:
-    """No sign-in serves the gateway, so the failure names the gateway setting instead."""
-    from booley.config.gateway import GATEWAY_FORWARDED_ENV
-
-    for name in GATEWAY_FORWARDED_ENV:
-        monkeypatch.delenv(name, raising=False)
-    settings = _picked_at_launch(
-        monkeypatch, auth={"codex": "gateway"}, specialist_models={"reviewer": "gpt-6.1-sol"}
-    )
-    _built, calls = per_cli_backends(settings)
-
-    result = _launch(_named("reviewer"), tmp_path)
-
-    assert (calls, result.exit_code) == ([], 2)
-    assert "`[models] reviewer`" in result.report_text
-    assert "BOOLEY_GATEWAY_URL" in result.report_text
-    assert "codex login" not in result.report_text
-
-
 @pytest.mark.parametrize("pinned", [True, False], ids=["pinned", "built_in"])
 def test_refused_model_raises_refusal_and_tries_no_other_model(
     tmp_path: Path, per_cli_backends, pinned: bool
 ) -> None:
     from booley.config.agent import AgentSettings
-    from booley.runtime.agents import model_unavailable_error
+    from booley.runtime.agents._policy import model_unavailable_error
 
     refused = "gpt-6-luna" if pinned else "gpt-built-in"  # no `[models]` key selects the latter
 
@@ -564,7 +626,7 @@ def _refusal_memory() -> dict:
     fixture setup, on a base that predates the list form.
     """
     try:
-        from booley.runtime.agents import _fallback as model_fallback
+        from booley.runtime.agents import _composition as model_fallback
     except ImportError:
         return {}
     # The module-global refusal memory has no public reset; each test must start it empty.
@@ -602,7 +664,7 @@ def _list_settings(models=_OPUS_THEN_LUNA, *, codex_effort: str | None = None):
 def _refuse_model(refused: str):
     """A backend reply that refuses *refused* as the real backends do, else approves."""
     from booley.core.models import AgentResult
-    from booley.runtime.agents import model_unavailable_error
+    from booley.runtime.agents._policy import model_unavailable_error
 
     def respond(params: AgentCallParams):
         if params.model == refused:

@@ -21,7 +21,8 @@ from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
 from booley.harness.doctor_check_reports import DoctorReportFolders
 from booley.runtime import auth_token, health
-from booley.runtime.agents import UsageLimitError, model_unavailable_error
+from booley.runtime.agents import UsageLimitError
+from booley.runtime.agents._policy import model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, session_runtime
 from tests.agent_call_fake import install_agent
@@ -29,11 +30,7 @@ from tests.booley_checkouts_support import LAYOUTS, linked_worktree
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.flows.sim.test_verilator_build_reuse_record import flow_project
 from tests.harness.doctor_environment_support import use_real_developer_probes
-from tests.harness.doctor_host_support import (
-    answer_doctor_commands,
-    raise_child_peak_rss,
-    serve_healthy_doctor_host,
-)
+from tests.harness.doctor_host_support import answer_doctor_commands, serve_healthy_doctor_host
 from tests.harness.doctor_run_support import (
     git_init,
     run_doctor,
@@ -318,13 +315,14 @@ def _model_probe_run(
     failing=(),
     gateway=False,
     scratch_gone=False,
+    logged_in=("claude", "codex"),
 ):
     """A whole deep Doctor run in the Sandbox whose Specialists run on the models in *config*.
 
     reviewer on Codex (gpt-6-astra) and coverage_analyst on Claude (claude-opus-5-5); the
-    internal model (claude-sonnet-5-5) is the memory probe's own. The provider *refuses* the
+    internal model (claude-sonnet-5-5) runs the provider probe first. The provider *refuses* the
     models in *refused* as the backends do and fails the calls on those in *failing*. With
-    *scratch_gone* the temp directory vanishes after the memory probe, before any model probe.
+    *scratch_gone* the temp directory vanishes after the provider probe, before any other probe.
     Returns the result, the model probes' models, every agent call and the deep record.
     """
     git_init(tmp_path)
@@ -341,6 +339,9 @@ def _model_probe_run(
         "BOOLEY_GATEWAY_EFFORT",
     ):
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(  # boundary: host login credential files
+        auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in
+    )
     # An issued Sandbox: it offers both Agent CLIs, Claude first.
     monkeypatch.setenv("BOOLEY_AGENT_APP", "claude")
     codex_policy = "gateway" if gateway else "subscription"
@@ -352,8 +353,11 @@ def _model_probe_run(
     agent_config.set_agent_settings(None)
     request.addfinalizer(lambda: agent_config.set_agent_settings(None))
 
+    answered: list[str] = []
+
     def answer(params):
-        if scratch_gone and params.label == "doctor-developer-probe":
+        answered.append(params.model)
+        if scratch_gone and len(answered) == 1:
             monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
         if params.model in refused:
             raise model_unavailable_error(params.model, params.agent_cli, "raw provider body")
@@ -363,7 +367,6 @@ def _model_probe_run(
 
     use_real_developer_probes(monkeypatch)
     calls = install_agent(monkeypatch, answer).calls
-    raise_child_peak_rss(monkeypatch)
     result, record = _deep_run(SimpleNamespace(project_root=tmp_path, booley_dir=booley_dir))
     probed = [call.model for call in calls if call.label == "doctor-model-probe"]
     return result, probed, calls, record
@@ -376,10 +379,10 @@ def _messages(result, severity, text):
 @pytest.mark.parametrize(
     ("row", "probed", "failures", "incomplete"),
     [
-        ("accepted", ["claude-opus-5-5", "gpt-6-astra"], [], ()),
+        ("accepted", ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"], [], ()),
         (
             "refused",
-            ["claude-opus-5-5", "gpt-6-astra"],
+            ["claude-opus-5-5", "claude-sonnet-5-5", "gpt-6-astra"],
             [
                 (
                     "codex provider refused model 'gpt-6-astra'",
@@ -391,19 +394,20 @@ def _messages(result, severity, text):
         ),
         (
             "internal-refused",
-            ["gpt-6-astra"],
+            ["claude-sonnet-5-5", "gpt-6-astra"],
             [(_INTERNAL, "[models] coverage_analyst")],
             ("developer-probe",),
         ),
-        ("provider-probe-failed", [], [], ("developer-probe", "model-access")),
+        ("provider-probe-failed", ["claude-sonnet-5-5"], [], ("developer-probe", "model-access")),
         (
             "model-probe-failed",
             None,
             [("probe could not complete a trivial call: model probe failed: boom",)],
             ("model-access",),
         ),
-        ("gateway", ["claude-opus-5-5"], [], ()),
-        ("scratch-unusable", [], [], ("model-access",)),
+        ("gateway", ["claude-opus-5-5", "claude-sonnet-5-5"], [], ()),
+        ("scratch-unusable", ["claude-sonnet-5-5"], [], ("model-access",)),
+        ("codex-only", ["gpt-6-luna", "gpt-6.1-sol"], [], ()),
     ],
     ids=[
         "accepted",
@@ -413,12 +417,14 @@ def _messages(result, severity, text):
         "model-probe-failed",
         "gateway",
         "scratch-unusable",
+        "codex-only",
     ],
 )
 def test_deep_probes_each_specialist_model(
     tmp_path, monkeypatch, request, row, probed, failures, incomplete
 ):
-    config = _MODEL_CONFIG
+    config = '[agent]\nauth = "subscription"\n' if row == "codex-only" else _MODEL_CONFIG
+    logged_in = ("codex",) if row == "codex-only" else ("claude", "codex")
     refused, failing = (), ()
     if row == "refused":
         refused = ("gpt-6-astra",)
@@ -441,14 +447,16 @@ def test_deep_probes_each_specialist_model(
         failing=failing,
         gateway=row == "gateway",
         scratch_gone=row == "scratch-unusable",
+        logged_in=logged_in,
     )
 
-    # The internal model is covered by the memory probe; every other model gets one call.
+    # The provider probe runs the internal model; every other model gets one call.
     if probed is None:
-        assert len(seen) == 1, "a failed model probe spends nothing more"
+        assert len(seen) == 2, "a failed model probe spends nothing more"
     else:
         assert sorted(seen) == probed
-    assert len(calls) == 1 + len(seen)
+    assert len(calls) == len(seen)
+    assert not [f for f in result.findings if "peak RSS" in f.message]
     assert {"developer-probe", "model-access"} & set(record.reasons) == set(incomplete)
     found = [f for f in result.findings if f.severity is Severity.FAIL and "model" in f.message]
     assert len(found) == len(failures)
@@ -467,7 +475,7 @@ def test_deep_probes_each_specialist_model(
         assert "agent.developer-probe" in record.reasons
         assert "unidentified-failure" not in record.reasons
     if row in {"refused", "model-probe-failed"}:
-        expected_subject = "gpt-6-astra" if row == "refused" else seen[0]
+        expected_subject = "gpt-6-astra" if row == "refused" else seen[1]
         assert [(f.check_id, f.subject) for f in found] == [
             ("agent.model-access", expected_subject)
         ]
@@ -492,7 +500,8 @@ def test_deep_probes_each_specialist_model(
             ("claude-opus-5-5",),
             ["claude-opus-5-5", "gpt-6-luna"],
         ),
-        ("no-login-falls-back", ("codex",), (), ["gpt-6-luna"]),
+        # The provider probe already called gpt-6-luna, the launch CLI's internal model.
+        ("no-login-falls-back", ("codex",), (), []),
         (
             "none-works",
             ("claude", "codex"),
@@ -513,9 +522,6 @@ def test_deep_probes_each_model_list_entry(
     tmp_path, monkeypatch, request, row, logged_in, refused, probed
 ):
     """A Specialist's model list passes on its first entry, warns on a fallback, fails with none."""
-    # Only *logged_in* have a login, as the model fallback list sees it.
-    monkeypatch.setattr(auth_token, "cli_logged_in", lambda cli, *_a, **_kw: cli in logged_in)
-
     result, seen, _calls, record = _model_probe_run(
         tmp_path,
         monkeypatch,
@@ -523,9 +529,12 @@ def test_deep_probes_each_model_list_entry(
         config=_MODEL_LIST_CONFIG,
         refused=refused,
         failing=("claude-opus-5-5",) if row == "probe-failed" else (),
+        logged_in=logged_in,
     )
 
-    assert seen == probed  # one probe serves both lists
+    # The provider probe's internal model, then one probe per entry serving both lists.
+    internal = "gpt-6-luna" if logged_in == ("codex",) else _INTERNAL
+    assert seen == [internal, *probed]
     assert ("model-access" in record.reasons) is (row == "probe-failed")
     names = ("reviewer", "coverage_analyst")
     warnings = _messages(result, Severity.WARN, "Specialist model list for")
@@ -574,7 +583,7 @@ def test_deep_probes_each_model_list_entry(
 def test_session_up_reports_deep_once_through_all_health_branches(
     tmp_path, monkeypatch, capsys, early
 ):
-    from booley.harness import booley as cli
+    from booley.harness import session_cmd
 
     # The Sandbox start and the three health reads below are replaced because the session step
     # reaches them only through Docker and the host's health log, which a test cannot provide.
@@ -598,7 +607,7 @@ def test_session_up_reports_deep_once_through_all_health_branches(
     monkeypatch.setattr(deep, "observe_deep_status", observe)
     # Private: `main()` would resolve the host Session context through Docker first, so the test
     # enters the session step directly, as `tests/harness/test_booley.py` does.
-    assert cli._session_up(argparse.Namespace(), tmp_path) == 0
+    assert session_cmd._session_up(argparse.Namespace(), tmp_path) == 0
     assert capsys.readouterr().out.count("deep Doctor due:") == 1
     observe.assert_called_once_with(tmp_path, container="sandbox")
 
@@ -658,7 +667,6 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
         return AgentResult(input_tokens=1, output_tokens=1)
 
     install_agent(monkeypatch, answer_call)
-    raise_child_peak_rss(monkeypatch)
     return audit
 
 

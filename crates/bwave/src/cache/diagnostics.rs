@@ -1,21 +1,20 @@
-use std::io::{self, BufWriter, Write};
-
 use crate::ExtractConfig;
 
 use super::grid::cycle_base;
-use super::render::query_meta;
 use super::ColumnCache;
 
 /// The output modes whose stderr shows a diagnostic line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Shown {
     Text,
+    /// Text mode only, and a failed write is ignored, as for `Both`.
+    TextUnchecked,
     Both,
 }
 
 /// The stderr lines a query reports, in order, each tagged with its modes.
 #[derive(Debug, Default)]
-pub(super) struct Diagnostics(Vec<(Shown, String)>);
+pub(super) struct Diagnostics(pub(super) Vec<(Shown, String)>);
 
 impl Diagnostics {
     pub(super) fn push(&mut self, shown: Shown, line: String) {
@@ -30,31 +29,6 @@ impl Diagnostics {
             .map(|(_, line)| line.as_str())
             .collect()
     }
-
-    /// Transitional: write `lines(json_format)` to stderr.
-    ///
-    /// A failed write panics on a text-only line and is ignored on a line
-    /// shown in both modes, so a query with an unwritable stderr keeps its
-    /// exit code.
-    pub(super) fn print(&self, json_format: bool) {
-        if json_format {
-            return print_lines(&self.lines(json_format));
-        }
-        for (shown, line) in &self.0 {
-            match shown {
-                Shown::Text => eprintln!("{line}"),
-                Shown::Both => print_lines(&[line]),
-            }
-        }
-    }
-}
-
-fn print_lines<S: AsRef<str>>(lines: &[S]) {
-    let mut err = BufWriter::new(io::stderr().lock());
-    for line in lines {
-        let _ = writeln!(err, "{}", line.as_ref());
-    }
-    let _ = err.flush();
 }
 
 /// A query input error; the CLI exits with code 2 for each.
@@ -64,41 +38,37 @@ pub(super) enum QueryError {
     BadPattern(String),
     /// Every pattern matched nothing: the message and its array hints.
     NoSignalMatch { message: String, hints: Vec<String> },
+    /// A requested time the trace cannot answer, with an optional hint.
+    TimeOutOfRange {
+        message: String,
+        hint: Option<String>,
+    },
+    /// An input the query rejects, with its message.
+    InvalidInput(String),
+    /// A `--virtual` definition that does not resolve: the definition and why.
+    BadVirtual { definition: String, message: String },
 }
 
 impl QueryError {
-    /// The stderr lines: `ERROR: ...`, then one indented line per hint.
+    /// The stderr lines: `ERROR: ...`, then any hints: indented lines for a
+    /// total miss, a `HINT:` line for a time error.
     pub(super) fn lines(&self) -> Vec<String> {
         match self {
-            Self::BadPattern(error) => vec![format!("ERROR: {error}")],
+            Self::BadPattern(error) | Self::InvalidInput(error) => {
+                vec![format!("ERROR: {error}")]
+            }
+            Self::BadVirtual {
+                definition,
+                message,
+            } => vec![format!("ERROR: --virtual '{definition}': {message}")],
             Self::NoSignalMatch { message, hints } => std::iter::once(format!("ERROR: {message}"))
                 .chain(hints.iter().map(|hint| format!("  {hint}")))
                 .collect(),
+            Self::TimeOutOfRange { message, hint } => std::iter::once(format!("ERROR: {message}"))
+                .chain(hint.iter().map(|hint| format!("HINT: {hint}")))
+                .collect(),
         }
     }
-}
-
-/// Transitional: print the error's lines and exit 2.
-///
-/// A failed write panics on a bad pattern and is ignored on a total miss.
-pub(super) fn exit_with(error: &QueryError) -> ! {
-    let lines = error.lines();
-    match error {
-        QueryError::BadPattern(_) => lines.iter().for_each(|line| eprintln!("{line}")),
-        QueryError::NoSignalMatch { .. } => print_lines(&lines),
-    }
-    std::process::exit(2);
-}
-
-/// Transitional: print `diagnostics` for the mode, then return the value or
-/// exit on the error.
-pub(super) fn report_or_exit<T>(
-    diagnostics: &Diagnostics,
-    json_format: bool,
-    result: Result<T, QueryError>,
-) -> T {
-    diagnostics.print(json_format);
-    result.unwrap_or_else(|error| exit_with(&error))
 }
 
 pub(super) fn explicit_glob(pattern: &str) -> bool {
@@ -129,32 +99,8 @@ pub(super) fn explicit_glob(pattern: &str) -> bool {
     false
 }
 
-pub(super) fn emit_query_json<T: serde::Serialize>(
-    cfg: &ExtractConfig,
-    command: &str,
-    data: T,
-    warnings: Vec<String>,
-) {
-    let meta = query_meta(cfg, warnings);
-    crate::output::emit_clock_json(
-        command,
-        data,
-        meta.warnings,
-        meta.clock_regularity,
-        meta.clock_stopped,
-        meta.reset,
-    );
-}
-
 pub(super) fn limit_warning(limit: usize) -> String {
     format!("# WARNING: limit ({limit}) reached, output truncated")
-}
-
-pub(super) fn record_limit(cfg: &ExtractConfig, count: usize) -> Vec<String> {
-    let mut diagnostics = Diagnostics::default();
-    let warnings = limit_warnings(cfg, count, &mut diagnostics);
-    diagnostics.print(cfg.json_format);
-    warnings
 }
 
 /// The JSON warnings for `count` results against the limit; the line a text
@@ -422,12 +368,6 @@ pub(super) fn no_signal_match(patterns: &[String], cache: &ColumnCache) -> Query
             .map(|pat| array_element_hint(pat))
             .collect(),
     }
-}
-
-/// Hard-fail for the total-miss case. Callers that owe consumers a JSON
-/// envelope emit it on stdout *before* calling this.
-pub(crate) fn exit_no_signal_match(patterns: &[String], cache: &ColumnCache) -> ! {
-    exit_with(&no_signal_match(patterns, cache))
 }
 
 /// True for patterns ending in a numeric element index — `words[56]`,

@@ -25,7 +25,7 @@ from claude_agent_sdk import (
     query,
 )
 
-from booley.config.pricing import context_limit
+from booley.config.pricing import context_limit, estimate_cost
 from booley.core.directories import make_directories
 from booley.core.models import (
     AgentArtifactPaths,
@@ -37,29 +37,29 @@ from booley.core.timefmt import rfc3339_from_epoch, utc_now_rfc3339
 from booley.runtime.auth_token import WORKSPACE_ID_ENV
 from booley.runtime.exception_diagnostics import log_exception, provider_exception_message
 
-from ._claude_transcript_md import write_claude_markdown
-from ._cost import estimate_cost, format_usage_log
-from ._errors import (
-    AgentProviderError,
-    ContextExhaustedError,
-    TransientAPIError,
-    UsageLimitError,
-    is_context_exhausted,
-    is_model_refusal,
-    is_usage_limit,
-    is_workspace_id_required,
-    model_unavailable_error,
+from ._artifacts import (
+    adjacent_artifact_paths,
+    transcript_path_for_attempt,
+    transcript_path_for_label,
+    write_claude_markdown,
+    write_prompt_artifacts,
 )
-from ._json_extract import extract_json
-from ._prompt_artifacts import adjacent_artifact_paths, write_prompt_artifacts
-from ._retry import (
+from ._backend_shared import (
+    call_with_retries,
+    classify_provider_failure,
+    credential_problem,
+    recover_structured_output,
+)
+from ._policy import (
     MAX_API_RETRIES,
     RATE_LIMIT_FALLBACK_BACKOFF_S,
     RATE_LIMIT_SLEEP_BUFFER_S,
-    compute_backoff,
-    is_transient_error,
-    transcript_path_for_attempt,
-    transcript_path_for_label,
+    AgentProviderError,
+    TransientAPIError,
+    UsageLimitError,
+    format_usage_log,
+    is_usage_limit,
+    is_workspace_id_required,
 )
 
 logger = logging.getLogger(__name__)
@@ -133,21 +133,14 @@ class ClaudeSDKBackend:
         return "Claude SDK"
 
     def health_check(self) -> str | None:
-        from booley.runtime import auth_token
-
-        plan = auth_token.credential_plan(auth_token.APP_CLAUDE, self._auth_mode)
-        if self._auth_mode == "api_key" and plan.selected is None:
-            return (
+        return credential_problem(
+            "claude",
+            self._auth_mode,
+            api_key_message=(
                 "[agent] auth = 'api_key' but ANTHROPIC_API_KEY is not set — "
                 "export it, or switch auth to 'subscription'"
-            )
-        if self._auth_mode == "subscription" and (plan.selected is None):
-            fix = auth_token.missing_credential_fix(auth_token.APP_CLAUDE, self._auth_mode)
-            return (
-                "[agent] auth = 'subscription' but claude is not signed in inside the Sandbox "
-                f"— {fix}"
-            )
-        return None
+            ),
+        )
 
     async def call(self, params: AgentCallParams, **kwargs: Any) -> AgentResult:
         """Call a Claude agent via the Agent SDK with retry."""
@@ -160,42 +153,24 @@ class ClaudeSDKBackend:
         options = _build_sdk_options(params, auth_mode=self._auth_mode)
         _log_call_start(params)
 
-        # --- Retry loop ---
-        for attempt in range(1, MAX_API_RETRIES + 1):
-            try:
-                return await self._call_once(
-                    params.prompt,
-                    options,
-                    params.timeout_seconds,
-                    transcript_path=_transcript_path_for_attempt(params.transcript_path, attempt),
-                    artifact_paths=params.artifact_paths,
-                    output_format=params.output_format,
-                    capture_agent_capability_calls=params.capture_agent_capability_calls,
-                    attempt=attempt,
-                    label=params.label,
-                    on_event=on_event,
-                    on_start=on_start,
-                )
-            except (UsageLimitError, ContextExhaustedError):
-                raise
-            except TransientAPIError as e:
-                if attempt >= MAX_API_RETRIES:
-                    logger.error("All %d retries exhausted: %s", MAX_API_RETRIES, e)
-                    if isinstance(e, _RateLimitRetryError):
-                        raise _still_limited_error(e) from e
-                    raise
-                backoff = compute_backoff(attempt, e.retry_after)
-                logger.warning(
-                    "Transient error (attempt %d/%d): %s. Retrying in %.0fs",
-                    attempt,
-                    MAX_API_RETRIES,
-                    e,
-                    backoff,
-                )
-                if backoff > 0:
-                    await anyio.sleep(backoff)
+        async def attempt_once(launch: int) -> AgentResult:
+            return await self._call_once(
+                params.prompt,
+                options,
+                params.timeout_seconds,
+                transcript_path=transcript_path_for_attempt(params.transcript_path, launch),
+                artifact_paths=params.artifact_paths,
+                output_format=params.output_format,
+                attempt=launch,
+                label=params.label,
+                on_event=on_event,
+                on_start=on_start,
+            )
 
-        raise RuntimeError("Agent call exhausted all retries without result")
+        try:
+            return await call_with_retries(attempt_once, provider="Claude", honor_retry_after=True)
+        except _RateLimitRetryError as exc:  # escapes only once the retry budget is spent
+            raise _still_limited_error(exc) from exc
 
     # --- Internal helpers ---
 
@@ -250,7 +225,6 @@ class ClaudeSDKBackend:
         transcript_path: Path | None,
         output_format: dict[str, Any] | None,
         artifact_paths: ArtifactPathResolver | None = None,
-        capture_agent_capability_calls: list[str] | None = None,
         attempt: int = 1,
         label: str | None = None,
         on_event: Any = None,
@@ -266,7 +240,6 @@ class ClaudeSDKBackend:
             attempt=attempt,
             paths=paths,
             label=label,
-            capture_agent_capability_calls=capture_agent_capability_calls,
         )
         # Stream progress lives outside the try so it is always bound even if
         # _process_stream raises before yielding anything.
@@ -339,7 +312,6 @@ class ClaudeSDKBackend:
         transcript_path: Path | None,
         attempt: int,
         label: str | None,
-        capture_agent_capability_calls: list[str] | None = None,
         paths: AgentArtifactPaths | None = None,
     ) -> tuple[Path | None, _UsageCounters, deque[str]]:
         """Set up prompt artifacts, usage counters, and stderr capture.
@@ -361,7 +333,7 @@ class ClaudeSDKBackend:
             },
         )
 
-        counters = _UsageCounters(frozenset(capture_agent_capability_calls or ()))
+        counters = _UsageCounters()
         stderr_buffer: deque[str] = deque(maxlen=STDERR_RING_SIZE)
 
         def _stderr_callback(line: str) -> None:
@@ -557,7 +529,7 @@ def _apply_mcp_servers(options: ClaudeAgentOptions, params: AgentCallParams) -> 
 class _UsageCounters:
     """Mutable token/cost counters accumulated during streaming."""
 
-    def __init__(self, capture_names: frozenset[str] = frozenset()) -> None:
+    def __init__(self) -> None:
         self.total_input = 0
         self.total_output = 0
         self.total_cached = 0
@@ -571,8 +543,6 @@ class _UsageCounters:
         self.total_cost = 0.0
         self.got_result = False
         # MCP-tool-call inputs to collect (by MCP tool name) and the collected results.
-        self._capture_names = capture_names
-        self.captured_agent_capability_calls: dict[str, list[dict]] = {}
         # Totals already handed to the live-usage callback. Deltas are emitted
         # rather than absolutes so a consumer can simply accumulate, and so a
         # fresh counter for the next agent call starts from zero without the
@@ -593,23 +563,6 @@ class _UsageCounters:
             self.total_cached += message.usage.get("cache_read_input_tokens", 0)
             self.total_cache_create += message.usage.get("cache_creation_input_tokens", 0)
             self.total_output += message.usage.get("output_tokens", 0)
-
-    def capture_mcp_tool_uses(self, message: AssistantMessage) -> None:
-        """Record ``input`` dicts of MCP-tool-use blocks named in ``_capture_names``.
-
-        The agent may split its report across several calls, so inputs are
-        appended in arrival order rather than overwriting. No-op unless the
-        caller asked to capture at least one MCP tool name.
-        """
-        if not self._capture_names:
-            return
-        for block in message.content or []:
-            name = getattr(block, "name", None)
-            if name not in self._capture_names:
-                continue
-            inp = getattr(block, "input", None)
-            if isinstance(inp, dict):
-                self.captured_agent_capability_calls.setdefault(name, []).append(dict(inp))
 
     def apply_result(self, message: ResultMessage) -> None:
         """Finalize counters from the ResultMessage."""
@@ -716,7 +669,6 @@ async def _consume_claude_stream(
                 _record_activity(state.last_activity, message)
                 _dispatch_on_event(on_event, message)
                 counters.update_from_assistant(message)
-                counters.capture_mcp_tool_uses(message)
                 _dispatch_usage(on_event, counters, _options_model(options))
                 if transcript_file is not None:
                     _write_transcript_turn(transcript_file, message)
@@ -886,17 +838,26 @@ def _handle_stream_exception(
         attempt=attempt,
         transcript_path=transcript_path,
     )
-    if is_context_exhausted(provider_message):
-        raise ContextExhaustedError(provider_message, provider="claude") from exc
-    if is_model_refusal(provider_message):
-        raise model_unavailable_error(model, "claude", provider_message) from exc
-    if is_workspace_id_required(provider_message):
-        raise AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude") from exc
-    if is_transient_error(RuntimeError(provider_message)):
+    error = classify_provider_failure(
+        provider_message,
+        provider="claude",
+        model=model,
+        transient_message=provider_message,
+        provider_check=_workspace_id_error,
+    )
+    if error is None:
+        log_exception(logger, exc, summary="Agent call failed")
+        raise exc
+    if isinstance(error, TransientAPIError):
         logger.warning("Transient API error: %s", provider_message)
-        raise TransientAPIError(provider_message) from exc
-    log_exception(logger, exc, summary="Agent call failed")
-    raise exc
+    raise error from exc
+
+
+def _workspace_id_error(detail: str) -> AgentProviderError | None:
+    """Return the actionable error for an API key that names no workspace, else ``None``."""
+    if not is_workspace_id_required(detail):
+        return None
+    return AgentProviderError(_WORKSPACE_ID_NEEDED, provider="claude")
 
 
 def _try_structured_fallback(
@@ -906,12 +867,8 @@ def _try_structured_fallback(
     if output_format is None or structured:
         return structured, False
 
-    extracted = extract_json(final_text)
-    if extracted is not None:
-        logger.warning("SDK structured_output missing/empty -- recovered via JSON extraction")
-        return extracted, True
-    logger.warning("SDK structured_output missing/empty and JSON extraction failed")
-    return None, True
+    logger.warning("SDK structured_output missing/empty")
+    return recover_structured_output([final_text], provider="Claude")
 
 
 def _finalize_result(
@@ -938,7 +895,6 @@ def _finalize_result(
         cost_usd=cost,
         structured_fallback=structured_fallback,
         session_id=session_id,
-        captured_agent_capability_calls=c.captured_agent_capability_calls,
     )
 
     tag = f"{label} " if label else ""
@@ -1130,9 +1086,6 @@ async def _handle_rate_limit_event(event: RateLimitEvent) -> None:
             (info.utilization or 0) * 100,
             info.rate_limit_type,
         )
-
-
-_transcript_path_for_attempt = transcript_path_for_attempt
 
 
 def _write_prompt_header(f: io.TextIOBase, system_prompt: str | None, user_prompt: str) -> None:

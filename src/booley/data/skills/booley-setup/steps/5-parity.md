@@ -57,16 +57,16 @@ The first cut covers **simulation only**, at the cheapest useful strength:
    output lives only in the per-Target `run.log` (in the resolved Edalize
    build dir); `booley flow sim` stdout carries just a truncated summary
    tail. That `run.log` is at a fixed path, so the next run of the same Target
-   overwrites it — copy it aside beneath the run's scratch root
-   (`.booley/build/setup/<run-id>/`) right after the run you are comparing,
+   overwrites it — copy it aside beneath the setup scratch root
+   (`.booley/build/setup/<id>/`) right after the run you are comparing,
    before running anything else against that Target.
 2. **Quarantine the golden.** Write it to
    `.booley/common/setup-evidence/parity/sim-<target>.golden` — **never** the
    RTL repo's tracked tree. Golden dumps are IP-derived and can be large; the
    minimal-footprint guardrail and the "never commit a design's VCDs into
    Booley" rule both apply. The Booley Directory's ignore rules exclude
-   `common/setup-evidence/`, so Git ignores the golden, and Step 7 keeps it
-   because it lies outside the run's scratch root.
+   `common/setup-evidence/`, so Git ignores the golden, and cleanup keeps it
+   because it lies outside the setup scratch root.
 3. **Diff.** Run Booley `sim` for the Target and compare its stdout capture
    against the golden. **Same simulator + same design ⇒ expect an exact match**
    on the verdict and on deterministic telemetry — there is no tolerance band at
@@ -95,7 +95,7 @@ prior flow, what matched, and what could not be compared.
 A mismatch here is a **finding, not a gate**: surface it, but setup already
 completed at Step 4. The user decides whether a divergence blocks their use.
 
-Write parity captures and temporary comparison conversions beneath the run's
+Write parity captures and temporary comparison conversions beneath the setup
 scratch root. The approved golden and the `PARITY-REPORT.md` stay outside it.
 The shared Flow cache remains reusable and is never claimed as run-owned merely
 because parity touched it.

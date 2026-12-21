@@ -515,6 +515,7 @@ def test_missing_executable_is_typed_in_elab_only_result(
     assert "output: dut.sv:1: while elaborating" in relayed
     assert "src/sim_0/" not in relayed
     assert "src/sim_0/" not in outcome.report_text
+    assert "BOOLEY_BUILD_STAGE" not in outcome.report_text
     assert "\ndut.sv:1: while elaborating" in outcome.report_text
     assert result.exit_code == EXIT_ERROR
     assert outcome.detail["mode"] == "elab_only"
@@ -617,6 +618,22 @@ def test_elaboration_plan_discloses_build_budget_as_its_timeout(
     assert unit["recipe"]["build_timeout_ms"] == 7000
 
 
+def test_elaboration_plan_names_environment_without_its_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elab_cli(
+        tmp_path,
+        monkeypatch,
+        {"sim_dut": _PASS},
+        "--dry-run",
+        files={".booley/config/tests.toml": '[sim_dut]\nenv = { FLAVOR = "s3cret" }\n'},
+    )
+
+    plan = (tmp_path / "reports/sim/flow_plan.json").read_text(encoding="utf-8")
+    assert "export FLAVOR=<configured>" in plan
+    assert "s3cret" not in plan
+
+
 def test_setup_failure_archives_current_error_without_reusing_old_log(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -640,14 +657,6 @@ def test_setup_failure_archives_current_error_without_reusing_old_log(
     current = (tmp_path / result.log_path).read_text(encoding="utf-8")
     assert "current setup exploded" in current
     assert "old passing output" not in current
-
-
-def test_plan_keeps_non_shell_commands_unchanged(tmp_path: Path) -> None:
-    flow = _flow_with_state(tmp_path, ["sim_dut"])
-    command = ("make", "-C", ".booley_work/sim")
-
-    # Private seam: the plan renders only shell commands through it; no public Target has another kind.
-    assert flow._redact_plan_environment("sim_dut", command) == command
 
 
 @pytest.mark.parametrize(
@@ -846,7 +855,7 @@ def test_standalone_live_probe_has_module_and_build_only_stage(
     with flow.publication_resources, install_progress(sink):
         flow._write_elab_only_progress(["sim_dut"], [], phase="starting")
         finding, _log, error = flow._run_standalone_probe(
-            _StandaloneProbe("dut", "dut.sv", "verilator", (), False, ()), timeout_s=5
+            _StandaloneProbe("dut", "dut.sv", "verilator", (), ()), timeout_s=5
         )
     assert finding is None
     assert error == ""

@@ -36,7 +36,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D27", "booley.targets.catalog", "booley.runtime.git", "seed.py"),
         ("D28", "booley.fusesoc", "booley.runtime", "fusesoc/__init__.py"),
         ("D28", "booley.fusesoc.core_security", "booley.runtime.git", "seed.py"),
-        ("D18", "booley.config.agent", "booley.runtime.agents._backend", "seed.py"),
+        ("D18", "booley.config.agent", "booley.runtime.agents._composition", "seed.py"),
         ("D21", "booley.review.package", "booley.harness.booley", "seed.py"),
         ("D15", "booley.flows", "booley.mcp", "flows/__init__.py"),
         ("D15", "booley.flows.base", "booley.mcp.base", "flows/base.py"),

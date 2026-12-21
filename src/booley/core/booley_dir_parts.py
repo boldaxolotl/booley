@@ -168,7 +168,6 @@ UPGRADE_REVIEW_LOCK = BooleyDirPath("common/runtime/upgrade_review.lock", _COMMO
 JOB_LOGS_RETENTION_LOCK = BooleyDirPath("common/runtime/job-logs-retention.lock", _COMMON)
 REVIEW_RUNS = BooleyDirPath("common/reviews/", _COMMON)  # Review Runs
 DOCTOR_STATE = BooleyDirPath("common/runtime/doctor/", _COMMON)
-DEVELOPER_PROBE = BooleyDirPath("common/runtime/developer_probe.json", _COMMON)
 SYNTH_PROBE = BooleyDirPath("common/runtime/synth_probe.json", _COMMON)
 RESOURCE_HISTORY = BooleyDirPath("common/runtime/resources/", _COMMON)
 EXECUTIONS = BooleyDirPath("common/.runtime/executions/", _COMMON)
@@ -250,7 +249,6 @@ NAMED_BOOLEY_DIR_PATHS: tuple[BooleyDirPath, ...] = (
     JOB_LOGS_RETENTION_LOCK,
     REVIEW_RUNS,
     DOCTOR_STATE,
-    DEVELOPER_PROBE,
     SYNTH_PROBE,
     RESOURCE_HISTORY,
     EXECUTIONS,
@@ -331,7 +329,6 @@ MOVED_BOOLEY_DIR_PATHS: Mapping[str, BooleyDirPath] = MappingProxyType(
         "runtime/upgrade_review.lock": UPGRADE_REVIEW_LOCK,
         "reviews/": REVIEW_RUNS,
         "runtime/doctor/": DOCTOR_STATE,
-        "runtime/developer_probe.json": DEVELOPER_PROBE,
         "runtime/synth_probe.json": SYNTH_PROBE,
         "runtime/resources/": RESOURCE_HISTORY,
         ".runtime/executions/": EXECUTIONS,

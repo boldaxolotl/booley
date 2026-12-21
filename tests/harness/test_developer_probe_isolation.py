@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 
@@ -14,6 +13,7 @@ from booley.core.models import AgentResult
 from booley.harness import developer_probe
 from booley.runtime import agents as backend_config
 from booley.runtime.agents import _claude_backend, _codex_backend
+from booley.runtime.agents import _composition as agent_composition
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.agent_call_fake import install_agent
 from tests.sandbox_venue_fake import place
@@ -40,7 +40,7 @@ def sandbox(tmp_path, monkeypatch):
     agent_config.set_agent_settings(None)
     yield tmp_path / "project"
     agent_config.set_agent_settings(None)
-    backend_config.set_backend_config(None)
+    agent_composition.set_backend_config(None)
 
 
 def _project(root: Path) -> None:
@@ -64,7 +64,7 @@ def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flav
     async def answer(params):
         seen["cwd_existed"] = Path(params.cwd).is_dir()
         # Private: the SDK options and the Codex argv cross to the external agent, and
-        # `measure_developer_rss` returns neither, so they are captured at that last step.
+        # `probe_model_access` returns neither, so they are captured at that last step.
         if flavor == "claude":
             seen["options"] = _claude_backend._build_sdk_options(params)
             return AgentResult(output="OK")
@@ -85,9 +85,7 @@ def test_probe_call_has_no_booley_mcp_server_or_tools(sandbox, monkeypatch, flav
         return AgentResult(output="OK")
 
     agent = install_agent(monkeypatch, answer)
-    developer_probe.measure_developer_rss(
-        sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
-    )
+    developer_probe.probe_model_access(sandbox, None)
 
     params = agent.calls[0]
     assert params.nested_mcp_tools is None
@@ -116,7 +114,7 @@ def test_probe_scratch_failure_is_a_probe_error(sandbox, monkeypatch):
 
     monkeypatch.setattr(developer_probe, "owned_tempdir", refuse)
     with pytest.raises(developer_probe.ProbeError, match="read-only temp"):
-        developer_probe.measure_developer_rss(sandbox)
+        developer_probe.probe_model_access(sandbox, None)
 
 
 def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
@@ -135,9 +133,7 @@ def test_probe_bills_a_hand_written_handoff(sandbox, monkeypatch):
         return AgentResult(output="OK")
 
     install_agent(monkeypatch, answer)
-    developer_probe.measure_developer_rss(
-        sandbox, getrusage=lambda _who: SimpleNamespace(ru_maxrss=1)
-    )
+    developer_probe.probe_model_access(sandbox, None)
 
     # A hand-written hand-off applies to every Agent CLI.
     assert seen["auth"] == {"claude": "api_key", "codex": "api_key"}

@@ -20,6 +20,7 @@ from booley.core.models import AgentCallParams
 from booley.runtime.agents import (
     AgentProviderError,
     AgentTimeoutError,
+    TransientAPIError,
     UsageLimitError,
     call_agent,
 )
@@ -27,8 +28,8 @@ from booley.runtime.agents._codex_backend import (
     _codex_ensure_additional_properties,
     _codex_run_subprocess,
 )
-from booley.runtime.agents._dispatch import announce_agent_dispatch
-from booley.runtime.agents._json_extract import extract_json
+from booley.runtime.agents._composition import announce_agent_dispatch
+from booley.runtime.agents._policy import extract_json
 from tests.claude_cli_fake import replay_sdk_stream, sdk_message, sdk_result
 from tests.codex_cli_fake import replay_codex_run
 from tests.path_tool_fake import PathToolFake
@@ -43,11 +44,12 @@ def test_agent_notice_names_role_and_purpose_on_stderr(capsys):
 
 
 def test_doctor_probe_notice_names_provider_authorization_not_developer_agent(capsys):
-    announce_agent_dispatch(SimpleNamespace(label="doctor-developer-probe"))
+    announce_agent_dispatch(SimpleNamespace(label="doctor-model-probe"))
     err = capsys.readouterr().err
     assert "for Doctor" in err
     assert "provider probe" in err
     assert "Specialist provider authorization" in err
+    assert "memory" not in err
     assert "Developer Agent" not in err
 
 
@@ -146,8 +148,18 @@ def _agent_message(text: str) -> dict:
         (['{"configs": []}', 'Final: {"configs": ["a"]} done'], {"configs": ["a"]}, True),
         (['Answer: {"configs": ["a"]} done'], {"configs": ["a"]}, True),
         (["no json here at all"], None, True),
+        ([], None, False),
+        (['{"configs": ["a"]}', "null"], None, True),
     ],
-    ids=["single", "two-messages", "json-then-prose", "prose-with-json", "no-json"],
+    ids=[
+        "single",
+        "two-messages",
+        "json-then-prose",
+        "prose-with-json",
+        "no-json",
+        "empty",
+        "last-message-null",
+    ],
 )
 async def test_codex_structured_output_prefers_the_last_message(
     monkeypatch, tmp_path, caplog, texts, structured, fallback
@@ -159,16 +171,15 @@ async def test_codex_structured_output_prefers_the_last_message(
         prompt="p", model="gpt-5", cwd=tmp_path, output_format={"type": "object"}
     )
 
-    with caplog.at_level(logging.INFO, logger="booley.runtime.agents._codex_backend"):
+    with caplog.at_level(logging.INFO, logger="booley.runtime.agents._backend_shared"):
         result = await CodexBackend(auth_mode="visitor").call(params)
 
     assert (result.structured, result.structured_fallback) == (structured, fallback)
-    # A supported last-segment recovery is not a warning (f9a2875a7).
-    assert not [
-        record
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and "last-segment" in record.getMessage()
-    ]
+    if structured is not None:
+        # A supported recovery from agent text is not a warning (f9a2875a7).
+        recovery = [r for r in caplog.records if r.name == "booley.runtime.agents._backend_shared"]
+        assert [r.levelno for r in recovery] == ([logging.INFO] if fallback else [])
+        assert all(r.getMessage().startswith("Codex ") for r in recovery)
 
 
 class TestCodexBackend:
@@ -389,8 +400,8 @@ class TestCallAgent:
     def _disable_docker_sandbox(self):
         """Disable Docker sandbox so call_agent routes through ClaudeSDKBackend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agents import BackendConfig, set_backend_config
         from booley.runtime.agents._claude_backend import ClaudeSDKBackend
+        from booley.runtime.agents._composition import BackendConfig, set_backend_config
 
         cfg = BackendConfig(
             settings=AgentSettings(), active_backend=ClaudeSDKBackend(auth_mode="visitor")
@@ -528,22 +539,33 @@ class TestCallAgent:
 
     @pytest.mark.asyncio
     @pytest.mark.parametrize("structured_output", [None, {}])
+    @pytest.mark.parametrize(
+        ("text", "structured"),
+        [('Here is the result:\n```json\n{"count": 5}\n```', {"count": 5}), ("no json", None)],
+        ids=["json-in-text", "no-json"],
+    )
     async def test_extracts_json_from_text_when_no_structured(
-        self, monkeypatch, structured_output
+        self, monkeypatch, structured_output, text, structured
     ):
         """Without structured_output (or an empty one) the JSON comes from the text."""
-        replay_sdk_stream(
-            monkeypatch,
-            sdk_result(
-                'Here is the result:\n```json\n{"count": 5}\n```',
-                structured_output=structured_output,
-            ),
-        )
+        replay_sdk_stream(monkeypatch, sdk_result(text, structured_output=structured_output))
 
         result = await call_agent(_params(output_format={"type": "object"}))
 
-        assert result.structured == {"count": 5}
+        assert result.structured == structured
         assert result.structured_fallback is True
+
+    @pytest.mark.asyncio
+    async def test_transient_failures_exhaust_the_retry_budget(self, monkeypatch, no_backoff):
+        attempts = replay_sdk_stream(monkeypatch, ConnectionError("ECONNRESET"))
+
+        with pytest.raises(TransientAPIError):
+            await call_agent(_params())
+
+        waits = [call.args[0] for call in no_backoff.await_args_list]
+        assert len(attempts) == 5
+        # Exponential backoff: 30 s doubling, jittered by at most a quarter.
+        assert len(waits) == 4 and all(wait >= 22.5 for wait in waits), waits
 
     @pytest.mark.asyncio
     async def test_successful_call_with_output_format_wrapping(self, monkeypatch):
@@ -624,8 +646,8 @@ class TestCallAgent:
     def _use_codex_backend():
         """Switch the class fixture's Claude backend to a real Codex backend."""
         from booley.config.agent import AgentSettings
-        from booley.runtime.agents import BackendConfig, set_backend_config
         from booley.runtime.agents._codex_backend import CodexBackend
+        from booley.runtime.agents._composition import BackendConfig, set_backend_config
 
         set_backend_config(
             BackendConfig(
@@ -740,7 +762,7 @@ class TestCallAgent:
 
     @pytest.mark.asyncio
     async def test_codex_spawn_failure_prints_no_start_notice(self, tmp_path: Path, capsys):
-        from booley.runtime.agents import AgentAuthError
+        from booley.runtime.agents._policy import AgentAuthError
 
         self._use_codex_backend()
         params = AgentCallParams(prompt="task", model="gpt-5", cwd=tmp_path, label="reviewer")

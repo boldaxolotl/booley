@@ -20,7 +20,7 @@ from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
-from .execution import DefaultSelection, NamedTests, SelectedTestRuns
+from .execution.contract import DefaultSelection, NamedTests, SelectedTestRuns
 from .execution.engine import target_test_plan
 
 if TYPE_CHECKING:
@@ -37,11 +37,6 @@ def get_test_names(work_dir: Path | str) -> dict[str, list[str]]:
 def get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
     """Load per-target known-hang skip lists (tests.toml ``skip``)."""
     return load_test_configuration_field(work_dir, "skip")
-
-
-def get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
-    """Load per-Target simulator environment (tests.toml ``env``)."""
-    return load_test_configuration_field(work_dir, "env")
 
 
 def _get_test_selects(work_dir: Path | str) -> dict[str, str]:

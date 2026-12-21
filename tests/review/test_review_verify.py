@@ -13,6 +13,9 @@ from typing import Any
 
 import pytest
 
+from booley.harness.dashboard.reviewed_commit import read_review_status
+from booley.measurement.base import Base
+from booley.review.review_run import VerifyFacts, verify_document
 from tests.conftest import FeatureFlagHelper
 from tests.mcp_tools.reviewer_support import ScriptedAgent
 from tests.review.test_review_command import (
@@ -199,7 +202,11 @@ def test_verify_rechecks_open_findings_and_links_its_discovery_run(
     assert PRE not in prompt
     assert seen[-1] == FIX_2
     (verify,) = stored_runs(root, second_fix)
-    assert (verify["kind"], "booley_commit" in verify) == ("verify", False)
+    assert (
+        verify["kind"],
+        "booley_commit" in verify,
+        [e["read"] for e in verify["since_discovery"] if "rtl/" in e["path"]],
+    ) == ("verify", False, ["re-checked"])
     assert verify["discovery"] == {"commit": first, "run_id": run["run_id"]}
     assert verify["commits"] == [first_fix, second_fix]
     assert verify["outcome"] == {0: "pass", 1: "open", 2: "error"}[exit_code]
@@ -437,12 +444,121 @@ def test_the_latest_review_run_of_a_commit_decides(
     assert earlier in stored_markdown(root, commit, verified)  # its verify report too
 
 
+def test_a_requested_base_never_makes_a_reviewed_commit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: a `--base` that empties the change is stored but never decides the commit."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    write(root / "rtl" / "a.sv", A_V2)
+    risky = commit_all(root, "Edit a")
+    write(root / "docs" / "notes.md", "notes\n")
+    tip = commit_all(root, "Add notes")
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--base", "HEAD~1") == 0
+
+    (run,) = stored_runs(root, tip)
+    assert run["base"]["requested"] == risky
+    line = f"Not Reviewed: requested Base {risky[:12]}"
+    assert line in capsys.readouterr().out
+    assert line in stored_markdown(root, tip, run)
+    assert agent.calls == []
+    assert review(monkeypatch, root, "--status") == 1
+    shown = capsys.readouterr().out
+    assert (
+        f"{tip[:12]}: not Reviewed (no Review Run against the default Base; latest discovery "
+        f"Review Run {run['run_id']} used requested Base {risky[:12]})"
+    ) in shown
+    assert "Review Report:" not in shown
+
+    agent.answer([{"issues": [finding(summary=RESET, line=2)]}])
+    assert review(monkeypatch, root) == 1
+    (default,) = [r for r in stored_runs(root, tip) if r["base"]["requested"] is None]
+    for _ in range(2):
+        capsys.readouterr()
+        assert review(monkeypatch, root, "--status") == 1
+        named = f"latest discovery Review Run {default['run_id']} is open"
+        assert named in capsys.readouterr().out
+        assert review(monkeypatch, root, "--base", "HEAD~1") == 0
+
+
+def test_verify_pairs_only_runs_of_the_same_kind_of_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: requested and default Base chains stay separate, even at the same sha."""
+    root = project_on_main(tmp_path, feature_flags, BUGS.format(resolve="major"))
+    write(root / "rtl" / "a.sv", A_V2)
+    commit = commit_all(root, "Edit a")
+    answer: Any = {"issues": [finding(summary=RESET, line=2)]}
+    agent.answer([answer])
+    assert review(monkeypatch, root, "--base", "main") == 1
+    (requested,) = stored_runs(root, commit)
+    calls = len(agent.calls)
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify") == 2
+
+    assert "against the default Base" in capsys.readouterr().err
+    assert len(agent.calls) == calls
+    assert stored_runs(root, commit) == [requested]
+
+    agent.answer([answer])
+    assert review(monkeypatch, root) == 1
+    (default,) = [r for r in stored_runs(root, commit) if r["run_id"] != requested["run_id"]]
+    for arguments, discovery in ((("--base", "main"), requested), ((), default)):
+        still: Any = {"verdicts": [verdict(ids_of(discovery)[RESET], "still_open", "weak")]}
+        agent.answer([still])
+        known = {r["run_id"] for r in stored_runs(root, commit)}
+        assert review(monkeypatch, root, "--verify", *arguments) == 1
+        (verified,) = [r for r in stored_runs(root, commit) if r["run_id"] not in known]
+        assert verified["discovery"]["run_id"] == discovery["run_id"]
+
+
+def test_a_requested_base_verify_stays_apart_from_the_default_base(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """#7927: a requested verify skips default runs, and a clean one is not Reviewed."""
+    answer: Any = {"issues": [finding(summary=RESET, line=2)]}
+    root, commit, default = discovered(tmp_path, monkeypatch, feature_flags, agent, [answer])
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--verify", "--base", "main") == 2
+
+    assert "against requested Base" in capsys.readouterr().err
+    assert stored_runs(root, commit) == [default]
+
+    agent.answer([answer])
+    assert review(monkeypatch, root, "--base", "main") == 1
+    (requested,) = [r for r in stored_runs(root, commit) if r != default]
+    fixed: Any = {"verdicts": [verdict(ids_of(requested)[RESET], "fixed")]}
+    agent.answer([fixed])
+    capsys.readouterr()
+    assert review(monkeypatch, root, "--verify", "--base", "main") == 0
+    assert "Not Reviewed: requested Base" in capsys.readouterr().out
+    assert review(monkeypatch, root, "--status") == 1
+    assert default["run_id"] in capsys.readouterr().out
+
+
 def test_the_run_stored_last_decides_when_runs_overlap() -> None:
     """#7928: the run that started first but finished last is the latest one."""
     from booley.review.review_run import deciding_run
 
+    base = {"commit": "b" * 40, "requested": None}
     slow = {"run_id": "1-slow", "finished_at": "2026-12-19T00:02:00Z", "outcome": "open"}
     quick = {"run_id": "2-quick", "finished_at": "2026-12-19T00:01:00Z", "outcome": "pass"}
+    slow["base"] = quick["base"] = base
 
     decided = deciding_run([(Path("1-slow.json"), slow), (Path("2-quick.json"), quick)])
 
@@ -556,6 +672,8 @@ def test_verify_regrade_updates_blocking_and_reports(
         BUGS.format(resolve=resolve),
     )
     fid = ids_of(run)[RESET]
+    write(root / "fw" / "fix.c", "x\n")
+    git(root, "add", "fw/fix.c")
     child = commit_source(root, FIX_1, "Fix 1")
     agent.answer(
         [
@@ -589,7 +707,11 @@ def test_verify_regrade_updates_blocking_and_reports(
         "actor": "reviewer",
     }
     report = stored_markdown(root, child, stored)
+    assert "changed since discovery, no Declared Review covers: fw/fix.c" in report
     assert "## Re-grades" in report
+    assert "## Changed files no Declared Review covers\n\n" in report
+    uncovered = report.split("## Changed files no Declared Review covers\n\n", 1)[1]
+    assert uncovered.split("\n\n## ")[0].splitlines() == ["- fw/fix.c"]
     assert (
         f"`{fid}` rtl/a.sv:2 MAJOR → {new_severity} re-graded: {RESET}; "
         f"reason: {reason}; verify Review Run {stored['run_id']}"
@@ -600,3 +722,157 @@ def test_verify_regrade_updates_blocking_and_reports(
     capsys.readouterr()
     assert review(monkeypatch, root, "--status", child) == expected_exit
     assert ("not Reviewed" in capsys.readouterr().out) == bool(expected_exit)
+
+
+def commit_paths(root: Path, message: str, *paths: str) -> str:
+    """Commit only *paths*: the stored Review Runs stay out of the branch."""
+    git(root, "add", "-f", *paths)
+    return commit_all(root, message, staged_only=True)
+
+
+def fixed_source(name: str, round_: int) -> str:
+    """A new version of one HDL file."""
+    return f"module {name}; // fix {round_}\nendmodule\n"
+
+
+def fix_after_discovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    case: str,
+) -> tuple[Path, str, list[dict[str, Any]], list[str]]:
+    """Discovery, then one fix commit and the answer of its re-check.
+
+    Returns ``(root, fix commit, verdicts, --waive arguments)``.
+    """
+    waived = case == "waived-other-file"
+    reviews = BUGS.format(resolve="major") + 'tb = ["quality"]\n'
+    root = project_on_main(tmp_path, flags, reviews)
+    write(root / "rtl" / "a.sv", A_V2)
+    paths, answer = ["rtl/a.sv"], [finding(summary=RESET)]
+    if waived:
+        write(root / "rtl" / "b.sv", fixed_source("b", 0))
+        paths.append("rtl/b.sv")
+        answer.append(finding(summary=ENABLE, file="./rtl/b.sv", line=1))
+    first = commit_paths(root, "Edit", *paths)
+    agent.answer({"issues": answer})
+    review(monkeypatch, root)
+    (run,) = stored_runs(root, first)
+    ids = {row["summary"]: row["finding_id"] for row in run["reviews"][0]["introduced"]}
+
+    changed = {"rtl/a.sv": "a", "rtl/b.sv": "b"}
+    if case == "covered-files":
+        changed["tb/tb.sv"] = "tb"
+    for path, name in changed.items():
+        write(root / path, fixed_source(name, 1))
+    fix = commit_paths(root, "Fix finding", *changed)
+    verdicts = [verdict(ids[RESET], "fixed")]
+    waive: list[str] = []
+    if waived:
+        verdicts.append(verdict(ids[ENABLE], "waived", "the reason holds"))
+        waive = ["--waive", ids[ENABLE], "intended"]
+    agent.answer([{"verdicts": verdicts}])
+    return root, fix, verdicts, waive
+
+
+def assert_reviewed_until_the_run_forgets_its_changes(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], fix: str
+) -> None:
+    """A run stored by an earlier release does not say what its fix commits changed."""
+    assert review(monkeypatch, root, "--status") == 0
+    reviewed = read_review_status(root)
+    assert reviewed is not None
+    assert reviewed.text.startswith(f"Reviewed {fix[:7]}")
+    (verify,) = stored_runs(root, fix)
+    older = {k: v for k, v in verify.items() if k != "since_discovery"}
+    store = root / ".booley" / "common" / "reviews" / fix
+    (store / f"{verify['run_id']}.json").write_bytes(json.dumps(older).encode())
+    capsys.readouterr()
+
+    assert review(monkeypatch, root, "--status") == 1
+
+    said = capsys.readouterr().out
+    assert "does not record what its fix commits changed" in said
+    assert "Review Report:" not in said
+    assert read_review_status(root) is None
+
+
+@pytest.mark.parametrize("case", ["covered-files", "earlier-fix-commit", "waived-other-file"])
+def test_verify_names_the_files_fix_commits_changed_that_no_review_read(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    feature_flags: FeatureFlagHelper,
+    agent: ScriptedAgent,  # noqa: F811
+    capsys: pytest.CaptureFixture[str],
+    case: str,
+) -> None:
+    """#7925: a covered file changed after discovery and not re-checked blocks Reviewed."""
+    root, fix, verdicts, waive = fix_after_discovery(
+        tmp_path, monkeypatch, feature_flags, agent, case
+    )
+    capsys.readouterr()
+
+    exit_code = review(monkeypatch, root, "--verify", *waive)
+
+    shown = capsys.readouterr().out
+    if case == "waived-other-file":
+        assert "changed since discovery, re-checked: rtl/a.sv, rtl/b.sv" in shown
+        assert exit_code == 0
+        assert_reviewed_until_the_run_forgets_its_changes(root, monkeypatch, capsys, fix)
+        return
+    unread = "rtl/b.sv, tb/tb.sv" if case == "covered-files" else "rtl/b.sv"
+    blocked = f"fix commits changed files no review read: {unread}"
+    assert exit_code == 1
+    assert shown.splitlines()[1] == f"Not Reviewed: {blocked}"
+    assert "changed since discovery, re-checked: rtl/a.sv" in shown
+    assert f"changed since discovery, unreviewed: {unread}" in shown
+    assert stored_runs(root, fix)[0]["outcome"] == "unreviewed-changes"
+    if case == "earlier-fix-commit":
+        write(root / "rtl" / "a.sv", fixed_source("a", 2))
+        fix = commit_paths(root, "Fix again", "rtl/a.sv")
+        agent.answer([{"verdicts": verdicts}])
+        assert review(monkeypatch, root, "--verify") == 1
+        assert f"Not Reviewed: {blocked}" in capsys.readouterr().out
+    assert review(monkeypatch, root, "--status") == 1
+    assert f"{fix[:12]}: not Reviewed ({blocked})" in capsys.readouterr().out
+    assert read_review_status(root) is None
+
+
+@pytest.mark.parametrize(
+    "written",
+    [
+        "/gone/booley-review-x1/checkout/rtl/a.sv",
+        "C:\\gone\\booley-specialist-ro-x1\\workspace\\rtl\\a.sv",
+        "rtl\\a.sv",
+    ],
+    ids=["absolute", "windows-absolute", "backslashes"],
+)
+def test_a_finding_file_counts_only_for_the_path_it_names(written: str) -> None:
+    """#7925: the Reviewer's spelling is re-checked; no other path it ends with or in is."""
+    row = {"file": written, "status": "current"}
+    discovery = {"commit": "a" * 40, "run_id": "1", "reviews": [{"introduced": [row]}]}
+    facts = VerifyFacts(
+        "2",
+        "",
+        "",
+        "c" * 40,
+        Base("b" * 40, "merge-base with local main", None, None),
+        discovery,
+        (),
+        (),
+        "",
+        (),
+        (),
+        since_discovery=("a.sv", "checkout/rtl/a.sv", "rtl/a.sv"),
+        covered=frozenset({"a.sv", "checkout/rtl/a.sv", "rtl/a.sv"}),
+    )
+
+    document = verify_document(facts)
+
+    assert document["since_discovery"] == [
+        {"path": "a.sv", "read": "unreviewed"},
+        {"path": "checkout/rtl/a.sv", "read": "unreviewed"},
+        {"path": "rtl/a.sv", "read": "re-checked"},
+    ]
+    assert document["outcome"] == "unreviewed-changes"

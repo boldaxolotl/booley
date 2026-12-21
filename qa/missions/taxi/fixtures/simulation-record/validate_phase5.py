@@ -262,9 +262,15 @@ def _validate_mcp_simulation_record(value: object, bases: dict[str, Path | None]
         "MCP Simulation Record grade is invalid",
     )
     _need(isinstance(value.get("complete"), bool), "MCP Simulation Record completion is missing")
-    _validate_mcp_observations(value)
+    # A passing record is sent as a stub without the observation preview.
+    preview = "observations" in value
+    if preview:
+        total = _validate_mcp_observations(value)
+    else:
+        _need(value["grade"] == "pass", "MCP observation preview is missing")
+        total = _validate_mcp_passing_counts(value)
     retained = _read_mcp_artifacts(value, bases)
-    _validate_mcp_checkpoint_binding(value, retained["simulation"])
+    _validate_mcp_checkpoint_binding(value, retained["simulation"], total, preview=preview)
 
 
 def _read_mcp_artifacts(
@@ -318,7 +324,7 @@ def _read_artifact(
 
 
 def _validate_mcp_checkpoint_binding(
-    simulation_record: dict[str, object], simulation_path: Path
+    simulation_record: dict[str, object], simulation_path: Path, total: int, *, preview: bool
 ) -> None:
     """Bind the response to the authenticated checkpoint's identity and selected tests."""
     projection, checkpoint, _ = load_simulation_json(simulation_path)
@@ -327,14 +333,13 @@ def _validate_mcp_checkpoint_binding(
         "MCP response names a foreign Simulation Record",
     )
     _need_sealed_workload(checkpoint)
+    selected = _selected_tests(work_items(checkpoint))
+    _need(total == len(selected), "MCP observation total differs from the checkpoint selection")
+    if not preview:
+        return
     _need(
         simulation_record.get("manifest_sha256") == checkpoint["manifest_sha256"],
         "MCP manifest digest differs from the retained checkpoint",
-    )
-    selected = _selected_tests(work_items(checkpoint))
-    _need(
-        simulation_record["observation_total"] == len(selected),
-        "MCP observation total differs from the checkpoint selection",
     )
     observed = [item["test"] for item in simulation_record["observations"]]
     _need(
@@ -343,7 +348,8 @@ def _validate_mcp_checkpoint_binding(
     )
 
 
-def _validate_mcp_observations(value: dict[str, object]) -> None:
+def _validate_mcp_observations(value: dict[str, object]) -> int:
+    """Check a full record's preview against its counts; return the observation total."""
     observations = value.get("observations")
     total = value.get("observation_total")
     truncated = value.get("observations_truncated")
@@ -357,17 +363,8 @@ def _validate_mcp_observations(value: dict[str, object]) -> None:
     _need(truncated == (total > len(observations)), "MCP observation truncation flag disagrees")
     for observation in observations:
         _validate_mcp_observation(observation)
-    counts = value.get("observation_counts")
-    _need(isinstance(counts, dict), "MCP observation counts are missing")
-    totals = []
-    for key in ("execution", "functional", "assertions"):
-        counter = counts.get(key)
-        _need(isinstance(counter, dict) and counter, f"MCP {key} observations are missing")
-        _need(
-            all(isinstance(name, str) and _is_count(count) for name, count in counter.items()),
-            f"MCP {key} observation counts are invalid",
-        )
-        totals.append(sum(counter.values()))
+    counts = _mcp_observation_counts(value)
+    for key, counter in counts.items():
         preview = Counter(str(item[key]) for item in observations)
         _need(
             all(counter.get(name, 0) >= count for name, count in preview.items()),
@@ -375,7 +372,40 @@ def _validate_mcp_observations(value: dict[str, object]) -> None:
         )
         if not truncated:
             _need(dict(counter) == dict(preview), f"MCP {key} counts differ from preview")
-    _need(len(set(totals)) == 1 and totals[0] == total > 0, "MCP observation totals disagree")
+    _need(_mcp_observation_total(counts) == total, "MCP observation totals disagree")
+    return total
+
+
+def _mcp_observation_counts(value: dict[str, object]) -> dict[str, dict[str, int]]:
+    counts = value.get("observation_counts")
+    _need(isinstance(counts, dict), "MCP observation counts are missing")
+    for key in ("execution", "functional", "assertions"):
+        counter = counts.get(key)
+        _need(isinstance(counter, dict) and counter, f"MCP {key} observations are missing")
+        _need(
+            all(isinstance(name, str) and _is_count(count) for name, count in counter.items()),
+            f"MCP {key} observation counts are invalid",
+        )
+    return {key: counts[key] for key in ("execution", "functional", "assertions")}
+
+
+def _mcp_observation_total(counts: dict[str, dict[str, int]]) -> int:
+    """The one positive total all three observation axes sum to."""
+    totals = {sum(counter.values()) for counter in counts.values()}
+    _need(len(totals) == 1 and min(totals) > 0, "MCP observation totals disagree")
+    return totals.pop()
+
+
+def _validate_mcp_passing_counts(value: dict[str, object]) -> int:
+    """Require a stub's counts to agree with its ``pass`` grade; return their total."""
+    counts = _mcp_observation_counts(value)
+    _need(
+        set(counts["execution"]) == {"completed"}
+        and set(counts["functional"]) == {"pass"}
+        and set(counts["assertions"]) <= {"clean", "not_observed"},
+        "MCP passing counts contradict the grade",
+    )
+    return _mcp_observation_total(counts)
 
 
 def _validate_mcp_observation(value: object) -> None:

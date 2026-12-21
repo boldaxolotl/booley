@@ -1,22 +1,28 @@
-"""The launcher option patch that makes a Simulation build trace.
+"""The launcher option patches of a Simulation build: trace and native coverage.
 
 Booley never edits a committed Target and writes nothing into the Project to
 trace it: the FuseSoC launcher adds the trace options (and, for Icarus, the
 packaged dump module) to the resolved build description instead. Simulation owns
 the trace recipe; reusable CAPI2 parsing and Target-handle validation stay in
 the lower-level FuseSoC implementation.
+
+A coverage build resolves the authored Target: the launcher adds the collector
+switches, the packaged hook bridge when the Target needs it and, for trace plus
+coverage, the trace options.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from booley.core.boundary import as_dict
 from booley.flows.sim.trace_recipe import TraceMode, TraceRecipeError, resolve_verilator_trace_mode
 from booley.fusesoc import core_discovery, target_setup, target_sources
 from booley.fusesoc.launcher import OptionPatch
+from booley.runtime.paths import refs_dir
 from booley.targets.domain import FuseSocError, TargetHandle
 
 # The fixed trace depth of every traced build. ``--trace-scope`` left the Booley Flow
@@ -126,3 +132,54 @@ def trace_option_patch(handle: TargetHandle) -> TracePatch:
     if _target_dump_module_entry(doc, handle.name) is None:
         patch = patch.adding_file(packaged_vcd_dump_source(), "systemVerilogSource")
     return TracePatch(patch, TraceMode.VCD_FIFO)
+
+
+def _needs_coverage_bridge(doc: Mapping[str, Any], target: str) -> bool:
+    """Whether the Target's coverage settings call Booley's hook implementation."""
+    flow_options = as_dict(doc["targets"][target].get("flow_options")) or {}
+    booley = as_dict(flow_options.get("booley")) or {}
+    coverage = as_dict(booley.get("coverage"))
+    if coverage is None:
+        return False
+    hooks = coverage.get("custom_main_hooks")
+    return coverage.get("reset_included") is False or (isinstance(hooks, list) and bool(hooks))
+
+
+def _adding_coverage_bridge(patch: OptionPatch) -> OptionPatch:
+    """*patch*, also compiling the packaged hook implementation into the build."""
+    root = refs_dir()
+    source = (root / "booley_coverage.cpp").resolve()
+    header = (root / "booley_coverage.h").resolve()
+    if not source.is_file() or not header.is_file():
+        raise FuseSocError("packaged custom-main coverage bridge is missing")
+    return patch.adding_file(header, "cppSource", include=True).adding_file(source, "cppSource")
+
+
+def coverage_option_patch(
+    handle: TargetHandle, *, instrumentation: Sequence[str], trace: bool
+) -> TracePatch:
+    """Return the patch of a coverage (or trace-plus-coverage) build of a Verilator Target.
+
+    An authored ``--coverage`` and authored copies of the collector switches are
+    replaced by one copy of each. Raises :class:`FuseSocError` if the handle is
+    stale, is not a Verilator sim Target, or authors an unsupported trace recipe.
+    """
+    target_setup.require_current_target_handle(handle)
+    if handle.flow != "sim" or handle.eda_tool != "verilator":
+        raise FuseSocError(
+            f"coverage unsupported for Target {handle.name!r} "
+            f"(flow={handle.flow!r}, EDA tool={handle.eda_tool!r}); only Verilator "
+            "sim Targets support native coverage."
+        )
+    doc = core_discovery.read_core(handle.core_file)
+    mode, trace_options = verilator_trace_recipe(handle, doc)
+    switches = tuple(instrumentation)
+    patch = OptionPatch(
+        {"verilator_options": (*(trace_options if trace else ()), *switches)},
+        # The launcher removes before it adds, so each switch ends up there once.
+        {"verilator_options": ("--coverage", *switches)},
+        (),
+    )
+    if _needs_coverage_bridge(doc, handle.name):
+        patch = _adding_coverage_bridge(patch)
+    return TracePatch(patch, mode)

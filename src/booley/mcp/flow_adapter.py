@@ -5,7 +5,8 @@ from typing import Any
 
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
-from booley.flows.test_runs import MAX_SEED, SEED_REQUEST_RANDOM
+from booley.mcp.input_models import input_schema, model_negative_flags
+from booley.mcp.registry import builtin_input_model
 from booley.mcp.schema_extractor import (
     JOB_WAIT_SECONDS_PROPERTY,
     SPECIALIST_CLI_ONLY_DESTS,
@@ -36,9 +37,13 @@ def _specialist_schema(endpoint: Any) -> dict[str, Any]:
 def flow_negative_flags(endpoint: Any) -> dict[str, str]:
     """Return the negative option string of each paired boolean the endpoint parses.
 
-    Taken from the parser that parses the call, so ``false`` over MCP reaches
-    the endpoint as ``--no-x`` even when a custom schema hook shapes the schema.
+    A built-in's come from its input model. Any other endpoint's are taken from the
+    parser that parses the call, so ``false`` over MCP reaches the endpoint as
+    ``--no-x`` even when a custom schema hook shapes the schema.
     """
+    model = builtin_input_model(type(endpoint))
+    if model is not None:
+        return model_negative_flags(model)
     parser = build_parser(endpoint) if isinstance(endpoint, BuiltinFlow) else endpoint._parser
     return negative_flags(parser)
 
@@ -62,31 +67,16 @@ def _with_wait_seconds(schema: dict[str, Any], endpoint: Any) -> dict[str, Any]:
 
 def flow_schema(endpoint: Any) -> dict[str, Any]:
     """Keep MCP schema policy out of deterministic Flow implementations."""
+    model = builtin_input_model(type(endpoint))
+    if model is not None:
+        return input_schema(model)
     if getattr(endpoint, "endpoint_kind", None) == "specialist":
         return _with_wait_seconds(_specialist_schema(endpoint), endpoint)
     if not isinstance(endpoint, BuiltinFlow):
         hook: _SchemaHook | None = getattr(endpoint, "mcp_schema", None)
         schema = hook() if callable(hook) else extract_schema(endpoint._parser)
         return _with_wait_seconds(schema, endpoint)
+    # A Project's own subclass of a built-in Flow class has no input model.
     schema = extract_schema(build_parser(endpoint))
     schema["additionalProperties"] = False
-    properties = schema["properties"]
-    properties["timeout_ms"].update(type="integer", minimum=1)
-    if endpoint.name == "sim":
-        # Omission is semantic for manifest resume: even an explicit
-        # ``simulate`` conflicts. The Flow defaults only after selecting the
-        # non-resume path.
-        properties["mode"].pop("default", None)
-        # A local file selector is CLI-only. MCP sends exact names directly.
-        properties.pop("tests_file", None)
-        properties["test"].update(minItems=1, uniqueItems=True)
-        properties["test"]["items"]["minLength"] = 1
-        # One seed for every selected Test Run, or a fresh draw per Test Run.
-        properties["seed"] = {
-            "description": properties["seed"]["description"],
-            "oneOf": [
-                {"type": "integer", "minimum": 1, "maximum": MAX_SEED},
-                {"type": "string", "enum": [SEED_REQUEST_RANDOM]},
-            ],
-        }
     return _with_wait_seconds(schema, endpoint)

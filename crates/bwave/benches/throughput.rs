@@ -699,7 +699,7 @@ fn bench_bwave_query(c: &mut Criterion) {
 
     // Benchmark read_transitions (the core decode step for wave queries)
     {
-        let matched = cache.match_signals(&["*".to_string()]);
+        let matched = cache.match_signals(&["*".to_string()]).expect("valid glob");
         group.bench_function("read_transitions_all_50sig", |b| {
             b.iter(|| {
                 let mut total = 0usize;
@@ -714,7 +714,7 @@ fn bench_bwave_query(c: &mut Criterion) {
 
     // Benchmark value_at_tick via binary search (simulates wave grid build)
     {
-        let matched = cache.match_signals(&["*".to_string()]);
+        let matched = cache.match_signals(&["*".to_string()]).expect("valid glob");
         let all_transitions: Vec<Vec<(u64, String)>> =
             matched.iter().map(|&i| cache.read_transitions(i)).collect();
         // 100-cycle window starting at cycle 5000
@@ -779,7 +779,7 @@ fn bench_bwave_query_large(c: &mut Criterion) {
 
     // Decode all transitions for 200 signals
     {
-        let matched = cache.match_signals(&["*".to_string()]);
+        let matched = cache.match_signals(&["*".to_string()]).expect("valid glob");
         group.bench_function("read_transitions_200sig", |b| {
             b.iter(|| {
                 let mut total = 0usize;

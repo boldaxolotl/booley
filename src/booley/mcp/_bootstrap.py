@@ -7,7 +7,6 @@ import contextlib
 import logging
 import os
 import sys
-import tomllib
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -23,6 +22,7 @@ from mcp.types import INVALID_PARAMS, CallToolResult, Tool
 from booley.config.feature_flags import enabled_features, readable_features
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import BoundaryError, require_dict
+from booley.core.config_paths import BooleyTomlError
 from booley.mcp import (
     _job_dispatch,
     _protocol_handlers,
@@ -66,7 +66,7 @@ def exposure() -> catalog.Exposure:
 
 def validate_features() -> None:
     """Refuse to start on an invalid ``[features]`` table, like an invalid ``[specialists]``."""
-    with contextlib.suppress(BooleyLayoutError, OSError, tomllib.TOMLDecodeError):
+    with contextlib.suppress(BooleyLayoutError, OSError, BooleyTomlError):
         enabled_features()
 
 
@@ -167,10 +167,8 @@ def build_mcp_tool_index(mcp_tools: list[dict[str, Any]]) -> dict[str, dict[str,
     index: dict[str, dict[str, Any]] = {}
     for t in mcp_tools:
         index[t["name"]] = t
-    for t in [
-        tool for tool in catalog.BWAVE_MCP_TOOLS if catalog.tool_visible(tool["name"], exposure())
-    ]:
-        index[t["name"]] = t
+    if catalog.tool_visible(catalog.BWAVE_MCP_TOOL_NAME, exposure()):
+        index[catalog.BWAVE_MCP_TOOL_NAME] = catalog.utility_tool_def(catalog.BWAVE_MCP_TOOL_NAME)
     return index
 
 

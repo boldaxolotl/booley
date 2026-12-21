@@ -4,20 +4,21 @@
 > anything runs in the Sandbox. It is **read-only with respect to the
 > repository** — its only write is `.booley/common/SETUP-PLAN.md` (the Booley
 > Directory; `booley init` created it). No project config is authored here;
-> that is Steps 2–4, and they run only against an approved plan.
+> that is Steps 2 and 4, and they run only against an approved plan.
 
 Every decision the later steps need is gathered, decided, and approved **here,
 up front** — feasibility triage plus a full decision sheet, refined through a
-grilling session with the user. Execution (Steps 1–4) then runs gate-free: the
-steps consume the plan instead of stopping to ask, deviating only per the
+grilling session with the user. Execution (Steps 1, 2, and 4) then runs
+gate-free: the steps consume the plan instead of stopping to ask,
+deviating only per the
 deviation rule in `SKILL.md`.
 
 The step has four parts: **A** — gather feasibility evidence; **B** — turn it
 into a decision sheet; **C** — grill the user on the open rows; **D** — write
 the plan and get it approved.
 
-Use `../GLOSSARY.md` definitions verbatim on first use of each Booley term in
-the grill or plan; do not paraphrase from `GLOSSARY.md`. Ask each question by its
+Explain each Booley term in plain English on first use in the grill or plan,
+and link its packaged doc (`/booley-docs/<PAGE>.md`). Ask each question by its
 plain label from the template; give the row number/internal key only in
 parentheses.
 
@@ -161,8 +162,9 @@ leaves all of this on a blank slate:
   untracked in the RTL repo until Step 4 commits it;
 - the issued Sandbox specification;
 - one generated block in `.git/info/exclude` under the header
-  `# Booley (generated; local, uncommitted)`: `/.claude`,
-  `/.booley-projected-*.core`, and the issued Sandbox specification's folder.
+  `# Booley (generated; local, uncommitted)`: `/.claude` and the issued
+  Sandbox specification's folder. A Project initialized by an older Booley may
+  also hold a `/.booley-projected-*.core` line; it is harmless.
   Init consolidates repeated headers.
 
 Tell-tales of a **prior setup** are therefore only things init never writes:
@@ -217,7 +219,7 @@ you may NOT do yet: run EDA tools in the sandbox, resolve targets through real
 `fusesoc`, or write any file outside `.booley/common/SETUP-PLAN.md`. Where
 only an in-sandbox probe would settle a question, record the decision at its
 honest confidence and add the probe to the plan's **execution-time checks**
-list — Steps 2–4 run it, and the deviation rule catches a contradiction.
+list — Steps 2 and 4 run it, and the deviation rule catches a contradiction.
 
 ### The determinants
 
@@ -523,6 +525,19 @@ untargeted)" — and surface it in the final report. Configuring a flow the user
 did not want is cheap to drop later; silently skipping a flow they wanted is
 the failure this fallback exists to avoid.
 
+**No native synthesis flow (row 1).** A native synthesis flow is an ASIC or
+FPGA synthesis script, Makefile or CI target, or TCL flow that the repository's
+build references. When the repository has none that works, the default for
+`synth` and `fpga` is disabled (`enabled = false`), even when Part A rates them
+Green. This overrides the unattended fallback above.
+Interactive: recommend disabled, give that reason, and let the user opt in.
+Unattended: disable both, star row 1 `review` for them, and list them in the
+final summary. With both disabled, rows 10, 10a, and 23 and row 13's synthesis
+calibration resolve `evidence-forced: not applicable`, and Step 4 skips memory
+calibration. An explicit opt-in, either an interactive answer or a hand-set
+`[flows.synth]` or `[flows.fpga]` table that does not disable the Flow,
+configures synthesis as usual.
+
 ## Part B — Decision sheet
 
 Turn the evidence into decisions. Every row carries: **decision · proposed
@@ -641,7 +656,7 @@ separate columns (see "How a row resolves"). The standard checklist:
    metric"), so row 6a resolves `evidence-forced: later` with that reason.
    Only a file whose `[defaults.sim]` holds a bound and that has no table
    offers `now`; "the default bound" is then whatever that file's
-   `[defaults.sim]` says. Define Target Metrics from `../GLOSSARY.md` on first use.
+   `[defaults.sim]` says. Explain Target Metrics on first use.
 7. **Sandbox image** — base `booley-sandbox`, prebuilt `booley-sandbox-riscv`,
    or a project Dockerfile; driven by the toolchain determinant (firmware
    cross-compilers, `srec_cat`, Python dep pins for cocotb 1.x TBs, …).
@@ -661,7 +676,8 @@ separate columns (see "How a row resolves"). The standard checklist:
     fileset. Timing constraints encode design intent that only the design
     owner knows: clock periods, which clocks are asynchronous, which clocks
     leave the design, and I/O budgets. **Never author, generate, or guess
-    one.** Resolve the row from exactly one source:
+    one.** With `synth` and `fpga` disabled, this row is not applicable (row 1,
+    "No native synthesis flow"). Otherwise resolve it from exactly one source:
 
     - **The repo ships it.** Record its path and reference it in place from the
       Target's constraints fileset. Use it as-is. Do not edit, relax, or add
@@ -683,7 +699,8 @@ separate columns (see "How a row resolves"). The standard checklist:
 10a. **Memory implementation** — for every enabled ASIC synthesis Target,
     scan its reachable RTL and native synthesis scripts for instantiated
     SRAM/RAM/register-file modules, large unpacked arrays,
-    implementation-selection defines/wrappers, and exported memory ports.
+    implementation-selection defines/wrappers, and exported memory ports. With
+    synthesis disabled, this row is `evidence-forced: not applicable`.
     Record each candidate's source evidence, logical size, interface and clock
     domains, synchronous/asynchronous read kind, visible latency, replacement
     seam, one disposition (`exported_boundary`, `timing_surrogate`, or
@@ -733,13 +750,13 @@ separate columns (see "How a row resolves"). The standard checklist:
     `[sandbox].memory`, which sets the Memory Budget. For Vivado, record the
     license seats in `[jobs.seats]`. Record an execution-time check
     that every intended matrix member ran; do not guess one representative from
-    filename or LOC.
+    filename or LOC. With synthesis disabled, record no synthesis calibration.
 14. **Commercial EDA authority** — for host-provisioned Vivado: the registered
     installation, optional License Profile, exact Project Grant, approved test
     window, and who confirms the policy works. Never plan a host command path.
 15. **AGENTS.md** — wanted? If a canonical `AGENTS.md` already exists, its
     fate (merge / overwrite / leave); any project gotchas the user wants
-    recorded (Step 3 only writes gotchas that came from an instruction file or
+    recorded (Step 2 only writes gotchas that came from an instruction file or
     from the user — collect them here, not mid-execution).
 17. **Specialists** — a **defaults block** row: default = none disabled.
     Every installed Specialist is discovered automatically; Step 2 writes
@@ -811,9 +828,9 @@ rule.
 This is the skill's most user-facing moment, so the **onboarding voice**
 (SKILL.md) is in full force: assume the user is new to Booley. Every question
 carries its recommended answer and a plain-English reason it matters, and any
-Booley term gets defined verbatim from `../GLOSSARY.md` the first time it
-appears. Ask by the template’s plain label, with row number/internal key only
-in parentheses — a user who does not yet
+Booley term gets explained in plain English, with its packaged doc linked,
+the first time it appears. Ask by the template’s plain label, with row
+number/internal key only in parentheses — a user who does not yet
 speak Booley still has to make every call here.
 
 Refine the decision sheet with concrete options and their tradeoffs:
@@ -883,9 +900,10 @@ Part D before that confirmation.
 Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 `.booley/common/SETUP-PLAN.md`:
 
+- **Header** — write `- **Report:** true | false` next to `- **Mode:**`.
 - **§1 Feasibility** — the per-flow verdict table + determinant evidence.
-- **§2 Decision sheet** — plain label first, with each Booley term defined
-  verbatim from `../GLOSSARY.md` on first use. Split the finished rows into
+- **§2 Decision sheet** — plain label first, with each Booley term explained
+  in plain English on first use. Split the finished rows into
   **Decisions you made** (`user-confirmed`, and unattended `review` rows),
   **Defaults accepted** (defaults-block rows, `inferred`), and
   **Settled by your repo or existing config** (`evidence-forced`, `pre-set`).
@@ -894,12 +912,6 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
   Include the execution-time checks list.
 - **§3 Approval & deviations** — the approval record; the deviation log starts
   empty and is appended by execution steps.
-
-The standard decision rows also include setup-artifact retention. `minimal` is
-the recommended default: remove the run's scratch root, keeping configuration,
-authored integrations, reports, and `.booley/common/setup-evidence/`. `diagnostic`
-keeps the scratch root. Unattended planning writes that default without a late
-approval gate.
 
 **Interactive:** show the user the complete plan and ask for exactly one
 action: `approve`, `edit`, or `cancel` (default `cancel` on ambiguity). On
@@ -920,15 +932,14 @@ Before writing an unattended plan, self-audit three mechanical invariants:
 - a Python-only image decision uses `[sandbox].pip_requirements`, not a
   hand-authored Dockerfile.
 
-From here on, Steps 1–4 consume the plan under the deviation rule in
+From here on, Steps 1, 2, and 4 consume the plan under the deviation rule in
 `SKILL.md`: a plan-invalidating contradiction stops for the user; a minor one
 is fixed and logged in §3.
 
-Before execution begins, allocate one run-owned scratch root with
-`booley cleanup prepare`. Record its run ID and scratch root in
-the plan's §3 **Execution ledger**. Every setup-authored detached capture,
-exit-code sidecar, probe, and conversion belongs beneath that root. A plan
-without a run ID remains readable but has no cleanup.
+Before execution begins, create the setup scratch root per `SKILL.md`, "Setup
+scratch". Report mode records its Run ID and Scratch root in §3; default mode
+records nothing. Every setup-authored detached capture, exit-code sidecar,
+probe, and conversion belongs beneath that root.
 
 ## Appendix — worked example: a RISC-V CPU core's boot software
 

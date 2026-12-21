@@ -11,28 +11,27 @@ Exit codes: 0 = review completed, 1 = an open finding at or above ``--fail-on``,
 from __future__ import annotations
 
 import argparse
-import contextvars
-import dataclasses
 import hashlib
 import json
 import logging
 import os
-import posixpath
+import re
 import time
 from collections import Counter
-from collections.abc import Iterable, Mapping, Sequence
-from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Iterable, Mapping
 from copy import deepcopy
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, ClassVar, cast
+from typing import Annotated, Any, ClassVar, Literal, Self, cast
 from uuid import uuid4
+
+from pydantic import BaseModel, Field, model_validator
 
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import atomic_write_json
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths
 from booley.core.boundary import as_dict, as_str_list
-from booley.core.models import AgentCallParams
+from booley.core.models import AgentCallParams, AgentResult
 from booley.evidence.review_guides import REVIEW_GUIDES, ReviewGuide, review_guides_root
 from booley.evidence.review_receipt import (
     REVIEW_DETAIL_VERSION,
@@ -56,7 +55,6 @@ from booley.evidence.review_vocabulary import (
 from booley.flows.cli_help import CliHelp, SurfaceHelp
 from booley.flows.endpoint_diff import read_source_dirs_from_toml
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS, McpToolResult
-from booley.runtime.agents import ModelRun
 from booley.runtime.exception_diagnostics import exception_report_text, log_exception
 from booley.runtime.paths import refs_dir
 from booley.targets.flow_names import config_section
@@ -83,7 +81,7 @@ from .review_recheck import (
     validate_waivers,
 )
 from .review_simulators import render_simulation_context, resolve_scope_simulators
-from .specialist import Specialist, UnsupportedAgentOptionError
+from .specialist import DRY_RUN_HELP, Specialist, UnsupportedAgentOptionError, steer_help
 from .specialist_workspace import MERGE_BASE_DIR_NAME, MergeBaseSnapshot
 
 logger = logging.getLogger(__name__)
@@ -340,8 +338,6 @@ class ReviewIssue:
     ticket_clause: str = ""
     origin: str = ""
     proposal_ordinal: int = field(default=0, compare=False)
-    # Kinds of the guides whose calls reported this finding; evidence only, never identity.
-    guide_kinds: tuple[str, ...] = field(default=(), compare=False)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {
@@ -362,8 +358,6 @@ class ReviewIssue:
             d["ticket_clause"] = self.ticket_clause
         if self.origin:
             d["origin"] = self.origin
-        if self.guide_kinds:
-            d["guide_kinds"] = list(self.guide_kinds)
         return d
 
     @classmethod
@@ -380,98 +374,7 @@ class ReviewIssue:
             disposition=str(d.get("disposition", "")).lower(),
             ticket_clause=str(d.get("ticket_clause", "")),
             origin=str(d.get("origin", "")).lower(),
-            guide_kinds=tuple(as_str_list(d.get("guide_kinds"))),
         )
-
-
-_CONFIDENCE_RANK = {CONFIDENCE_LOW: 1, CONFIDENCE_MEDIUM: 2, CONFIDENCE_HIGH: 3}
-
-
-@dataclass
-class _GuideCallRun:
-    """One model call of a review (one guide kind) and what it produced."""
-
-    guides: tuple[ReviewGuide, ...]
-    params: AgentCallParams
-    attempt_id: str
-    result: Any = None
-    error: Exception | None = None
-    model_run: ModelRun | None = None
-    # Findings the call reported before scope filtering.
-    reported: int = 0
-    # Open findings and observations kept after scope filtering; ``kept`` is None for a failed call.
-    kept: list[ReviewIssue] | None = None
-    observations: list[ReviewIssue] = field(default_factory=list[ReviewIssue])
-    lines: list[str] = field(default_factory=list[str])
-    # Evidence rows of this call's earlier failed attempts (the call is retried once).
-    failed_attempts: list[dict[str, Any]] = field(default_factory=list[dict[str, Any]])
-
-    @property
-    def name(self) -> str:
-        """The call's guide name(s); empty for a call without a guide section."""
-        return "+".join(guide.name for guide in self.guides)
-
-    @property
-    def kinds(self) -> tuple[str, ...]:
-        """Sorted distinct kinds of the call's guides."""
-        return tuple(sorted({guide.kind for guide in self.guides}))
-
-    def evidence_row(self) -> dict[str, Any]:
-        """This call's entry in the ``guide_calls`` evidence."""
-        transcript = self.params.transcript_path
-        row: dict[str, Any] = {
-            "kind": "+".join(self.kinds),
-            "guides": [guide.name for guide in self.guides],
-            "attempt_id": self.attempt_id,
-            "transcript": str(transcript) if transcript is not None else None,
-            "model": self.model_run.note() if self.model_run is not None else None,
-            "status": "ok" if self.kept is not None else "error",
-        }
-        if self.failed_attempts:
-            row["failed_attempts"] = list(self.failed_attempts)
-        return row
-
-
-def merge_exact_duplicates(per_call: list[list[ReviewIssue]]) -> list[ReviewIssue]:
-    """Merge findings of different calls sharing file, line and kind, in order of first appearance.
-
-    The merged finding takes the highest severity and the highest confidence of the group
-    and the sorted union of its guide kinds; every other field is the first member's with
-    the highest severity, then confidence. Findings of one call are never merged with each
-    other, and findings differing in file, line or kind stay separate.
-    """
-    groups: list[tuple[tuple[str, int, str], set[int], list[ReviewIssue]]] = []
-    for call, issues in enumerate(per_call):
-        for issue in issues:
-            key = (posixpath.normpath(issue.file.replace("\\", "/")), issue.line, issue.kind)
-            target = next(
-                (group for group in groups if group[0] == key and call not in group[1]), None
-            )
-            if target is None:
-                groups.append((key, {call}, [issue]))
-            else:
-                target[1].add(call)
-                target[2].append(issue)
-    merged: list[ReviewIssue] = []
-    for _, _, group in groups:
-        best = max(
-            group,
-            key=lambda i: (
-                _SEVERITY_RANK.get(i.severity, 0),
-                _CONFIDENCE_RANK.get(i.confidence, 0),
-            ),
-        )
-        merged.append(
-            dataclasses.replace(
-                best,
-                severity=max((i.severity for i in group), key=lambda s: _SEVERITY_RANK.get(s, 0)),
-                confidence=max(
-                    (i.confidence for i in group), key=lambda c: _CONFIDENCE_RANK.get(c, 0)
-                ),
-                guide_kinds=tuple(sorted({kind for i in group for kind in i.guide_kinds})),
-            )
-        )
-    return merged
 
 
 @dataclass(frozen=True)
@@ -562,12 +465,12 @@ def _validate_issue_dict(
 
 @dataclass
 class ReviewParseResult:
-    """Outcome of parsing reviewer Specialist output.
+    """Outcome of parsing the reviewer Specialist's structured output.
 
-    ``json_present`` distinguishes "agent emitted no JSON wrapper at all"
-    (typically free-form prose) from "agent emitted a wrapper with zero
-    issues" — the latter is a legitimate clean review, the former is a
-    schema violation the harness must not silently accept as a pass.
+    ``json_present`` distinguishes "no structured issues payload" (the agent
+    answered in free-form prose) from a payload with zero issues: the latter is
+    a legitimate clean review, the former is a schema violation the harness must
+    not silently accept as a pass.
     """
 
     issues: list[ReviewIssue]
@@ -633,43 +536,30 @@ def _find_balanced_json_object(text: str, required_key: str) -> dict[str, Any] |
     return None
 
 
-def _extract_issues_payload(output: str) -> tuple[list[Any], bool]:
-    """Extract the raw items list from Specialist output.
-
-    Returns (items, json_present). ``json_present=True`` means a JSON
-    wrapper object with an ``issues`` key was decoded, even if it
-    contained zero items.
-    """
-    data = _find_balanced_json_object(output, "issues")
-    if data is None:
-        return [], False
-    items = data.get("issues", [])
-    if not isinstance(items, list):
-        return [], False
-    return list(items), True
-
-
 def parse_review_output(
-    output: str, allowed_category: str | None = None, *, diff_scoped: bool = False
+    payload: object, allowed_category: str | None = None, *, diff_scoped: bool = False
 ) -> ReviewParseResult:
-    """Strict-schema parser for the initial Reviewer Specialist output.
+    """Strict-schema parser for the initial Reviewer Specialist structured output.
 
-    Each item is validated against the issue schema. Items that violate
-    the schema are dropped with a logged warning rather than coerced
-    into placeholder defaults — the agent's output is the contract. A
-    diff-scoped review requires every finding's ``origin``; any other review
-    ignores a stray ``origin`` so it cannot change a finding's classification.
+    *payload* is the backend's structured output, which a provider fallback may
+    not have checked against the schema. Items that violate the schema are
+    dropped with a logged warning rather than coerced into placeholder defaults
+    — the agent's output is the contract. A diff-scoped review requires every
+    finding's ``origin``; any other review ignores a stray ``origin`` so it
+    cannot change a finding's classification.
     """
-    raw_items, json_present = _extract_issues_payload(output)
+    wrapper = as_dict(payload, default={}) or {}
+    raw_items = wrapper.get("issues")
+    json_present = isinstance(raw_items, list)
     issues: list[ReviewIssue] = []
     rejected: list[tuple[int, list[str]]] = []
     diagnostics: list[dict[str, Any]] = []
-    wrapper = _find_balanced_json_object(output, "issues")
-    if wrapper is not None and not isinstance(wrapper["issues"], list):
+    if "issues" in wrapper and not json_present:
         diagnostics.append(
-            {"ordinal": 1, "raw": wrapper["issues"], "errors": ["issues wrapper must be a list"]}
+            {"ordinal": 1, "raw": raw_items, "errors": ["issues wrapper must be a list"]}
         )
-    for ord_idx, item in enumerate(raw_items, 1):
+    items = cast("list[Any]", raw_items) if json_present else []
+    for ord_idx, item in enumerate(items, 1):
         errs = _validate_issue_dict(
             item, allowed_category=allowed_category, require_origin=diff_scoped
         )
@@ -690,105 +580,58 @@ def parse_review_output(
     )
 
 
-# Name of the native Claude Code review-reporting capability. When the review
-# sub-agent runs on a Claude backend it reports findings through this capability
-# call rather than printing the ``{"issues": [...]}`` text contract, so the
-# harness captures the call inputs (see AgentCallParams.capture_agent_capability_calls)
-# and this module checks them against the canonical issues JSON.
-REPORT_FINDINGS_CAPABILITY = "ReportFindings"
+def _fallback_hides_findings(result: AgentResult) -> bool:
+    """True when a text fallback chose an empty issues list but the answer also reports issues.
 
-
-_SEVERITY_ORDER = {SEVERITY_MINOR: 0, SEVERITY_MAJOR: 1, SEVERITY_CRITICAL: 2}
-
-
-@dataclass(frozen=True)
-class MirrorFinding:
-    """One ``ReportFindings`` entry, reduced to what the mirror check compares.
-
-    ``severity`` is set only when the agent sent one. The capability's own
-    schema has no severity field, but agents add one (seen in recorded
-    reviews). Its ``CONFIRMED``/``PLAUSIBLE`` verdict says whether a finding
-    was verified, not how severe it is, so it is not used.
+    The fallback prefers a fenced block, so an empty example there would otherwise
+    turn the findings printed beside it into a clean review.
     """
-
-    file: str
-    line: int
-    severity: str | None
-
-
-def _is_mirror_entry(item: Any) -> bool:
-    """True for a ReportFindings entry that names a file and a summary."""
-    return (
-        isinstance(item, dict)
-        and bool(str(item.get("file", "")).strip())
-        and bool(str(item.get("summary", "")).strip())
-    )
-
-
-def report_findings_to_mirror(findings: list[dict[str, Any]]) -> list[MirrorFinding]:
-    """Map one call's valid ReportFindings entries onto MirrorFindings.
-
-    File paths are normalized (``./a`` == ``a``) so they compare equal to
-    the canonical JSON's.
-    """
-    mirror: list[MirrorFinding] = []
-    for f in findings:
-        line = f.get("line", 0)
-        if not isinstance(line, int) or isinstance(line, bool) or line < 0:
-            line = 0
-        severity = str(f.get("severity", "")).strip().upper()
-        mirror.append(
-            MirrorFinding(
-                file=posixpath.normpath(str(f["file"]).strip()),
-                line=line,
-                severity=severity if severity in _SEVERITY_ORDER else None,
-            )
-        )
-    return mirror
-
-
-def merge_report_calls(calls: list[list[MirrorFinding]]) -> list[MirrorFinding]:
-    """Union several ReportFindings calls into one report.
-
-    Agents re-send their findings, or split them across calls. A finding
-    from a later call replaces an earlier call's finding at the same
-    file:line, so a repeated report counts each finding once (#1963).
-    """
-    merged: list[MirrorFinding] = []
-    for call in calls:
-        resent = {(f.file, f.line) for f in call}
-        merged = [f for f in merged if (f.file, f.line) not in resent] + call
-    return merged
-
-
-def mirror_findings_missing_from_canonical(
-    mirror: list[MirrorFinding], canonical: list[ReviewIssue]
-) -> list[MirrorFinding]:
-    """Return mirror findings the canonical JSON leaves out or rates lower.
-
-    Each mirror finding claims its own canonical issue at the same file and
-    line, the most severe one when several share it. Severity is compared
-    only when the mirror sent one.
-    """
-    unclaimed = list(canonical)
-    disagreeing: list[MirrorFinding] = []
-    for finding in mirror:
-        same_place = [
-            issue
-            for issue in unclaimed
-            if (posixpath.normpath(issue.file), issue.line) == (finding.file, finding.line)
-        ]
-        if not same_place:
-            disagreeing.append(finding)
+    if not result.structured_fallback or result.structured != {"issues": []}:
+        return False
+    decoder = json.JSONDecoder()
+    for brace in re.finditer(r"\{", result.output):
+        try:
+            candidate, _end = decoder.raw_decode(result.output, brace.start())
+        except json.JSONDecodeError:
             continue
-        match = max(same_place, key=lambda issue: _SEVERITY_ORDER[issue.severity])
-        unclaimed.remove(match)
-        if (
-            finding.severity
-            and _SEVERITY_ORDER[finding.severity] > _SEVERITY_ORDER[match.severity]
-        ):
-            disagreeing.append(finding)
-    return disagreeing
+        if (as_dict(candidate, default={}) or {}).get("issues"):
+            return True
+    return False
+
+
+def _issues_output_schema(focus: str, *, diff_scoped: bool) -> dict[str, Any]:
+    """A fresh native ``output_format`` schema of the discovery review's issues."""
+
+    def one_of(values: Iterable[str]) -> dict[str, Any]:
+        return {"type": "string", "enum": sorted(values)}
+
+    text: dict[str, Any] = {"type": "string"}
+    properties: dict[str, Any] = {
+        "severity": one_of(ALL_SEVERITIES),
+        "confidence": one_of(ALL_CONFIDENCES),
+        "category": one_of([focus]),
+        "kind": one_of(ALL_ISSUE_KINDS),
+        "disposition": one_of(ALL_DISPOSITIONS),
+        "ticket_clause": dict(text),
+        "file": dict(text),
+        "line": {"type": "integer"},
+        "summary": dict(text),
+        "fix_suggestion": dict(text),
+    }
+    if diff_scoped:
+        properties["origin"] = one_of(ALL_ORIGINS)
+    issue_schema: dict[str, Any] = {
+        "type": "object",
+        "additionalProperties": False,
+        "required": list(properties),
+        "properties": properties,
+    }
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["issues"],
+        "properties": {"issues": {"type": "array", "items": issue_schema}},
+    }
 
 
 def count_by_severity(issues: list[ReviewIssue]) -> dict[str, int]:
@@ -890,10 +733,70 @@ def format_summary_line(
     return f"[review] {label:<25s} {issue_count} {issue_word}{breakdown:<30s} {duration_s:.0f}s"
 
 
-def group_review_guides(guides: Sequence[ReviewGuide]) -> tuple[tuple[ReviewGuide, ...], ...]:
-    """Group *guides* into concurrent model calls, one per guide kind in first-seen order."""
-    kinds = dict.fromkeys(guide.kind for guide in guides)
-    return tuple(tuple(guide for guide in guides if guide.kind == kind) for kind in kinds)
+_SCOPE_HELP = (
+    "Comma-separated review files. "
+    f"RTL: {accepted_scope_kinds('rtl')}. TB: {accepted_scope_kinds('tb')}."
+)
+_BASE_HELP = (
+    "Review only the change to --scope files since the merge-base of COMMIT and HEAD "
+    "(uncommitted changes included), rather than whole files; any pre-existing issues "
+    "encountered in the changed code are listed separately as non-blocking observations"
+)
+_CATEGORY_HELP = "Review category: rtl or tb"
+_FOCUS_HELP = (
+    "Review focus category. "
+    f"RTL: {', '.join(sorted(RTL_FOCUS_CATEGORIES))}. "
+    f"TB: {', '.join(sorted(TB_FOCUS_CATEGORIES))}."
+)
+_STEER_HELP = "Developer Agent context and steering instructions."
+_SPEC_HELP = (
+    "Path to the specification the review checks. Required for spec-focused "
+    "reviews unless --spec-text is given; pass the Project specification path."
+)
+_SPEC_TEXT_HELP = "Specification text the review checks, instead of a --spec file."
+_FAIL_ON_HELP = (
+    "Exit with failure when an open finding is at or above this severity; "
+    "without it a completed review exits 0."
+)
+_RECHECK_HELP = (
+    "Re-check the open findings of the Reviewer evidence file at PATH, which an "
+    "earlier review or re-check wrote, against the current sources: each becomes "
+    "fixed, still open or can't tell, and no new finding is reported. Category, "
+    "focus and scope come from the file."
+)
+_WAIVE_HELP = SurfaceHelp(
+    "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; "
+    "repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, "
+    "reason] pairs.",
+    cli=(
+        "Propose waiving the open finding FINDING_ID for REASON, only with "
+        "--recheck; repeatable. The Reviewer may refuse a waiver."
+    ),
+)
+
+_WaivePair = Annotated[list[str], Field(min_length=2, max_length=2)]
+
+
+class ReviewerInput(BaseModel):
+    """The ``reviewer`` inputs served over MCP."""
+
+    scope: str | None = Field(None, description=_SCOPE_HELP)
+    base: str | None = Field(None, description=_BASE_HELP)
+    category: Literal["rtl", "tb"] | None = Field(None, description=_CATEGORY_HELP)
+    focus: str | None = Field(None, description=_FOCUS_HELP)
+    steer: list[str] | None = Field(None, description=str(steer_help(_STEER_HELP)))
+    spec: str | None = Field(None, description=_SPEC_HELP)
+    spec_text: str | None = Field(None, description=_SPEC_TEXT_HELP)
+    fail_on: Literal["critical", "major", "minor"] | None = Field(None, description=_FAIL_ON_HELP)
+    recheck: str | None = Field(None, description=_RECHECK_HELP)
+    waive: list[_WaivePair] | None = Field(None, description=str(_WAIVE_HELP))
+    dry_run: bool = Field(False, description=DRY_RUN_HELP)
+
+    @model_validator(mode="after")
+    def _one_spec_source(self) -> Self:
+        if self.spec is not None and self.spec_text is not None:
+            raise ValueError("spec and spec_text are mutually exclusive")
+        return self
 
 
 class ReviewerSpecialist(Specialist):
@@ -947,6 +850,9 @@ class ReviewerSpecialist(Specialist):
         "WebFetch",
         "WebSearch",
         "SlashCommand",
+        # Claude Code's native review-reporting tool: the structured output is the
+        # only findings channel.
+        "ReportFindings",
     ]
 
     def __init__(
@@ -967,9 +873,6 @@ class ReviewerSpecialist(Specialist):
         self._audit: dict[str, list[dict[str, Any]]] = {"filtered": [], "rejected": []}
         self._attempt_id = ""
         self._audit_phase = "initial"
-        # Guide name(s) of the call whose findings are being interpreted; "" outside a multi-call review.
-        self._audit_guide = ""
-        self._guide_call_rows: list[dict[str, Any]] = []
         self._review_run_id = ""
         self._resolved_scope: list[str] | None = None
         self._review_change: ReviewChange | None = None
@@ -1034,47 +937,14 @@ class ReviewerSpecialist(Specialist):
         return self._review_change is not None
 
     def _add_agent_args(self, parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--scope",
-            default=None,
-            help=(
-                "Comma-separated review files. "
-                f"RTL: {accepted_scope_kinds('rtl')}. TB: {accepted_scope_kinds('tb')}."
-            ),
-        )
-        parser.add_argument(
-            "--base",
-            default=None,
-            metavar="COMMIT",
-            help=(
-                "Review only the change to --scope files since the merge-base of COMMIT and HEAD "
-                "(uncommitted changes included), rather than whole files; any pre-existing issues "
-                "encountered in the changed code are listed separately as non-blocking "
-                "observations"
-            ),
-        )
-        parser.add_argument(
-            "--category", default=None, choices=["rtl", "tb"], help="Review category: rtl or tb"
-        )
-        parser.add_argument(
-            "--focus",
-            default=None,
-            help=(
-                "Review focus category. "
-                f"RTL: {', '.join(sorted(RTL_FOCUS_CATEGORIES))}. "
-                f"TB: {', '.join(sorted(TB_FOCUS_CATEGORIES))}."
-            ),
-        )
-        self._add_steer_arg(parser, help_text="Developer Agent context and steering instructions.")
+        parser.add_argument("--scope", default=None, help=_SCOPE_HELP)
+        parser.add_argument("--base", default=None, metavar="COMMIT", help=_BASE_HELP)
+        parser.add_argument("--category", default=None, choices=["rtl", "tb"], help=_CATEGORY_HELP)
+        parser.add_argument("--focus", default=None, help=_FOCUS_HELP)
+        self._add_steer_arg(parser, help_text=_STEER_HELP)
         self._add_spec_args(parser)
         parser.add_argument(
-            "--fail-on",
-            default=None,
-            choices=["critical", "major", "minor"],
-            help=(
-                "Exit with failure when an open finding is at or above this severity; "
-                "without it a completed review exits 0."
-            ),
+            "--fail-on", default=None, choices=["critical", "major", "minor"], help=_FAIL_ON_HELP
         )
         self._add_recheck_arg(parser)
         self._add_dry_run_arg(parser)
@@ -1082,49 +952,19 @@ class ReviewerSpecialist(Specialist):
     @staticmethod
     def _add_spec_args(parser: argparse.ArgumentParser) -> None:
         spec_source = parser.add_mutually_exclusive_group()
-        spec_source.add_argument(
-            "--spec",
-            default=None,
-            help=(
-                "Path to the specification the review checks. Required for spec-focused "
-                "reviews unless --spec-text is given; pass the Project specification path."
-            ),
-        )
-        spec_source.add_argument(
-            "--spec-text",
-            default=None,
-            metavar="TEXT",
-            help="Specification text the review checks, instead of a --spec file.",
-        )
+        spec_source.add_argument("--spec", default=None, help=_SPEC_HELP)
+        spec_source.add_argument("--spec-text", default=None, metavar="TEXT", help=_SPEC_TEXT_HELP)
 
     @staticmethod
     def _add_recheck_arg(parser: argparse.ArgumentParser) -> None:
-        parser.add_argument(
-            "--recheck",
-            default=None,
-            metavar="PATH",
-            help=(
-                "Re-check the open findings of the Reviewer evidence file at PATH, which an "
-                "earlier review or re-check wrote, against the current sources: each becomes "
-                "fixed, still open or can't tell, and no new finding is reported. Category, "
-                "focus and scope come from the file."
-            ),
-        )
+        parser.add_argument("--recheck", default=None, metavar="PATH", help=_RECHECK_HELP)
         parser.add_argument(
             "--waive",
             nargs=2,
             action="append",
             default=None,
             metavar=("FINDING_ID", "REASON"),
-            help=SurfaceHelp(
-                "Propose waiving the open finding FINDING_ID for REASON, only with --recheck; "
-                "repeatable. The Reviewer may refuse a waiver. Over MCP, pass [finding ID, "
-                "reason] pairs.",
-                cli=(
-                    "Propose waiving the open finding FINDING_ID for REASON, only with "
-                    "--recheck; repeatable. The Reviewer may refuse a waiver."
-                ),
-            ),
+            help=_WAIVE_HELP,
         )
 
     # --- Validation ---
@@ -1177,26 +1017,6 @@ class ReviewerSpecialist(Specialist):
         """Deterministic primary focus for pre-admission sizing and single-focus execution."""
         focuses = self._parse_focus()
         return sorted(focuses)[0] if focuses else None
-
-    def _concurrent_agent_calls(self) -> int:
-        """Compute guide-group fan-out purely from parsed args before admission (ADR 0087)."""
-        if self._args is None:
-            return 1
-        if bool(getattr(self.args, "recheck", None)) or self._given_recheck is not None:
-            return 1
-        category = getattr(self.args, "category", None)
-        focus = self._primary_focus()
-        if not category or focus is None:
-            return 1
-        contract: ReviewScopeContract | None = None
-        if category == "tb":
-            raw_scope = [s.strip() for s in (self.args.scope or "").split(",") if s.strip()]
-            try:
-                contract = resolve_review_scope(raw_scope, category="tb")
-            except ReviewContractError:
-                contract = ReviewScopeContract()
-        groups = self._guide_calls(focus, category, contract=contract)
-        return max(1, len(groups))
 
     def _resolve_scope_contract(self) -> str | None:
         """Resolve source-language-specific review behavior once per invocation."""
@@ -1253,13 +1073,8 @@ class ReviewerSpecialist(Specialist):
         logger.info("Applying project style guide overlay: %s", path)
         return path.read_text(encoding="utf-8", errors="replace")
 
-    def _build_system_prompt(
-        self, focus: str, guides: tuple[ReviewGuide, ...] | None = None
-    ) -> str:
-        """Build focus-specific system prompt with methodology and inlined guides.
-
-        *guides* is one call's guides; None inlines every guide selected for the focus.
-        """
+    def _build_system_prompt(self, focus: str) -> str:
+        """Build focus-specific system prompt with methodology and inlined guides."""
         category = self.args.category
         gp = _guide_paths()
         cat_label = "RTL" if category == "rtl" else "testbench"
@@ -1275,44 +1090,33 @@ anything you cannot substantiate. Make each finding's severity and confidence \
 match the strength of the evidence.
 """,
         ]
-        self._append_review_guides(sections, focus, category, guides)
+        self._append_review_guides(sections, focus, category)
         style_focus = (category == "rtl" and focus == "code_style") or (
             category == "tb" and focus == "quality"
         )
-        if style_focus and (not guides or any(g.kind == "checklist" for g in guides)):
+        if style_focus:
             self._append_style_guides(sections, category, gp)
         sections.append(self._output_instructions(focus, category, diff_scoped=self._diff_scoped))
         return "\n".join(sections)
 
-    def _append_review_guides(
-        self,
-        sections: list[str],
-        focus: str,
-        category: str,
-        guides: tuple[ReviewGuide, ...] | None = None,
-    ) -> None:
-        """Append the given review guides, default every guide declared for this focus."""
+    def _append_review_guides(self, sections: list[str], focus: str, category: str) -> None:
+        """Append every review guide declared for this focus."""
         guides_root = review_guides_root()
-        if guides is None:
-            guides = self._review_guides(focus, category)
-        for guide in guides:
+        for guide in self._review_guides(focus, category):
             guide_content = self._read_guide(str(guides_root / guide.path))
             if guide_content:
                 sections.append(f"## Review guide — {focus} ({guide.name})\n")
                 sections.append(guide_content)
                 sections.append("")
 
-    def _review_guides(
-        self, focus: str, category: str, *, contract: ReviewScopeContract | None = None
-    ) -> tuple[ReviewGuide, ...]:
+    def _review_guides(self, focus: str, category: str) -> tuple[ReviewGuide, ...]:
         """The declared guides for this focus; testbench guides only for languages in scope."""
         guides = REVIEW_GUIDES.get((category, focus), ())
         if category != "tb":
             return guides
-        if contract is None:
-            if self._scope_contract is None:
-                self._resolve_scope_contract()
-            contract = self._scope_contract or ReviewScopeContract()
+        if self._scope_contract is None:
+            self._resolve_scope_contract()
+        contract = self._scope_contract or ReviewScopeContract()
         in_scope = {
             "hdl": contract.has_hdl,
             "cocotb": contract.has_cocotb,
@@ -1587,7 +1391,7 @@ schema are dropped upstream. Fields (all required unless noted):
 {origin_field}  - file:           non-empty path string
   - line:           non-negative integer
   - summary:        non-empty one-line description
-  - fix_suggestion: string (OPTIONAL; omit instead of empty)
+  - fix_suggestion: string; "" when there is no fix
 
 ```json
 {{
@@ -1608,18 +1412,8 @@ schema are dropped upstream. Fields (all required unless noted):
 }}
 ```
 
-No issues → output exactly {{"issues": []}}. Prose outside the JSON is
-ignored by the parser. Never emit CRITICAL or MAJOR at LOW confidence —
-downgrade to MINOR or omit.
-
-The ``ReportFindings`` agent capability is available but is only a *mirror* of this
-JSON, never a replacement: whatever you report through it MUST also
-appear in the ``issues`` array above (its ``summary``/``file``/``line``
-map straight across). Call ``ReportFindings`` at most once, with every
-finding in that one call. A ``ReportFindings`` call with an empty
-``findings`` list does not mean "clean" — only ``{{"issues": []}}`` in
-this final message does. Always end your final message with the JSON
-object, even after calling the capability.
+No issues → output exactly {{"issues": []}}. Never emit CRITICAL or MAJOR at
+LOW confidence — downgrade to MINOR or omit.
 """
 
     # --- Main execution override ---
@@ -1720,19 +1514,9 @@ object, even after calling the capability.
 
     def _record_rejections(self, rows: list[dict[str, Any]], channel: str) -> None:
         self._audit["rejected"].extend(
-            {
-                **row,
-                "channel": channel,
-                "phase": self._audit_phase,
-                "attempt_id": self._attempt_id,
-                **self._audit_guide_tag(),
-            }
+            {**row, "channel": channel, "phase": self._audit_phase, "attempt_id": self._attempt_id}
             for row in rows
         )
-
-    def _audit_guide_tag(self) -> dict[str, str]:
-        """The ``guide`` field of an audit row: the call that produced it, in a multi-call review."""
-        return {"guide": self._audit_guide} if self._audit_guide else {}
 
     def _audit_detail(self) -> dict[str, Any]:
         """Attach the active audit rows to an outcome."""
@@ -1878,7 +1662,6 @@ object, even after calling the capability.
                 report_text=self._provider_failure_report(
                     output_lines, "Reviewer Specialist invocation failed"
                 ),
-                detail=self._guide_calls_detail(),
             )
 
         elapsed = time.monotonic() - overall_start
@@ -1897,114 +1680,6 @@ object, even after calling the capability.
         log_exception(logger, exc, summary=summary)
         diagnostic_path = self._write_provider_diagnostic(exc, transcript)
         return exception_report_text(self.name, exc, diagnostic_path)
-
-    def _capability_channel_findings(
-        self, result: Any, focus: str, output_lines: list[str]
-    ) -> list[MirrorFinding] | None:
-        """Merge captured ``ReportFindings`` calls into one mirror report.
-
-        Returns ``None`` when the agent never called the capability (channel
-        absent), which is different from an empty call (channel present,
-        zero findings).
-        """
-        rf_map = getattr(result, "captured_agent_capability_calls", None)
-        rf_calls = rf_map.get(REPORT_FINDINGS_CAPABILITY) if isinstance(rf_map, dict) else None
-        if not isinstance(rf_calls, list):
-            return None
-        calls = self._valid_mirror_calls(rf_calls, output_lines)
-        findings = merge_report_calls([report_findings_to_mirror(call) for call in calls])
-        logger.info(
-            "Reviewer Specialist for %s/%s reported %d finding(s) in %d %s call(s)",
-            self.args.category,
-            focus,
-            len(findings),
-            len(calls),
-            REPORT_FINDINGS_CAPABILITY,
-        )
-        return findings
-
-    def _valid_mirror_calls(
-        self, rf_calls: list[Any], output_lines: list[str]
-    ) -> list[list[dict[str, Any]]]:
-        """Return each call's valid entries; record malformed wrappers and entries."""
-        calls: list[list[Any]] = []
-        for ordinal, call in enumerate(rf_calls, 1):
-            raw = call.get("findings", []) if isinstance(call, dict) else call
-            if isinstance(raw, list):
-                calls.append(raw)
-            else:
-                self._record_rejections(
-                    [
-                        {
-                            "ordinal": ordinal,
-                            "raw": raw,
-                            "errors": ["findings wrapper must be a list"],
-                        }
-                    ],
-                    "ReportFindings mirror",
-                )
-        flat = (item for call in calls for item in call)
-        malformed = [
-            {"ordinal": ordinal, "raw": item, "errors": ["mirror entry requires file and summary"]}
-            for ordinal, item in enumerate(flat, 1)
-            if not _is_mirror_entry(item)
-        ]
-        self._record_rejections(malformed, "ReportFindings mirror")
-        if malformed:
-            output_lines.append(
-                f"WARN: dropped {len(malformed)} malformed {REPORT_FINDINGS_CAPABILITY} "
-                "entr" + ("y" if len(malformed) == 1 else "ies") + " (missing file/summary)"
-            )
-        return [[item for item in call if _is_mirror_entry(item)] for call in calls]
-
-    def _extract_review_issues(
-        self, result: Any, focus: str, output_lines: list[str]
-    ) -> list[ReviewIssue] | None:
-        """Turn a Reviewer Specialist result into issues, honoring both contracts.
-
-        Claude-backend agents report through the native ``ReportFindings``
-        capability (captured via ``capture_agent_capability_calls``); Codex agents — and Claude
-        agents that print the JSON instead — use the ``{"issues": [...]}`` text
-        contract. The text JSON is canonical; the capability calls are a mirror
-        that must agree with it (see ``mirror_findings_missing_from_canonical``).
-
-        Trusting the agent-capability channel alone produced a false PASS on a planted
-        CRITICAL (SETUP-F-33): the agent described the bug in a full issue
-        JSON in its final text but had also called ``ReportFindings`` once
-        with ``{"findings": []}``, and an empty call used to short-circuit
-        the text parse into "0 issues, gate passed". An empty agent-capability call is
-        no longer evidence of a clean review — only agreement between the
-        channels is.
-
-        Returns ``None`` only when *neither* contract yielded a
-        recognizable result (treated as a Specialist error, not a clean pass).
-        """
-        mirror = self._capability_channel_findings(result, focus, output_lines)
-        if mirror is None:
-            return self._interpret_review_parse(result.output, focus, output_lines)
-
-        text_parsed = parse_review_output(
-            result.output, allowed_category=focus, diff_scoped=self._diff_scoped
-        )
-        self._record_rejections(text_parsed.diagnostics, "canonical")
-        if not text_parsed.json_present:
-            logger.error(
-                "Reviewer Specialist for %s/%s called %s but emitted no canonical issues JSON",
-                self.args.category,
-                focus,
-                REPORT_FINDINGS_CAPABILITY,
-            )
-            output_lines.append(
-                f"ERROR: {REPORT_FINDINGS_CAPABILITY} is only a mirror; the final message "
-                "must contain issues JSON with disposition metadata"
-            )
-            return None
-
-        if self._note_rejected_issues(text_parsed, focus, output_lines):
-            return None
-        return self._canonical_issues_if_mirror_agrees(
-            mirror, text_parsed.issues, focus, output_lines
-        )
 
     def _note_rejected_issues(
         self, parsed: ReviewParseResult, focus: str, output_lines: list[str]
@@ -2036,279 +1711,64 @@ object, even after calling the capability.
         )
         return True
 
-    def _canonical_issues_if_mirror_agrees(
-        self,
-        mirror: list[MirrorFinding],
-        text_issues: list[ReviewIssue],
-        focus: str,
-        output_lines: list[str],
-    ) -> list[ReviewIssue] | None:
-        """Return the canonical text issues unless the mirror reports more.
-
-        ReportFindings cannot carry disposition fields, so the final JSON is
-        canonical. A mirror finding that the JSON leaves out or rates lower
-        means a broken mirror; that fails the Specialist instead of
-        persisting an unbound finding (SETUP-F-33).
-        """
-        missing = mirror_findings_missing_from_canonical(mirror, text_issues)
-        if not missing:
-            return text_issues
-        cited = ", ".join(f"{f.file}:{f.line}" for f in missing)
-        logger.error(
-            "Review channel disagreement for %s/%s: %s reported %d finding(s) that the "
-            "canonical text JSON leaves out or rates lower: %s",
-            self.args.category,
-            focus,
-            REPORT_FINDINGS_CAPABILITY,
-            len(missing),
-            cited,
-        )
-        output_lines.append(
-            f"ERROR: {REPORT_FINDINGS_CAPABILITY} reported finding(s) its canonical issues "
-            f"JSON leaves out or rates lower: {cited}"
-        )
-        return None
-
     def _interpret_review_parse(
-        self, output: str, focus: str, output_lines: list[str]
+        self, payload: object, focus: str, output_lines: list[str]
     ) -> list[ReviewIssue] | None:
-        """Parse Specialist output for a review focus.
+        """Parse the Specialist's structured output for a review focus.
 
         Appends any warning/error lines to ``output_lines`` and returns the
-        parsed issues, or ``None`` when no JSON wrapper was present (treated
-        as a Specialist error rather than an implicit clean pass).
+        parsed issues, or ``None`` when there is no issues list or every entry
+        was rejected (a Specialist error rather than an implicit clean pass).
         """
-        parsed = parse_review_output(output, allowed_category=focus, diff_scoped=self._diff_scoped)
+        parsed = parse_review_output(
+            payload, allowed_category=focus, diff_scoped=self._diff_scoped
+        )
         self._record_rejections(parsed.diagnostics, "canonical")
         if not parsed.json_present:
             logger.error(
-                "Reviewer Specialist for %s/%s emitted no recognizable "
-                "issues JSON wrapper — refusing to treat as a "
-                "clean review",
+                "Reviewer Specialist for %s/%s returned no structured "
+                "issues JSON — refusing to treat as a clean review",
                 self.args.category,
                 focus,
             )
             output_lines.append(
-                "ERROR: Specialist output contained no parseable issues JSON — not a clean pass"
+                "ERROR: Specialist output contained no structured issues JSON — not a clean pass"
             )
             return None
         if self._note_rejected_issues(parsed, focus, output_lines):
             return None
         return parsed.issues
 
-    def _single_review_params(
-        self,
-        focus: str,
-        guides: tuple[ReviewGuide, ...] | None = None,
-        *,
-        prompt: str | None = None,
-        transcript_path: Path | None = None,
-    ) -> AgentCallParams:
-        """Agent parameters for one review call: *guides* only, default every selected guide."""
+    def _output_format(self) -> dict[str, Any]:
+        """Native structured-output schema of the discovery review's issues."""
+        return _issues_output_schema(self._primary_focus() or "", diff_scoped=self._diff_scoped)
+
+    def _review_params(self, focus: str) -> AgentCallParams:
+        """Agent parameters for the review call, with every selected guide inlined."""
         return AgentCallParams(
-            prompt=prompt if prompt is not None else self._build_prompt(focus_override=focus),
+            prompt=self._build_prompt(focus_override=focus),
             model=self._resolve_model(),
             cwd=self.args.work_dir,
-            allowed_agent_capabilities=[*self.agent_capabilities, REPORT_FINDINGS_CAPABILITY],
+            allowed_agent_capabilities=list(self.agent_capabilities),
             disallowed_agent_capabilities=list(self.READ_ONLY_DENY),
-            system_prompt=self._build_system_prompt(focus, guides),
+            system_prompt=self._build_system_prompt(focus),
             output_format=self._output_format(),
-            capture_agent_capability_calls=[REPORT_FINDINGS_CAPABILITY],
             max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
-            transcript_path=transcript_path
-            if transcript_path is not None
-            else self.transcript_path(),
+            transcript_path=self.transcript_path(),
             label=f"review-{self.args.category}-{focus}",
             needs_skills=self._needs_skills(),
             reasoning_effort=self._resolve_effort(),
         )
-
-    def _guide_calls(
-        self, focus: str, category: str, *, contract: ReviewScopeContract | None = None
-    ) -> tuple[tuple[ReviewGuide, ...], ...]:
-        """Group the focus's selected guides into model calls, one per guide kind.
-
-        Kinds run in order of first appearance. Scope validation guarantees every accepted
-        scope selects at least one guide, so this is never zero calls.
-        """
-        return group_review_guides(self._review_guides(focus, category, contract=contract))
-
-    def _new_guide_call(
-        self, focus: str, prompt: str, guides: tuple[ReviewGuide, ...], *, tagged: bool
-    ) -> _GuideCallRun:
-        """Prepare one call; a multi-call review gives each its own transcript file."""
-        name = "+".join(guide.name for guide in guides)
-        transcript = self.transcript_path()
-        if tagged and transcript is not None:
-            transcript = transcript.with_name(f"{transcript.stem}-{name}{transcript.suffix}")
-        return _GuideCallRun(
-            guides=guides,
-            params=self._single_review_params(
-                focus, guides, prompt=prompt, transcript_path=transcript
-            ),
-            attempt_id=f"{self._review_run_id or self._invocation_id}-{uuid4().hex}",
-        )
-
-    def _invoke_guide_call(self, run: _GuideCallRun) -> None:
-        """Run one call, keeping its result or its failure on *run*; never raises."""
-        try:
-            run.result = self._invoke_agent(run.params)
-            run.model_run = self.last_call_model_run()
-        except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
-            run.error = exc
-
-    def _invoke_guide_calls(
-        self, runs: list[_GuideCallRun], *, max_workers: int | None = None
-    ) -> None:
-        """Run every call, concurrently up to *max_workers*, and wait for all of them.
-
-        Calls are never cancelled: a running agent CLI cannot be stopped cleanly, and no
-        partial result may be published, so a failing call still waits for the others.
-        """
-        workers = max(1, min(len(runs), len(runs) if max_workers is None else max_workers))
-        if workers == 1:
-            for run in runs:
-                self._invoke_guide_call(run)
-            return
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            # Each worker runs in a copy of this context, so it resolves the same project scope.
-            list(
-                pool.map(
-                    lambda run: contextvars.copy_context().run(self._invoke_guide_call, run), runs
-                )
-            )
-
-    def _interpret_guide_call(self, run: _GuideCallRun, focus: str, *, tagged: bool) -> None:
-        """Turn one call's outcome into its findings (``kept``/``observations``) or a failure."""
-        # Audit rows recorded while interpreting belong to this call.
-        self._attempt_id = run.attempt_id
-        self._audit_guide = run.name if tagged else ""
-        try:
-            if run.error is not None:
-                raise run.error
-            issues = self._extract_review_issues(run.result, focus, run.lines)
-            if issues is None:
-                return
-            run.reported = len(issues)
-            for issue in issues:
-                issue.guide_kinds = run.kinds
-            self._non_corrective_issues = []
-            run.kept = self._filter_review_issues(issues, run.lines)
-            run.observations = self._non_corrective_issues
-        except UnsupportedAgentOptionError as exc:
-            run.kept = None
-            run.lines.append(str(exc))
-        except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
-            run.kept = None
-            run.lines.append(
-                self._record_review_provider_failure(
-                    exc,
-                    run.params.transcript_path,
-                    f"Reviewer Specialist failed for focus={focus}",
-                )
-            )
-
-    def _retry_failed_guide_calls(
-        self, focus: str, runs: list[_GuideCallRun], *, max_workers: int | None = None
-    ) -> None:
-        """Run each failed call once more, in place, before the review fails.
-
-        One bad answer (for example a ReportFindings entry the consistency check rejects)
-        costs a second call, not the whole review. A call that fails again stays failed, and
-        the review fails naming it. Only a multi-call review retries: with several calls one
-        failure is likelier, and a single-call review keeps its one attempt.
-        """
-        retries: list[_GuideCallRun] = []
-        for index, run in enumerate(runs):
-            if run.kept is not None or isinstance(run.error, UnsupportedAgentOptionError):
-                continue
-            retry = _GuideCallRun(
-                guides=run.guides,
-                params=dataclasses.replace(run.params),
-                attempt_id=f"{self._review_run_id or self._invocation_id}-{uuid4().hex}",
-                failed_attempts=[*run.failed_attempts, run.evidence_row()],
-                lines=[*run.lines, f"INFO: {run.name} call failed; retrying it once"],
-            )
-            runs[index] = retry
-            retries.append(retry)
-        if not retries:
-            return
-        self._invoke_guide_calls(retries, max_workers=max_workers)
-        for retry in retries:
-            self._interpret_guide_call(retry, focus, tagged=True)
-
-    def _collect_guide_calls(
-        self,
-        focus: str,
-        runs: list[_GuideCallRun],
-        output_lines: list[str],
-        *,
-        max_workers: int | None = None,
-    ) -> list[ReviewIssue] | None:
-        """Combine the calls' findings; any failed call makes the review a Specialist error."""
-        tagged = len(runs) > 1
-        for run in runs:
-            self._interpret_guide_call(run, focus, tagged=tagged)
-        if tagged:
-            self._retry_failed_guide_calls(focus, runs, max_workers=max_workers)
-        self._audit_guide = ""
-        self._guide_call_rows = [run.evidence_row() for run in runs] if tagged else []
-        if not tagged:
-            output_lines.extend(runs[0].lines)
-            return runs[0].kept
-        failed = [run.name for run in runs if run.kept is None]
-        output_lines.extend(
-            f"ERROR: {name} call failed — the review is incomplete, not a clean pass"
-            for name in failed
-        )
-        for run in runs:
-            output_lines.extend(f"[{run.name}] {line}" for line in run.lines)
-        if failed:
-            return None
-        return self._merge_guide_calls(runs, output_lines)
-
-    def _merge_guide_calls(
-        self, runs: list[_GuideCallRun], output_lines: list[str]
-    ) -> list[ReviewIssue]:
-        """Union the calls' findings, merging exact duplicates within open findings and
-        within observations only, so an open finding is never hidden among observations."""
-        kept = merge_exact_duplicates([run.kept or [] for run in runs])
-        observations = merge_exact_duplicates([run.observations for run in runs])
-        retained = sum(len(run.kept or []) + len(run.observations) for run in runs)
-        merged = retained - len(kept) - len(observations)
-        per_call = ", ".join(f"{run.name} {run.reported}" for run in runs)
-        output_lines.append(
-            f"INFO: guide calls reported {per_call}; merged {merged} exact duplicate(s)"
-        )
-        self._non_corrective_issues = observations
-        # The first call's session is the one persisted.
-        session = next(
-            (s for run in runs if isinstance(s := getattr(run.result, "session_id", None), str)),
-            None,
-        )
-        self._last_session_id = session
-        return kept
-
-    def _guide_calls_detail(self) -> dict[str, Any]:
-        """Evidence of this run's guide calls; empty for a single-call review."""
-        return {"guide_calls": list(self._guide_call_rows)} if self._guide_call_rows else {}
-
-    def _max_guide_workers(self, group_count: int) -> int:
-        """Bound guide executor concurrency by the pre-admission fan-out."""
-        if self._admitted_concurrency is None:
-            return group_count
-        return min(group_count, self._admitted_concurrency)
 
     def _run_single_review(
         self, *, phase: str = "discovery"
     ) -> tuple[list[ReviewIssue] | None, list[str]]:
         """Run exactly one focus review. Returns (issues, output_lines) or (None, lines) on error.
 
-        The review makes one model call per guide kind of the focus (``_guide_calls``),
-        concurrently, and reports the union of their findings. Treats "agent emitted no
-        JSON wrapper at all" as a Specialist error rather than an implicit clean pass —
-        otherwise a stream of free-form prose would slip through as ``0 issues``.
+        The review makes one model call carrying all the focus's guides. A failed call is a
+        Specialist error, as is an answer without a structured issues list; otherwise a
+        stream of free-form prose would slip through as ``0 issues``.
         """
         focus = self._primary_focus() or ""
         output_lines = [
@@ -2321,31 +1781,29 @@ object, even after calling the capability.
         self._audit_phase = phase
 
         start = time.monotonic()
-        # One user prompt for every call: same scope, spec, change section and origin rule.
-        prompt = self._build_prompt(focus_override=focus)
-        groups = self._guide_calls(focus, self.args.category)
-        max_workers = self._max_guide_workers(len(groups))
-        runs = [
-            self._new_guide_call(focus, prompt, guides, tagged=len(groups) > 1)
-            for guides in groups
-        ]
-        self._attempt_id = runs[0].attempt_id
-        # Evidence an escaping error reports: every call unfinished until it is interpreted.
-        self._guide_call_rows = [run.evidence_row() for run in runs] if len(runs) > 1 else []
+        params = self._review_params(focus)
         self.emit_progress(f"invoking Reviewer Specialist ({self.args.category}/{focus})")
         try:
-            self._invoke_guide_calls(runs, max_workers=max_workers)
-            issues = self._collect_guide_calls(focus, runs, output_lines, max_workers=max_workers)
+            result = self._invoke_agent(params)
+            if _fallback_hides_findings(result):
+                output_lines.append(
+                    "ERROR: Specialist answer holds both an empty and a non-empty issues JSON"
+                    " — not a clean pass"
+                )
+                return None, output_lines
+            issues = self._interpret_review_parse(result.structured, focus, output_lines)
+            if issues is None:
+                return None, output_lines
+            issues = self._filter_review_issues(issues, output_lines)
+        except UnsupportedAgentOptionError as exc:
+            output_lines.append(str(exc))
+            return None, output_lines
         except Exception as exc:  # noqa: BLE001 — normalize the review-provider boundary
             output_lines.append(
                 self._record_review_provider_failure(
-                    exc,
-                    runs[0].params.transcript_path,
-                    f"Reviewer Specialist failed for focus={focus}",
+                    exc, params.transcript_path, f"Reviewer Specialist failed for focus={focus}"
                 )
             )
-            return None, output_lines
-        if issues is None:
             return None, output_lines
         self.emit_progress(f"review complete: {len(issues)} finding(s)")
         self._persist_session_id(f"reviewer-{self.args.category}-{focus}")
@@ -2381,7 +1839,6 @@ object, even after calling the capability.
                         "ordinal": issue.proposal_ordinal or ordinal,
                         "attempt_id": self._attempt_id,
                         "phase": self._audit_phase,
-                        **self._audit_guide_tag(),
                     }
                 )
                 dropped += 1
@@ -2409,8 +1866,8 @@ object, even after calling the capability.
     def _done_finding_records(
         self, all_issues: list[ReviewIssue]
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        # Schema-3 rows state whether they are corrective. Fail closed if a
-        # non-canonical channel somehow reaches persistence without metadata.
+        # Schema-3 rows state whether they are corrective. Fail closed if an
+        # issue somehow reaches persistence without a disposition.
         for issue in all_issues:
             if not issue.disposition:
                 issue.disposition = DISPOSITION_CURRENT
@@ -2426,7 +1883,6 @@ object, even after calling the capability.
         return {
             "review_detail_version": REVIEW_DETAIL_VERSION,
             **self._audit_detail(),
-            **self._guide_calls_detail(),
             "issues": len(outcome.issues),
             "observation_count": len(outcome.records),
             "issue_list": outcome.records,
@@ -2595,7 +2051,7 @@ object, even after calling the capability.
     def _recheck_params(
         self, recheck: RecheckInput, proposals: Mapping[str, str]
     ) -> AgentCallParams:
-        """One agent call: the re-check prompts, read-only, with no ``ReportFindings`` mirror."""
+        """One agent call: the re-check prompts, read-only."""
         return AgentCallParams(
             prompt=recheck_prompt(
                 recheck, self._recheck_spec_section(recheck), Path(self.args.work_dir), proposals
@@ -2603,7 +2059,7 @@ object, even after calling the capability.
             model=self._resolve_model(),
             cwd=self.args.work_dir,
             allowed_agent_capabilities=list(self.agent_capabilities),
-            disallowed_agent_capabilities=[*self.READ_ONLY_DENY, REPORT_FINDINGS_CAPABILITY],
+            disallowed_agent_capabilities=list(self.READ_ONLY_DENY),
             system_prompt=recheck_system_prompt(
                 recheck.category, recheck.focus, waivers=bool(proposals)
             ),

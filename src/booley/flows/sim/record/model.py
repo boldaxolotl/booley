@@ -10,12 +10,10 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
 from types import MappingProxyType
-from typing import TypeAlias, cast
+from typing import cast
 
 from booley.flows.job_estimates import sim_resource_flags
-
-JsonScalar: TypeAlias = str | int | float | bool | None
-FrozenJson: TypeAlias = JsonScalar | tuple["FrozenJson", ...] | Mapping[str, "FrozenJson"]
+from booley.flows.sim.coverage_json import FrozenJson
 
 
 def simulation_status_from_observations(observations: tuple[Mapping[str, object], ...]) -> str:
