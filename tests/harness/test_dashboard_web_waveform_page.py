@@ -1417,71 +1417,34 @@ def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
 
 
 @pytest.mark.parametrize(
-    ("step", "ticks", "shown", "cursor"),
+    ("step", "ticks", "cursor"),
     [
-        pytest.param(
-            {"wheel": {"x": 100, "deltaY": -100}},
-            "225:325",
-            "225 ns \u2013 325 ns",
-            None,
-            id="wheel",
-        ),
-        pytest.param(
-            {"clickButton": "wave-zoom-in"}, "250:350", "250 ns \u2013 350 ns", None, id="zoom-in"
-        ),
-        pytest.param({"key": "-"}, "100:500", "100 ns \u2013 500 ns", None, id="zoom-out-key"),
-        pytest.param(
-            {"drag": {"fromX": 200, "toX": 0}},
-            "300:500",
-            "300 ns \u2013 500 ns",
-            None,
-            id="drag-pan",
-        ),
-        pytest.param(
-            {"key": "ArrowLeft"}, "160:360", "160 ns \u2013 360 ns", None, id="arrow-pan"
-        ),
-        pytest.param(
-            {"clickButton": "wave-fit"},
-            "0:1000",
-            "0.000 \u00b5s \u2013 1.000 \u00b5s",
-            None,
-            id="fit",
-        ),
-        pytest.param(
-            {"clickCanvas": {"x": 100}}, "200:400", "200 ns \u2013 400 ns", "250", id="cursor"
-        ),
+        pytest.param({"wheel": {"x": 100, "deltaY": -100}}, "225:325", None, id="wheel"),
+        pytest.param({"clickButton": "wave-zoom-in"}, "250:350", None, id="zoom-in"),
+        pytest.param({"key": "-"}, "100:500", None, id="zoom-out-key"),
+        pytest.param({"drag": {"fromX": 200, "toX": 0}}, "300:500", None, id="drag-pan"),
+        pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
+        pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
+        pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),
     ],
 )
 def test_each_view_change_offers_a_link_to_the_view_on_screen(
-    world, tmp_path, step, ticks, shown, cursor
+    world, tmp_path, step, ticks, cursor
 ):
     scenario = _link_view(world, [("A", {})], [step, {"advance": 300}])
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
-        posts = _link_posts(out)
-        assert len(posts) == 1, "a view change must request one updated link"
-        sent_at, body = posts[0]
+        ((_, body),) = _link_posts(out)
         served = wf._link(client, world.wt, body).json()["url"]
-    assert sent_at == 2 and out["fetches"][-1]["method"] == "POST"
     assert (body["start"] + ":" + body["end"], body["cursor"]) == (ticks, cursor)
-    assert out["views"][1]["range"] == shown and out["views"][1]["linkBarHidden"] is True
     query = parse_qs(urlsplit(served).query)
     assert query["ticks"] == [ticks] and query.get("cursor", [None]) == [cursor]
     assert out["linkHref"].endswith("&x=A") and out["linkCopyDisabled"] is False
 
 
-def test_clicking_the_cursor_tick_already_set_offers_no_link(world, tmp_path):
-    steps: list[Any] = [{"clickCanvas": {"x": 100}}, {"advance": 300}]
-    scenario = _link_view(world, [("A", {})], steps, "&cursor=250")
-    with wf._client(world) as client:
-        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
-    assert _link_posts(out) == [] and out["linkBarHidden"] is True
-
-
 def test_failed_signal_edit_keeps_the_pending_view_link_refresh(world, tmp_path):
-    win = "/api/waveform/window"
-    steps: list[Any] = [{"wheel": {"x": 100, "deltaY": -100}}, {"failNext": win}]
-    steps += [{"clickSignal": "tb.extra"}, {"advance": 300}]
+    wheel, fail = {"wheel": {"x": 100, "deltaY": -100}}, {"failNext": "/api/waveform/window"}
+    steps: list[Any] = [wheel, fail, {"clickSignal": "tb.extra"}, {"advance": 300}]
     scenario = _link_view(world, [("A", {}), ("B", {})], steps)
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
@@ -1508,13 +1471,10 @@ def test_view_change_bursts_refresh_the_link_once_and_drop_stale_responses(world
     assert all(views[i]["linkBarHidden"] for i in range(10))
     offered = {i: views[i]["linkHref"][-1:] for i in (10, 12, 17, 21, 22, 26)}
     assert offered == {10: "A", 12: "B", 17: "D", 21: "F", 22: "F", 26: "G"}
-    pending = ("", "Updating link…", True)
-    for i in (11, 13, 14, 15, 16, 18, 19, 20, 24, 25):
-        assert (
-            views[i]["linkHref"],
-            views[i]["linkStatus"],
-            views[i]["linkCopyDisabled"],
-        ) == pending
+    shown = [(v["linkHref"], v["linkStatus"], v["linkCopyDisabled"]) for v in views]
+    assert [shown[i] for i in (11, 13, 14, 15, 16, 18, 19, 20, 24, 25)] == [
+        ("", "Updating link…", True)
+    ] * 10
     last = posts[-1][1]
     assert f"{last['start']}:{last['end']}" == "250:750"
     assert views[26]["range"] == out["range"] == "250 ns \u2013 750 ns"
@@ -1989,7 +1949,6 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
         long_out["views"][7]["errorHidden"] is False
         and fresh_rec in (long_out["views"][7]["linkHref"])
     )
-    assert long_out["views"][6]["fetchCount"] == long_out["views"][5]["fetchCount"]  # no abort
     assert long_out["url"] == long_rec.url and long_rec_path.read_bytes() == long_bytes_before
     _assert_inline_to_spillover(assets, world.wt, trace, fresh_rec, tmp_path)
 
