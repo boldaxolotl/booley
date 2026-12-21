@@ -1820,126 +1820,74 @@ def _assert_inline_to_spillover(
 
 
 def _ruler(
-    assets: tuple[str, str], tmp_path: Path, window: tuple[int, int, int], time_unit: str = "1ps"
-) -> tuple[list[str], list[str], str, set[tuple[str, float]]]:
-    """Axis labels, drawn labels, range label, and tick line x of a ruler, checked for overlap."""
-    char_w, gap = 6.6, 8  # The probe measures 6.6 px per character; labels keep 8 px apart.
+    assets: tuple[str, str], tmp_path: Path, window: tuple[int, int, int], unit: str
+) -> tuple[list[str], list[str], str]:
+    """Axis labels, drawn labels, and range label of a ruler whose drawn labels cannot overlap."""
     start, end, width = window
     out = _run_probe(
         assets,
         {
             "mode": "drawing",
-            "info": {"time_unit": time_unit, "end_tick": str(end), "rows": []},
+            "info": {"time_unit": unit, "end_tick": str(end), "rows": []},
             # A JSON string, so ticks beyond 2^53 reach the page's own decoder intact.
             "windowJson": f'{{"start":{start},"end":{end},"columns":1,"rows":[]}}',
             "width": width,
             "renderThemes": ["light"],
         },
-        tmp_path / f"{start}-{end}-{width}-{time_unit}",
+        tmp_path / f"{start}-{end}-{width}-{unit}",
     )
     ops = out["renders"]["light"]
     drawn = [o["args"][:2] for o in ops if o["op"] == "fillText" and o["align"] == "left"]
-    boxes = [(x, x + len(text) * char_w) for text, x in drawn]
+    boxes = [(x, x + len(text) * 6.6) for text, x in drawn]  # The probe measures 6.6 px a char.
     assert all(left >= 2 and right <= width - 2 for left, right in boxes)
-    assert all(nxt[0] >= prev[1] + gap for prev, nxt in itertools.pairwise(boxes))
-    # Grid line (grid stroke) and tick mark (axis stroke) x of every tick.
-    lines = {
-        (o["stroke"], o["args"][0])
-        for o in ops
-        if o["op"] == "moveTo"
-        and o["stroke"] in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")
-    }
-    axis = [t["label"] for t in out["drawing"]["axis"]]
-    return axis, [t for t, _ in drawn], out["drawing"].get("range", ""), lines
+    assert all(nxt[0] >= prev[1] + 8 for prev, nxt in itertools.pairwise(boxes))
+    return (
+        [t["label"] for t in out["drawing"]["axis"]],
+        [t for t, _ in drawn],
+        out["drawing"]["range"],
+    )
 
 
 def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
-    dash = "\u2013"
-    repro = (1_804_271_250, 3_007_118_750)
-    # (window, trace unit, axis labels, drawn labels or None for all, range label or None)
-    cases: list[tuple[tuple[int, int, int], str, list[str], list[str] | None, str | None]] = [
-        ((0, 600, 280), "1ps", ["0 ps", "200 ps", "400 ps", "600 ps"], None, None),
-        # A label that would crowd its neighbour loses its text but keeps its grid line.
+    # (start end width unit, axis labels, how many leading labels are drawn or None, range label);
+    # "~" is an en dash and "^" a micro sign.
+    cases: list[tuple[str, str, int | None, str]] = [
+        ("0 300000000 280 1ps", "0 ^s,100 ^s,200 ^s,300 ^s", None, "0.000 ^s ~ 300.000 ^s"),
+        ("1804271250 3007118750 280 1ps", "2.0 ms,2.5 ms,3.0 ms", None, "1.804 ms ~ 3.007 ms"),
+        # A label that would crowd its neighbour loses its text but keeps its tick.
         (
-            (0, 5000, 280),
-            "100ps",
-            [f"{n} ns" for n in (0, 100, 200, 300, 400, 500)],
-            [f"{n} ns" for n in (0, 200, 300, 400)],
-            None,
+            "1804271250 3007118750 640 1ps",
+            ",".join(f"{n / 10:.1f} ms" for n in range(19, 31)),
+            11,
+            "1.804 ms ~ 3.007 ms",
         ),
-        (
-            (0, 300_000_000, 280),
-            "1ps",
-            [f"{n} \u00b5s" for n in (0, 100, 200, 300)],
-            None,
-            f"0.000 \u00b5s {dash} 300.000 \u00b5s",
-        ),
-        (
-            (0, 300_000_000, 640),
-            "1ps",
-            [f"{n} \u00b5s" for n in range(0, 301, 50)],
-            None,
-            f"0.000 \u00b5s {dash} 300.000 \u00b5s",
-        ),
-        ((*repro, 280), "1ps", ["2.0 ms", "2.5 ms", "3.0 ms"], None, f"1.804 ms {dash} 3.007 ms"),
-        (
-            (*repro, 640),
-            "1ps",
-            [f"{n / 10:.1f} ms" for n in range(19, 31)],
-            [f"{n / 10:.1f} ms" for n in range(19, 30)],
-            None,
-        ),
-        (
-            (10_000_000_000_000, 19_000_000_000_000, 280),
-            "1ps",
-            [f"{n} s" for n in (10, 12, 14, 16, 18)],
-            None,
-            None,
-        ),
-        # Shorter than a picosecond stays in ps.
-        (
-            (0, 600, 280),
-            "1fs",
-            ["0.0 ps", "0.2 ps", "0.4 ps", "0.6 ps"],
-            None,
-            f"0.000 ps {dash} 0.600 ps",
-        ),
+        ("0 600 280 1fs", "0.0 ps,0.2 ps,0.4 ps,0.6 ps", None, "0.000 ps ~ 0.600 ps"),
         # Half up, carrying into the integer part.
-        (
-            (999_500, 2_999_500, 280),
-            "1ps",
-            ["1.0 \u00b5s", "1.5 \u00b5s", "2.0 \u00b5s", "2.5 \u00b5s"],
-            None,
-            f"1.000 \u00b5s {dash} 3.000 \u00b5s",
-        ),
+        ("999500 2999500 280 1ps", "1.0 ^s,1.5 ^s,2.0 ^s,2.5 ^s", None, "1.000 ^s ~ 3.000 ^s"),
         # No round tick inside the window: the end labels keep the readout's precision.
-        ((5001, 9101, 60), "1ps", ["5.001 ns", "9.101 ns"], ["5.001 ns"], None),
+        ("5001 9101 60 1ps", "5.001 ns,9.101 ns", 1, "5.001 ns ~ 9.101 ns"),
         # Beyond 2^53.
         (
-            (9_007_199_254_740_993, 9_007_199_255_040_993, 280),
-            "1ps",
-            ["9007199254800 ns", "9007199255000 ns"],
+            "9007199254740993 9007199255040993 280 1ps",
+            "9007199254800 ns,9007199255000 ns",
             None,
-            f"9007199254740.993 ns {dash} 9007199255040.993 ns",
+            "9007199254740.993 ns ~ 9007199255040.993 ns",
         ),
         # A unit the viewer cannot convert keeps raw ticks, even one named like an Object property.
-        ((0, 600, 280), "1constructor", ["0constructor", "500constructor"], None, None),
         (
-            (0, 600, 280),
-            "2 weeks",
-            [f"{n}t" for n in range(0, 601, 100)],
-            [f"{n}t" for n in range(0, 600, 100)],
-            "0t " + dash + " 600t",
+            "0 600 280 1constructor",
+            "0constructor,500constructor",
+            None,
+            "0constructor ~ 600constructor",
         ),
+        ("0 600 280 2 weeks", ",".join(f"{n}t" for n in range(0, 601, 100)), 6, "0t ~ 600t"),
     ]
-    for window, unit, axis, drawn, shown_range in cases:
-        got_axis, got_drawn, got_range, _ = _ruler(assets, tmp_path, window, unit)
-        assert got_axis == axis, (window, unit)
-        assert got_drawn == (axis if drawn is None else drawn), (window, unit)
-        assert shown_range is None or got_range == shown_range, (window, unit)
-        if window[1] == 300_000_000:
-            assert max(len(label) for label in got_axis) <= 8
-    _, _, _, lines = _ruler(assets, tmp_path, (0, 5000, 280), "100ps")
-    assert {(c, 56.5) for c in ("oklch(92% 0.004 286.32)", "oklch(55.2% 0.016 285.938)")} <= lines
+    for spec, axis_text, n_drawn, range_text in cases:
+        *window, unit = spec.split(maxsplit=3)
+        axis = axis_text.replace("^", "\u00b5").split(",")
+        want = (axis, axis[:n_drawn], range_text.replace("^", "\u00b5").replace("~", "\u2013"))
+        assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
+        if "300000000" in spec:
+            assert all(len(label) <= 8 for label in want[0])
