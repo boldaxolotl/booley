@@ -70,7 +70,7 @@ unredacted and never published. Include:
   (`blocker`, `workaround`, or `note`) and any workarounds applied.
 - What setup did not cover (unconfigured Flows, deferred checks) and what went
   right (first-try wins).
-- One **Delivered Flow results** section following `SKILL.md`'s contract,
+- One **Delivered Flow results** section following `refs/reporting.md`,
   citing the retained copies snapshotted into
   `.booley/common/setup-evidence/<run-id>/`.
 
