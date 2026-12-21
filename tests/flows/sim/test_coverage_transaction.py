@@ -10,6 +10,7 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import coverage_source_gaps as gaps
+from booley.flows.sim.build_session import SimulationBuildSlotError
 from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
 from booley.flows.sim.coverage_invocation import (
     CoverageInvocationRequest,
@@ -47,9 +48,11 @@ class NativeExecution:
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
         self.executable.write_bytes(b"authenticated simulator image")
-        self.verify_bundle = None
+        self.before_launch = None
         self.evidence_root = None
         self.lease_open = False
+        self.generation = dict(FAKE_GENERATION)
+        self.bound_generations: list = []
 
     @contextmanager
     def retaining_build_lease(self):
@@ -68,7 +71,7 @@ class NativeExecution:
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
     def pin_generation(self, holder):
-        return dict(FAKE_GENERATION)
+        return dict(self.generation)
 
     def build_recovery_document(self):
         return {
@@ -102,14 +105,27 @@ class NativeExecution:
     def check_collector_identity(self):
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
-    def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
+    def pinned_build_root(self, generation, *, trace):
+        """Mirror the real execution: a missing or rekeyed generation is refused."""
         del trace
+        if not self.build_root.exists():
+            raise SimulationBuildSlotError(
+                f"recorded Simulation generation is missing: {generation}"
+            )
+        if dict(generation) != self.generation:
+            raise SimulationBuildSlotError(
+                "recorded generation has a different build identity key"
+            )
+        return self.build_root
+
+    def bind_pinned_generation(self, generation, launch_paths, build_execution, *, trace):
+        root = self.pinned_build_root(generation, trace=trace)
         if build_execution.get("$schema") != "booley.simulation-build-execution/v1":
             raise ValueError("build execution evidence schema disagrees")
-        if not executable_paths:
+        if not launch_paths:
             raise ValueError("recovered coverage build has no simulator executable")
-        self.build_root = bundle_root
-        self.executable = executable_paths[0]
+        self.bound_generations.append(dict(generation))
+        self.executable = root / launch_paths[0]
         return SimulationBuildResult(True, collector=PINNED_VERILATOR)
 
     def payload(self, hits):
@@ -120,9 +136,9 @@ class NativeExecution:
         )
 
     def run(self, request):
-        if self.verify_bundle is not None:
-            # The real execution checks the bundle after Pre-Sim, before its launch.
-            self.verify_bundle()
+        if self.before_launch is not None:
+            # The real execution calls this after Pre-Sim, before its launch.
+            self.before_launch()
         self.runs.append(request)
         if not self.missing:
             request.raw_path.parent.mkdir(parents=True, exist_ok=True)
@@ -144,10 +160,9 @@ class NativeExecution:
     def authenticated_image(self):
         return self.build_root, (self.executable,)
 
-    def bind_authenticated_attempt(self, bundle_root, evidence_root, run_cwd, verify_bundle):
-        self.executable = bundle_root / self.executable.name
+    def bind_attempt(self, evidence_root, run_cwd, before_launch):
         self.evidence_root = evidence_root
-        self.verify_bundle = verify_bundle
+        self.before_launch = before_launch
         self.run_cwd = run_cwd
 
 
@@ -350,9 +365,9 @@ class InvalidHookExecution(NativeExecution):
         self.events = events
 
     def run(self, request):
-        if self.verify_bundle is not None:
-            # The real execution checks the bundle after Pre-Sim, before its launch.
-            self.verify_bundle()
+        if self.before_launch is not None:
+            # The real execution calls this after Pre-Sim, before its launch.
+            self.before_launch()
         self.runs.append(request)
         request.raw_path.parent.mkdir(parents=True, exist_ok=True)
         request.raw_path.write_text(self.payload(self.hits), encoding="utf-8")

@@ -69,14 +69,16 @@ Shared resume rules live in
 coverage specifically:
 
 - **What is kept:** finished Test Runs (including failures), their raw coverage
-  data, the verified original instrumented build, and the frozen waiver policy.
-  Resuming a completed record skips execution and merge while preserving the
-  recorded verdict and exit code.
+  data, the original instrumented build (the read-only build the run pinned),
+  and the frozen waiver policy. Resuming a completed record skips execution and
+  merge while preserving the recorded verdict and exit code.
 - **What reruns:** unfinished Test Runs, and any interrupted merge (redone from
   the kept data without rerunning tests).
-- **When resume is refused:** besides the shared refusals, when the original
-  instrumented build fails verification or approved waivers change. Booley
-  then prints the command for a fresh run.
+- **When resume is refused:** besides the shared refusals, when the pinned
+  build was deleted or replaced, its files changed since the build, the record
+  comes from a Booley version that did not pin builds, or approved waivers
+  change. Booley then prints the command for a fresh run. `--dry-run` refuses
+  the same way.
 
 ## Reading results
 

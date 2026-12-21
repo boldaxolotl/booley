@@ -1273,6 +1273,16 @@ def _strip_build_generations(sim_json: Path) -> None:
     sim_json.write_text(json.dumps(document), encoding="utf-8")
 
 
+def _bundle_copy_paths(target_dir: Path) -> list[Path]:
+    """Where an older coverage record kept a copy of each artifact its bundle inventory names."""
+    manifests = (target_dir / "record").glob("build-variants/*/attempts/*/evidence/bundle.json")
+    return [
+        manifest.parent.parent / artifact["path"]
+        for manifest in manifests
+        for artifact in _read_json(manifest)["artifacts"]
+    ]
+
+
 @pytest.mark.parametrize("pre_change", [False, True], ids=["current", "pre-change"])
 def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_change: bool
@@ -1293,8 +1303,15 @@ def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover
     cov_root.mkdir()
     outcome, _detail = _coverage_outcome(cov_root, monkeypatch, _MixedCoverageExecution(cycles=40))
     cov_inv = cov_root / "reports/sim/1"
+    copies = _bundle_copy_paths(cov_inv / "targets/sim_0")
+    assert copies
     if pre_change:
         _strip_build_generations(cov_inv / "targets/sim_0/simulation.json")
+        for copy in copies:  # the older layout: the image copied beside the bundle manifest
+            copy.unlink(missing_ok=True)
+            copy.write_bytes(b"copied")
+    else:
+        assert not any(copy.exists() for copy in copies)
     run = SimRun(invocation=cov_inv, ended_at="2026-09-01T10:30:05Z")
     assert len(finished_coverage_records(cov_root, (run,))) == 1
     assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3

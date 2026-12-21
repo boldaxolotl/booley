@@ -22,7 +22,7 @@ forged output line could pass for current evidence.
   inspection, conversion and discovery stay in B-Wave's store interface.
 - A work item reaches the adapter through one execution boundary that compiles,
   launches and returns immutable normalized evidence. The record's executor
-  owns the surrounding attempt, build, bundle verification and Pre-Sim
+  owns the surrounding attempt, build, build adoption and Pre-Sim
   sequencing.
 - External callers read resume state, Coverage Record ownership and retention
   eligibility through the record package's read capabilities, which authenticate
@@ -48,9 +48,8 @@ forged output line could pass for current evidence.
   to infrastructure, returns in the outcome, never rebuilt from output markers.
 - Transport failure is typed infrastructure evidence, except that a wrapper
   timeout keeps its precedence when the child published no result.
-- Record publications are atomic replacements, and a coverage Record's
-  Simulator Bundles are verified in place before launch and after
-  process-tree exit; see
+- Record publications are atomic replacements; attempts launch from the
+  pinned read-only build; see
   [ADR 0102](0102-make-simulation-json-checkpoint-the-resume-authority.md).
 - Project-owned settings (test list, selector, environment, Pre-Sim Commands)
   resolve from the Target's own checkout on every invocation, never from another
@@ -59,7 +58,7 @@ forged output line could pass for current evidence.
 ### Pre-Sim and Elaboration Check
 
 - On the Simulation Record path, Pre-Sim Commands fire once per Simulation
-  Attempt, after bundle verification and runtime-input staging and before
+  Attempt, after runtime-input staging and before
   launch. Pre-Sim build access is immutable only: a Pre-Sim Command never runs
   before compilation or writes into the shared build, so steps that change
   compile inputs belong in the Target's FuseSoC generators. Cocotb fires once

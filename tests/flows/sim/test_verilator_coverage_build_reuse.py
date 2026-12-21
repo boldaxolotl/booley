@@ -548,7 +548,7 @@ def _generation_names(project: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("reusable", [True, False], ids=["reusable", "never-promoted"])
-def test_retained_build_lease_covers_the_image_copy_then_prunes(
+def test_retained_build_lease_covers_the_image_hash_and_pin_then_prunes(
     coverage_env: Path, monkeypatch: pytest.MonkeyPatch, reusable: bool
 ) -> None:
     """The lease outlives ``build`` until the context ends; then only the current build stays."""
