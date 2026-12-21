@@ -1354,6 +1354,8 @@ def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path, resolver):
 
     assert result.returncode == 2
     assert "no clock detected" in result.stderr
+    if resolver == "native":
+        assert "--before 2c:" in result.stderr
 
 
 @pytest.mark.native_bwave

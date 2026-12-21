@@ -88,6 +88,11 @@ pub struct ExtractConfig {
     pub diff_strs: Option<(String, String)>,
 }
 
+/// The tick one past the trace's last, saturating at `i64::MAX`.
+fn tick_past_end(sim_end_tick: u64) -> i64 {
+    i64::try_from(sim_end_tick).map_or(i64::MAX, |end| end.saturating_add(1))
+}
+
 impl Default for ExtractConfig {
     fn default() -> Self {
         Self {
@@ -203,7 +208,7 @@ impl ExtractConfig {
                 Some(cycle) => ("--before", cycle),
                 None => ("--after", self.time_min),
             };
-            let past_end = i64::try_from(cache.sim_end_tick).map_or(i64::MAX, |end| end + 1);
+            let past_end = tick_past_end(cache.sim_end_tick);
             let tick = resolve(&TimeToken::Cycle(cycle))
                 .map_err(|error| format!("{option} {cycle}c: {error}"))?
                 .min(past_end);
@@ -242,5 +247,17 @@ impl ExtractConfig {
         } else {
             Some(edge)
         }
+    }
+}
+
+#[cfg(test)]
+mod tick_past_end_tests {
+    use super::tick_past_end;
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        assert_eq!(tick_past_end(535), 536);
+        assert_eq!(tick_past_end(i64::MAX as u64), i64::MAX);
+        assert_eq!(tick_past_end(u64::MAX), i64::MAX);
     }
 }

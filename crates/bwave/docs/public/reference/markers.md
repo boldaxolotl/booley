@@ -60,10 +60,10 @@ suggests one, such as `at_5c`.
 A query addressed by `@ALIAS` or the default session resolves that session's
 marker names itself, in one process: in `-t`/`--time`, `--at`,
 `--before`/`--after` (under `--async`, the tick of that cycle), and the two
-points of `diff`. A query that names a store path resolves none. Stored cycles
-become explicit `Nc` tokens where the command accepts typed time. For `wave`,
-every persisted marker is also passed as `--marker NAME Nc`, so the native
-renderer draws its label.
+points of `diff`. The native binary resolves none for a query that names a
+store path. Stored cycles become explicit `Nc` tokens where the command
+accepts typed time. For `wave`, every persisted marker is also passed as
+`--marker NAME Nc`, so the native renderer draws its label.
 
 A name that is neither a stored marker nor a time token exits 2 and lists the
 available markers. A stored marker named like a time token keeps its time
