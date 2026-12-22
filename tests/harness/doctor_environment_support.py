@@ -88,8 +88,12 @@ def patch_doctor_environment(
     # whatever machine the suite itself runs on.
     if in_sandbox:
         _place_in_issued_sandbox(monkeypatch, root, booley_dir)
-    monkeypatch.setattr(host_docker, "image_exists", lambda *_a, **_kw: image_exists)
-    monkeypatch.setattr(host_docker, "image_id", lambda image: image)
+    monkeypatch.setattr(
+        host_docker, "image_exists", lambda *_a, **_kw: image_exists
+    )  # boundary: Docker image store
+    monkeypatch.setattr(
+        host_docker, "image_id", lambda image: image
+    )  # boundary: Docker image store
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
     answer_image_check(monkeypatch, lifecycle.Status.CURRENT)
     # The rebuild of the spec `booley init` would issue has its own tests; here the

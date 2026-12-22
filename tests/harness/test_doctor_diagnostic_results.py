@@ -1103,7 +1103,9 @@ def test_container_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario
     }
     if faults:
         monkeypatch.setattr(os, "getuid", lambda: owner + 1)  # boundary: Sandbox user uid
-        monkeypatch.setattr(web_isolation, "policy_error", lambda _root=None: "no policy file")
+        monkeypatch.setattr(  # boundary: the policy files a Sandbox Image installs
+            web_isolation, "policy_error", lambda _root=None: "no policy file"
+        )
 
         def answer(argv, _env):
             if argv == ["verilator", "--version"]:
