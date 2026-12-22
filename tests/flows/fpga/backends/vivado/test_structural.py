@@ -14,38 +14,69 @@ import pytest
 _FIXTURES = Path(__file__).resolve().parents[4] / "fixtures" / "vivado_structural"
 _RECORDED = _FIXTURES / "booley_structural_findings.txt"
 # The Synth Waivers the recording kept; "absent" names no module of design.sv.
-_RECORDING_WAIVERS = ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ro_wrap")
+_RECORDING_WAIVERS = ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ring_ro", "ro_wrap")
 
 
 @pytest.mark.parametrize(
-    ("kind", "module", "instance", "count"),
+    ("kind", "module", "instance", "instances", "count"),
     [
-        pytest.param("comb_loop", "ro_wrap", "u_ro0", 1, id="ro-plain"),
-        pytest.param("comb_loop", "ro_wrap", "u_ro1", 1, id="ro-parameterized"),
-        pytest.param("comb_loop", "ro_wrap", "u_mid/u_ro", 1, id="ro-nested"),
-        pytest.param("comb_loop", "ro_wrap", "u_ro2", 1, id="ro-in-outer-loop"),
-        pytest.param("comb_loop", "top", "", 1, id="top-loop"),
-        # The loop runs through u_ro2 and the top module, so it carries no module.
-        pytest.param("comb_loop", None, None, 1, id="cross-instance-loop"),
-        pytest.param("comb_loop", "al", "u_al", 1, id="xdc-allowed-loop"),
-        pytest.param("comb_loop", "al_attr", "u_aa", 1, id="attribute-allowed-loop"),
-        pytest.param("latch", "icg", "u_icg", 1, id="icg-latch"),
-        pytest.param("latch", "prim_lat", "u_pl", 1, id="primitive-latch"),
-        pytest.param("latch", "inc_a", "u_ia", 1, id="include-a"),
-        pytest.param("latch", "inc_b", "u_ib", 1, id="include-b"),
+        pytest.param("comb_loop", "ro_wrap", "u_ro0", (), 1, id="ro-plain"),
+        pytest.param("comb_loop", "ro_wrap", "u_ro1", (), 1, id="ro-parameterized"),
+        pytest.param("comb_loop", "ro_wrap", "u_mid/u_ro", (), 1, id="ro-nested"),
+        pytest.param("comb_loop", "ro_wrap", "u_ro2", (), 1, id="ro-in-outer-loop"),
+        pytest.param("comb_loop", "top", "", (), 1, id="top-loop"),
+        # The loop runs through u_ro2 and the top module, so it belongs to the top module.
+        pytest.param(
+            "comb_loop",
+            "top",
+            "",
+            (("", "top"), ("u_ro2", "ro_wrap")),
+            1,
+            id="cross-instance-loop",
+        ),
+        pytest.param(
+            "comb_loop",
+            "ring_ro",
+            "u_ring",
+            (
+                ("u_ring/g[0].u_inv", "ro_inv"),
+                ("u_ring/u_inv0", "ro_inv"),
+                ("u_ring/u_nand", "ro_nand"),
+            ),
+            1,
+            id="ring-of-instances",
+        ),
+        pytest.param(
+            "comb_loop",
+            "top",
+            "",
+            (("u_t0", "ro_inv"), ("u_t1", "ro_inv")),
+            1,
+            id="siblings-under-top",
+        ),
+        pytest.param("comb_loop", "al", "u_al", (), 1, id="xdc-allowed-loop"),
+        pytest.param("comb_loop", "al_attr", "u_aa", (), 1, id="attribute-allowed-loop"),
+        pytest.param("latch", "icg", "u_icg", (), 1, id="icg-latch"),
+        pytest.param("latch", "prim_lat", "u_pl", (), 1, id="primitive-latch"),
+        pytest.param("latch", "inc_a", "u_ia", (), 1, id="include-a"),
+        pytest.param("latch", "inc_b", "u_ib", (), 1, id="include-b"),
         # Two nets, each with two drivers: one finding per net, not per driver.
-        pytest.param("multi_driven", "top", "", 2, id="multi-driven"),
+        pytest.param("multi_driven", "top", "", (), 2, id="multi-driven"),
     ],
 )
 def test_recorded_trace_maps_each_case(
-    kind: str, module: str | None, instance: str | None, count: int
+    kind: str,
+    module: str | None,
+    instance: str | None,
+    instances: tuple[tuple[str, str], ...],
+    count: int,
 ) -> None:
     from booley.flows.fpga.backends.vivado.structural import parse_structural_findings
     from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
 
     recorded = parse_structural_findings(_RECORDED.read_bytes().decode())
 
-    finding = StructuralFinding(StructuralFindingKind(kind), module, instance)
+    finding = StructuralFinding(StructuralFindingKind(kind), module, instance, instances=instances)
     assert recorded.count(finding) == count
 
 
@@ -70,12 +101,20 @@ def test_violation_without_a_named_owner_carries_no_module() -> None:
         "BOOLEY_STRUCTURAL\tloop\t1\t\t\t\n"
         "BOOLEY_STRUCTURAL\tmulti_driven\t2\tu_x/d\tu_x\t\n"
         "BOOLEY_STRUCTURAL\tlatch\tu_y/q_reg\tu_y\t\n"
+        "BOOLEY_STRUCTURAL\tloop\t3\tu_a/c\tu_a\tra\n"
+        "BOOLEY_STRUCTURAL\tloop\t3\tu_y/c\tu_y\t\n"
+        "BOOLEY_STRUCTURAL\tscope\t\t\ttop\n"
+        "BOOLEY_STRUCTURAL\tscope\tu_a\t\tra\n"
+        "BOOLEY_STRUCTURAL\tscope\tu_y\t\t\n"
     )
 
     assert parse_structural_findings(text) == (
         StructuralFinding(StructuralFindingKind.LATCH, None, "u_y"),
         StructuralFinding(StructuralFindingKind.COMB_LOOP, None, None),
         StructuralFinding(StructuralFindingKind.MULTI_DRIVEN, None, "u_x"),
+        StructuralFinding(
+            StructuralFindingKind.COMB_LOOP, None, None, instances=(("u_a", "ra"), ("u_y", None))
+        ),
     )
 
 

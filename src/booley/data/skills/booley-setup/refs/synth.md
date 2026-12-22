@@ -68,7 +68,12 @@ enables `synth` or `fpga`. It extends `steps/0-plan.md` (determinants, rows 10,
   evidence shows none. One list serves the synth and FPGA Flows. Where an
   intentional latch or loop shares a module with other logic, propose moving
   it into a wrapper module that holds nothing else, and waive the wrapper:
-  a waiver accepts every latch or loop of its kind in its module. A
+  a waiver accepts every latch or loop of its kind in its module. A loop
+  through several instances belongs to the deepest instance holding all its
+  cells: for a ring whose stages must be separate instances, waive the
+  wrapper that holds only those instances, not the stage modules. A loop
+  through instances in the top module has no wrapper to waive; move it into
+  one. A
   multi-driven net is never waivable; record it as an RTL defect.
 
 10. **Constraints** — physical ASIC synth needs an SDC per synth Target that

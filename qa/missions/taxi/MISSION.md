@@ -133,9 +133,11 @@ Try:
   `kind = "comb_loop"`) in `.booley/config/booley.toml` for the wrapper modules
   marks each finding `WAIVED` with its reason and passes (`PASS`, rc 0); an
   unused `[[synth_waivers]]` entry prints `NOTE` without changing the verdict; a
-  cross-instance combinational loop (even with both modules waived) and a
-  multi-driven net remain `CRITICAL` with no copy-paste waiver and cannot be
-  waived. Restore the flat wrapper and `.booley/config/booley.toml` for a fresh
+  combinational loop through two wrapper instances in the flat top (even with
+  both wrapper modules waived) remains `CRITICAL` with a hint to use a dedicated
+  wrapper module instead of a copy-paste waiver, and a multi-driven net remains
+  `CRITICAL` and cannot be waived. Restore the flat wrapper and
+  `.booley/config/booley.toml` for a fresh
   clean pass before running `synth_mac_10g_physical`.
 - `synth_mac_10g_physical` sets explicitly slang/Yosys → OpenROAD, `synth_mode: physical`,
   `ppa_profile: balanced`, `flatten: true`; the SDC puts four 6.4 ns clocks and 8 ns
@@ -146,7 +148,8 @@ Try:
   match.
 Look for: `estimated_fmax_mhz` as physical timing, dropped clocks, false paths,
 forced passes, unwaived latches or loops passing, missing copy-paste
-`[[synth_waivers]]` entries, cross-instance loops or multi-driven nets waived,
+`[[synth_waivers]]` entries, top-module loops through instances or multi-driven
+nets waived,
 or unused waivers changing the verdict.
 
 ### 5. interactive — Developer Agent session, MCP jobs and admission (~25 min)
