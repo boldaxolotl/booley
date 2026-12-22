@@ -151,8 +151,9 @@ def test_a_field_the_codec_accepts_malformed_is_an_integrity_error(tmp_path: Pat
     manifest = SimulationRecordManifest(document)
 
     for field in ("no_waivers", "simulation_record_id"):
-        with pytest.raises(SimulationRecordIntegrityError):
-            getattr(manifest, field)
+        for _read in range(2):
+            with pytest.raises(SimulationRecordIntegrityError):
+                getattr(manifest, field)
 
 
 def _direct_manifest_reads(path: Path) -> list[int]:

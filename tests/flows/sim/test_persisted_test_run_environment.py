@@ -21,7 +21,7 @@ from booley.flows.sim.record import SimulationRecordManifest
 from booley.flows.sim.record.projection import _validate_test_runs
 from booley.flows.sim.record.test_run_binding import observation_test_runs, work_item_test_runs
 
-# Private seam: the manifest decoder is the unit under test; resume is its only public caller.
+# Private seam: the report-side manifest reader is a unit apart from the typed manifest member.
 from booley.flows.sim.record.test_run_report import _manifest_test_runs
 from booley.flows.test_runs import (
     build_test_run,

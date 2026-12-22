@@ -553,6 +553,7 @@ class SimulationRecordResumeMixin:
 def _coverage_resume_refusal_reason(
     manifest: SimulationRecordManifest, status: SimulationRecordRecoveryStatus
 ) -> str | None:
+    """Explain why a coverage manifest cannot resume; callers pass coverage manifests only."""
     if manifest.work_item_kind == "coverage_test_run" and manifest.coverage_merge_work_item_ids:
         return None
     waiting = set(status.pending) | set(status.interrupted)

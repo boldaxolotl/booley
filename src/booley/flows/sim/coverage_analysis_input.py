@@ -122,12 +122,11 @@ def _reference_projection(
     authenticated: AuthenticatedCoverageOwner,
 ) -> None:
     """Authenticate a Simulation projection through the completed sibling ``simulation.json``."""
-    document = projection
     owner = str(resolved.reference.document["simulation_record_id"])
-    if document.get("simulation_record_id") != owner:
+    if projection.get("simulation_record_id") != owner:
         raise CoverageAnalysisError("Simulation Record projection owner disagrees")
     coverage_artifact = resolve_artifact_reference(
-        document.get("coverage_record"),
+        projection.get("coverage_record"),
         bases={"origin_target": public_path.parent},
         expected_kind="coverage_record_reference",
         expected_owner=owner,
@@ -143,7 +142,7 @@ def _reference_projection(
         or authenticated.recovery.manifest_sha256 != reference["simulation_manifest_sha256"]
         or manifest.target.selector != meta.target.selector
         or manifest.target.identity != meta.target.identity
-        or authenticated.recovery.coverage_reference != document.get("coverage_record")
+        or authenticated.recovery.coverage_reference != projection.get("coverage_record")
     ):
         raise CoverageAnalysisError("Simulation Record manifest disagrees with reference")
 
