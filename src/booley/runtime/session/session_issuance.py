@@ -58,7 +58,7 @@ from booley.eda.provisioning import session_requirements as eda_requirements
 from booley.eda.provisioning.policies.vivado import CONTAINER_TARGET
 from booley.runtime import auth_token, host_docker, sandbox_spec
 from booley.runtime.compiler_cache import COMPILER_CACHE_ROOT_ENV, ISSUED_COMPILER_CACHE_ROOT
-from booley.runtime.images import DockerImageError, probe_docker_host_memory
+from booley.runtime.images import DockerImageError, is_local_image_id, probe_docker_host_memory
 from booley.runtime.incontainer_git_identity import (
     GitIdentityError,
     git_identity_environment,
@@ -800,8 +800,15 @@ def _issued_t3_policy(spec: sandbox_spec.SandboxSpec) -> tuple[bytes | None, str
     return t3_policy, hashlib.sha256(t3_policy).hexdigest()
 
 
+# Policies read from immutable Sandbox Image IDs, whose bytes cannot change; process-local
+# because the image stays the policy's authority (ADR 0104).
+_IMAGE_T3_POLICIES: dict[str, bytes] = {}
+
+
 def _image_t3_policy(image_id: str) -> bytes:
-    """Read the T3 Code policy out of the pinned Sandbox Image."""
+    """Read the T3 Code policy out of the pinned Sandbox Image, once per immutable image ID."""
+    if (known := _IMAGE_T3_POLICIES.get(image_id)) is not None:
+        return known
     with tempfile.TemporaryDirectory(prefix="booley-t3-policy-") as raw:
         copy = Path(raw) / "policy.json"
         _copy_from_image(
@@ -810,7 +817,10 @@ def _image_t3_policy(image_id: str) -> bytes:
             refusal="Sandbox Image has no T3 Code policy at {source}; "
             "build it FROM the Booley Sandbox Image",
         )
-        return copy.read_bytes()
+        policy = copy.read_bytes()
+    if is_local_image_id(image_id):
+        _IMAGE_T3_POLICIES[image_id] = policy
+    return policy
 
 
 def _file_snapshot(path: Path, *, default_mode: int) -> tuple[bytes | None, int]:
