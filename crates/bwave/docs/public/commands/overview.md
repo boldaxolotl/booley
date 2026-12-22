@@ -9,7 +9,7 @@ one of the commands below.
 | Command | One-line |
 |---|---|
 | `build` | Parse a VCD and write an FST waveform store (`.fst`). |
-| `register` | Register a store as an `@ALIAS` session; `--build` builds a `.vcd` first. See `reference/sessions`. |
+| `register` | Register a store or sim directory as an `@ALIAS` session; `--build` builds a `.vcd` first. See `reference/sessions`. |
 
 Run once per simulation. Every query subcommand consumes
 the resulting `.fst` store.
