@@ -2312,12 +2312,14 @@ def _edit_rows(body: dict[str, Any]) -> list[str]:
 
 def test_row_menu_sets_the_radix_and_color_of_the_picked_rows_only(world, tmp_path):
     bus = [(f"tb.{n}", 8, "170" if n in "bc" else "00") for n in "abecd"]
+    hexbus = [(n, w, "aa" if n in ("tb.b", "tb.c") else v) for n, w, v in bus]
+    links = [f"/waveform?worktree={world.wt}&edit={i}" for i in range(3)]
     scenario = _row_scenario(
         world,
         windows=[_ok(_picker_window(bus))] * 3,
         **{
-            "/api/waveform/point": [_ok(_picker_point(bus))] * 4,
-            _LINK_PATH: [_ok({"url": "/w", "record": None})] * 3,
+            "/api/waveform/point": [_ok(_picker_point(hexbus)), *[_ok(_picker_point(bus))] * 3],
+            _LINK_PATH: [_ok({"url": u, "record": None}) for u in links],
         },
     )
     scenario["steps"] = [
@@ -2345,7 +2347,28 @@ def test_row_menu_sets_the_radix_and_color_of_the_picked_rows_only(world, tmp_pa
     ]  # fmt: skip
     sent = [f["url"] for f in out["fetches"] if "/api/waveform/window?" in f["url"]]
     assert [parse_qs(urlsplit(u).query)["row"] for u in sent[1:]] == [_edit_rows(posts[0])] * 3
-    assert "170" in [o["args"][0] for o in ops[views[4]["opCount"] :] if o["op"] == "fillText"]
+    assert "170" in [
+        o["args"][0]
+        for o in ops[views[4]["opCount"] : views[5]["opCount"]]
+        if o["op"] == "fillText"
+    ]
+    points = [
+        parse_qs(urlsplit(f["url"]).query)["row"]
+        for f in out["fetches"]
+        if "/api/waveform/point?" in f["url"]
+    ]
+    assert points[1] == _edit_rows(posts[0])  # the cursor value is read in the new radix
+    assert [v["text"] for v in views[5]["values"]] == [
+        "00",
+        "170",
+        "00",
+        "",
+        "170",
+        "00",
+    ]  # the group header is blank
+    assert [views[i]["linkHref"].endswith(f"edit={n}") for i, n in ((5, 0), (9, 1), (13, 2))] == [
+        True
+    ] * 3
     assert [[x["color"] for x in views[i]["labels"]] for i in (9, 13)] == [
         [None, "red", None, None, "red", None], [None, None, None, None, "red", None],
     ]  # fmt: skip
@@ -2356,6 +2379,8 @@ def test_row_menu_sets_the_radix_and_color_of_the_picked_rows_only(world, tmp_pa
         ["tb.a%h", "tb.b%d@red", "tb.e%h", "tb.c%d@red", "tb.d%h"], final,
     ]  # fmt: skip
     assert parse_qs(urlsplit(reopened).query)["row"] == final
+    assert [[g["name"] for g in b["groups"]] for b in posts] == [["G"]] * 3
+    assert parse_qs(urlsplit(reopened).query)["group"] == ["G"]
 
 
 def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, tmp_path):
@@ -2364,7 +2389,9 @@ def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, 
     names = [f"tb.long_signal_name_{i:03d}_bus" for i in range(94)]
     rows = tuple(view_url.ViewRow(n, "h") for n in [names[0], *names])  # names[0] fills rows 0, 1
     sel = view_url.ViewSelection(str(world.wt), str(wf._named(world.wt)), rows, 0, 100)
-    rec, fresh = view_records.write_view_record(world.wt, sel), ["f" * 32, "0123456789abcdef" * 2]
+    rec = view_records.write_view_record(world.wt, sel)
+    fresh = ["f" * 32, "0123456789abcdef" * 2]
+    links = [f"/waveform?worktree={world.wt}&record={r}" for r in fresh]
     signals = [{"name": n, "width": 8} for n in names]
     with wf._client(world) as client:
         params = {"worktree": str(world.wt), "record": rec.record_id}
@@ -2374,13 +2401,17 @@ def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, 
             "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
             "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
             "/api/waveform/window": [_ok(_picker_window([(r.name, 8, "00") for r in rows]))] * 3,
-            _LINK_PATH: [_ok({"url": f"/waveform?record={r}", "record": r}) for r in fresh],
+            _LINK_PATH: [_ok({"url": u, "record": r}) for u, r in zip(links, fresh, strict=True)],
         }
         steps = [{"contextRow": 0}, {"clickButton": "wave-row-radix-b"}, {"contextRow": 1}]
         steps.append({"clickButton": "wave-row-color-green"})
         scenario = {"mode": "page", "url": rec.url, "width": 400, "routes": routes, "steps": steps}
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "stored")
-    posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        stored = wf._link(client, world.wt, posts[-1]).json()["record"]
+        reopened = client.get(
+            "/api/waveform/record", params={"worktree": str(world.wt), "record": stored}
+        ).json()
     urls = [f["url"] for f in out["fetches"] if "/api/waveform/window?" in f["url"]]
     assert [parse_qs(urlsplit(u).query)["record"] for u in urls] == [
         [rec.record_id],
@@ -2391,3 +2422,8 @@ def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, 
     assert [_edit_rows(b)[:3] for b in posts] == [
         [f"{n0}%b", f"{n0}%h", f"{n1}%h"], [f"{n0}%b", f"{n0}%h@green", f"{n1}%h"],
     ]  # fmt: skip
+    assert _edit_rows(reopened["selection"])[:3] == [
+        f"{n0}%b",
+        f"{n0}%h@green",
+        f"{n1}%h",
+    ]  # the stored record keeps the edit
