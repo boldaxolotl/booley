@@ -14,6 +14,7 @@ from tests.subprocess_budget import run_bounded_child
 
 _ROOT = Path(__file__).parents[2]
 _SCRIPTS = _ROOT / ".github/scripts"
+_SLEEPLESS = str(Path(__file__).with_name("child_sleep_fake.py"))  # no real retry backoff
 _SAMPLE = "tests/ci/test_sample.py"
 _CASE = f"{_SAMPLE}::test_p[1]"
 _METHOD = f"{_SAMPLE}::TestC::test_m"
@@ -50,7 +51,7 @@ def _guard(root: Path, entries: object) -> subprocess.CompletedProcess[str]:
     }
     env["PYTHONPATH"] = os.pathsep.join([str(_SCRIPTS), str(_ROOT / "src")])
     script = str(_SCRIPTS / "ci_flaky_quarantine.py")
-    return run_bounded_child([sys.executable, script], cwd=root, env=env)
+    return run_bounded_child([sys.executable, _SLEEPLESS, script], cwd=root, env=env)
 
 
 def _answer(

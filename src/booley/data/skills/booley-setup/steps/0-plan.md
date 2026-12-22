@@ -96,51 +96,28 @@ item is a command you already know and priced, it is Green. A red flow doesn't
 sink the project: plan the green or yellow flows the user wants. Only an
 all-flows red means Booley isn't a fit for this IP yet.
 
-### Start from the scan (run this first)
+### Inventory the repository by hand (do this first)
 
-From the Project Root, run `booley setup scan` before any other probe, ahead
-of every hand exploration of the repository. It reads the Git repository's own
-files, writes nothing, and prints one JSON object of candidates, each with the
-file and line it came from. Do not save it to a file (this step's only write is
-the plan). When the output is long, read it one key at a time: counts and
-distinct `tool` or `flavor` values first.
+Gather the evidence with your own file tools from the Project Root, reading
+only files Git tracks or does not ignore, and cite each finding as
+`path:line`. A file is evidence to weigh, not a decision:
 
-Start every determinant below from its candidates and cite their `path:line` as
-evidence. Explore by hand only to settle what the scan leaves ambiguous (several
-candidates, a candidate that may be inert) or does not cover. The scan reports
-what files say and never picks: a candidate is evidence to weigh, not a
-decision. If the command exits 2 (not a Git repository) or is unavailable,
-record the error line in §1 and work the determinants by hand.
+- **Cores and filelists:** the `.core` files (`git ls-files '*.core'`) with
+  each Target's `tool`, `toplevel` and filesets; `*.f`/`*.fl` filelists and
+  their include directories.
+- **Build scripts and EDA tools:** Makefiles, `scripts/` and `flow/`
+  directories, TCL and CI configs, and the EDA tools and synthesis commands
+  they run.
+- **Testbenches and pass/fail strings:** SV/UVM testbenches and Python test
+  modules that import `cocotb`, and the pass, fail and timeout wording each
+  prints.
+- **Dependencies:** Python requirement files and other pins the tests need.
+- **Submodules:** `.gitmodules`, then `git submodule status`.
+- **Firmware:** software the testbench boots or loads (the compiled software
+  artifacts determinant).
 
-| Scan key | Seeds |
-| --- | --- |
-| `hdl_sources` | HDL language (`.vhd`/`.vhdl` counts beside `.sv`/`.v`), design scale (file count) |
-| `eda_tools`, `native_synthesis` | Current EDA tools, the synthesis determinants, commercial EDA |
-| `testbenches`, `sentinels` | Testbench style, sentinel candidates (row 5) |
-| `toplevels` | Toplevel candidates (row 3), the start of the non-scalar-ports read |
-| `cores`, `unreadable_cores`, `filelists`, `include_dirs` | Repository shape, row 2, the prior-footprint `<axis>_<subject>` Target check |
-| `submodules` | Git submodules |
-| `firmware` | Compiled software artifacts (row 8) |
-| `python_requirements` | Sandbox image Python pins (row 7) |
-
-`skipped` and `unreadable_cores` list files the scan could not read: read the
-ones a determinant needs by hand. Still by hand, because the scan does not cover
-them: symlinks (`find . -type l`), `provider:` blocks and YAML-anchor filesets
-in a `.core`, the exception wording of sentinel category 3, category 4, and how
-often the pass sentinel prints, the port shapes of the chosen toplevel,
-submodule state (`git submodule status`), LOC, encrypted or PDK-locked IP,
-license reachability, and sorting `eda_tools` hits into flow scripts, inert
-content, and source-mutating helpers.
-
-**Which `refs/` to load.** The scan's candidates decide, per the `SKILL.md`
-table: `../refs/cocotb.md` when `testbenches` has a `cocotb` item;
-`../refs/synth.md` when `native_synthesis` is non-empty or a
-`cores[].targets[]` item's `tool` is `yosys`, `openroad`, or `vivado`;
-`../refs/commercial-eda.md` when `eda_tools` names `vivado`, `synth_design`,
-or `synth_ip`, or a `cores[].targets[]` item's `tool` is `vivado`;
-`../refs/firmware-builds.md` when `firmware` is non-empty. A flow that Part A's
-hand reading finds (a CI job the scan does not open) and the user's answers
-(row 4 `cocotb`, an `fpga` opt-in) still add a ref.
+**Which `refs/` to load.** The `SKILL.md` table gives each guide's trigger.
+This inventory, Part A and the user's answers decide which triggers hold.
 
 ### Prior Booley footprint (check this next)
 
@@ -162,7 +139,7 @@ actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`, `[flows]`, or
 `[agent]` block), a `.booley/common/docker/` dir, a `.booley/config/AGENTS.md`
 (and its second exclude block, `# Booley guidance links` → `/AGENTS.md`,
 `/CLAUDE.md`), an existing `SETUP-PLAN.md`, `<axis>_<subject>` targets in a
-`.core` (the scan's `cores[].targets[].name`), or a **tracked**
+`.core`, or a **tracked**
 `SETUP-REPORT.md` at the Project Root. Then branch:
 
 **Apply every branch that matches** (a repo can be a hand-set knob *and* a
@@ -194,10 +171,9 @@ tracked artifact); only the first short-circuits the rest.
   Step 6 overwrites.
 - **Placeholders only** — the normal path; carry on.
 
-**Probing rules.** Everything in this step is host-side and read-only. The
-inventory starts from the scan; the hand probes that remain are for what it
-leaves open: `rg --files` inventories, reading docs/CI/Makefiles/filelists,
-`find . -type l`, license-daemon reachability. You may NOT yet run EDA
+**Probing rules.** Everything in this step is host-side and read-only: `rg --files`
+inventories, reading docs/CI/Makefiles/filelists, `find . -type l`,
+license-daemon reachability. You may NOT yet run EDA
 tools in the sandbox, resolve targets through real `fusesoc`, or write any file
 outside `.booley/common/SETUP-PLAN.md`. Where only an in-sandbox probe would
 settle a question, record the decision at its honest confidence and add the
@@ -210,7 +186,7 @@ Work through every determinant below. Each is both a feasibility input and a
 seed for a decision-sheet row in Part B; record the evidence (file paths,
 script lines) as you go.
 
-- **HDL language.** Start from `hdl_sources`. SystemVerilog and Verilog work
+- **HDL language.** SystemVerilog and Verilog work
   with the built-in engines (`sv2v` ships in the sandbox to convert SV→Verilog
   where an EDA tool needs it). *SV/Verilog only* is green. *VHDL-only, or
   genuinely **mixed**-language* (SV and VHDL parts that must elaborate together)
@@ -225,8 +201,7 @@ script lines) as you go.
   Amaranth/Migen, HLS) are feasible only if the emitted Verilog is captured as
   the design source, with the generator run by the post-setup hook (per
   checkout) or `pre_run_commands` (per test).
-- **Current EDA tools.** Start from `eda_tools` and `native_synthesis`.
-  Whatever the repo uses today (visible in its Makefiles,
+- **Current EDA tools.** Whatever the repo uses today (visible in its Makefiles,
   `*.f` file lists, `scripts/`/`flow/` directories, TCL, and CI configs) maps
   onto the supported EDA tools matrix (`/booley-docs/SUPPORTED-EDA-TOOLS.md`); a
   tool outside it (Xcelium, VCS, Questa/ModelSim, Design Compiler/Genus,
@@ -246,13 +221,11 @@ script lines) as you go.
   work the determinants in `../refs/synth.md` → Step 0 before rating those
   flows; a later opt-in reruns them. Its physical-library Red rule still shapes
   the verdict.
-- **Testbench style.** Start from `testbenches` and `sentinels`; the scan lists
-  string literals naming pass, fail, or timeout, so the exception wording of
-  category 3, category 4, and the repeat count still come from the TB source.
-  Booley scores a simulation by matching a stdout sentinel. A self-checking
-  SV/Verilog testbench that prints a clear pass/fail line is green: its wording
-  becomes config in Step 2. UVM is fine as long as it prints a pass/fail line. A
-  **cocotb** (Python) testbench is also green: read `../refs/cocotb.md` → Step 0
+- **Testbench style.** Booley scores a simulation by matching a stdout
+  sentinel. A self-checking SV/Verilog testbench that prints a clear pass/fail
+  line is green: its wording becomes config in Step 2. UVM is fine as long as
+  it prints a pass/fail line. A **cocotb** (Python) testbench is also green:
+  read `../refs/cocotb.md` → Step 0
   (verdicts come from `results.xml`, not sentinels). A *Makefile-orchestrated*
   sim usually reduces to a `.core` (the RTL/TB filelists) plus
   `pre_run_commands` (the per-test firmware/vector build the Makefile did before
@@ -300,7 +273,7 @@ script lines) as you go.
     `flow_options.frontend: slang` as the fallback) reads and lowers it. Record
     the row at `medium` confidence with the check attached; only a failed check
     brings a wrapper or the slang frontend into play, under the deviation rule.
-- **Compiled software artifacts.** Start from `firmware`. Does the testbench
+- **Compiled software artifacts.** Does the testbench
   need pre-built software to run — a firmware `.hex`/`.bin`, a `$readmemh`
   memory image, other toolchain-generated inputs? This is the single biggest
   hurdle when porting a **CPU core**: the TB boots a program the repo expects
@@ -310,8 +283,7 @@ script lines) as you go.
   (`riscv*-`, `arm-none-eabi-`, …) in the build scripts. If found, this is a
   **required toolchain**, not a data file: read `../refs/firmware-builds.md` →
   Step 0 before planning it (build on demand, never vendor a prebuilt blob).
-- **Repository shape.** Start from `cores`, then `find . -type l` (the scan
-  reads no symlink). Three topology traps are worth ten minutes before any
+- **Repository shape.** Three topology traps are worth ten minutes before any
   config is planned. *Self-referential symlinks* make the tree infinitely
   recursive for walkers that follow them: run `find . -type l` early.
   *FuseSoC multi-core repos*: count the `.core` files and duplicate target names
@@ -337,8 +309,7 @@ script lines) as you go.
   it with `Illegal character in core name`. `--cores-root` is a *global* flag
   and must come **before** `run`. This raw check is for an in-tree `.core`
   (`<dir>` is the Project Root).
-- **Git submodules.** Start from `submodules`; when it lists any, run
-  `git submodule status`. If it lists any, add a
+- **Git submodules.** Run `git submodule status`. If it lists any, add a
   decision row: every selected submodule must be **present, clean, non-shallow,
   and contain its pinned commit objects** before any worktree work (host-side
   `git submodule update --init --recursive`), `[submodules].paths` is needed
@@ -403,13 +374,12 @@ row as not applicable. The triggers:
 
 - *Synthesis* (rows 10, 10a, 23, the subsection, and row 13's synthesis
   calibration): row 1 enables `synth` or `fpga`.
-- *Commercial EDA* (row 14): the scan's `eda_tools` names `vivado`,
-  `synth_design`, or `synth_ip`; a `cores[].targets[]` item's `tool` is
+- *Commercial EDA* (row 14): a build script, Makefile, CI job or TCL file
+  names `vivado`, `synth_design`, or `synth_ip`; a `.core` Target's `tool` is
   `vivado`; Part A finds another commercial-EDA flow by hand; or row 1 enables
   `fpga` (a user request or a hand-set `[flows.fpga]` table).
-- *Built inputs* (row 8): the scan's `firmware` is non-empty, or Part A finds a
-  test input built from source or staged data (vectors, a Pre-Sim Commands
-  build).
+- *Built inputs* (row 8): Part A finds a test input built from source, staged
+  data (vectors, a Pre-Sim Commands build), or firmware the testbench loads.
 
 Turn the evidence into decisions. Every row carries: **decision · proposed
 value · resolution mode · confidence (high/medium/low) · evidence (file paths /

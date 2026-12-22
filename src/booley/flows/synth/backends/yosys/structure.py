@@ -4,7 +4,7 @@
 runs in its own Yosys process after the main stage, before ``synth`` optimizes
 anything. :func:`parse_structure_report` attributes each latch and multi-driven
 net of the per-module ``check`` to its definition, and each loop of the
-flattened copy's ``check`` to the instances its cells come from.
+flattened copy's ``check`` to the deepest instance holding all its cells.
 """
 
 from __future__ import annotations
@@ -242,7 +242,7 @@ def _loop_findings(
     one loop. A hold loop inside one instance is the latch the per-module
     ``check`` found.
     """
-    loops: dict[frozenset[str], frozenset[_Origin]] = {}
+    loops: dict[frozenset[str], tuple[frozenset[_Origin], frozenset[str]]] = {}
     for _module, header, body in _warnings(check):
         if not header.startswith(_LOOP):
             continue
@@ -250,8 +250,11 @@ def _loop_findings(
         origins = frozenset(_cell_origin(cell, scopes) for cell in cells)
         if _is_hold_loop(body) and len(origins) == 1:
             continue
-        loops[cells] = origins if traced and origins else _UNTRACED
-    findings = [_loop_finding(origins) for origins in loops.values()]
+        if traced and origins:
+            loops[cells] = (origins, _common_instances(cells, scopes))
+        else:
+            loops[cells] = (_UNTRACED, frozenset())
+    findings = [_loop_finding(origins, common, scopes) for origins, common in loops.values()]
     return tuple(sorted(findings, key=lambda f: [str(part) for part in f.instances]))
 
 
@@ -269,13 +272,44 @@ def _cell_origin(cell: str, scopes: Mapping[str, str | None]) -> _Origin:
     return (None, None) if cell.startswith(_FLATTENED) else ("", scopes[""])
 
 
-def _loop_finding(origins: frozenset[_Origin]) -> _Finding:
-    """A loop's finding: its module and instance only when one traced instance holds it."""
+def _common_instances(cells: frozenset[str], scopes: Mapping[str, str | None]) -> frozenset[str]:
+    """The instances every cell sits in, itself or an ancestor, by the ``.\\`` nesting marks.
+
+    ``flatten`` joins nested instance names with ``.\\``, so ``u_a.\\u_b`` is
+    ``u_b`` inside ``u_a`` while an instance escaped as ``\\u_a.u_b`` is not.
+    The top instance (``""``) is in every set.
+    """
+    common: frozenset[str] | None = None
+    for cell in cells:
+        raw = cell.removeprefix(_FLATTENED)
+        origin, _ = _cell_origin(cell, scopes)
+        held = {""}
+        if origin:
+            held.add(origin)
+            held.update(
+                scope
+                for mark in re.finditer(r"\.\\", raw)
+                if (scope := raw[: mark.start()].replace(".\\", ".")) in scopes
+            )
+        common = frozenset(held) if common is None else common & held
+    return common if common is not None else frozenset({""})
+
+
+def _loop_finding(
+    origins: frozenset[_Origin], common: frozenset[str], scopes: Mapping[str, str | None]
+) -> _Finding:
+    """A loop's finding: the deepest instance holding all its cells, and its module.
+
+    An origin Booley could not trace, or whose definition it could not name,
+    leaves the loop unattributed.
+    """
     instances = tuple(sorted(origins, key=lambda origin: [str(part) for part in origin]))
-    (path, module), *others = instances
-    single = not others and path is not None and module is not None
+    if any(path is None or module is None for path, module in instances):
+        return _Finding(_Kind.COMB_LOOP, None, None, instances=instances)
+    deepest = max(common, key=len)  # the instances that hold every cell nest: longest is deepest
+    module = scopes[deepest]
     return _Finding(
-        _Kind.COMB_LOOP, module if single else None, path if single else None, instances=instances
+        _Kind.COMB_LOOP, module, None if module is None else deepest, instances=instances
     )
 
 

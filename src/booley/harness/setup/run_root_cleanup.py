@@ -65,7 +65,7 @@ def prepare(project_root: Path, run_id: str | None = None) -> dict[str, Any]:
         run_root.mkdir()
     except FileExistsError as exc:
         raise CleanupRefusedError(f"run root already exists: {run_root}") from exc
-    (run_root / MARKER).write_text("booley setup run root\n", encoding="utf-8")
+    (run_root / MARKER).write_text("Booley setup run root\n", encoding="utf-8")
     return _report("prepared", run_root)
 
 

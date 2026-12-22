@@ -13,7 +13,7 @@ import pytest
 
 from booley.bwave import sessions
 from booley.bwave import waveform_store as stores
-from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
+from tests.bwave.native_binary import answer_vcd_build, fake_native_binary, require_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import FST_HEADER_BYTES, MINIMAL_FST_BYTES
 from tests.path_tool_fake import PathToolFake
@@ -32,29 +32,110 @@ def _fail_copy(*_args: object, **_kwargs: object) -> None:
     raise OSError("copy failed")
 
 
+_UNAVAILABLE = "native B-Wave binary is unavailable for trace validation"
+
+
+@pytest.mark.parametrize(
+    ("verdict", "expected", "detail"),
+    [
+        ("missing", "missing", "store does not exist"),
+        ("not_regular", "not_regular", "store is not a regular file"),
+        ("too_small", "too_small", "store is too small to contain an FST trace"),
+        ("malformed", "malformed", "FST header or block chain is malformed"),
+        ("no_value_changes", "no_value_changes", "FST contains no value-change data"),
+        ("viable", "viable", ""),
+        # No verdict: the binary fails, or there is none.
+        ("engine-error", "unchecked", "B-Wave store check failed (rc=1): boom"),
+        ("no-binary", "unchecked", _UNAVAILABLE),
+    ],
+    ids=[
+        "missing",
+        "not-regular",
+        "too-small",
+        "malformed",
+        "no-value-changes",
+        "viable",
+        "engine-error",
+        "no-binary",
+    ],
+)
+def test_structural_classification(
+    tmp_path: Path, monkeypatch, fake_native, real_store_check, verdict: str, expected, detail: str
+) -> None:
+    path = tmp_path / "trace.fst"
+    path.write_bytes(MINIMAL_FST_BYTES)  # the bytes say viable; only the binary decides
+    if verdict == "engine-error":
+        fake_native.answer("inspect", stderr="boom\n", returncode=1)
+    elif verdict == "no-binary":
+        monkeypatch.setattr(stores, "native_bwave_binary", lambda: None)  # boundary: no binary
+    else:
+        fake_native.answer("inspect", stdout=f"{verdict}\n")
+
+    inspection = stores.inspect_store(path, probe_reader=False)
+
+    assert inspection.structure.value == expected
+    assert inspection.structurally_usable is (expected == "viable")
+    assert inspection.detail == detail
+    calls = [call.args for call in fake_native.calls()]
+    assert calls == ([] if verdict == "no-binary" else [["inspect", "--", str(path)]])
+
+
+@pytest.mark.parametrize(
+    ("answer", "expected_detail"),
+    [
+        ({"stdout": "bogus\n"}, "B-Wave store check failed (rc=0): bogus"),
+        ({"stdout": "unchecked\n"}, "B-Wave store check failed (rc=0): unchecked"),
+        ({"stdout": "viable\n", "returncode": 2}, "B-Wave store check failed (rc=2): viable"),
+        ({}, "B-Wave store check failed (rc=0)"),
+    ],
+    ids=["unknown-token", "own-token", "nonzero-exit", "silent"],
+)
+def test_unrecognized_verdict_is_unchecked(
+    tmp_path: Path, fake_native, real_store_check, answer: dict[str, object], expected_detail: str
+) -> None:
+    path = tmp_path / "trace.fst"
+    path.write_bytes(MINIMAL_FST_BYTES)
+    fake_native.answer("inspect", **answer)
+
+    inspection = stores.inspect_store(path, probe_reader=False)
+
+    assert inspection.structure is stores.StoreStructure.UNCHECKED
+    assert inspection.detail == expected_detail
+
+
+@pytest.mark.parametrize(
+    "failure", [subprocess.TimeoutExpired("bwave", 60), OSError("exec failed")]
+)
+def test_store_check_that_cannot_run_is_unchecked(
+    tmp_path: Path, monkeypatch, real_store_check, failure: Exception
+) -> None:
+    monkeypatch.setattr(stores, "native_bwave_binary", lambda: "bwave")  # boundary: no real binary
+
+    def run(*_args, **_kwargs):
+        raise failure
+
+    monkeypatch.setattr(stores.subprocess, "run", run)  # boundary: the check cannot run
+
+    inspection = stores.inspect_store(tmp_path / "trace.fst", probe_reader=False)
+
+    assert inspection.structure is stores.StoreStructure.UNCHECKED
+    assert inspection.detail.startswith("B-Wave store check failed: ")
+
+
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     ("payload", "expected"),
     [
         (None, stores.StoreStructure.MISSING),
-        (b"", stores.StoreStructure.TOO_SMALL),
-        (b"not-an-fst" * 4, stores.StoreStructure.MALFORMED),
         (FST_HEADER_BYTES, stores.StoreStructure.NO_VALUE_CHANGES),
         (MINIMAL_FST_BYTES, stores.StoreStructure.VIABLE),
-        # A block longer than the file, and a block of zero length.
-        (
-            FST_HEADER_BYTES + bytes([9]) + (999).to_bytes(8, "big"),
-            stores.StoreStructure.MALFORMED,
-        ),
-        (FST_HEADER_BYTES + bytes([9]) + (1).to_bytes(8, "big"), stores.StoreStructure.MALFORMED),
-        # More non-value-change blocks than the scan reads.
-        (
-            FST_HEADER_BYTES + (bytes([9]) + (8).to_bytes(8, "big")) * 10_000,
-            stores.StoreStructure.MALFORMED,
-        ),
     ],
-    ids=["missing", "empty", "junk", "header", "viable", "overrun", "zero-block", "scan-limit"],
+    ids=["missing", "header-only", "viable"],
 )
-def test_structural_classification(tmp_path: Path, payload: bytes | None, expected) -> None:
+def test_native_binary_answers_the_structure_check(
+    tmp_path: Path, payload: bytes | None, expected
+) -> None:
+    require_native_binary()
     path = tmp_path / "trace.fst"
     if payload is not None:
         path.write_bytes(payload)
@@ -62,7 +143,6 @@ def test_structural_classification(tmp_path: Path, payload: bytes | None, expect
     inspection = stores.inspect_store(path, probe_reader=False)
 
     assert inspection.structure is expected
-    assert inspection.structurally_usable is (expected is stores.StoreStructure.VIABLE)
 
 
 @pytest.mark.parametrize(
@@ -150,6 +230,47 @@ def test_conversion_deadline_bounds_every_build_attempt(tmp_path: Path, monkeypa
     assert timeouts == [100.0]  # an already-spent budget starts no build at all
     assert result.attempts == ()
     assert result.detail.startswith("conversion budget exhausted")
+
+
+def test_conversion_store_check_spends_the_budget_before_the_build(
+    tmp_path: Path, monkeypatch, real_store_check
+) -> None:
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text(_VCD, encoding="utf-8")
+    monkeypatch.setattr(stores, "native_bwave_binary", lambda: "bwave")  # boundary: no real binary
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(stores, "monotonic", lambda: clock["now"])
+    commands: list[str] = []
+
+    def run(command, **_kwargs):
+        commands.append(command[1])
+        if commands.count("inspect") == 2:
+            clock["now"] += 100  # the destination check hangs through the whole budget
+        return subprocess.CompletedProcess(command, 0, stdout="missing\n", stderr="")
+
+    monkeypatch.setattr(stores.subprocess, "run", run)  # boundary: native process runner
+
+    result = stores.convert_vcd(vcd, tmp_path / "trace.fst", deadline=1050.0)
+
+    assert "build" not in commands
+    assert result.detail.startswith("conversion budget exhausted")
+
+
+def test_unchecked_store_after_a_build_is_kept_for_the_fallback_policy(
+    tmp_path: Path, fake_native, real_store_check
+) -> None:
+    answer_vcd_build(fake_native)
+    fake_native.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text(_VCD + "$enddefinitions $end\n", encoding="utf-8")
+    destination = tmp_path / "trace.fst"
+
+    result = stores.convert_vcd(vcd, destination, scope="tb", allow_unscoped_fallback=True)
+
+    assert [call.args[0] for call in fake_native.calls()].count("build") == 1
+    assert destination.read_bytes() == MINIMAL_FST_BYTES
+    assert result.success is False
+    assert result.failure_kind == "conversion_failed"
 
 
 def test_refuse_policy_never_overwrites_even_an_invalid_destination(
@@ -338,41 +459,32 @@ def test_conversion_warnings_are_the_warning_lines_of_a_successful_build(tmp_pat
     assert stores.ConversionResult(store).warnings == ()
 
 
-def test_existing_valid_store_is_reused(tmp_path: Path) -> None:
+@pytest.mark.parametrize("verdict", ["viable", "unchecked"])
+def test_reuse_policy_keeps_an_existing_store(
+    tmp_path: Path, fake_native, real_store_check, verdict: str
+) -> None:
     source = tmp_path / "trace.vcd"
     source.write_text("raw", encoding="utf-8")
     destination = tmp_path / "trace.fst"
     destination.write_bytes(MINIMAL_FST_BYTES)
+    if verdict == "viable":
+        fake_native.answer("inspect", stdout="viable\n")
+    else:
+        fake_native.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
 
     result = stores.convert_vcd(
         source, destination, existing_store=stores.ExistingStorePolicy.REUSE_STRUCTURALLY_VALID
     )
 
-    assert result.success is True
-    assert result.events == ("reused existing store",)
-
-
-def test_structural_scan_handles_nonregular_and_stat_errors(tmp_path: Path, monkeypatch) -> None:
-    directory = tmp_path / "trace.fst"
-    directory.mkdir()
-    assert (
-        stores.inspect_store(directory, probe_reader=False).structure
-        is stores.StoreStructure.NOT_REGULAR
-    )
-
-    path = tmp_path / "unreadable.fst"
-    original_stat = Path.stat
-
-    def fail_stat(candidate, *args, **kwargs):
-        if candidate == path:
-            raise OSError("permission denied")
-        return original_stat(candidate, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "stat", fail_stat)
-    assert (
-        stores.inspect_store(path, probe_reader=False).structure
-        is stores.StoreStructure.NOT_REGULAR
-    )
+    assert destination.read_bytes() == MINIMAL_FST_BYTES
+    assert not [call for call in fake_native.calls() if call.args[0] == "build"]
+    if verdict == "viable":
+        assert result.success is True
+        assert result.events == ("reused existing store",)
+    else:
+        assert result.success is False
+        assert result.failure_kind == "unchecked_store"
+        assert result.detail.endswith(": unrecognized subcommand")
 
 
 @pytest.mark.parametrize(

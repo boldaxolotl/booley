@@ -4,7 +4,7 @@
 use crate::format::{
     hex_slice, hex_to_u128, parse_verilog_literal, slice_bits, values_match, VerilogLiteral,
 };
-use crate::signal::{common_scope_prefix, compile_patterns, match_signal};
+use crate::signal::{compile_patterns, is_bare_pattern, match_signal, PatternScope};
 
 // -- AST (parsed from --virtual "name = expr") --------------------------------
 
@@ -651,8 +651,11 @@ fn resolve_signal_pattern(
     pattern: &str,
     signal_names: &[String],
 ) -> Result<usize, String> {
-    let matchers = compile_patterns(&[pattern.to_string()], &common_scope_prefix(signal_names))
-        .map_err(|e| format!("virtual '{}': bad pattern '{}': {}", virt_name, pattern, e))?;
+    let matchers = compile_patterns(
+        &[pattern.to_string()],
+        &PatternScope::new(signal_names.iter().map(String::as_str)),
+    )
+    .map_err(|e| format!("virtual '{}': bad pattern '{}': {}", virt_name, pattern, e))?;
     let matches: Vec<usize> = signal_names
         .iter()
         .enumerate()
@@ -699,12 +702,23 @@ fn try_literal_indexed_match(
     signal_names: &[String],
 ) -> Result<Option<usize>, String> {
     let bracket = format!("[{}]", single_idx);
+    // A bare name spelling an element in full (`top.m[0]`) picks that signal,
+    // as a full name does for `compile_patterns`.
+    if is_bare_pattern(pattern) {
+        let exact = format!("{pattern}{bracket}");
+        if let Some(index) = signal_names.iter().position(|n| *n == exact) {
+            return Ok(Some(index));
+        }
+    }
     // Compile the pattern *with* its suffix-match/glob rules, then test against
     // each signal whose name literally ends in `[N]`. We strip the bracket
     // suffix from the candidate before matching so the pattern need not include
     // brackets (which would be eaten by `strip_bit_select`).
-    let matchers = compile_patterns(&[pattern.to_string()], &common_scope_prefix(signal_names))
-        .map_err(|e| format!("virtual '{}': bad pattern '{}': {}", virt_name, pattern, e))?;
+    let matchers = compile_patterns(
+        &[pattern.to_string()],
+        &PatternScope::new(signal_names.iter().map(String::as_str)),
+    )
+    .map_err(|e| format!("virtual '{}': bad pattern '{}': {}", virt_name, pattern, e))?;
 
     let hits: Vec<usize> = signal_names
         .iter()

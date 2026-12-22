@@ -71,6 +71,10 @@ enum Command {
     /// every change of exact signals in a tick window, thinned to columns.
     #[command(hide = true)]
     Window(WindowArgs),
+    /// Internal Booley command (not part of the public surface): print a
+    /// store's structural verdict.
+    #[command(hide = true)]
+    Inspect(InspectArgs),
     /// Internal Dashboard engine command (not part of the public surface): the
     /// next or previous change of one exact signal relative to a tick.
     #[command(hide = true)]
@@ -393,6 +397,12 @@ struct ListArgs {
 }
 
 #[derive(Args, Debug)]
+struct InspectArgs {
+    #[arg(value_name = "STORE_FILE")]
+    bwave: String,
+}
+
+#[derive(Args, Debug)]
 struct WindowArgs {
     #[arg(value_name = "STORE_FILE")]
     bwave: String,
@@ -529,7 +539,7 @@ struct MatchModifiers {
     #[arg(short = 't', long = "time")]
     time: Option<String>,
 
-    /// Stop after first match
+    /// Return only the earliest match
     #[arg(long)]
     first: bool,
 
@@ -1376,6 +1386,14 @@ fn run_signal(args: SignalArgs) {
     query_bwave(&args.bwave, cfg);
 }
 
+/// The verdict is the answer, so every verdict exits 0.
+fn run_inspect(args: InspectArgs) {
+    println!(
+        "{}",
+        trace_registration::store_structure(Path::new(&args.bwave)).token()
+    );
+}
+
 fn run_window(args: WindowArgs) {
     require_bwave(&args.bwave, "bwave window");
     let radixes: Vec<_> = args
@@ -2061,6 +2079,7 @@ impl Command {
             | Self::Markers(_)
             | Self::Gui(_)
             | Self::Window(_)
+            | Self::Inspect(_)
             | Self::Seek(_)
             | Self::Schema
             | Self::Docs(_)
@@ -2120,6 +2139,7 @@ fn main() {
         Command::Signal(a) => run_signal(a),
         Command::Wave(a) => run_wave(a),
         Command::Window(a) => run_window(a),
+        Command::Inspect(a) => run_inspect(a),
         Command::Seek(a) => run_seek(a),
         Command::Value(a) => run_value(a),
         Command::Find(a) => run_find(a, marker_bound),
