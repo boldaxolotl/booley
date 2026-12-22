@@ -43,12 +43,13 @@ reading.
   collector and Coverage Record publication. `coverage.json` is the commit
   marker: a partial merge is never published, and an interrupted merge is
   redone from kept data.
-- Coverage resume reuses the original pinned build and refuses (exit 2, with
-  a fresh command) when the recorded generation is missing, its build identity
-  key differs, or a launch artifact or runtime input no longer matches its
-  recorded hash (checked once, before the first launch), or when a ready build
-  or kept Test Run result records no generation. Data from two builds is never
-  merged.
+- Resume launches every remaining work item on the build its variant pinned
+  and never rebuilds; a variant the run never built builds once. It refuses
+  (exit 2, with a fresh command) when the recorded generation is missing, its
+  build identity key differs, or a launch artifact or runtime input no longer
+  matches its recorded hash (checked once, before the first launch), when a
+  ready build records no generation, or when a finished result ran on a
+  different or unrecorded generation. Data from two builds is never merged.
 - Single whole-Target coverage records are refused on `--resume-from` with a
   fresh-run command.
 
@@ -60,13 +61,14 @@ reading.
   workload.
 - **Per-checkpoint `fsync`:** costs I/O without protecting against a
   Developer Agent inside the Sandbox.
-- **Rebuilding on coverage resume:** the merge could mix two builds' data.
+- **Rebuilding on resume:** one record could hold results, or merge data,
+  from two builds.
 
 ## Consequences
 
 - Resume refuses workload, revision, checkout or simulator changes, Cycle Count
-  baseline records, single whole-Target coverage records, and coverage records
-  written before generations were pinned.
+  baseline records, single whole-Target coverage records, and records written
+  before generations were pinned.
 - Ordinary HDL tests and coverage Test Runs checkpoint one per work item;
   Cocotb batches outside coverage checkpoint per batch.
 - Dashboard and Measurement readers consume one `simulation.json` per Target.
