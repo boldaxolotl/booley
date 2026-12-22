@@ -437,6 +437,7 @@ const snap = () => ({
   columns: { names: byId('wave-view').style.getPropertyValue('--wave-names-width'), values: byId('wave-view').style.getPropertyValue('--wave-values-width') },
   storage: store.has(STORE_KEY) ? JSON.parse(store.get(STORE_KEY)) : null,
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
+  rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
   help: els['wave-help-popover'] ? {
     hidden: els['wave-help-popover'].hidden,
