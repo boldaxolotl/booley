@@ -22,6 +22,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
 use std::io::{BufReader, Write};
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
@@ -357,13 +358,14 @@ impl FstBacking {
     /// that block's frame. Nothing is kept: `sink(handle, tick, value)` sees
     /// each write in file order, frame and earlier changes of the first block
     /// first (they carry ticks `<= start`). A read error ends the stream, as
-    /// for the other query-time reads.
+    /// for the other query-time reads, and so does a sink that returns
+    /// `ControlFlow::Break`: the pass reads no later block.
     pub(crate) fn read_window(
         &self,
         handles: &[usize],
         start: u64,
         end: u64,
-        mut sink: impl FnMut(usize, u64, String),
+        mut sink: impl FnMut(usize, u64, String) -> ControlFlow<()>,
     ) {
         let filter: Vec<FstSignalHandle> = handles
             .iter()
@@ -380,7 +382,9 @@ impl FstBacking {
                     let is_real = self.handle_is_real(index);
                     let canon = canon_value(&value, is_real);
                     if let Some(v) = canon.filter(|v| !(is_real && v.is_empty())) {
-                        sink(index, time, v);
+                        if sink(index, time, v).is_break() {
+                            return Err(());
+                        }
                     }
                 }
                 Ok(())
