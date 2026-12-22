@@ -33,8 +33,10 @@ expands includes before it writes its output, so no ``include`` scan is needed.
 
 ``hierarchy -libdir ./`` makes Yosys probe ``./<module>.v``, ``.sv`` and ``.il``
 for a module the design leaves undefined, so every HDL file at the top of the
-build dir is a possible input. It is closed without a scan: each run wipes the
-build dir with its work root and only Booley writes into it. When ``synth.ys``
+build dir is a possible input. It is closed without a scan: before Yosys runs,
+the Flow deletes every HDL file it or Yosys writes there by name
+(``_clear_stage_artifacts``) and only Booley writes into the build dir; a new
+HDL output must join that list. When ``synth.ys``
 runs, the only HDL files there are ``sv2v_converted.v`` and ``tristate_map.v``,
 both keyed. When ``structure.ys`` runs, Yosys's own ``synth_<top>.v``,
 ``sta_<top>.v`` and ``effective_params_<top>.il`` also exist, and derive from
@@ -54,7 +56,8 @@ present one changes the netlist) and ``abc.rc``/``.abc.rc`` (read by the
 is rare, but ``$HOME`` is the user's.
 
 Record 6 is computed once per run; the other records are re-read after Yosys
-so a change during the run stores nothing.
+so a change that outlasts the run stores nothing (one made and undone within
+the run is not seen, as for OpenROAD).
 """
 
 from __future__ import annotations
@@ -108,6 +111,9 @@ def _share_record(binary_dir: Path) -> str | None:
         logger.info("Yosys reuse declined: no share directory beside %s", binary_dir)
         return None
     try:
+        if any(path.is_symlink() and path.is_dir() for path in share.rglob("*")):
+            logger.info("Yosys reuse declined: %s holds a linked directory", share)
+            return None  # rglob does not descend into it
         return "\n".join(
             sorted(
                 f"{path.relative_to(share).as_posix()} {file_sha256(path)}"
@@ -180,6 +186,8 @@ def _decline_reason(plan: pipeline.SynthPlan, sv2v_output: Path) -> str | None:
 def _abc_file_reason(build_dir: Path) -> str | None:
     """Why a file ABC reads on its own exists, or ``None``."""
     home = os.environ.get("HOME")
+    if home is not None and not Path(home).is_absolute():
+        return f"HOME {home!r} is not absolute (ABC resolves it from the build dir)"
     candidates = [*build_dir.glob("*.skip")]
     for folder in (build_dir, *((Path(home),) if home else ())):
         candidates += [folder / ".abc.rc", folder / "abc.rc"]

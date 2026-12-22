@@ -190,6 +190,15 @@ def _home_abc_rc(bench: Bench, mp: pytest.MonkeyPatch) -> None:
     mp.setenv("HOME", str(home))
 
 
+def _linked_share_directory(bench: Bench, _: pytest.MonkeyPatch) -> None:
+    try:
+        (bench.root / "share" / "yosys" / "linked").symlink_to(
+            bench.root, target_is_directory=True
+        )
+    except OSError:  # no symlinks here (Windows without the privilege)
+        pytest.skip("cannot create a symbolic link")
+
+
 _UNKEYABLE: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "slang": _use_slang,
     "no_yosys_abc": lambda b, _: (b.root / "bin" / "yosys-abc").unlink(),
@@ -207,6 +216,9 @@ _UNKEYABLE: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     ),
     "abc_rc_in_build": lambda b, _: b.build_extras.update({".abc.rc": "x"}),
     "abc_rc_in_home": _home_abc_rc,
+    "relative_home": lambda _, mp: mp.setenv("HOME", "home"),
+    "empty_home": lambda _, mp: mp.setenv("HOME", ""),
+    "linked_share_directory": _linked_share_directory,
     "relative_path_entry": lambda b, mp: mp.setenv("PATH", f".:{b.root / 'bin'}:/usr/bin:/bin"),
 }
 
