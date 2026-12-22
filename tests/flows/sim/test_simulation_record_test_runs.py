@@ -132,8 +132,8 @@ def test_unnamed_invocation_records_its_seed(tmp_path: Path):
     assert item["selection"] == {"kind": "default", "names": ()}
     assert [run["name"] for run in item["test_runs"]] == ["<default>@7"]
     # The observation of the run is named by the same Test Run.
-    observations = _run_simulation_record(tmp_path, plan).acceptance_facts.document["observations"]
-    assert [(item["test"], item["test_run"]) for item in observations] == [(None, "<default>@7")]
+    observations = _run_simulation_record(tmp_path, plan).observations
+    assert [(item.test, item.test_run) for item in observations] == [(None, "<default>@7")]
 
 
 @pytest.mark.parametrize("limit", ["work-items", "test-runs"])
@@ -231,7 +231,7 @@ def _interrupted(root, monkeypatch, fields):
 
 
 def _run_simulation_record(tmp_path: Path, plan):
-    """Run *plan* to terminal acceptance facts without any EDA tool."""
+    """Run *plan* to its terminal outcome without any EDA tool."""
     from booley.flows.sim.record import (
         NewSimulationRecordRunRequest,
         SimulationRecord,
@@ -251,7 +251,7 @@ def _run_simulation_record(tmp_path: Path, plan):
     )
 
 
-def test_three_seeds_and_two_variants_of_one_test_reach_acceptance_facts(tmp_path: Path):
+def test_three_seeds_and_two_variants_of_one_test_reach_the_outcome(tmp_path: Path):
     """``count@x3`` plus two Test Variants: five results, none overwrites another."""
     runs = (
         build_test_run("count", seed=3),
@@ -262,16 +262,13 @@ def test_three_seeds_and_two_variants_of_one_test_reach_acceptance_facts(tmp_pat
     )
     outcome = _run_simulation_record(tmp_path, _hdl_plan(tmp_path, tuple((run,) for run in runs)))
 
-    document = outcome.acceptance_facts.document
-    assert document["$schema"] == "booley.simulation-acceptance-facts/v2"
-    observations = document["observations"]
-    assert [item["test"] for item in observations] == ["count"] * 5
-    assert [item["test_run"] for item in observations] == [run.name for run in runs]
-    assert len({item["work_item_id"] for item in observations}) == 5
-    assert len(document["consumed_results"]) == 5
-    assert [item["test_run"] for item in outcome.observations] == [run.name for run in runs]
+    observations = outcome.observations
+    assert [item.test for item in observations] == ["count"] * 5
+    assert [item.test_run for item in observations] == [run.name for run in runs]
+    assert len({item.work_item_id for item in observations}) == 5
+    assert len(outcome.consumed_results) == 5
     # Name and fingerprint come from one authenticated document.
-    assert [item["test_run_fingerprint"] for item in observations] == [
+    assert [item.test_run_fingerprint for item in observations] == [
         run.fingerprint for run in runs
     ]
 
@@ -326,11 +323,8 @@ def test_written_results_are_v3_and_name_their_test_run(tmp_path: Path):
         ("count", "count"),
         ("reset", "reset"),
     ]
-    # Facts copy the name the result itself carries.
-    assert [item["test_run"] for item in outcome.acceptance_facts.document["observations"]] == [
-        "count",
-        "reset",
-    ]
+    # The outcome copies the name the result itself carries.
+    assert [item.test_run for item in outcome.observations] == ["count", "reset"]
 
 
 def test_only_a_coverage_record_takes_a_preflight_digest(tmp_path: Path):

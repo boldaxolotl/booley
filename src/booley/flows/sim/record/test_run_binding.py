@@ -3,8 +3,8 @@
 A manifest v4 work item records the Test Runs it executes. A result names
 the Test of every observation; this module is the one rule that says which
 recorded Test Run each observation belongs to, used when a result is written,
-when it is authenticated against its work item, and when acceptance facts are
-built.
+when it is authenticated against its work item, and when the outcome's
+observations are built.
 """
 
 from __future__ import annotations

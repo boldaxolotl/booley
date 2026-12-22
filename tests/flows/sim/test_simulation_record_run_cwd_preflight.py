@@ -311,7 +311,7 @@ def test_iter_batch_publishes_all_manifests_before_executing_any_target(tmp_path
         )
     )
 
-    assert [o.target["selector"] for o in outcomes] == ["sim_a", "sim_b"]
+    assert [o.target.selector for o in outcomes] == ["sim_a", "sim_b"]
     assert published == manifests
     assert events == [("sim_a", True, True), ("sim_b", True, True)]
 
