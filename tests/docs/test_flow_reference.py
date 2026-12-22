@@ -115,7 +115,7 @@ def test_synth_waivers_documented_per_flow() -> None:
     for phrase in (
         "[[synth_waivers]]",
         "comb_loop",
-        "one instance",
+        "deepest instance",
         "multi-driven net",
         "wrapper module",
     ):
