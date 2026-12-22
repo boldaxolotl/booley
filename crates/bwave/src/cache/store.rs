@@ -440,7 +440,7 @@ impl ColumnCache {
 
     /// Stream the writes of window rows to `sink(row, tick, value)`, where
     /// `row` indexes `indices` (stored signals only): one pass from the block
-    /// holding `start`, with nothing kept. A window past the trace end is read
+    /// holding `start` (from tick 0 for an unmarked B-Wave store), with nothing kept. A window past the trace end is read
     /// from its last block, so the final value still reaches `sink`.
     pub fn read_window(
         &self,

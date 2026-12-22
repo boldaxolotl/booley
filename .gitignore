@@ -61,6 +61,7 @@ dist/
 # Local test scratch (pip --target deps, fusesoc wrapper, fixture project)
 /.runtime/
 !crates/bwave/tests/fixtures/native_verilator_counter.fst
+!crates/bwave/tests/fixtures/pre_8092_sections.fst
 
 # This committed fixture must override user-global `.booley/` ignores.
 !/tests/fixtures/cocotb_counter/.booley/
