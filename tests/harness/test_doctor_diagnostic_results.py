@@ -694,6 +694,66 @@ def test_core_repository_hygiene_section_output_is_pinned(
     assert result.exit_code == 0
 
 
+def _target_metadata_project(root: Path) -> Path:
+    """A Project whose Targets trip a Doctor-compatibility, a staging and an arch rule."""
+    booley_dir = write_project(root)
+    core = root / "unit.core"
+    text = core.read_text(encoding="utf-8")
+    text += (
+        "  sim_bad:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator, booley: {doctor: [synth]}}\n"
+        "    filesets: [rtl, tb]\n"
+        "    toplevel: tb\n"
+        "  sim_empty:\n"
+        "    flow: sim\n"
+        "    flow_options: {tool: verilator}\n"
+        "    filesets: []\n"
+        "    toplevel: tb\n"
+        "  synth_noarch:\n"
+        "    flow: generic\n"
+        "    flow_options: {tool: yosys, booley: {doctor: [synth]}}\n"
+        "    filesets: [rtl]\n"
+        "    toplevel: dut\n"
+    )
+    core.write_text(text, encoding="utf-8", newline="\n")
+    return booley_dir
+
+
+_TARGET_METADATA_SECTION = """\
+FuseSoC .core checks
+  ✓  .core tree has no provider or recursive-symlink setup hazards
+  ✓  .core CAPI2 schema valid
+  ✓  .core Targets enumerated: lint_fast, sim_bad, sim_empty, sim_fast, synth_fast, synth_noarch
+  ✗  Target 'sim_bad' selects incompatible Doctor Flow 'synth' (CAPI2 flow=sim, EDA tool=verilator)
+     → remove 'synth' from flow_options.booley.doctor or fix the Target's `flow` and `flow_options.tool` fields
+  ✓  Doctor Target matrix valid: 5 Target/Flow pair(s)
+  ✓  synth Target 'synth_fast' (yosys) declares flow_options.arch
+  !  synth Target 'synth_noarch' (yosys) has no flow_options.arch — edalize's yosys backend requires it and --deep resolution will fail with "yosys requires tool option 'arch'"; add e.g. flow_options: {tool: yosys, arch: xilinx}  core.yosys-arch-missing:synth_noarch
+  ✓  sim Target 'sim_bad' TB fileset tagged
+  ✗  sim Target 'sim_empty' stages zero files — no testbench (or design) ever reaches the simulator
+     → list the rtl + tb filesets in the Target's filesets: entry (the tb fileset tagged tags:[tb])
+  ✓  sim Target 'sim_fast' TB fileset tagged
+  !  2 .core-referenced file(s) exist on disk but are untracked by git (rtl/dut.sv, tb/tb.sv) — if gitignored (vendored firmware / build artifact), force-add with `git add -f <file>` and verify with `git ls-files <file>`; a fresh clone or CI checkout will lack them  project.core-file-untracked:rtl/dut.sv,tb/tb.sv
+  ✓  .core security validation passed (no fpga hooks / expr-params)
+  ·  tests.toml not present (each sim Target runs its testbench's default test)
+"""
+
+
+def test_target_metadata_section_output_is_pinned(tmp_path, monkeypatch, capsys):
+    """The Target metadata lines keep their text, order, check IDs and exit code.
+
+    The literal was captured from Doctor's own Target checks before they moved to
+    their owners and is unchanged by the move.
+    """
+    booley_dir = _target_metadata_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    result = run_doctor(tmp_path, verbose=True, record_clean=True)
+    section = _core_tree_section(capsys.readouterr().out, tmp_path)
+    assert section == _TARGET_METADATA_SECTION.rstrip("\n")
+    assert result.exit_code == 1
+
+
 @pytest.mark.parametrize("case", ["no-core", "enumeration-error"])
 def test_core_audit_stops_when_targets_cannot_be_enumerated(tmp_path, monkeypatch, case):
     """With no enumerated Target the audit reports a FAIL and runs no Target check.

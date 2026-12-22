@@ -194,7 +194,7 @@ def test_a_bundle_inventory_the_decoder_no_longer_checks_is_refused(case: str) -
         lambda document: document["observations"][0].update(cycle_count="7"),
         lambda document: document["observations"][0].update(cycle_count=-1),
         lambda document: document["observations"][0].update(cycle_count=True),
-        # An extra member would override the work item identity in acceptance facts (#1744).
+        # An extra member would override the work item identity in the outcome's observations (#1744).
         lambda document: document["observations"][0].update(role="candidate"),
         # A mapping in place of the observation list is refused, not iterated by key (#1744).
         lambda document: document.update(observations={}),

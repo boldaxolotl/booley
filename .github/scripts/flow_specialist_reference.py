@@ -308,12 +308,11 @@ def render_specialists_reference() -> str:
         "in the Project's common Booley Directory (the main checkout's `.booley` from a linked "
         "worktree).",
         "",
-        "| Specialist | Purpose | Modifies code |",
-        "|------------|---------|:-------------:|",
+        "| Specialist | Purpose |",
+        "|------------|---------|",
     ]
     for t in specialists:
-        modifies = "yes" if t.code_modifying else "—"
-        lines.append(f"| `{t.name}` | {_summarize(t.description)} | {modifies} |")
+        lines.append(f"| `{t.name}` | {_summarize(t.description)} |")
     reviewer = next((t for t in specialists if t.name == "reviewer"), None)
     coverage_analyst = next((t for t in specialists if t.name == "coverage_analyst"), None)
     if coverage_analyst is not None:

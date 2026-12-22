@@ -47,7 +47,6 @@ class McpToolInfo:
     name: str
     path: str
     description: str
-    code_modifying: bool = False
     # Canonical endpoint family: deterministic Flow, Specialist, or a direct
     # non-Flow MCP endpoint.
     kind: str = "mcp_tool"
@@ -361,7 +360,6 @@ def _extract_endpoint_metadata_attrs(node: ast.ClassDef) -> dict[str, Any]:
     """Pull endpoint metadata class attributes (name/description/etc.) from a ClassDef."""
     name = ""
     description = ""
-    code_modifying = False
 
     for item in node.body:
         # Handle both `name = "x"` (Assign) and `name: str = "x"` (AnnAssign)
@@ -380,10 +378,8 @@ def _extract_endpoint_metadata_attrs(node: ast.ClassDef) -> dict[str, Any]:
             name = val
         elif attr_name == "description" and isinstance(val, str):
             description = val
-        elif attr_name == "code_modifying" and isinstance(val, bool):
-            code_modifying = val
 
-    return {"name": name, "description": description, "code_modifying": code_modifying}
+    return {"name": name, "description": description}
 
 
 def _build_mcp_tool_info(
@@ -397,11 +393,7 @@ def _build_mcp_tool_info(
     else:
         kind = "mcp_tool"
     return McpToolInfo(
-        name=attrs["name"],
-        path=str(py_file),
-        description=attrs["description"],
-        code_modifying=attrs["code_modifying"],
-        kind=kind,
+        name=attrs["name"], path=str(py_file), description=attrs["description"], kind=kind
     )
 
 

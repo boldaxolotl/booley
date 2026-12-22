@@ -27,8 +27,7 @@ from booley.flows.synth.backends.yosys import ppa as yosys_ppa
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import OpenRoadPpaSettings
-
-from .recipe_migrations import retired_option_message
+from booley.targets.recipe_migrations import retired_option_message
 
 _YOSYS_KEYS = {"abc_recipe", "abc_script", "generic_abc_before_mapping", "abc_delay_ps"}
 _OPENROAD_KEYS = {
