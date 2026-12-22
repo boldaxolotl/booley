@@ -1958,6 +1958,7 @@ impl Command {
             Self::Stuck(a) => Some(&mut a.global),
             Self::Build(_)
             | Self::Register(_)
+            | Self::Markers(_)
             | Self::Window(_)
             | Self::Schema
             | Self::Docs(_)
