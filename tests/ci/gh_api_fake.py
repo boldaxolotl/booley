@@ -61,10 +61,10 @@ class GhApiFake:
     def fail(self, path_end: str, stderr: str) -> None:
         self.failures[path_end] = stderr
 
-    def __call__(self, args: list[str]) -> subprocess.CompletedProcess[bytes]:
-        assert args[:3] == ["api", "--method", "GET"], args
-        path = args[3]
-        fields = dict(value.split("=", 1) for value in args[5::2])
+    def __call__(self, args: list[str], _where: str) -> subprocess.CompletedProcess[bytes]:
+        assert args[:2] == ["--method", "GET"], args
+        path = args[2]
+        fields = dict(value.split("=", 1) for value in args[4::2])
         self.calls.append(path)
         for end, stderr in self.failures.items():
             if path.endswith(end):
