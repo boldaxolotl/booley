@@ -9,6 +9,7 @@ one of the commands below.
 | Command | One-line |
 |---|---|
 | `build` | Parse a VCD and write an FST waveform store (`.fst`). |
+| `register` | Register a store as an `@ALIAS` session; `--build` builds a `.vcd` first. See `reference/sessions`. |
 
 Run once per simulation. Every query subcommand consumes
 the resulting `.fst` store.
@@ -54,7 +55,6 @@ The `bwave` installed with Booley wraps the native binary and adds:
 
 | Command | One-line |
 |---|---|
-| `register` | Register a store or sim directory as a session. See `reference/sessions`. |
 | `markers` | Name cycles on a session. See `reference/markers`. |
 | `gui` | Build a scoped Waveform Viewer URL for Booley UI's preview panel. See `commands/gui`. |
 

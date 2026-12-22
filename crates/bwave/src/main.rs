@@ -21,6 +21,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 mod registered_trace;
 mod time_args;
+mod trace_registration;
 
 use bwave::cache::{
     diff_from_cache, distance_from_cache, find_stuck_from_cache, find_value_from_cache,
@@ -90,6 +91,8 @@ enum Command {
     /// Find signals stuck at a constant value
     #[command(long_about = include_str!("../docs/public/commands/stuck.md"))]
     Stuck(StuckArgs),
+    /// Register a trace file under an alias as a session
+    Register(RegisterArgs),
     /// Print the JSON Schema describing `--format json` envelopes
     Schema,
     /// Browse embedded narrative documentation
@@ -266,6 +269,21 @@ struct BuildArgs {
     /// Temporary output-section coalescing override
     #[arg(long, hide = true)]
     section_bytes: Option<usize>,
+}
+
+#[derive(Args, Debug)]
+struct RegisterArgs {
+    /// Trace file: a built .fst store, or a .vcd with --build
+    #[arg(value_name = "FILE")]
+    file: String,
+
+    /// Alias for @ALIAS in queries
+    #[arg(long = "as", value_name = "ALIAS")]
+    alias: String,
+
+    /// Build the .fst store beside a .vcd and register that
+    #[arg(long)]
+    build: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1796,6 +1814,7 @@ fn main() {
         Command::Stats(a) => run_stats(a),
         Command::Overview(a) => run_overview(a),
         Command::Stuck(a) => run_stuck(a),
+        Command::Register(a) => trace_registration::run(&a.file, &a.alias, a.build),
         Command::Schema => run_schema(),
         Command::Docs(a) => run_docs(a),
         Command::Skill => run_skill(),

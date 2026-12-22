@@ -401,3 +401,177 @@ fn stored_markers_resolve_in_time_arguments() {
         assert!(err.contains("invalid time token"), "{args:?}: {err}");
     }
 }
+
+fn sessions_path(world: &World) -> PathBuf {
+    world.tmp.path().join("bwave/bwave_sessions.json")
+}
+
+#[test]
+fn register_writes_the_store_queries_read() {
+    let world = World::new();
+    let sessions = sessions_path(&world);
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    fs::write(&sessions, "{ not json").unwrap();
+
+    let (out, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(
+        (code, out),
+        (0, format!("@dut -> {}\n", world.store())),
+        "{err}"
+    );
+    assert!(err.contains("was unreadable; kept it as"), "{err}");
+    assert!(err.contains("top scope: tb.dut"), "{err}");
+    let kept = fs::read_dir(sessions.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.starts_with("bwave_sessions.json.unreadable-"))
+        .count();
+    assert_eq!(kept, 1);
+    let want = world.run(&["list", world.store(), "--format", "json"]);
+    assert_eq!(world.run(&["@dut", "list", "--format", "json"]), want);
+
+    // Markers and entries Python wrote survive a registration byte for byte.
+    let old = "{\n    \"trace\": \"/x/b\\udcff.fst\",\n    \"markers\": {\n      \"big\": 18446744073709551617\n    }\n  }";
+    let mut document: String = fs::read_to_string(&sessions).unwrap();
+    document = document.replacen("\n}", &format!(",\n  \"old\": {old}\n}}"), 1);
+    let marked = document.replacen("\"dut\": {", "\"dut\": {\n    \"markers\": {\"m\": 5},", 1);
+    fs::write(&sessions, marked).unwrap();
+    let (_, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    let text = fs::read_to_string(&sessions).unwrap();
+    assert!(text.contains(old), "{text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text.replace(old, "null")).unwrap();
+    assert_eq!(parsed["dut"]["markers"], json!({"m": 5}));
+    assert_eq!(parsed["_last"]["trace"], json!(world.store()));
+    assert!(text.ends_with("}\n"));
+}
+
+#[test]
+fn register_refuses_what_the_wrapper_refuses() {
+    let world = World::new();
+    let dir = world.cwd.path();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fs::copy(fixtures.join("small_clocked.vcd"), dir.join("raw.vcd")).unwrap();
+    fs::write(dir.join("empty.fst"), [0u8; 40]).unwrap();
+    fs::write(dir.join("trace_status.json"), "boom").unwrap();
+    fs::write(dir.join("notes.txt"), "x").unwrap();
+
+    for (args, code, want) in [
+        (
+            vec!["register", "empty.fst", "--as", "a"],
+            2,
+            "not a queryable waveform store",
+        ),
+        (
+            vec!["register", "empty.fst", "--as", "a"],
+            2,
+            "--- trace_status.json ---",
+        ),
+        (
+            vec!["register", "raw.vcd", "--as", "a"],
+            2,
+            "bwave register raw.fst --as ALIAS",
+        ),
+        (
+            vec!["register", ".", "--as", "a"],
+            2,
+            "registers a sim directory",
+        ),
+        (
+            vec!["register", "notes.txt", "--as", "a"],
+            1,
+            "Not a trace file: notes.txt",
+        ),
+        (
+            vec!["register", "gone.fst", "--as", "a"],
+            1,
+            "Not a trace file",
+        ),
+    ] {
+        let (out, err, got) = world.run(&args);
+        assert_eq!((got, out.as_str()), (code, ""), "{args:?}: {err}");
+        assert!(err.contains(want), "{args:?}: {err}");
+    }
+    assert!(!sessions_path(&world).exists());
+
+    let (out, err, code) = world.run(&["register", "raw.vcd", "--as", "dut", "--build"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("[bwave] wrote raw.fst ("), "{out}");
+    assert!(
+        err.contains("[bwave] building raw.fst from raw.vcd (--build)"),
+        "{err}"
+    );
+    let listed = world.run(&["@dut", "list"]);
+    assert_eq!(listed.2, 0, "{}", listed.1);
+    assert!(listed.0.contains("clk"), "{}", listed.0);
+
+    let (_, err, code) = world.run(&["register", "raw.vcd", "--as", "dut", "--build"]);
+    assert_eq!(code, 2);
+    assert!(err.contains("refusing to overwrite"), "{err}");
+}
+
+#[test]
+fn register_survives_a_store_it_cannot_rewrite() {
+    let world = World::new();
+    let sessions = sessions_path(&world);
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    let locked = "{\"a\\udcff\": {\"trace\": \"/x\"}}";
+    fs::write(&sessions, locked).unwrap();
+
+    let (out, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("@dut -> "), "{out}");
+    assert!(err.contains("cannot rewrite; left it untouched"), "{err}");
+    assert_eq!(fs::read_to_string(&sessions).unwrap(), locked);
+
+    // A structurally usable store whose header the reader panics on still registers.
+    fs::write(&sessions, "{}").unwrap();
+    let mut bytes = vec![0u8];
+    bytes.extend(329u64.to_be_bytes());
+    bytes.extend([0u8; 321]);
+    bytes.push(1);
+    bytes.extend(16u64.to_be_bytes());
+    bytes.extend([0u8; 8]);
+    fs::write(world.cwd.path().join("cut.fst"), bytes).unwrap();
+    let (out, err, code) = world.run(&["register", "cut.fst", "--as", "cut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.starts_with("@cut -> "), "{out}");
+    assert!(err.contains("the reader failed"), "{err}");
+    assert!(fs::read_to_string(&sessions).unwrap().contains("\"cut\""));
+}
+
+#[test]
+fn register_keeps_a_store_with_invalid_utf8_aside() {
+    let world = World::new();
+    let sessions = sessions_path(&world);
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    fs::write(&sessions, b"{\"a\": {\"trace\": \"/x/\xff.fst\"}}").unwrap();
+
+    let (_, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(err.contains("was unreadable; kept it as"), "{err}");
+    let text = fs::read_to_string(&sessions).unwrap();
+    assert!(text.contains("\"dut\""), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn register_replaces_a_linked_gitignore() {
+    let world = World::new();
+    let root = world.cwd.path();
+    fs::create_dir_all(root.join(".git")).unwrap();
+    fs::write(root.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let build = root.join(".booley/build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(root.join("star"), "*\n").unwrap();
+    std::os::unix::fs::symlink(root.join("star"), build.join(".gitignore")).unwrap();
+
+    let (_, err, code) = world.run(&["register", world.store(), "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    let ignore = build.join(".gitignore");
+    assert!(!fs::symlink_metadata(&ignore)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
+}

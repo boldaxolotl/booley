@@ -91,6 +91,14 @@ class SimulationRecordManifestView:
         return tuple(cast(str, item["work_item_id"]) for item in self._items)
 
     @property
+    def build_variant_ids(self) -> dict[str, str]:
+        """Each work item's build variant id, by work-item id, in manifest order."""
+        return {
+            cast(str, item["work_item_id"]): cast(str, item["build_variant_id"])
+            for item in self._items
+        }
+
+    @property
     def coverage_merge_work_item_ids(self) -> tuple[str, ...]:
         """The ``coverage_merge`` work-item ids in manifest order."""
         return tuple(

@@ -185,6 +185,11 @@ class SimulationRecordBatchError(RuntimeError):
         self.cause = cause
 
 
+ResumedBuildCheck = Callable[
+    [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
+]
+
+
 @dataclass(frozen=True, slots=True)
 class NewSimulationRecordPreviewRequest:
     plan: SimulationRecordPlan
@@ -193,6 +198,8 @@ class NewSimulationRecordPreviewRequest:
     policy: SimulationRecordPolicy
     # An existing Simulation Record this run continues.
     record_directory: Path | None = field(default=None, kw_only=True)
+    # Refuses a continued record whose original build cannot launch its remaining work.
+    resumed_build_check: ResumedBuildCheck | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -397,6 +404,8 @@ class SimulationRecord:
         recovery, stored = _continued_checkpoint(continued, request.plan.manifest)
         if any(item.state != "complete" for item in recovery.items):
             _preflight_run_directory(stored, request.project_root)
+            if request.resumed_build_check is not None:
+                request.resumed_build_check(continued, stored, recovery)
 
     def iter_batch(
         self, requests: Sequence[NewSimulationRecordRunRequest]

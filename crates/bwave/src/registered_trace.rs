@@ -15,7 +15,7 @@ use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::Value;
 
-const DEFAULT_ALIAS: &str = "_last";
+pub(crate) const DEFAULT_ALIAS: &str = "_last";
 const STALE_AFTER: Duration = Duration::from_secs(86400);
 
 /// A checkout: a `.git` directory holding `HEAD`, or a `.git` file naming a gitdir.
@@ -110,7 +110,7 @@ fn temporary_store() -> PathBuf {
 }
 
 /// The store file, and its checkout root (`None` for the temporary store).
-fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
+pub(crate) fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     let Some(checkout) = cwd
         .canonicalize()
         .ok()
@@ -130,8 +130,35 @@ fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     )
 }
 
-/// A JSON object's entries in file order, so `Available:` lists them as the
-/// wrapper does. Any other JSON value reads as no entries.
+/// A JSON object's entries in file order, so `Available:` lists them as the wrapper does.
+pub(crate) struct Entries<V>(pub(crate) Vec<(String, V)>);
+
+impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Ordered<V>(std::marker::PhantomData<V>);
+        impl<'de, V: Deserialize<'de>> Visitor<'de> for Ordered<V> {
+            type Value = Entries<V>;
+            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Entries<V>, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((name, value)) = map.next_entry::<String, V>()? {
+                    // A repeated key keeps its first position and its last value, as in Python.
+                    match entries.iter_mut().find(|(seen, _)| *seen == name) {
+                        Some(seen) => seen.1 = value,
+                        None => entries.push((name, value)),
+                    }
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Ordered(std::marker::PhantomData))
+    }
+}
+
+/// A Markers table in file order: any JSON value other than an object reads as
+/// no entries, as in the wrapper.
 struct Ordered<V>(Vec<(String, V)>);
 
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Ordered<V> {
@@ -254,7 +281,7 @@ impl<'de> Deserialize<'de> for Entry {
 fn load_entries(store: &Path) -> Vec<(String, Entry)> {
     fs::read(store)
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<Ordered<Entry>>(&bytes).ok())
+        .and_then(|bytes| serde_json::from_slice::<Entries<Entry>>(&bytes).ok())
         .map_or_else(Vec::new, |entries| entries.0)
 }
 

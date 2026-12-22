@@ -34,6 +34,8 @@ from tests.time_budget import hang_guard_s
 BOOLEY_ROOT = Path(__file__).resolve().parent.parent.parent
 FIXTURE_DIR = BOOLEY_ROOT / "crates" / "bwave" / "tests" / "fixtures"
 BWAVE = FIXTURE_DIR / "test_distance.test.fst"
+# A committed simulator-written store: registration reads its top scope.
+COUNTER_FST = FIXTURE_DIR / "native_verilator_counter.fst"
 
 
 @pytest.fixture(autouse=True)
@@ -117,6 +119,22 @@ RESOLVERS = ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
 def _native(*args: str) -> subprocess.CompletedProcess[str]:
     """Run the native binary itself; it reads the same temporary-directory store."""
     return run_bounded_child([str(_native_bwave_binary()), *args])
+
+
+def _register_file(capsys, registrar: str, path: Path, *flags: str) -> tuple[int, str, str]:
+    """``bwave register PATH --as dut`` by *registrar*: exit code, stdout, stderr."""
+    if registrar == "native":
+        child = _native("register", str(path), "--as", "dut", *flags)
+        return child.returncode, child.stdout, child.stderr
+    args = argparse.Namespace(sim_dir=str(path), alias="dut", build="--build" in flags)
+    try:
+        cli.cmd_register(args)
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print(exc.code if isinstance(exc.code, str) else "", file=sys.stderr)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
 
 
 def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
@@ -605,7 +623,8 @@ def test_register_missing_trace_includes_incident(tmp_path):
     assert "failure_reason" in str(exc.value)
 
 
-def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, session_file):
+@pytest.mark.parametrize("registrar", RESOLVERS)
+def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, session_file, registrar):
     """A raw .vcd is refused non-zero — never bound as an unqueryable alias.
 
     The query engine needs a built store, so a VCD alias can only ever answer
@@ -615,10 +634,8 @@ def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, sessio
     vcd = tmp_path / "it's waveform.vcd"
     vcd.write_text("$enddefinitions $end\n", encoding="utf-8")
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_register(argparse.Namespace(sim_dir=str(vcd), alias="dut", build=False))
-    assert exc.value.code == 2, "caller-input refusal must use the usage exit code"
-    msg = capsys.readouterr().err
+    code, _out, msg = _register_file(capsys, registrar, vcd)
+    assert code == 2, "caller-input refusal must use the usage exit code"
     assert "raw VCD" in msg
     assert "bwave build" in msg
     assert "waveform.fst" in msg
@@ -626,22 +643,33 @@ def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, sessio
     assert not session_file.exists(), "a refused registration must not write a session"
 
 
-@pytest.mark.parametrize("outcome", ["built", "failed"])
+@pytest.mark.parametrize(
+    "outcome", ["built", "failed", pytest.param("native-built", marks=pytest.mark.native_bwave)]
+)
 def test_register_raw_vcd_build(tmp_path, capsys, session_file, fake_native, outcome):
     """`--build` converts the VCD and registers the store, or registers nothing."""
-    name = "waveform.vcd" if outcome == "built" else "it's waveform.vcd"
+    name = "it's waveform.vcd" if outcome == "failed" else "waveform.vcd"
     vcd = tmp_path / name
     vcd.write_text("$enddefinitions $end\n", encoding="utf-8", newline="\n")
     store = vcd.with_suffix(".fst")
     args = argparse.Namespace(sim_dir=str(vcd), alias="dut", build=True)
-    if outcome == "built":
-        fake_native.answer("build", output=MINIMAL_FST_BYTES)
-        fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
+    if outcome.endswith("built"):
+        if outcome == "native-built":
+            vcd.write_bytes((FIXTURE_DIR / "test_distance.vcd").read_bytes())
+        else:
+            fake_native.answer("build", output=MINIMAL_FST_BYTES)
+            fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
 
-        cli.cmd_register(args)
+        registrar = "native" if outcome == "native-built" else "wrapper"
+        code, out, err = _register_file(capsys, registrar, vcd, "--build")
 
+        assert code == 0, err
         assert stored_sessions()["dut"]["trace"] == str(store.resolve())
-        assert "wrote waveform.fst" in capsys.readouterr().out
+        assert "wrote waveform.fst" in out
+        if registrar == "native":
+            listed = _native("@dut", "list")
+            assert listed.returncode == 0, listed.stderr
+            assert "req" in listed.stdout and "ack" in listed.stdout
         return
     fake_native.answer("build", returncode=1, stderr="bad conversion")
 
@@ -655,8 +683,9 @@ def test_register_raw_vcd_build(tmp_path, capsys, session_file, fake_native, out
     assert not session_file.exists()
 
 
+@pytest.mark.parametrize("registrar", RESOLVERS)
 def test_register_build_refuses_to_clobber_an_existing_store(
-    tmp_path, capsys, session_file, fake_native
+    tmp_path, capsys, session_file, fake_native, registrar
 ):
     """`--build` writes <name>.fst unscoped; an existing one may be scoped.
 
@@ -671,11 +700,9 @@ def test_register_build_refuses_to_clobber_an_existing_store(
 
     fake_native.answer()
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_register(argparse.Namespace(sim_dir=str(vcd), alias="dut", build=True))
+    code, _out, msg = _register_file(capsys, registrar, vcd, "--build")
 
-    assert exc.value.code == 2, "caller-input refusal must use the usage exit code"
-    msg = capsys.readouterr().err
+    assert code == 2, "caller-input refusal must use the usage exit code"
     assert "refusing to overwrite" in msg
     assert "--scope" in msg
     assert f"bwave register {quote_arg(str(existing))}" in msg  # the register-it-as-is way out
@@ -710,7 +737,8 @@ def test_register_sim_dir_falling_back_to_vcd_shows_why_conversion_failed(
     assert not session_file.exists()
 
 
-def test_register_rejects_header_only_fst(tmp_path, capsys, session_file):
+@pytest.mark.parametrize("registrar", RESOLVERS)
+def test_register_rejects_header_only_fst(tmp_path, capsys, session_file, registrar):
     """Direct-file register must refuse a header-only (zero-signal) store.
 
     The suffix check alone let a Verilator auto---main artifact — valid FST
@@ -721,10 +749,8 @@ def test_register_rejects_header_only_fst(tmp_path, capsys, session_file):
     trace = tmp_path / "trace.fst"
     trace.write_bytes(FST_HEADER_BYTES)
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_register(argparse.Namespace(sim_dir=str(trace), alias="dut"))
-    assert exc.value.code == 2, "caller-input refusal must use the usage exit code"
-    msg = capsys.readouterr().err
+    code, _out, msg = _register_file(capsys, registrar, trace)
+    assert code == 2, "caller-input refusal must use the usage exit code"
     assert "trace.fst" in msg, msg
     assert "no signal data" in msg, msg
     assert "header-only" in msg, msg
@@ -856,23 +882,30 @@ def test_save_sessions_retries_transient_staging_write_error(
     assert stored_sessions()["dut"]["trace"] == str(trace.resolve())
 
 
-def test_register_trace_updates_last_and_keeps_markers(tmp_path):
+@pytest.mark.parametrize("registrar", RESOLVERS)
+def test_register_trace_updates_last_and_keeps_markers(tmp_path, registrar):
     a, b, c = (tmp_path / f"{name}.fst" for name in "abc")
     for trace in (a, b, c):
-        trace.write_bytes(MINIMAL_FST_BYTES)
+        trace.write_bytes(COUNTER_FST.read_bytes())
     sessions.register_trace(a, alias="a")
     sessions.register_trace(b, alias="b")
     stored = stored_sessions()
     assert stored["a"]["trace"] == str(a.resolve())
     assert stored["b"]["trace"] == stored["_last"]["trace"] == str(b.resolve())
-    cli.cmd_markers(argparse.Namespace(extra=["@a", "set", "start", "10"]))
+    cli.cmd_markers(argparse.Namespace(extra=["@a", "set", "start", str(2**64 + 1)]))
     cli.cmd_markers(argparse.Namespace(extra=["set", "last_only", "99"]))
 
-    sessions.register_trace(c, alias="a")
+    if registrar == "native":
+        child = _native("register", str(c), "--as", "a")
+        assert (child.returncode, child.stdout) == (0, f"@a -> {c}\n"), child.stderr
+        assert "top scope: counter_4bit_tb (written " in child.stderr
+    else:
+        sessions.register_trace(c, alias="a")
 
     stored = stored_sessions()
     assert stored["a"]["trace"] == stored["_last"]["trace"] == str(c.resolve())
-    assert stored["a"]["markers"] == {"start": 10}
+    assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", stored["a"]["registered_at"])
+    assert stored["a"]["markers"] == {"start": 2**64 + 1}
     assert stored["_last"]["markers"] == {"last_only": 99}
     assert stored["b"]["trace"] == str(b.resolve())
 

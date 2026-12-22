@@ -57,6 +57,17 @@ def verify_pinned_image(bundle: SimulatorBundle, root: Path) -> None:
         _verify_file(root, artifact, "pinned build artifact")
 
 
+def recorded_generation(document: Mapping[str, object]) -> tuple[str, str] | None:
+    """The pinned generation and build identity key *document* records, if it records them."""
+    recorded = document.get("build_generation")
+    if not isinstance(recorded, Mapping):
+        return None
+    generation, key = recorded.get("generation"), recorded.get("build_identity_key")
+    if isinstance(generation, str) and isinstance(key, str):
+        return generation, key
+    return None
+
+
 def _verify_file(root: Path, declared: Mapping[str, object], label: str) -> None:
     path, _ = _regular_child(root, cast(str, declared["path"]))
     try:
@@ -87,4 +98,9 @@ def _regular_child(root: Path, relative: str) -> tuple[Path, os.stat_result]:
     return path, info
 
 
-__all__ = ["require_bundle_inventory", "verify_build_record", "verify_pinned_image"]
+__all__ = [
+    "recorded_generation",
+    "require_bundle_inventory",
+    "verify_build_record",
+    "verify_pinned_image",
+]
