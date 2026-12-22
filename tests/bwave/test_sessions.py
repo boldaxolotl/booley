@@ -136,6 +136,21 @@ def _register_file(capsys, registrar: str, path: Path, *flags: str) -> tuple[int
     return code, captured.out, captured.err
 
 
+def _markers(capsys, writer: str, *extra: str) -> tuple[int, str, str]:
+    """``bwave markers *extra`` by *writer*: exit code, stdout, stderr."""
+    if writer == "native":
+        child = _native("markers", *extra)
+        return child.returncode, child.stdout, child.stderr
+    try:
+        cli.cmd_markers(argparse.Namespace(extra=list(extra)))
+        code = 0
+    except SystemExit as exc:
+        code = exc.code if isinstance(exc.code, int) else 1
+        print(exc.code if isinstance(exc.code, str) else "", file=sys.stderr)
+    captured = capsys.readouterr()
+    return code, captured.out, captured.err
+
+
 def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
     # bwave is container-only; mark the venue so the subprocess exercises the
     # query surface rather than dying on the host guard.
@@ -940,42 +955,93 @@ def test_register_reports_trace_identity_and_age(capsys):
         ("wave", None),
     ],
 )
-def test_markers_set_refuses_names_typed_arguments_claim(tmp_path, name, hint):
+@pytest.mark.parametrize("writer", RESOLVERS)
+def test_markers_set_refuses_names_typed_arguments_claim(tmp_path, capsys, writer, name, hint):
     _registered(tmp_path)
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", name, "10"]))
+    code, out, err = _markers(capsys, writer, "@dut", "set", name, "10")
 
-    message = str(exc.value)
-    assert "invalid marker name" in message
+    assert (code, out) == (1, "")
+    assert "invalid marker name" in err
     if hint is not None:
-        assert f"'{hint}'" in message
+        assert f"'{hint}'" in err
     assert "markers" not in stored_sessions()["dut"]
 
 
 @pytest.mark.parametrize("name", ["t12", "irq_start", "cyc_5", "5C"])
-def test_markers_set_accepts_names_with_a_label(tmp_path, name):
+@pytest.mark.parametrize("writer", RESOLVERS)
+def test_markers_set_accepts_names_with_a_label(tmp_path, capsys, writer, name):
     _registered(tmp_path)
 
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", name, "10"]))
+    code, out, err = _markers(capsys, writer, "@dut", "set", name, "10")
 
+    assert (code, out) == (0, f"@dut: {name} = 10\n"), err
     assert stored_sessions()["dut"]["markers"] == {name: 10}
 
 
-def test_markers_set_list_delete(tmp_path, capsys):
-    # A session written before `set` refused time-token names holds one (#4735).
-    _registered(tmp_path, {"5c": 30})
+@pytest.mark.parametrize("writer", RESOLVERS)
+def test_markers_set_list_delete(tmp_path, capsys, writer):
+    # A session written before `set` refused time-token names holds one (#4735),
+    # and Python writes integers of any size.
+    _registered(tmp_path, {"5c": 30, "big": 2**64 + 1})
 
-    for name, cycle in (("done", "20"), ("start", "10")):
-        cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", name, cycle]))
-    capsys.readouterr()
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "list"]))
-    out = capsys.readouterr().out
-    assert out.index("start") < out.index("done") < out.index("5c")
+    code, out, err = _markers(capsys, writer, "@dut", "set", "done", "2_0")
+    assert (code, out) == (0, "@dut: done = 20\n"), err
+    assert _markers(capsys, writer, "@dut", "set", "start", "10")[:2] == (0, "@dut: start = 10\n")
+    code, out, err = _markers(capsys, writer, "@dut", "set", "late", "10000000001")
+    assert (code, out) == (0, "@dut: late = 10000000001\n")
+    assert "implausibly large (>1e+10)" in err
+
+    code, out, err = _markers(capsys, writer, "@dut", "list")
+    assert (code, err) == (0, "")
+    assert out == (
+        "@dut markers:\n"
+        "  start                10\n"
+        "  done                 20\n"
+        "  5c                   30\n"
+        "  late                 10000000001\n"
+        "  big                  18446744073709551617\n"
+    )
 
     for name in ("start", "5c"):
-        cli.cmd_markers(argparse.Namespace(extra=["@dut", "delete", name]))
-    assert stored_sessions()["dut"]["markers"] == {"done": 20}
+        code, out, err = _markers(capsys, writer, "@dut", "delete", name)
+        assert (code, out) == (0, f"@dut: deleted marker '{name}'\n"), err
+    # The wrapper's and the Dashboard Waveform Viewer's reader.
+    assert sessions.alias_markers("dut") == {"done": 20, "late": 10000000001, "big": 2**64 + 1}
+
+
+_REFUSALS = [
+    pytest.param(
+        ["@ghost", "list"],
+        ["No registered alias '@ghost'", "Or list known aliases by reading:"],
+        id="unknown-alias",
+    ),
+    pytest.param(["@dut"], ["markers requires an action"], id="no-action"),
+    pytest.param(["@dut", "Bogus"], ["unknown markers action 'bogus'"], id="unknown-action"),
+    pytest.param(["@dut", "set", "x"], ["requires NAME and CYCLE"], id="set-missing-cycle"),
+    pytest.param(["@dut", "set", "x", "1.5"], ["must be an integer, got '1.5'"], id="bad-cycle"),
+    pytest.param(["@dut", "set", "x", "1" * 4301], ["must be an integer"], id="huge-cycle"),
+    pytest.param(["@dut", "set", "x", "-3"], ["must be non-negative, got -3"], id="negative"),
+    pytest.param(["@dut", "delete"], ["markers delete requires NAME"], id="delete-no-name"),
+    pytest.param(
+        ["@dut", "delete", "nope"], ["marker 'nope' not found in @dut"], id="delete-unknown"
+    ),
+]
+
+
+@pytest.mark.parametrize(("extra", "fragments"), _REFUSALS)
+@pytest.mark.parametrize("writer", RESOLVERS)
+def test_markers_refusals_exit_nonzero(tmp_path, capsys, writer, extra, fragments):
+    _registered(tmp_path, {"m": 1})
+    store = sessions.current_session_store().path
+    before = store.read_bytes()
+
+    code, out, err = _markers(capsys, writer, *extra)
+
+    assert (code, out) == (1, "")
+    for fragment in fragments:
+        assert fragment in err
+    assert store.read_bytes() == before
 
 
 # (subcommand, typed arguments, forwarded arguments, name warned about)

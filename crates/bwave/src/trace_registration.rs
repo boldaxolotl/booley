@@ -28,9 +28,9 @@ const FST_VALUE_CHANGE_BLOCKS: [u8; 3] = [1, 5, 8];
 const DIAGNOSTIC_TAIL_CHARS: usize = 4000;
 
 /// A JSON object as `(key, source text of the value)`, in file order.
-type Fields = Vec<(String, String)>;
+pub(crate) type Fields = Vec<(String, String)>;
 
-fn exit_with(code: i32, message: &str) -> ! {
+pub(crate) fn exit_with(code: i32, message: &str) -> ! {
     eprintln!("{message}");
     process::exit(code)
 }
@@ -225,7 +225,7 @@ fn now_seconds() -> u64 {
 
 /// A JSON string as Python's `json.dumps` writes it: every non-ASCII character
 /// is a lowercase `\uXXXX` UTF-16 escape.
-fn json_string(text: &str) -> String {
+pub(crate) fn json_string(text: &str) -> String {
     let encoded = serde_json::to_string(text).expect("a string is always JSON");
     let mut out = String::with_capacity(encoded.len());
     let mut units = [0u16; 2];
@@ -242,7 +242,7 @@ fn json_string(text: &str) -> String {
 }
 
 /// A JSON object in Python's `indent=2` layout at nesting `depth`.
-fn object_text(fields: &Fields, depth: usize) -> String {
+pub(crate) fn object_text(fields: &Fields, depth: usize) -> String {
     if fields.is_empty() {
         return "{}".to_string();
     }
@@ -254,7 +254,7 @@ fn object_text(fields: &Fields, depth: usize) -> String {
     format!("{{\n{}\n{}}}", lines.join(",\n"), "  ".repeat(depth))
 }
 
-fn fields_of(entries: Vec<(String, Box<RawValue>)>) -> Fields {
+pub(crate) fn fields_of(entries: Vec<(String, Box<RawValue>)>) -> Fields {
     entries
         .into_iter()
         .map(|(key, value)| (key, value.get().to_string()))
@@ -262,20 +262,20 @@ fn fields_of(entries: Vec<(String, Box<RawValue>)>) -> Fields {
 }
 
 /// `text` as a JSON object's fields, or `None` when it is not an object.
-fn object_fields(text: &str) -> Option<Fields> {
+pub(crate) fn object_fields(text: &str) -> Option<Fields> {
     serde_json::from_str::<Entries<Box<RawValue>>>(text)
         .ok()
         .map(|entries| fields_of(entries.0))
 }
 
-fn set_field(fields: &mut Fields, key: &str, value: String) {
+pub(crate) fn set_field(fields: &mut Fields, key: &str, value: String) {
     match fields.iter_mut().find(|(name, _)| name == key) {
         Some(field) => field.1 = value,
         None => fields.push((key.to_string(), value)),
     }
 }
 
-fn field<'a>(fields: &'a Fields, key: &str) -> Option<&'a String> {
+pub(crate) fn field<'a>(fields: &'a Fields, key: &str) -> Option<&'a String> {
     fields
         .iter()
         .find(|(name, _)| name == key)
@@ -356,7 +356,7 @@ fn recorded_trace(trace: &Path, checkout: Option<&Path>) -> Result<String, Strin
 }
 
 /// Write `contents` to `<path>.<pid>.tmp`, then rename it over `path`.
-fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
     let pending = path.with_file_name(format!("{}.{}.tmp", file_name(path), process::id()));
     let result = fs::write(&pending, contents).and_then(|()| fs::rename(&pending, path));
     result.map_err(|error| {
@@ -366,7 +366,7 @@ fn write_atomically(path: &Path, contents: &[u8]) -> Result<(), String> {
 }
 
 /// Hold the sidecar lock Python's registration takes, for up to `LOCK_TIMEOUT`.
-fn lock_store(store: &Path) -> Result<File, String> {
+pub(crate) fn lock_store(store: &Path) -> Result<File, String> {
     let path = store.with_file_name(format!("{}.lock", file_name(store)));
     let lock = OpenOptions::new()
         .create(true)
