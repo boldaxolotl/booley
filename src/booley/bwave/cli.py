@@ -490,7 +490,7 @@ def cmd_query(args: argparse.Namespace) -> None:
 
     extract = _bwave_cmd()
 
-    # --grep shortcut: list filtered by pattern (wrapper-only sugar)
+    # --grep shortcut: list filtered by pattern (the native binary has the same shortcut)
     if extra[0] not in _V02_CONSUMER_SUBCOMMANDS:
         grep_idx = _find_grep_flag_index(extra)
         if grep_idx is not None:

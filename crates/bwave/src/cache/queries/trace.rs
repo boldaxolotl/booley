@@ -165,7 +165,7 @@ pub(in crate::cache) fn signal_result(
         let mut held: Vec<_> = matched
             .iter()
             .enumerate()
-            .take(cfg.max_lines + 1)
+            .take(cfg.max_lines.saturating_add(1))
             .map(|(index, &signal)| {
                 let value = if sync {
                     grid.value(&data[index], position)
