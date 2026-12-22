@@ -131,16 +131,17 @@
       `dont_touch`, timing exceptions, and characterized metastability support>
 -->
 
-<!-- Triggered by: commercial EDA (the scan's `eda_tools` names `vivado`,
-     `synth_design` or `synth_ip`, a `.core` Target's `tool` is `vivado`, Part A
-     finds another commercial-EDA flow by hand, or row 1 enables `fpga`).
+<!-- Triggered by: commercial EDA (a build script, Makefile, CI job or TCL
+     file names `vivado`, `synth_design` or `synth_ip`, a `.core` Target's
+     `tool` is `vivado`, Part A finds another commercial-EDA flow by hand, or
+     row 1 enables `fpga`).
      Add this row to the decision table.
 
 | 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
 -->
 
-<!-- Triggered by: built inputs (the scan's `firmware` is non-empty, or a test
-     input is built from source or staged data). Add this row to the decision
+<!-- Triggered by: built inputs (a test input is built from source, staged
+     data, or firmware the testbench loads). Add this row to the decision
      table.
 
 | 8 | Which data files or prebuilt artifacts do tests need? | Make vectors and firmware available reproducibly so missing inputs cannot masquerade as a design failure. | Data files / built artifacts |  |  |  |  |  |

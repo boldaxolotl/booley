@@ -39,15 +39,9 @@ from booley.runtime.images import (
 from booley.runtime.images import Intent as ImageLifecycleIntent
 from booley.runtime.images import Status as ImageLifecycleStatus
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
+from booley.runtime.sandbox_resources import RUNTIME_MARKER_FIX
 
 _CONTAINER_CLI = "doc" + "ker"
-
-# Both runtime-marker failures share one fix: the marker is baked by
-# the sandbox image build, and the derived-image drift gotcha means the base
-# rebuild alone silently leaves per-project images stale.
-RUNTIME_MARKER_FIX = (
-    f"the image predates the Sandbox runtime marker; recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
-)
 
 
 @dataclass(frozen=True, slots=True)

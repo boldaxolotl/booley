@@ -192,6 +192,32 @@ function removeRowsFromSelection(sel, picked) {
   const groups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter(stays) })).filter((g) => g.rows.length > 0);
   return { ok: true, reason, selection: { ...sel, rows, groups } };
 }
+// Moves each picked row one line up (dir -1) or down (+1) in the view's lines: top-level rows, then each
+// group's name line and rows. A row that swaps with a name line crosses that group's edge. Returns null at an edge.
+function moveRowsInSelection(sel, picked, dir) {
+  const lines = [];
+  let flat = 0;
+  for (const row of sel.rows || []) lines.push({ row, moved: picked.has(flat++) });
+  for (const g of sel.groups || []) {
+    lines.push({ group: g });
+    for (const row of g.rows) lines.push({ row, moved: picked.has(flat++) });
+  }
+  const order = lines.flatMap((l, i) => (l.moved ? [i] : []));
+  if (dir > 0) order.reverse();
+  for (const i of order) {
+    if (i + dir < 0 || i + dir >= lines.length) return null;
+    [lines[i], lines[i + dir]] = [lines[i + dir], lines[i]];
+  }
+  const rows = [], groups = [], moved = new Set();
+  let into = rows, n = 0;
+  for (const l of lines) {
+    if (l.group) { groups.push({ ...l.group, rows: (into = []) }); continue; }
+    into.push(l.row);
+    if (l.moved) moved.add(n);
+    n += 1;
+  }
+  return { selection: { ...sel, rows, groups: groups.filter((g) => g.rows.length > 0) }, picked: moved };
+}
 const signalDisplayName = (signalName, scopePath) => (scopePath && signalName.startsWith(`${scopePath}.`) ? signalName.slice(scopePath.length + 1) : signalName);
 function filterLoadedScopes(scopeCache, query) {
   const q = String(query || '').trim().toLowerCase();
@@ -608,12 +634,13 @@ const SHORTCUTS = [
   { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
   { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
   { gesture: 'Right-click a row name', does: 'Open the row menu' },
+  { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Cancel a zoom drag, close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
 const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
-const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→' };
+const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓' };
 function createShortcutHelp(controlsEl) {
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
   const label = 'Keyboard and mouse shortcuts';
@@ -623,7 +650,7 @@ function createShortcutHelp(controlsEl) {
   pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', label);
   pop.replaceChildren(...SHORTCUTS.map((entry) => {
     const how = mk('span', { className: 'wave-help-how' });
-    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: KEY_LABELS[k] || k }); kbd.dataset.key = k; return kbd; }));
+    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: (entry.alt ? 'Alt+' : '') + (KEY_LABELS[k] || k) }); kbd.dataset.key = k; return kbd; }));
     else how.textContent = entry.gesture;
     const row = mk('div', { className: 'wave-help-row' });
     row.replaceChildren(how, mk('span', { className: 'wave-help-does', textContent: entry.does }));
@@ -818,6 +845,8 @@ function boot() {
   };
   menuItem('wave-row-previous', 'Previous edge', () => jumpToChange('previous'));
   menuItem('wave-row-next', 'Next edge', () => jumpToChange('next'));
+  menuItem('wave-row-move-up', 'Move up', () => movePickedRows(-1));
+  menuItem('wave-row-move-down', 'Move down', () => movePickedRows(1));
   menuItem('wave-row-remove', 'Remove', () => removePickedRows());
   document.querySelector('.wave-main').appendChild(menuEl);
   // Markers are page state, not part of the selection, so an edit made while a window request is in flight survives its answer.
@@ -849,6 +878,14 @@ function boot() {
     picker.showMsg('');
     applySelection(res.selection);
     rowNotice = res.reason; // after applySelection, which clears the previous notice
+  }
+  function movePickedRows(dir) {
+    const picked = pickedRows();
+    menuEl.hidden = true;
+    const res = picked.size ? moveRowsInSelection(selection, picked, dir) : null;
+    if (!res) return;
+    applySelection(res.selection);
+    rowPick = { seq: selSeq, rows: res.picked, anchor: null };
   }
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
@@ -1023,6 +1060,7 @@ function boot() {
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
     jump: (direction) => jumpToChange(direction),
+    moveRows: (dir) => movePickedRows(dir),
     // Escape closes the topmost layer only: a zoom drag first, then the help, then the Marker menu, then the row selection.
     escape: () => { if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true; else clearRows(); },
     toggleHelp: () => help.toggle(),
@@ -1351,8 +1389,8 @@ function boot() {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
   };
   window.addEventListener('keydown', (e) => {
-    if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
-    const entry = SHORTCUTS.find((x) => x.keys?.includes(e.key));
+    if (!isReady() || e.ctrlKey || e.metaKey) return;
+    const entry = SHORTCUTS.find((x) => x.keys?.includes(e.key) && Boolean(x.alt) === e.altKey);
     if (!entry || (!entry.whileTyping && isTyping(e.target))) return;
     // A key that also works while typing keeps the browser's own handling (Escape clears a search box).
     if (!entry.whileTyping) e.preventDefault();

@@ -14,8 +14,7 @@ https://booley.dev/docs/install/ (host doc, not shipped), followed by Project
 Initialization with `booley init` in SETUP.md (host doc, not shipped); they
 deploy this skill and prepare the Project before this design-aware work begins.
 
-The model is **plan-first**: Step 0 starts from `booley setup scan`, gathers
-feasibility evidence and every
+The model is **plan-first**: Step 0 gathers feasibility evidence and every
 decision the later steps need, refines them in a grilling session, and writes
 them to `.booley/common/SETUP-PLAN.md` for approval. Execution then runs
 **gate-free**: no step stops to ask about anything the plan already decided.
@@ -54,10 +53,10 @@ testbench style guides live.
 
 | Ref | Load when | Steps |
 | --- | --- | --- |
-| `refs/cocotb.md` | `booley setup scan` lists a `cocotb` testbench, Step 0 finds one by hand (a Python test module that imports `cocotb`), or row 4 is `cocotb` or `mixed` | 0, 2 |
-| `refs/synth.md` | Step 0: the scan's `native_synthesis` is non-empty or a `.core` Target's `tool` is `yosys`, `openroad`, or `vivado`, Part A finds a candidate synthesis flow by hand (a native ASIC or FPGA synthesis script, Makefile or CI target, or TCL flow), or the user asks for `synth` or `fpga`; read its Step 0 section **before** writing those verdicts, and again on a later opt-in. Steps 2 and 4: row 1 enables `synth` or `fpga` | 0, 2, 4 |
-| `refs/commercial-eda.md` | Step 0: the scan's `eda_tools` names `vivado`, `synth_design`, or `synth_ip`, a `.core` Target's `tool` is `vivado`, the repository's flows otherwise use a commercial EDA tool, or the user asks for `fpga`; read before the `fpga` verdict. Later Steps: row 14 selects host-provisioned EDA | 0, 2, 4 |
-| `refs/firmware-builds.md` | The scan's `firmware` is non-empty, or a simulation input is built from source (CPU firmware, a `$readmemh` image, generated RTL), or a Test needs a non-RTL build step before it runs | 0, 2 |
+| `refs/cocotb.md` | Step 0 finds a Python test module that imports `cocotb`, or row 4 is `cocotb` or `mixed` | 0, 2 |
+| `refs/synth.md` | Step 0: a `.core` Target's `tool` is `yosys`, `openroad`, or `vivado`, Part A finds a candidate synthesis flow by hand (a native ASIC or FPGA synthesis script, Makefile or CI target, or TCL flow), or the user asks for `synth` or `fpga`; read its Step 0 section **before** writing those verdicts, and again on a later opt-in. Steps 2 and 4: row 1 enables `synth` or `fpga` | 0, 2, 4 |
+| `refs/commercial-eda.md` | Step 0: a build script, Makefile, CI job or TCL file names `vivado`, `synth_design`, or `synth_ip`, a `.core` Target's `tool` is `vivado`, the repository's flows otherwise use a commercial EDA tool, or the user asks for `fpga`; read before the `fpga` verdict. Later Steps: row 14 selects host-provisioned EDA | 0, 2, 4 |
+| `refs/firmware-builds.md` | A simulation input is built from source (CPU firmware, a `$readmemh` image, generated RTL), or a Test needs a non-RTL build step before it runs | 0, 2 |
 | `refs/reporting.md` | `Report: true` in `SETUP-PLAN.md` (`--report`, or Step 6 selected) | all |
 
 ## The plan file

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from booley.harness import doctor
+from booley.runtime import sandbox_resources as owner
 from booley.runtime.images import project_image as pi
 
 _GIB = 1024**3
@@ -36,4 +36,4 @@ def fake_sandbox_meminfo(
     meminfo.write_bytes(
         f"MemTotal: {memory_gib * kib} kB\nSwapTotal: {swap_gib * kib} kB\n".encode()
     )
-    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)  # boundary: the host's /proc/meminfo
+    monkeypatch.setattr(owner, "_PROC_MEMINFO", meminfo)  # boundary: the host's /proc/meminfo

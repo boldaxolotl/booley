@@ -140,6 +140,8 @@ def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
             for removed in ["mcp-tool", "link-guidance", "tool", "chat"]
         ),
         pytest.param(["feedback"], "invalid choice", id="removed-feedback"),
+        pytest.param(["setup"], "invalid choice", id="removed-setup"),
+        pytest.param(["setup", "scan"], "invalid choice", id="removed-setup-scan"),
         pytest.param(
             ["init", "--scaffold", "demo", "--stealth"],
             "unrecognized arguments: --stealth",

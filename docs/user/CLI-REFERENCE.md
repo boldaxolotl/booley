@@ -27,7 +27,6 @@ in the wrong place stops and prints how to run it in the right one.
 | [`booley help`](#booley-help) | Host or Sandbox | Show top-level help and exit (same as --help) |
 | [`booley init`](#booley-init) | Host or Sandbox | Set up a Booley project (in a Sandbox: Project files only) |
 | [`booley resources`](#booley-resources) | Host or Sandbox | Show measured peak memory and run time per Target and Job phase |
-| [`booley setup`](#booley-setup) | Host or Sandbox | Inspect a repository for Project Setup |
 | [`booley targets`](#booley-targets) | Host or Sandbox | List or filter .core Targets; full detail resolution requires the Sandbox |
 | [`booley auth`](#booley-auth) | Host | Store an API key for Codex or report agent auth status |
 | [`booley bootstrap`](#booley-bootstrap) | Host | Prepare reusable Booley host resources |
@@ -136,14 +135,11 @@ booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
 booley targets                    # list Targets
 booley targets <name>             # one Target in detail (Sandbox)
 booley resources                  # peak memory and run time per Target and Job phase
-booley setup scan                 # list Project Setup candidates in this Git repository as JSON
 ```
 
 Targets are explained in [TARGETS.md](TARGETS.md), resource history in
 [Job resource history](CONFIG.md#job-resource-history), the coverage
-listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points),
-and the repository scan in
-[See what Booley finds in a repository](SETUP.md#see-what-booley-finds-in-a-repository).
+listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 
 ### Projects on this machine · host
 
@@ -454,14 +450,6 @@ Show top-level help and exit (same as --help)
 | Option | Description |
 |---|---|
 | `--json` | Machine-readable statistics |
-
-### `booley setup`
-
-Inspect a repository for Project Setup
-
-### `booley setup scan`
-
-Print Project Setup candidates from this Git repository's files as JSON
 
 ### `booley targets`
 
