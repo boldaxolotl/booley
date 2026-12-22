@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit import target_metadata_inspection
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
@@ -26,6 +25,9 @@ def _target(name: str, options: str, flow: str = "generic") -> str:
 
 
 def _inspect(root: Path, targets: tuple[TargetHandle, ...] | None = None) -> DiagnosticReport:
+    # Imported here so a missing owner fails the test body, not collection.
+    from booley.audit import target_metadata_inspection
+
     if targets is None:
         first: dict[str, TargetHandle] = {}
         for handle in TargetCatalog.build(root).list(include_rejected=True):

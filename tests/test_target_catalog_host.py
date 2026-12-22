@@ -8,7 +8,6 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import Severity
-from booley.flows.sim import setup_inspection
 from booley.fusesoc import core_discovery
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import require_symlinks, symlink_or_skip
@@ -89,6 +88,9 @@ def test_catalog_restores_tb_tags_across_symlinks(
     assert inspection.inputs[1].tags == (("other", "tb") if strip_tags else ("tb",))
     assert inspection.inputs[1].attributes["copyto"] == "copied/tb.sv"
     assert all(item.file_type == "systemVerilogSource" for item in inspection.inputs)
+    # Imported here so a missing owner fails the test body, not collection.
+    from booley.flows.sim import setup_inspection
+
     report = setup_inspection.inspect_sim_target_setup(
         setup_inspection.SimTargetSetupRequest(root, (catalog.select("sim_dut"),))
     )

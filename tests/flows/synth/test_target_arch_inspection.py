@@ -5,7 +5,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.flows.synth import target_arch_inspection
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 
@@ -34,6 +33,9 @@ targets:
 
 
 def _inspect(targets: tuple[TargetHandle, ...]) -> DiagnosticReport:
+    # Imported here so a missing owner fails the test body, not collection.
+    from booley.flows.synth import target_arch_inspection
+
     return target_arch_inspection.inspect_yosys_target_arch(
         target_arch_inspection.YosysTargetArchRequest(targets)
     )
