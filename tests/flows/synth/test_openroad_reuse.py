@@ -949,3 +949,30 @@ def test_slot_and_identity_serve_another_tool(bench: Bench, tmp_path: Path) -> N
         for p in restored.rglob("*")
         if p.is_file()
     } == {"yosys.log": "log", "synth_dut.v": "netlist", "reports/stat.txt": "stat"}
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("absent", "Reuse declined: absent is not on PATH"),
+        ("script", "is not an ELF binary"),
+        ("false", "Reuse declined: cannot identify false:"),
+    ],
+)
+def test_identity_declines_a_tool_it_cannot_identify(
+    bench: Bench, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    # bench supplies the Sandbox image environment, so only the tool can decline.
+    (tmp_path / "bin" / "script").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / "bin" / "script").chmod(0o755)
+    # An ELF whose version probe exits non-zero.
+    shutil.copyfile(
+        Path(shutil.which("false") or "/bin/false").resolve(), tmp_path / "bin" / "false"
+    )
+    (tmp_path / "bin" / "false").chmod(0o755)
+
+    with caplog.at_level("INFO", logger=openroad_reuse.logger.name):
+        identity = openroad_reuse.sandbox_identity(name, "-V")
+
+    assert identity is None
+    assert reason in caplog.text
