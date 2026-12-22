@@ -55,7 +55,6 @@ from .codec import (
     reads_simulation_record_documents,
 )
 from .coordinator import WorkExecutionRequest
-from .manifest_view import SimulationRecordManifestView
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -193,7 +192,7 @@ class SharedBuildMemo(Generic[_StateT]):
         A resuming invocation adopts the build any earlier invocation of the record settled.
         """
         variant_id = cast(str, request.work_item["build_variant_id"])
-        scope_id = SimulationRecordManifestView(request.manifest).origin_invocation_id
+        scope_id = request.manifest.origin_invocation_id
         key = (request.bundle_store.root, variant_id, scope_id)
         with self._lock(key):
             return self._settle_locked(

@@ -830,7 +830,7 @@ def _unit_resume_inputs(states: list[str]) -> tuple[Any, Any]:
         SimpleNamespace(work_item_id=f"w{index}", state=state, result={"bundle_id": None})
         for index, state in enumerate(states)
     ]
-    manifest = SimpleNamespace(document={"work_items": items})
+    manifest = SimulationRecordManifest({"work_items": items})
     return manifest, SimpleNamespace(items=recovery_items, document={})
 
 
