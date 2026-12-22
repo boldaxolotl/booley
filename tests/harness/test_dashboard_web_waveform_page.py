@@ -1980,6 +1980,8 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
         {"drag": {"fromX": 200, "fromY": 60, "toX": 0}},
         {"clickCanvas": {"x": 40, "y": 60, "shiftKey": True}},
         {"release": win},
+        {"clickCanvas": {"x": 40, "y": 10, "shiftKey": True}},
+        {"drag": {"fromX": 40, "fromY": 10, "toX": 0, "shiftKey": True}},
     ]
     scenario = _marker_scenario(
         world,
@@ -2012,6 +2014,35 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
         "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 -40 ns"
     ]  # fmt: skip
     assert views[6]["fetchCount"] == views[5]["fetchCount"] and _count(out, point) == 1
+    # Shift on a flag neither places a Marker nor moves it: a click does nothing, a drag pans.
+    assert (
+        _marker_times(views[8]) == _marker_times(views[7])
+        and views[8]["range"] == views[7]["range"]
+    )
+    assert (
+        views[8]["cursorText"] == views[7]["cursorText"]
+        and views[8]["fetchCount"] == views[7]["fetchCount"]
+    )
+    assert _marker_times(views[9]) == _marker_times(views[7])
+    assert (
+        views[9]["range"] != views[8]["range"]
+        and views[9]["fetchCount"] == views[8]["fetchCount"] + 1
+    )
+
+
+def test_wide_shared_flag_keeps_every_marker_draggable(world, tmp_path):
+    markers = "&cursor=0&marker=a:50&marker=" + "w" * 100 + ":50&marker=z:50"
+    steps: list[Any] = [
+        {"drag": {"fromX": 6, "fromY": 10, "toX": 100}},
+        {"drag": {"fromX": 394, "fromY": 10, "toX": 200}},
+    ]
+    with wf._client(world) as client:
+        scenario = _marker_scenario(world, markers, steps)
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    v = out["views"]
+    assert v[1]["markerTimes"][0]["text"] == "a +25 ns"
+    assert v[2]["markerTimes"][2]["text"] == "z +50 ns"
+    assert v[2]["range"] == v[0]["range"] and v[2]["fetchCount"] == v[0]["fetchCount"]
 
 
 def test_marker_flags_move_and_remove_each_marker_and_the_link_reopens_them(world, tmp_path):

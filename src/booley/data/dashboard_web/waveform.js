@@ -327,8 +327,9 @@ function buildFlags(markers, width, measure) {
   for (const m of markers) (byTick.get(m.tick) || byTick.set(m.tick, []).get(m.tick)).push(m);
   return [...byTick.values()].map((group) => {
     const label = group.map((m) => m.name).join(', '), textW = measure(label), boxW = Math.min(width - 4, textW + 8);
-    const x0 = Math.max(2, Math.min(width - boxW - 2, group[0].x - boxW / 2)), textX = x0 + (boxW - textW) / 2;
-    const cuts = group.slice(1).map((_, i) => textX + measure(group.slice(0, i + 1).map((m) => m.name).join(', ')) + measure(', ') / 2);
+    const x0 = Math.max(2, Math.min(width - boxW - 2, group[0].x - boxW / 2)), fit = Math.min(1, (boxW - 8) / textW), textX = x0 + (boxW - textW * fit) / 2;
+    // A label wider than the canvas shrinks its parts in proportion, so every name keeps a share of the flag to grab.
+    const cuts = group.slice(1).map((_, i) => textX + (measure(group.slice(0, i + 1).map((m) => m.name).join(', ')) + measure(', ') / 2) * fit);
     const edges = [x0, ...cuts, x0 + boxW];
     return { tick: group[0].tick, x: group[0].x, label, x0, x1: x0 + boxW, parts: group.map((m, i) => ({ index: m.index, name: m.name, x0: edges[i], x1: edges[i + 1] })) };
   });
@@ -946,7 +947,7 @@ function boot() {
     zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
-    // Escape closes the topmost layer only: the help first, then the row selection.
+    // Escape closes the topmost layer only: the help first, then the Marker menu, then the row selection.
     escape: () => { if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true; else clearRows(); },
     toggleHelp: () => help.toggle(),
   };
@@ -1042,6 +1043,7 @@ function boot() {
     }
   }
   const endDrag = (pid) => {
+    // Clear the drag first: releasing capture can fire lostpointercapture synchronously, which must not finish it again.
     drag = null; delete canvasEl.dataset.dragging;
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
   };
@@ -1111,9 +1113,9 @@ function boot() {
     if (!isReady() || e.button !== 0) return;
     markerMenuEl.hidden = true;
     const { x, y } = canvasPoint(e), top = flagsAt(shown, x, y).at(-1);
-    drag = top
+    drag = top && !e.shiftKey
       ? { kind: 'marker', index: top.part.index, pointerId: e.pointerId, startX: e.clientX, moved: false }
-      : { kind: 'pan', shift: Boolean(e.shiftKey), pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
+      : { kind: 'pan', shift: Boolean(e.shiftKey), onFlag: Boolean(top), pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
     if (canvasEl.setPointerCapture) canvasEl.setPointerCapture(e.pointerId);
   });
   window.addEventListener('pointermove', (e) => {
@@ -1131,7 +1133,7 @@ function boot() {
     const done = drag;
     endDrag(e.pointerId);
     if (done.kind === 'marker') { if (done.moved) viewChanged(); return; }
-    if (!ended || done.moved || !isReady()) return;
+    if (!ended || done.moved || done.onFlag || !isReady()) return;
     const tick = tickAt(e);
     if (done.shift) { setMarkers([...markers, { name: nextMarkerName(markers), tick: tick.toString() }]); return; }
     const before = shownViewKey();
