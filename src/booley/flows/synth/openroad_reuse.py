@@ -34,8 +34,8 @@ Keyed, in order:
     ``-Python``. A set ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
 Records 6-9 identify the stage's tool and are computed once per run
-(:func:`sandbox_identity`); 1-5 and 10
-are re-read after OpenROAD so a change during the run stores nothing.
+(:func:`sandbox_identity`); 1-5 and 10 are re-read after OpenROAD so a change
+during the run stores nothing.
 
 Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
 the Flow inserts it into the command it runs, so neither the keyed invocation
