@@ -775,12 +775,10 @@ impl ChainedSignalBuffer {
                 }
             })
             .collect::<Vec<_>>();
-        let mut time_table = Vec::with_capacity(16);
-        write_time_chain_update(&mut time_table, 0, start_time)?;
         Ok(Self {
             start_time,
             end_time: start_time,
-            time_table,
+            time_table: Vec::with_capacity(16),
             time_table_index: 0,
             first_file_section: false,
             value_changes: vec![Vec::new(); states.len()],
