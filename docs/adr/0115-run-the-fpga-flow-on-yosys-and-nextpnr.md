@@ -28,7 +28,8 @@ different constraints, report less, and offer fewer settings than Vivado.
   verdict.
 - **Profiles.** `balanced` runs the tools' defaults. `compact` and
   `max_frequency` are refused for `nextpnr` until flag sets have been measured
-  to move area or Fmax.
+  to move area or Fmax
+  ([#8306](https://github.com/boldaxolotl/booley/issues/8306)).
 - **Out-of-context builds** run on ECP5 with nextpnr's experimental
   out-of-context mode. iCE40 has none, so they are refused there.
 - **Repeatable runs.** Booley fixes and records the placer seed, and pins the
