@@ -64,7 +64,7 @@ native command accepts typed time. For `wave`, the wrapper additionally passes
 each persisted marker as `--marker NAME Nc`, so the native renderer draws its
 label.
 
-Only the wrapper resolves marker names in time arguments today; the native
+Only the wrapper resolves marker names in time arguments; the native
 binary reads typed time. Native `--marker` annotates only the current `wave`
 output.
 

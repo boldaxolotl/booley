@@ -225,7 +225,7 @@ fn now_seconds() -> u64 {
 
 /// A JSON string as Python's `json.dumps` writes it: every non-ASCII character
 /// is a lowercase `\uXXXX` UTF-16 escape.
-pub(crate) fn json_string(text: &str) -> String {
+fn json_string(text: &str) -> String {
     let encoded = serde_json::to_string(text).expect("a string is always JSON");
     let mut out = String::with_capacity(encoded.len());
     let mut units = [0u16; 2];

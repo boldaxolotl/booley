@@ -339,13 +339,21 @@ def test_marker_write_waits_for_a_registration(tmp_path: Path, writer: str) -> N
             deadline = time.monotonic() + hang_guard_s()
             # The writer either finishes (it ignored the lock) or reaches the lock file.
             while child.poll() is None and not _holds_open(child.pid, lock_path):
-                assert time.monotonic() < deadline, "the Marker writer never reached the lock"
+                if time.monotonic() >= deadline:
+                    child.kill()
+                    child.communicate()
+                    pytest.fail("the Marker writer never reached the lock")
                 time.sleep(0.02)
             loaded["late"] = loaded["dut"]
             store.write_text(json.dumps(loaded, indent=2) + "\n", encoding="utf-8", newline="\n")
         finally:
             release_file_lock(lock)
-    _, stderr = child.communicate(timeout=hang_guard_s())
+    try:
+        _, stderr = child.communicate(timeout=hang_guard_s())
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
+        raise
 
     assert child.returncode == 0, stderr
     stored = json.loads(store.read_text(encoding="utf-8"))
