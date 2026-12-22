@@ -127,6 +127,13 @@ enum DocsAction {
     },
 }
 
+/// `list` shows a few hundred names: they fit a caller's output window.
+const LIST_LIMIT_DEFAULT: usize = 400;
+/// Default `--limit` of every other query.
+const QUERY_LIMIT_DEFAULT: usize = 2000;
+/// Largest `--limit` a query on a session (`@ALIAS` or the default entry) keeps.
+const REGISTERED_LIMIT_CAP: usize = 10_000;
+
 // -- Shared option groups -------------------------------------------
 
 /// Global query options — flattened into every query subcommand's args.
@@ -158,8 +165,8 @@ struct GlobalOpts {
     format: String,
 
     /// Max output records/columns (default: 2000)
-    #[arg(long, default_value_t = 2000, value_parser = positive_limit)]
-    limit: usize,
+    #[arg(long, value_parser = positive_limit)]
+    limit: Option<usize>,
 
     #[arg(long, hide = true, allow_hyphen_values = true)]
     wrapper_warning: Vec<String>,
@@ -173,8 +180,19 @@ fn positive_count(value: &str, flag: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{flag} must be a positive integer"))
 }
 
+/// A plain integer too large for `usize` counts as the largest limit, so a
+/// session query caps it like any other stated limit above the cap.
 fn positive_limit(value: &str) -> Result<usize, String> {
-    positive_count(value, "--limit")
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    match value.parse::<usize>() {
+        Err(error)
+            if *error.kind() == std::num::IntErrorKind::PosOverflow
+                && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok(usize::MAX)
+        }
+        _ => positive_count(value, "--limit"),
+    }
 }
 
 fn positive_columns(value: &str) -> Result<usize, String> {
@@ -197,7 +215,7 @@ impl Default for GlobalOpts {
             reset: None,
             with_reset: false,
             format: "text".to_string(),
-            limit: 2000,
+            limit: None,
             wrapper_warning: Vec::new(),
         }
     }
@@ -1276,7 +1294,7 @@ fn run_list(args: ListArgs) {
         &patterns,
         args.tree,
         json_format,
-        g.limit,
+        g.limit.unwrap_or(LIST_LIMIT_DEFAULT),
         &g.wrapper_warning,
     );
 }
@@ -1297,7 +1315,7 @@ fn run_signal(args: SignalArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1368,7 +1386,7 @@ fn run_wave(args: WaveArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         marker_tokens,
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
@@ -1396,7 +1414,7 @@ fn run_value(args: ValueArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1506,7 +1524,7 @@ fn run_find(args: FindArgs) {
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
         time_str: modifiers.time_str,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1548,7 +1566,7 @@ fn run_sample(args: SampleArgs) {
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
         time_str: modifiers.time_str,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1574,7 +1592,7 @@ fn run_diff(args: DiffArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1618,7 +1636,7 @@ fn run_distance(args: DistanceArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1644,7 +1662,7 @@ fn run_stats(args: StatsArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1681,7 +1699,7 @@ fn run_stuck(args: StuckArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1767,41 +1785,110 @@ fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString], alias: bool
         if !token.starts_with('-') || token == "-" {
             return names_a_store(&token, alias);
         }
-        index += 1;
-        let option = match token.strip_prefix("--") {
-            Some(long) if !long.contains('=') => subcommand
-                .get_arguments()
-                .find(|arg| arg.get_long() == Some(long)),
-            Some(_) => None,
-            None if token.chars().count() == 2 => token.chars().nth(1).and_then(|short| {
-                subcommand
-                    .get_arguments()
-                    .find(|arg| arg.get_short() == Some(short))
-            }),
-            None => None,
-        };
-        if let Some(arg) = option.filter(|arg| arg.get_action().takes_values()) {
-            index += arg.get_num_args().map_or(1, |range| range.min_values());
-        }
+        index += 1 + option_value_count(subcommand, &token);
     }
     false
+}
+
+/// How many values the option `token` takes in `subcommand` (0 for a flag, an
+/// `--opt=value` form, or an unknown option).
+fn option_value_count(subcommand: &clap::Command, token: &str) -> usize {
+    let option = match token.strip_prefix("--") {
+        Some(long) if !long.contains('=') => subcommand
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(long)),
+        Some(_) => None,
+        None if token.chars().count() == 2 => token.chars().nth(1).and_then(|short| {
+            subcommand
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(short))
+        }),
+        None => None,
+    };
+    option
+        .filter(|arg| arg.get_action().takes_values())
+        .map_or(0, |arg| {
+            arg.get_num_args().map_or(1, |range| range.min_values())
+        })
+}
+
+/// Rewrite `[@ALIAS | STORE] --grep PATTERN [options]` to
+/// `[@ALIAS] list [STORE] --signals PATTERN [options]`, as the wrapper does.
+/// Only a first token that starts with `-` (after an existing store path, when
+/// no alias is given) is looked at; anything else is left to clap. A pattern that
+/// starts with `-` is rejected by clap, as in the wrapper.
+fn expand_grep(
+    args: &mut Vec<OsString>,
+    at: usize,
+    alias: Option<&str>,
+    command: &mut clap::Command,
+) {
+    let text = |args: &[OsString], index: usize| -> Option<String> {
+        args.get(index)?.to_str().map(str::to_string)
+    };
+    let store = alias.is_none()
+        && text(args, at).is_some_and(|first| {
+            !first.starts_with('-') && !first.is_empty() && Path::new(&first).exists()
+        });
+    let options = at + usize::from(store);
+    if !text(args, options).is_some_and(|first| first.starts_with('-') && first != "--") {
+        return;
+    }
+    command.build();
+    let Some(list) = command.find_subcommand("list") else {
+        return;
+    };
+    let mut index = options;
+    while let Some(token) = text(args, index) {
+        if token == "--" {
+            return;
+        }
+        if token == "--grep" {
+            break;
+        }
+        index += 1 + option_value_count(list, &token);
+    }
+    if text(args, index).is_none() {
+        return;
+    }
+    let Some(pattern) = args.get(index + 1).cloned() else {
+        if !store {
+            // The wrapper resolves the trace first, so a bad alias exits 1.
+            registered_trace::resolve(alias).unwrap_or_else(|message| {
+                eprintln!("{message}");
+                process::exit(1);
+            });
+        }
+        eprintln!("ERROR: --grep requires a pattern argument");
+        process::exit(2);
+    };
+    args.drain(index..index + 2);
+    args.splice(options..options, [OsString::from("--signals"), pattern]);
+    args.insert(at, OsString::from("list"));
 }
 
 /// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
 /// trace, and `bwave STORE <subcommand>` take its store first, as the wrapper
 /// does: the store lands right after the subcommand, where clap expects it.
-fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -> Vec<OsString> {
+///
+/// The flag is true when the trace came from `@ALIAS` or the default session:
+/// only then does `main` cap the query's `--limit`.
+fn with_registered_trace(
+    mut args: Vec<OsString>,
+    command: &mut clap::Command,
+) -> (Vec<OsString>, bool) {
     let token = |args: &[OsString], index: usize| -> Option<String> {
         args.get(index)?.to_str().map(str::to_string)
     };
     let alias = token(&args, 1).and_then(|first| first.strip_prefix('@').map(str::to_string));
     let at = if alias.is_some() { 2 } else { 1 };
+    expand_grep(&mut args, at, alias.as_deref(), command);
     let Some(subcommand) = token(&args, at) else {
-        return args;
+        return (args, false);
     };
     if alias.is_some() && META_SUBCOMMANDS.contains(&subcommand.as_str()) {
         args.remove(1);
-        return args;
+        return (args, false);
     }
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
         let first_is_store = names_a_store(&subcommand, false)
@@ -1812,10 +1899,10 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         {
             args.swap(1, 2);
         }
-        return args;
+        return (args, false);
     }
     if !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        return args;
+        return (args, false);
     }
     let help = args[at + 1..]
         .iter()
@@ -1846,10 +1933,52 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         args.remove(1);
     }
     match trace {
-        Some(trace) if !explicit => args.insert(2, trace.into_os_string()),
-        _ => {}
+        Some(trace) if !explicit => {
+            args.insert(2, trace.into_os_string());
+            (args, true)
+        }
+        _ => (args, false),
     }
-    args
+}
+
+impl Command {
+    /// The options shared by the query subcommands; none for the others.
+    fn global_mut(&mut self) -> Option<&mut GlobalOpts> {
+        match self {
+            Self::List(a) => Some(&mut a.global),
+            Self::Signal(a) => Some(&mut a.global),
+            Self::Wave(a) => Some(&mut a.global),
+            Self::Value(a) => Some(&mut a.global),
+            Self::Find(a) => Some(&mut a.global),
+            Self::Sample(a) => Some(&mut a.global),
+            Self::Diff(a) => Some(&mut a.global),
+            Self::Distance(a) => Some(&mut a.global),
+            Self::Stats(a) => Some(&mut a.global),
+            Self::Overview(a) => Some(&mut a.global),
+            Self::Stuck(a) => Some(&mut a.global),
+            Self::Build(_)
+            | Self::Register(_)
+            | Self::Markers(_)
+            | Self::Window(_)
+            | Self::Schema
+            | Self::Docs(_)
+            | Self::Skill => None,
+        }
+    }
+}
+
+/// Cap a stated limit on a session query, and say so on stderr and in the
+/// JSON `warnings`, as the wrapper does.
+fn cap_registered_limit(global: &mut GlobalOpts) {
+    if global
+        .limit
+        .is_some_and(|limit| limit > REGISTERED_LIMIT_CAP)
+    {
+        let warning = format!("--limit capped at {REGISTERED_LIMIT_CAP}");
+        eprintln!("{warning}");
+        global.limit = Some(REGISTERED_LIMIT_CAP);
+        global.wrapper_warning.push(warning);
+    }
 }
 
 fn main() {
@@ -1864,9 +1993,17 @@ fn main() {
             })
         });
     }
-    let args = with_registered_trace(std::env::args_os().collect(), &mut command);
-    let cli =
+    command = command.mut_subcommand("list", |sub| {
+        sub.mut_arg("limit", |arg| arg.help("Max names listed (default: 400)"))
+    });
+    let (args, registered) = with_registered_trace(std::env::args_os().collect(), &mut command);
+    let mut cli =
         Cli::from_arg_matches(&command.get_matches_from(args)).unwrap_or_else(|error| error.exit());
+    if registered {
+        if let Some(global) = cli.command.global_mut() {
+            cap_registered_limit(global);
+        }
+    }
     match cli.command {
         Command::Build(a) => run_build(a),
         Command::List(a) => run_list(a),
