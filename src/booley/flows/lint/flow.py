@@ -711,7 +711,6 @@ class LintFlow(BuiltinFlow[LintRequest]):
         ),
         example="booley flow lint --target lint_soc",
     )
-    code_modifying: bool = False
 
     @classmethod
     def job_time_budget_s(cls, arguments: Mapping[str, Any], work_dir: Path | None) -> int:

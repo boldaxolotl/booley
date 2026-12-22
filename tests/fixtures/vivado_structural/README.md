@@ -18,7 +18,9 @@ Recorded with Vivado v2025.2 (64-bit), SW Build 6299465, part
 | Plain, parameterized and nested ring oscillator wrapper | `u_ro0`, `u_ro1`, `u_mid/u_ro` | loop in `ro_wrap` |
 | Accidental loop in the top module | none | loop in `top` |
 | Ring oscillator wrapper inside an outer loop through the top module | `u_ro2` | loop in `ro_wrap` |
-| Outer loop through `u_ro2` and the top module | `u_ro2` and top | loop, no module |
+| Outer loop through `u_ro2` and the top module | `u_ro2` and top | loop in `top` |
+| Ring whose stages are separate instances, one in a generate block | `u_ring` | loop in `ring_ro` |
+| Ring of two sibling instances under the top module | `u_t0`, `u_t1` | loop in `top` |
 | Loop allowed by `allow.xdc`, still an alert after synthesis | `u_al` | loop in `al` |
 | Loop allowed by an RTL attribute | `u_aa` | loop in `al_attr` |
 | Clock gate built from `always_latch` | `u_icg` | latch in `icg` |
@@ -27,11 +29,11 @@ Recorded with Vivado v2025.2 (64-bit), SW Build 6299465, part
 | Latch in the top module | none | latch in `top` |
 | Two nets with two drivers each | none | two `multi_driven` findings in `top` |
 
-The waived modules are `al`, `al_attr`, `icg`, `inc_a`, `prim_lat` and
-`ro_wrap`, plus `absent`, which no module of `design.sv` defines; Vivado
-reports no constraint warning for it. `inc_b` and `mid` are not waived.
-`checks.xdc` disables the loop and multiple-driver checks, which the hook
-still runs.
+The waived modules are `al`, `al_attr`, `icg`, `inc_a`, `prim_lat`,
+`ring_ro` and `ro_wrap`, plus `absent`, which no module of `design.sv`
+defines; Vivado reports no constraint warning for it. `inc_b` and `mid` are
+not waived. `checks.xdc` disables the loop and multiple-driver checks, which
+the hook still runs.
 
 ## Re-recording
 
@@ -47,7 +49,7 @@ Re-record whenever the hook in
    PYTHONPATH=src python -c 'import sys; from pathlib import Path
    from booley.flows.fpga.backends.vivado.structural import enable_structural_trace
    enable_structural_trace(Path(sys.argv[1]), "rec",
-       ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ro_wrap"))' <folder>
+       ("absent", "al", "al_attr", "icg", "inc_a", "prim_lat", "ring_ro", "ro_wrap"))' <folder>
    ```
 
 3. In that folder run `vivado -mode batch -nojournal -source record.tcl`.

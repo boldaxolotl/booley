@@ -9,14 +9,11 @@ reporting) is the production code.
 from __future__ import annotations
 
 import gzip
-import json
 import os
 import shutil
-import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from unittest.mock import patch
 
 import pytest
@@ -30,269 +27,24 @@ from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends import pipeline
 from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import TargetHandle
 from tests.adapter_call_support import adapter_call
-from tests.canned_process_support import canned_command
-from tests.target_test_support import install_lenient_target_catalog, make_target_handle
-
-if TYPE_CHECKING:
-    from booley.flows.base import ChildIo
-
-
-TARGET = "core"
-LOGICAL_TARGET = "core_logical"
-SDC = (
-    "# constraints for dut\n"
-    "create_clock -name clk -period 4.0 [get_ports clk]\n"
-    "set_input_delay 0.5 -clock clk [get_ports {d[*]}]\n"
-    "set_max_fanout 50 [current_design]\n"
-    "set_false_path -from [get_ports a] -to [get_ports b]\n"
-    "set_load 0.1 {a b}\n"
+from tests.flows.synth.stage_reuse_bench import (
+    LOGICAL_TARGET,
+    NETLIST,
+    SDC,
+    TARGET,
+    Bench,
+    make_bench,
 )
-NETLIST = "// netlist v0\nmodule dut(input clk); wire n1; endmodule\n"
-#: A structure check whose two ``check`` runs completed and found nothing.
-CLEAN_STRUCTURE = (
-    "BOOLEY_LATCH_CELLS\nChecking module dut...\nFound and reported 0 problems.\n"
-    "BOOLEY_LOOPS\nFound and reported 0 problems.\n"
-)
-_REAL_CATALOG_BUILD = TargetCatalog.build
-# Per-run fields: when, how long, this run's id and numbered artifact paths.
-_VOLATILE_REPORT_KEYS = {
-    "timestamp",
-    "elapsed_s",
-    "peak_rss_mb",
-    "openroad_reuse",
-    "run_evidence",
-    "artifacts",
-    "provenance",
-}
-
-
-@dataclass
-class Bench:
-    """A scratch Project with a physical and a logical Target, and a fake boundary."""
-
-    root: Path
-    sdc: str = SDC
-    netlist: str = NETLIST
-    argv: list[str] = field(default_factory=list)
-    #: Every boundary command, in order, with its timeout and child I/O.
-    commands: list[list[str]] = field(default_factory=list)
-    timeouts: list[int] = field(default_factory=list)
-    children: list[ChildIo] = field(default_factory=list)
-    openroad_calls: int = 0
-    #: Read the SDC in place in the Project, as an SDC the export leaves in place does.
-    sdc_in_place: bool = False
-    #: Runs after the sv2v stage's file writes when set.
-    on_sv2v: Callable[[], None] | None = None
-    #: Runs after the Yosys stage's file writes when set; may return a result.
-    on_yosys: Callable[[], SubprocessResult | None] | None = None
-    #: Runs in place of the OpenROAD stage's file writes when set; may return a result.
-    on_openroad: Callable[[Path], SubprocessResult | None] | None = None
-    #: Send each stage's result through a real child process and the measured run,
-    #: which writes the resource history record (the flow under run is in ``flow``).
-    measured: bool = False
-    flow: AsicSynthesizeFlow | None = None
-    #: The frontend the resolved Target runs; the planning catalog does not see it.
-    frontend: str = "sv2v"
-
-    @property
-    def lib(self) -> Path:
-        return self.root / "lib"
-
-    @property
-    def slot_root(self) -> Path:
-        return work_root_for(self.root, "synth", TARGET, variant="openroad_reuse")
-
-    def staged_sdc(self, target: str = TARGET) -> Path:
-        return self._build_root(target) / "src" / "dut.sdc"
-
-    def _build_root(self, target: str) -> Path:
-        return work_root_for(self.root, "synth", target) / "dut_0" / "syn"
-
-    def resolve(self, handle: TargetHandle, **_kwargs) -> target_setup.ResolvedTarget:
-        """Stage sources and SDC under the Target work root, as FuseSoC export does."""
-        target = handle.selector
-        build_root = self._build_root(target)
-        (build_root / "src").mkdir(parents=True, exist_ok=True)
-        (build_root / "src" / "dut.sv").write_text("module dut(input clk); endmodule\n")
-        self.staged_sdc(target).write_text(self.sdc)
-        sdc = "src/dut.sdc"
-        if self.sdc_in_place:
-            sdc = str(self.root / "constraints" / "dut.sdc")
-            Path(sdc).parent.mkdir(exist_ok=True)
-            Path(sdc).write_text(self.sdc)
-        mode = "logical" if target == LOGICAL_TARGET else "physical"
-        return target_setup.ResolvedTarget(
-            name=target,
-            vlnv="::dut:0",
-            toplevel="dut",
-            eda_tool="yosys",
-            flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
-            files=(
-                target_setup.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
-                target_setup.ResolvedFile(name=sdc, file_type="SDC"),
-            ),
-            parameters={},
-            build_root=build_root,
-            edam_path=build_root / "dut_0.eda.yml",
-        )
-
-    def boundary(self, cmd: list[str], *, timeout: int, child: ChildIo) -> SubprocessResult:
-        """Emulate a stage command, as a real measured process when ``measured``."""
-        self.commands.append(cmd)
-        self.timeouts.append(timeout)
-        self.children.append(child)
-        result = self._emulate(cmd, child.directory)
-        if not self.measured or self.flow is None or result.returncode == -1:
-            return result  # -1: the command never started, as the real run returns it
-        real = self.flow._execute(canned_command(result))
-        real.dispatched_unix = result.dispatched_unix  # the stale guard sees the bench's files
-        return real
-
-    def _emulate(self, cmd: list[str], build: Path) -> SubprocessResult:
-        """Write what *cmd* leaves in the build dir."""
-        # Stamped before writing: the stale guard stays active while the coarse
-        # file clock cannot make this call's own writes look stale.
-        dispatched = time.time() - 1
-        result = None
-        tool = cmd[0]
-        if tuple(cmd) == STRUCTURE_ARGV:
-            (build / "structure_dut.txt").write_text(CLEAN_STRUCTURE, encoding="utf-8")
-        elif tool == "sv2v":
-            (build / "sv2v.log").write_text("")
-            (build / "sv2v_converted.v").write_text("module dut(input clk); endmodule\n")
-            if self.on_sv2v:
-                self.on_sv2v()
-        elif tool == "yosys":
-            for name, text in {
-                "yosys.log": "Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
-                "stat_dut.txt": "Number of cells: 100\nChip area for top module dut: 6400.0\n",
-                "premap_check_dut.txt": "Found and reported 0 problems.\n",
-                "check_dut.txt": "Found and reported 0 problems.\n",
-                "synth_dut.v": self.netlist,
-                "sta_dut.v": self.netlist,
-            }.items():
-                (build / name).write_text(text)
-            result = self.on_yosys() if self.on_yosys else None
-        else:
-            self.openroad_calls += 1
-            result = self.on_openroad(build) if self.on_openroad else self._openroad(build)
-        result = result or SubprocessResult(returncode=0)
-        result.dispatched_unix = dispatched
-        return result
-
-    def _openroad(self, build: Path) -> SubprocessResult | None:
-        timing = build / "reports" / "timing"
-        if not timing.is_dir():  # the real script writes into it without creating it
-            return SubprocessResult(returncode=1, stdout="no reports/timing\n")
-        # Slack differs per invocation, so a reused result is visibly the producer's.
-        slack = 2.0 + self.openroad_calls / 1000
-        (build / "openroad.log").write_text(
-            f"STA_WORST_SLACK_NS: {slack:.6f}\n"
-            f"STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns={slack:.6f} whs_ns=0.1 setup_same_clock=1\n"
-            "Design area 7000 u^2 50% utilization.\n"
-        )
-        (build / "openroad_dut.v").write_text(self.netlist)
-        (timing / "overall.rpt").write_text(f"slack {slack}\n")
-        (timing / "overall.csv.rpt").write_text(f"a,b,{slack}\n")
-        (timing / "hold.rpt").write_text(f"hold slack {slack}\n")
-        return None
-
-    def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:
-        """One fresh ``booley flow synth`` invocation; returns (outcome, Target report)."""
-        flow = self.flow = AsicSynthesizeFlow()
-        adapter_call(flow).parse_args(
-            [
-                "--target",
-                target,
-                "--work-dir",
-                str(self.root),
-                "--report-dir",
-                str(self.root / "reports"),
-                *self.argv,
-                *argv,
-            ]
-        )
-        # `_execute_boundary` is the faked Sandbox boundary (no OpenROAD on test
-        # hosts). `_run` rather than `execute_cli`: the CLI's Job admission sets the
-        # host's thread share, which the thread-share test below must control.
-        with patch.object(flow, "_execute_boundary", side_effect=self.boundary):
-            outcome = flow._run()
-        report = json.loads((self.root / "reports" / f"synth_{target}.json").read_text())
-        return outcome, report
-
-    def run_fresh(self, *argv: str) -> tuple[object, dict]:
-        """Run and assert OpenROAD ran and nothing was reused."""
-        before = self.openroad_calls
-        outcome, report = self.run(*argv)
-        assert self.openroad_calls == before + 1
-        assert "openroad_reuse" not in report
-        return outcome, report
-
-    def run_hit(self) -> tuple[object, dict]:
-        """Run and assert OpenROAD was reused."""
-        before = self.openroad_calls
-        outcome, report = self.run()
-        assert self.openroad_calls == before
-        assert "openroad_reuse" in report
-        return outcome, report
+from tests.flows.synth.stage_reuse_bench import without_volatile as _without_volatile
 
 
 @pytest.fixture()
 def bench(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Bench:
-    bench = Bench(root=tmp_path)
-    for path, text in {
-        "cell/lib/NangateOpenCellLibrary_typical_ccs.lib": "library (nangate) {}\n",
-        "nangate45/Nangate45_tech.lef": "VERSION 5.8 ;\n",
-        "nangate45/Nangate45_stdcell.lef": "MACRO INV_X1\n",
-        "nangate45/Nangate45.rc": "# rc\nset_layer_rc -layer metal1 -resistance 5.432e-03\n",
-    }.items():
-        (bench.lib / path).parent.mkdir(parents=True, exist_ok=True)
-        (bench.lib / path).write_text(text)
-    # A real ELF stands in for openroad, so ldd and -version succeed; it never runs a stage.
-    (tmp_path / "bin").mkdir()
-    shutil.copyfile(
-        Path(shutil.which("true") or "/bin/true").resolve(), tmp_path / "bin" / "openroad"
-    )
-    (tmp_path / "bin" / "openroad").chmod(0o755)
-    for name in ("sv2v", "yosys"):  # found on PATH, never run
-        (tmp_path / "bin" / name).write_text("#!/bin/sh\n")
-        (tmp_path / "bin" / name).chmod(0o755)
-    monkeypatch.setenv("PATH", f"{tmp_path / 'bin'}:/usr/bin:/bin")
-    monkeypatch.setenv("PRJ_LIB_DIR", str(bench.lib))
-    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    monkeypatch.delenv("BOOLEY_IMAGE_BUILT_AT", raising=False)
-    for name, value in _IMAGE_VALUES.items():
-        monkeypatch.setenv(name, value)
-    (tmp_path / "dpkg-status").write_text("Package: base\n")
-    monkeypatch.setattr(  # boundary: the Sandbox's package database
-        openroad_reuse, "_DPKG_STATUS", tmp_path / "dpkg-status", raising=False
-    )
-    for name in ("BOOLEY_RUN_ID", "LD_PRELOAD", "LD_AUDIT", "RSZ_MT_SLEW_BIAS"):
-        monkeypatch.delenv(name, raising=False)
-    monkeypatch.setenv("BOOLEY_STATE_FILE", str(tmp_path / "state.json"))
-    install_lenient_target_catalog(
-        monkeypatch,
-        real_catalog_build=_REAL_CATALOG_BUILD,
-        fallback_handle=lambda root, selector: make_target_handle(
-            root, selector, flow="generic", eda_tool="yosys", drivable_by=("synth",)
-        ),
-    )
-    # The public handle resolver is the seam where Target resolution is faked.
-    monkeypatch.setattr(target_setup, "resolve_target_handle", bench.resolve)
-    return bench
-
-
-def _without_volatile(value: object) -> object:
-    """*value* with every per-run field removed, at any depth."""
-    if not isinstance(value, dict):
-        return value
-    return {k: _without_volatile(v) for k, v in value.items() if k not in _VOLATILE_REPORT_KEYS}
+    return make_bench(tmp_path, monkeypatch)
 
 
 def test_openroad_gets_the_job_thread_share_without_changing_the_reuse_key(bench: Bench) -> None:
@@ -335,14 +87,6 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     assert (bench.root / second["artifacts"]["timing"] / "hold.rpt").read_text() == (
         bench.root / first["artifacts"]["timing"] / "hold.rpt"
     ).read_text()
-
-
-_IMAGE_VALUES = {
-    "BOOLEY_PAYLOAD_FINGERPRINT": "payload-1",
-    "BOOLEY_VERSION": "1.0.0",
-    "BOOLEY_SOURCE_REVISION": "abc123",
-    "BOOLEY_SANDBOX_FLAVOR": "full",
-}
 
 
 def _append(path: Path, text: str) -> None:
@@ -900,3 +644,79 @@ def test_synth_record_outcome_follows_the_failing_stage(
 
     records = resource_history.load_records(tmp_path)
     assert [r["outcome"] for r in records if r["key"]["phase"] == "synth"] == outcomes
+
+
+def test_slot_and_identity_serve_another_tool(bench: Bench, tmp_path: Path) -> None:
+    # echo prints its argument, so the identity shows which version flag was probed.
+    # The copy keeps its name: a multicall coreutils binary dispatches on it.
+    tool = tmp_path / "tools" / "echo"
+    tool.parent.mkdir()
+    shutil.copyfile(Path(shutil.which("echo") or "/bin/echo").resolve(), tool)
+    tool.chmod(0o755)
+
+    identity = openroad_reuse.sandbox_identity(str(tool), "-V")
+
+    assert identity is not None
+    assert [role for role, _ in identity] == [
+        "echo_identity",
+        "image_identity",
+        "booley_version",
+        "cpu_identity",
+    ]
+    assert identity[0][1].startswith(f"{tool.resolve()}\n-V\n")
+
+    build = tmp_path / "other-build"
+    for name, text in {
+        "yosys.log": "log",
+        "synth_dut.v": "netlist",
+        "reports/stat.txt": "stat",
+        "openroad.log": "not listed",
+    }.items():
+        (build / name).parent.mkdir(parents=True, exist_ok=True)
+        (build / name).write_text(text)
+    key = openroad_reuse.openroad_reuse_key(
+        openroad_reuse.OpenRoadInputs(files=(), texts=identity)
+    )
+    assert key is not None
+    slot = openroad_reuse.ReuseSlot(tmp_path / "slot")
+    producer = openroad_reuse.Producer(run_id="r1", started_at="2026-01-01T00:00:00Z")
+    names = ["yosys.log", "synth_dut.v", "reports/stat.txt"]
+
+    slot.store(key, build, names, producer)
+
+    entry = slot.lookup(key)
+    assert entry is not None
+    restored = tmp_path / "restored"
+    assert slot.restore(entry, restored)
+    assert {
+        p.relative_to(restored).as_posix(): p.read_text()
+        for p in restored.rglob("*")
+        if p.is_file()
+    } == {"yosys.log": "log", "synth_dut.v": "netlist", "reports/stat.txt": "stat"}
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("absent", "Reuse declined: absent is not on PATH"),
+        ("script", "is not an ELF binary"),
+        ("false", "Reuse declined: cannot identify false:"),
+    ],
+)
+def test_identity_declines_a_tool_it_cannot_identify(
+    bench: Bench, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    # bench supplies the Sandbox image environment, so only the tool can decline.
+    (tmp_path / "bin" / "script").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / "bin" / "script").chmod(0o755)
+    # An ELF whose version probe exits non-zero.
+    shutil.copyfile(
+        Path(shutil.which("false") or "/bin/false").resolve(), tmp_path / "bin" / "false"
+    )
+    (tmp_path / "bin" / "false").chmod(0o755)
+
+    with caplog.at_level("INFO", logger=openroad_reuse.logger.name):
+        identity = openroad_reuse.sandbox_identity(name, "-V")
+
+    assert identity is None
+    assert reason in caplog.text

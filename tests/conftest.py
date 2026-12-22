@@ -367,12 +367,33 @@ def _native_source_test_binary(
 
         # Wrapper first, so its first import binds the real resolver (#5931).
         monkeypatch.setattr(
-            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+            "booley.bwave.native_query.native_bwave_binary", lambda: require_exact_binary(binary)
         )
         monkeypatch.setattr(
             "booley.runtime.paths.native_bwave_binary",
             lambda: binary if binary.is_file() else None,
         )
+
+
+@pytest.fixture
+def real_store_check() -> None:
+    """Opt out of ``_native_store_check``: the test supplies the verdict command."""
+
+
+@pytest.fixture(autouse=True)
+def _native_store_check(request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch) -> None:
+    if (
+        request.node.get_closest_marker("native_bwave")
+        or "real_store_check" in request.fixturenames
+    ):
+        return
+    from tests.bwave.native_binary import fixture_store_structure
+
+    monkeypatch.setattr(
+        "booley.bwave.waveform_store._native_structure",
+        fixture_store_structure,  # boundary: native B-Wave verdict command
+        raising=False,  # a base without the boundary still collects these tests
+    )
 
 
 @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -773,6 +794,13 @@ def _fresh_target_catalogs(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     # private: autouse isolation of the process-wide Target catalog cache.
     monkeypatch.setattr(TargetCatalog, "_cache", {})
+
+
+@pytest.fixture(autouse=True)
+def _fresh_image_t3_policies() -> None:
+    issuance = sys.modules.get("booley.runtime.session.session_issuance")
+    if issuance is not None:  # private: no production entry point forgets the memo
+        getattr(issuance, "_IMAGE_T3_POLICIES", {}).clear()
 
 
 @pytest.fixture(autouse=True)

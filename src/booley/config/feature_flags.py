@@ -36,6 +36,12 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
     FeatureFlag(
         "reviewed-commits", "booley review: Declared Reviews of a commit and its Review Runs", 3064
     ),
+    FeatureFlag(
+        "synth-yosys-reuse",
+        "booley flow synth: skip Yosys when nothing it reads changed since the Target's last run"
+        " (sv2v frontend)",
+        8060,
+    ),
 )
 
 

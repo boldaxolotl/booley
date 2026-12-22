@@ -14,6 +14,7 @@ if _SCRIPTS_DIR not in sys.path:
 
 from test_profiles import BWAVE_BUILD, native_test_binary
 
+from booley.bwave.waveform_store import StoreStructure
 from tests.path_tool_fake import PathToolFake
 
 
@@ -50,6 +51,24 @@ def fake_native_binary(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return fake
 
 
+def fixture_store_structure(path: Path) -> tuple[StoreStructure, str]:
+    """Stand-in for ``bwave inspect``, keyed to the shared fixture stores."""
+    from tests.conftest import FST_HEADER_BYTES
+
+    if not path.exists():
+        return StoreStructure.MISSING, ""
+    if not path.is_file():
+        return StoreStructure.NOT_REGULAR, ""
+    content = path.read_bytes()
+    if len(content) < 16:
+        return StoreStructure.TOO_SMALL, ""
+    if not content.startswith(FST_HEADER_BYTES):
+        return StoreStructure.MALFORMED, ""
+    return (
+        StoreStructure.NO_VALUE_CHANGES if content == FST_HEADER_BYTES else StoreStructure.VIABLE
+    ), ""
+
+
 _VCD_BUILD = """\
 if "$enddefinitions" not in text:
     stderr, returncode, output = "fake bwave: no VCD header\\n", 1, None
@@ -80,14 +99,14 @@ def main() -> None:
     args, remaining = parser.parse_known_args()
     sys.argv[1:] = remaining
 
-    from booley.bwave import cli
+    from booley.bwave import cli, native_query
     from booley.runtime import paths
 
     def resolve() -> Path:
         return require_exact_binary(args.binary)
 
     paths.native_bwave_binary = resolve
-    cli.native_bwave_binary = resolve
+    native_query.native_bwave_binary = resolve
     try:
         cli.main()
     except FileNotFoundError as error:

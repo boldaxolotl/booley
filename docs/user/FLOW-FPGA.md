@@ -115,18 +115,22 @@ itself, not an estimate. A latch or combinational loop that no
 
 FPGA builds read the same `[[synth_waivers]]` list as
 [synthesis](FLOW-SYNTH.md#synth-waivers), with the same rules: a waiver
-names a module and accepts its latches or its loops, a loop passes only when
-all its cells sit in one instance of a waived module, and a multi-driven net
-always fails. Keep each intentional latch or loop in a wrapper module that
-holds nothing else.
+names a module and accepts its latches or its loops, a loop belongs to the
+deepest instance that holds all its cells and passes when that instance's
+module is waived, and a multi-driven net always fails. Keep each intentional
+latch or loop in a wrapper module that holds nothing else. To waive a ring
+whose stages must be separate instances, waive the wrapper that holds only
+those instances, not the stage modules; the
+[synth example](FLOW-SYNTH.md#synth-waivers) shows one.
 
 An FPGA build judges the netlist Vivado synthesizes, not the RTL as written:
 
 - Booley keeps each waived module as its own block through synthesis, so
   Vivado does not optimize across its boundary.
 - Vivado can flatten unwaived modules into the top module, so a combinational
-  loop in a leaf module may be reported against the top module. For a loop
-  reported against the top module, Booley omits the ready-to-paste
+  loop in a leaf module may be reported against the top module, as may a
+  loop through several instances directly under it. For a loop reported
+  against the top module, Booley omits the ready-to-paste
   `[[synth_waivers]]` entry so you do not waive loops across the top module;
   waive the wrapper module instead (or ask the agent to run synthesis to see
   which module holds it).

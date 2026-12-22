@@ -115,7 +115,11 @@ def test_report_rows_list_waived_failing_and_unused():
         StructuralFinding(loop, "ro_wrap", "u_r0", instances=(("u_r0", "ro_wrap"),)),
         StructuralFinding(latch, "plat", signal="q"),
         StructuralFinding(latch, "plat", signal="r"),
-        StructuralFinding(loop, None, instances=(("u_i0", "inv"), ("u_i1", "inv"))),
+        StructuralFinding(loop, "dut", "", instances=(("u_i0", "inv"), ("u_i1", "inv"))),
+        StructuralFinding(loop, "dut", "", instances=(("u_j0", "inv"), ("u_j1", "inv"))),
+        StructuralFinding(
+            loop, "ring_ro", "u_ring", instances=(("u_ring.a", "inv"), ("u_ring.b", "nand2"))
+        ),
         StructuralFinding(loop, None, instances=(("", "dut"), (None, None))),
         StructuralFinding(latch, None),
         StructuralFinding(StructuralFindingKind.MULTI_DRIVEN, "icg_wrap", signal="gclk"),
@@ -136,7 +140,22 @@ def test_report_rows_list_waived_failing_and_unused():
         ),
         # One entry per module and kind waives every finding of that pair.
         ("CRITICAL", "latch in plat: r"),
-        ("CRITICAL", "comb_loop in unattributed: u_i0 (inv), u_i1 (inv)"),
+        (
+            "CRITICAL",
+            "comb_loop in dut (top): u_i0 (inv), u_i1 (inv)\n"
+            "    Put an intentional loop in a dedicated wrapper module that holds nothing else, "
+            "and name it in [[synth_waivers]].",
+        ),
+        # The hint is offered once, and never stands in for a waiver entry.
+        ("CRITICAL", "comb_loop in dut (top): u_j0 (inv), u_j1 (inv)"),
+        (
+            "CRITICAL",
+            "comb_loop in ring_ro (u_ring): u_ring.a (inv), u_ring.b (nand2)\n"
+            "    [[synth_waivers]]\n"
+            '    module = "ring_ro"\n'
+            '    kind = "comb_loop"\n'
+            '    reason = "TODO: why ring_ro holds this comb_loop on purpose"',
+        ),
         ("CRITICAL", "comb_loop in unattributed: top (dut), untraced"),
         ("CRITICAL", "latch in unattributed"),
         ("CRITICAL", "multi_driven in icg_wrap: gclk"),

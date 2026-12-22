@@ -115,7 +115,7 @@ def test_synth_waivers_documented_per_flow() -> None:
     for phrase in (
         "[[synth_waivers]]",
         "comb_loop",
-        "one instance",
+        "deepest instance",
         "multi-driven net",
         "wrapper module",
     ):
@@ -200,7 +200,7 @@ def test_coverage_card_example_matches_rendered_card(tmp_path: Path) -> None:
         aggregate_grade="pass",
         coverage_reference={},
         observations=(),
-        acceptance_facts=SimpleNamespace(document={"campaign_id": "…"}),
+        simulation_record_id="…",
     )
 
     rendered = _simulation_record_report_lines(

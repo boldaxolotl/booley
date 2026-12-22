@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import dataclasses
 from collections.abc import Iterable, Mapping, Sequence
-from pathlib import Path
 from typing import Any, cast
 
 from booley.core.boundary import as_dict
@@ -40,7 +39,8 @@ from booley.flows.sim.coverage_reference_owner import authenticate_coverage_reco
 from booley.flows.sim.custom_metrics import unobserved_reason
 from booley.flows.sim.record.coordinator import SimulationRecordOutcome
 from booley.flows.sim.record.model import ExecutionObservation
-from booley.flows.sim.record.outcome_view import OutcomeObservation, SimulationRecordOutcomeView
+from booley.flows.sim.record.observation import SimulationRecordObservation
+from booley.flows.sim.record.test_run_report import observation_grade
 
 # Coverage Record metric key (``coverage_policy``) -> declared metric name.
 COVERAGE_METRIC_NAMES = {
@@ -90,11 +90,6 @@ SIM_METRIC_DECLARATIONS = _declarations(CostTier.MEDIUM, coverage=False)
 COVERAGE_METRIC_DECLARATIONS = _declarations(CostTier.HIGH, coverage=True)
 
 
-def coverage_record_path(outcome: SimulationRecordOutcome) -> Path:
-    """Return the public ``coverage.json`` beside the Target's Simulation Record directory."""
-    return SimulationRecordOutcomeView(outcome).coverage_report_path
-
-
 def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValue]:
     """Coverage percentages by declared name; empty unless collection completed.
 
@@ -109,7 +104,7 @@ def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValu
     exact fraction.
     """
     try:
-        with open_coverage_record_reference_query(coverage_record_path(outcome)) as resolved:
+        with open_coverage_record_reference_query(outcome.coverage_report_path) as resolved:
             authenticate_coverage_record_owner(resolved)
             coverage_record = resolved.query.metadata
     except (
@@ -140,13 +135,13 @@ def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValu
     }
 
 
-def _observation_reason(row: OutcomeObservation, limit: int | None = 500) -> str:
+def _observation_reason(row: SimulationRecordObservation, limit: int | None = 500) -> str:
     """The reason text of observation *row*'s ``detail``, cut to *limit* characters."""
     reason = row.reason or ""
     return reason if limit is None else reason[:limit]
 
 
-def _failing_tests(grades: Sequence[tuple[OutcomeObservation, str]]) -> list[str]:
+def _failing_tests(grades: Sequence[tuple[SimulationRecordObservation, str]]) -> list[str]:
     """The non-passing Test Runs by name, each with one reason line (the Flow caps them).
 
     The line is the reason's first tool error line, else its first line: a build's
@@ -191,12 +186,13 @@ def _record_entries(
     return values
 
 
-def _graded_test_runs(outcome: SimulationRecordOutcome) -> list[tuple[OutcomeObservation, str]]:
+def _graded_test_runs(
+    outcome: SimulationRecordOutcome,
+) -> list[tuple[SimulationRecordObservation, str]]:
     """Each Test Run's observation and grade; raises when any Test Run has no verdict."""
     if not outcome.complete:
         raise MetricsUnavailableError("the Simulation Record did not finish every Test Run")
-    view = SimulationRecordOutcomeView(outcome)
-    grades = [(row, row.grade) for row in view.observations]
+    grades = [(row, observation_grade(row)) for row in outcome.observations]
     errored = [row.test_run for row, grade in grades if grade == "error"]
     if errored:
         first = next(row for row, grade in grades if grade == "error")
@@ -212,7 +208,7 @@ def _graded_test_runs(outcome: SimulationRecordOutcome) -> list[tuple[OutcomeObs
 
 
 def _test_counts(
-    grades: Sequence[tuple[OutcomeObservation, str]],
+    grades: Sequence[tuple[SimulationRecordObservation, str]],
 ) -> dict[str, MetricValue | None]:
     return {
         "tests_failed": sum(grade != "pass" for _, grade in grades),
@@ -221,14 +217,14 @@ def _test_counts(
 
 
 def _with_failing_tests(
-    values: FlowMetricValues, grades: Sequence[tuple[OutcomeObservation, str]]
+    values: FlowMetricValues, grades: Sequence[tuple[SimulationRecordObservation, str]]
 ) -> FlowMetricValues:
     failing = _failing_tests(grades)
     return dataclasses.replace(values, counted_items={"tests_failed": failing} if failing else {})
 
 
 def _sim_table_values(
-    grades: Sequence[tuple[OutcomeObservation, str]],
+    grades: Sequence[tuple[SimulationRecordObservation, str]],
     custom_declarations: Sequence[MetricDeclaration] = (),
 ) -> FlowMetricValues:
     declarations = (*SIM_METRIC_DECLARATIONS, *custom_declarations)
@@ -267,8 +263,7 @@ def sim_table_metrics(
     Runs never ran, and the plain build was never tried.
     """
     grades = _graded_test_runs(outcome)
-    view = SimulationRecordOutcomeView(outcome)
-    if view.coverage_reference is not None:
+    if outcome.coverage_reference is not None:
         for row, _grade in grades:
             if row.execution is ExecutionObservation.BLOCKED_BY_BUILD:
                 raise MetricsUnavailableError(
@@ -297,8 +292,7 @@ def simulation_flow_metrics(
     a cocotb test module could not be imported (the run measured nothing of that test).
     """
     grades = _graded_test_runs(outcome)
-    view = SimulationRecordOutcomeView(outcome)
-    if view.coverage_reference is None:
+    if outcome.coverage_reference is None:
         return _sim_table_values(grades, custom_declarations=custom_declarations)
     plain = _test_counts(grades) | _coverage_percents(outcome)
     values = metric_values(COVERAGE_METRIC_DECLARATIONS, plain, per_test={})

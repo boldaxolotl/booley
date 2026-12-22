@@ -116,7 +116,11 @@ Key Flow-specific controls:
 With several Jobs running, the Developer Agent calls `booley_poll` with no
 `run_id` and handles whichever of its Jobs finishes first, passing a `run_id`
 only to wait for one specific Job; it never waits with `sleep` loops or log
-tails.
+tails. Calls it makes back to back share one inline wait (240 s by default), so
+a later call can hand back its `run_id` at once. Where a tool accepts several
+Targets, the Developer Agent starts them in one call (`target="a,b"`, CLI:
+`--target a,b`); it waits on several Jobs with one `booley_poll` without a
+`run_id`.
 
 #### Test Runs
 
@@ -145,10 +149,10 @@ Ask your Developer Agent session to invoke a Specialist by name with the argumen
 
 For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl`. Common options are `-C/--project PATH`, `--report-dir`, and `--target` where supported. `--timeout DURATION` accepts positive seconds (`90` or `90s`), minutes (`30m`), hours (`2h`), and combinations (`1h30m`). Model-call minimum budgets apply; seconds-only providers round up. A CLI run is a Standalone Job: it shows in the Dashboard and copies its output to `common/job_logs/standalone/<run_id>/job.log` in the Project's common Booley Directory (the main checkout's `.booley` from a linked worktree).
 
-| Specialist | Purpose | Modifies code |
-|------------|---------|:-------------:|
-| `coverage_analyst` | Explain one exact coverage.json Coverage Record and propose advisory next steps | — |
-| `reviewer` | Single-focus code review: reports issues by severity | — |
+| Specialist | Purpose |
+|------------|---------|
+| `coverage_analyst` | Explain one exact coverage.json Coverage Record and propose advisory next steps |
+| `reviewer` | Single-focus code review: reports issues by severity |
 
 #### `coverage_analyst`
 

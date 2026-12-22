@@ -10,15 +10,15 @@ from booley.flows.sim.coverage_json import content_digest
 from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
+    CoverageRecordReference,
     encode_coverage_record_reference,
     open_coverage_record_reference_query,
 )
 from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.record import (
     SIMULATION_PROJECTION_SCHEMA,
-    OutcomeObservation,
+    SimulationRecordObservation,
     SimulationRecordOutcome,
-    SimulationRecordOutcomeView,
     build_artifact_reference,
     encode_artifact_reference,
     read_existing_checkpoint_payload,
@@ -50,24 +50,24 @@ def publish_simulation_record_projections(outcomes: tuple[object, ...]) -> None:
         if not isinstance(item, SimulationRecordOutcome):
             raise TypeError("invalid Simulation Record outcome")
         projection = _simulation_record_projection(item)
-        view = SimulationRecordOutcomeView(item)
         write_compatibility_projection(
-            view.simulation_report_path, projection, acceptance_committed=item.complete
+            item.simulation_report_path, projection, acceptance_committed=item.complete
         )
 
 
 def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str, object]:
-    view = SimulationRecordOutcomeView(outcome)
-    target = view.target
-    simulation_record_id = view.simulation_record_id
-    target_directory = view.target_root
+    target = outcome.target
+    simulation_record_id = outcome.simulation_record_id
+    target_directory = outcome.target_root
     test_runs = [
         {
             key: value
             for key, value in row.items()
             if key not in {"functional_failure", "failure_execution"}
         }
-        for row in evidence_test_run_rows(outcome)
+        for row in evidence_test_run_rows(
+            outcome.manifest, outcome.observations, manifest_sha256=outcome.manifest_sha256
+        )
     ]
     projection = {
         "$schema": SIMULATION_PROJECTION_SCHEMA,
@@ -81,14 +81,14 @@ def _simulation_record_projection(outcome: SimulationRecordOutcome) -> dict[str,
         "test_runs": test_runs,
         "simulation_record_id": simulation_record_id,
     }
-    if view.coverage_reference is not None:
+    if outcome.coverage_reference is not None:
         projection.update(
-            _coverage_projection_fields(outcome, target_directory, simulation_record_id)
+            _coverage_projection_fields(outcome, outcome.coverage_reference, simulation_record_id)
         )
     checkpoint = read_existing_checkpoint_payload(
-        view.simulation_report_path,
+        outcome.simulation_report_path,
         simulation_record_id=simulation_record_id,
-        manifest_sha256=str(outcome.acceptance_facts.document["manifest_sha256"]),
+        manifest_sha256=outcome.manifest_sha256,
     )
     if checkpoint is not None:
         checkpoint["coverage_reference"] = projection.get("coverage_record")
@@ -106,22 +106,23 @@ def _simulation_record_test_projections(
     directory of ``simulation.json``), ``None`` where a file does not exist.
     They stay out of the ``test_runs`` rows, which rerun matching reads.
     """
-    files = simulation_record_test_run_files(outcome)
-    view = SimulationRecordOutcomeView(outcome)
+    files = simulation_record_test_run_files(
+        target_directory, outcome.observations, outcome.consumed_results
+    )
     return [
         {
             "name": observation.test or "default",
             **_test_run_fields(run),
             "passed": observation.passed,
             "cycles": observation.cycle_count,
-            "sva_errors": observation.assertion_count,
+            "sva_errors": _assertion_count(observation),
             "timed_out": observation.execution is ExecutionObservation.TIMEOUT,
             "execution": observation.execution.value,
             "failure_kind": observation.failure_class.value if observation.failure_class else "",
             "error_tail": _observation_error_tail(observation),
             **found.relative_to(target_directory),
         }
-        for observation, run, found in zip(view.observations, test_runs, files, strict=True)
+        for observation, run, found in zip(outcome.observations, test_runs, files, strict=True)
     ]
 
 
@@ -135,7 +136,13 @@ def _test_run_fields(run: Mapping[str, object]) -> dict[str, object]:
     }
 
 
-def _observation_error_tail(observation: OutcomeObservation) -> str:
+def _assertion_count(observation: SimulationRecordObservation) -> int:
+    if observation.assertion_count is None:
+        raise SimulationRecordIntegrityError("assertion_count must be an integer")
+    return observation.assertion_count
+
+
+def _observation_error_tail(observation: SimulationRecordObservation) -> str:
     reason = observation.reason
     if reason is None:
         raise SimulationRecordIntegrityError(
@@ -147,14 +154,14 @@ def _observation_error_tail(observation: OutcomeObservation) -> str:
 
 
 def _coverage_projection_fields(
-    outcome: SimulationRecordOutcome, target_directory: Path, simulation_record_id: str
+    outcome: SimulationRecordOutcome, reference: CoverageRecordReference, simulation_record_id: str
 ) -> dict[str, object]:
-    public = _resolve_facts_coverage(outcome)
+    public = _resolve_public_coverage(outcome.coverage_report_path, reference)
     coverage = public.metadata
     return {
         "coverage_record": _artifact_document(
             public.path,
-            base=target_directory,
+            base=outcome.target_root,
             kind="coverage_record_reference",
             owner=simulation_record_id,
             maximum=MAX_REFERENCE_BYTES,
@@ -173,37 +180,19 @@ def _artifact_document(
     return encode_artifact_reference(reference)
 
 
-def _resolve_facts_coverage(outcome: SimulationRecordOutcome) -> _PublicCoverage:
-    """Resolve the record's public ``coverage.json`` against its Acceptance Facts."""
-    view = SimulationRecordOutcomeView(outcome)
-    public_path = view.coverage_report_path
-    reference = view.coverage_reference
-    facts = outcome.acceptance_facts.document
-    bound = facts["coverage_reference"]
-    if not isinstance(bound, Mapping) or reference is None:
-        raise AcceptanceRecordingError("coverage acceptance facts omit their public reference")
-    document = bound["document"]
-    evidence = bound["reference"]
-    if not isinstance(document, Mapping) or not isinstance(evidence, Mapping):
-        raise AcceptanceRecordingError("coverage acceptance reference is malformed")
+def _resolve_public_coverage(
+    public_path: Path, reference: CoverageRecordReference
+) -> _PublicCoverage:
+    """Resolve the public ``coverage.json`` and require it to be the outcome's reference."""
     with open_coverage_record_reference_query(public_path) as resolved:
         raw = encode_coverage_record_reference(resolved.reference)
-        digest = content_digest(raw)
-        expected_path = f"targets/{view.target_root.name}/coverage.json"
-        if (
-            resolved.reference.document != document
-            or reference.document != document
-            or evidence["path"] != expected_path
-            or evidence["bytes"] != len(raw)
-            or evidence["sha256"] != digest
-            or evidence["owner"] != facts["campaign_id"]
-        ):
+        if raw != encode_coverage_record_reference(reference):
             raise AcceptanceRecordingError(
-                "public Coverage Record reference disagrees with Acceptance Facts"
+                "public Coverage Record reference disagrees with the Simulation Record outcome"
             )
         authenticate_coverage_record_owner(resolved, require_complete=False)
         metadata = resolved.query.metadata
-    return _PublicCoverage(public_path, metadata, len(raw), digest)
+    return _PublicCoverage(public_path, metadata, len(raw), content_digest(raw))
 
 
 __all__ = ["publish_simulation_record_projections"]

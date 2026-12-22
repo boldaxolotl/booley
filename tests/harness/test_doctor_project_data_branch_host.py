@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from booley.core.host_shell import quote_arg
 from booley.runtime.worktrees import untracked_common_paths
 from tests.conftest import symlink_or_skip
 from tests.harness.doctor_run_support import findings
@@ -56,8 +57,16 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     assert ".baseline-wt-1-ab" not in warning.message
     assert "goals/G1" not in warning.message
     assert "tickets/history" not in warning.message
-    assert "git worktree remove" in warning.fix
-    assert "worktrees/ or t3-worktrees/" in warning.fix
+    quoted = quote_arg(str(worktree))
+    chmod = (
+        ""
+        if os.name == "nt"
+        else f"`chmod -R u+w {quoted}` (if it holds a read-only build a Simulation Record kept), then "
+    )
+    assert (
+        f"to remove this worktree, run {chmod}`git worktree remove {quoted}`, "
+        "not delete its directory"
+    ) in warning.fix
     assert ".baseline-wt-*" not in warning.fix
     assert planted.is_file()  # Doctor reports; it never deletes.
     assert all(leftover.is_file() for leftover in leftovers)

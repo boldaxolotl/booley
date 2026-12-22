@@ -17,7 +17,7 @@ import pytest
 from test_profiles import native_test_binary
 
 import booley
-from booley.bwave import cli, sessions
+from booley.bwave import cli, native_query, sessions
 from booley.bwave.waveform_store import waveform_cache_dir
 from booley.core.host_shell import quote_arg
 from tests.bwave.native_binary import fake_native_binary
@@ -548,7 +548,7 @@ def test_query_warns_on_stale_trace_data(
 def test_stale_check_falls_back_to_the_registration_time(capsys, trace, registered_at, warns):
     # Private: a query stats the trace right after `exists()` succeeds, so the registration
     # fallback and its bad-input guards run only when the file vanishes in between.
-    cli._warn_if_trace_stale(trace, registered_at)
+    sessions._warn_if_trace_stale(trace, registered_at)
 
     assert ("older than 24h" in capsys.readouterr().err) is warns
 
@@ -960,10 +960,11 @@ def _lay_out_stores(layout: str, sim: Path, cache: Path) -> tuple[Path | None, P
     "layout", ["published", "cached", "both", "locked-tmpdir", "ambiguous", "ambiguous-cache"]
 )
 def test_register_sim_dir_selects_the_store(
-    tmp_path, capsys, monkeypatch, fake_native, session_file, registrar, layout
+    tmp_path, capsys, monkeypatch, fake_native, real_store_check, session_file, registrar, layout
 ):
     """The sim directory's store wins over the cache's; two viable stores in one are refused."""
     _sim_dir_fakes(fake_native)
+    fake_native.answer("inspect", stdout="viable\n")  # the stores are real FST files
     sim = tmp_path / "sim"
     sim.mkdir()
     locked = tmp_path / "locked-tmp"
@@ -994,6 +995,24 @@ def test_register_sim_dir_selects_the_store(
     assert code == 0, err
     assert f"@dut -> {expected}" in out
     assert not (sim / "trace.fst").exists()
+
+
+def test_register_names_a_store_check_that_could_not_run(
+    tmp_path, capsys, session_file, monkeypatch, real_store_check
+):
+    """No verdict is not a verdict: a good store is not called header-only."""
+    fake = fake_native_binary(tmp_path / "native", monkeypatch)
+    fake.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    trace = tmp_path / "trace.fst"
+    trace.write_bytes(MINIMAL_FST_BYTES)
+
+    code, _out, msg = _register_file(capsys, "wrapper", trace)
+
+    assert code == 2
+    assert "could not be checked" in msg
+    assert "unrecognized subcommand" in msg
+    assert "header-only" not in msg
+    assert not session_file.exists()
 
 
 @pytest.mark.parametrize("registrar", RESOLVERS)
@@ -1580,7 +1599,7 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     wrapper_only = {"register", "markers", "gui"}
     # Private: a generator-sync check. The accepted-command tables and the parser's
     # declared help have no public reader.
-    subcommands = cli._V02_SUBCOMMANDS
+    subcommands = native_query.NATIVE_SUBCOMMANDS
 
     # (a) argparse epilog (the parser's declared help): wrapper + query commands.
     epilog = cli._build_parser().format_help()
@@ -1602,13 +1621,13 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     # (c) `bwave query --help` text.
     query_help = _help_entry_names(_help_section_lines(query_text, ("Subcommands",)))
     # Private: same tables, split into the two kinds the query help lists.
-    assert query_help == cli._V02_CONSUMER_SUBCOMMANDS | cli._V02_META_SUBCOMMANDS
+    assert query_help == native_query.CONSUMER_SUBCOMMANDS | native_query.META_SUBCOMMANDS
 
     # (d) Public `commands/overview.md` tables, file-input list, and command sections.
     overview = (BOOLEY_ROOT / "crates/bwave/docs/public/commands/overview.md").read_text("utf-8")
     assert set(re.findall(r"^\| `([a-z]+)` \|", overview, re.M)) == subcommands | wrapper_only
     rule = re.split(r"\.(?:\s|$)", overview.split("## File-input rule", 1)[1], maxsplit=1)[0]
-    assert set(re.findall(r"`([a-z]+)`", rule)) == cli._V02_CONSUMER_SUBCOMMANDS
+    assert set(re.findall(r"`([a-z]+)`", rule)) == native_query.CONSUMER_SUBCOMMANDS
     assert set(re.findall(r"^## The `([a-z]+)` command$", overview, re.M)) <= subcommands
 
 

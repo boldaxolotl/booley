@@ -5,7 +5,8 @@ synthesis-only XDC keeps the hierarchy of every instance of each waived module,
 and a ``synth_design`` post hook queries the netlist. The hook writes
 :data:`FINDINGS_FILE` into the synthesis run folder, one tab-separated line per
 latch cell and per cell of each combinational-loop or multiple-driver DRC
-violation. :func:`parse_structural_findings` turns that text
+violation, plus the parent and module of each hierarchical cell.
+:func:`parse_structural_findings` turns that text
 into :class:`~booley.flows.synth_waivers.StructuralFinding` values.
 
 The file names no DRC check and no utilization row, so the report parser's
@@ -41,12 +42,14 @@ _HOOK_TCL = """\
 # Booley: Synth Waiver structural trace, run after synth_design (ADR 0109).
 set booley_top [get_property TOP [current_design]]
 array set booley_module {}
+array set booley_parent {}
 foreach booley_cell [get_cells -quiet -hierarchical -filter {IS_PRIMITIVE == 0}] {
     set booley_name [get_property ORIG_REF_NAME $booley_cell]
     if {$booley_name eq ""} {
         set booley_name [get_property REF_NAME $booley_cell]
     }
     set booley_module([get_property NAME $booley_cell]) $booley_name
+    set booley_parent([get_property NAME $booley_cell]) [get_property PARENT $booley_cell]
 }
 proc booley_owner {cell} {
     global booley_top booley_module
@@ -60,6 +63,11 @@ proc booley_owner {cell} {
     return [list $parent ""]
 }
 set booley_out [open booley_structural_findings.txt w]
+puts $booley_out [join [list BOOLEY_STRUCTURAL scope "" "" $booley_top] "\\t"]
+foreach booley_name [lsort [array names booley_module]] {
+    set booley_row [list BOOLEY_STRUCTURAL scope $booley_name $booley_parent($booley_name)]
+    puts $booley_out [join [concat $booley_row [list $booley_module($booley_name)]] "\\t"]
+}
 foreach booley_cell [get_cells -quiet -hierarchical -filter {PRIMITIVE_SUBGROUP == LATCH}] {
     set booley_row [list BOOLEY_STRUCTURAL latch [get_property NAME $booley_cell]]
     puts $booley_out [join [concat $booley_row [booley_owner $booley_cell]] "\\t"]
@@ -168,12 +176,38 @@ def _owner(cells: Sequence[tuple[str, str]]) -> tuple[str | None, str | None]:
     return module or None, instance
 
 
+def _common_owner(
+    owners: Sequence[tuple[str, str]], scopes: dict[str, tuple[str, str]]
+) -> tuple[str | None, str | None]:
+    """The ``(module, instance)`` of the deepest instance holding every cell of *owners*.
+
+    ``(None, None)`` when an owner has no module or no chain of parents up to the top.
+    """
+    chains: list[list[str]] = []
+    for instance, module in owners:
+        chain = [instance]
+        for _ in range(len(scopes)):
+            if chain[-1] == "" or chain[-1] not in scopes:
+                break
+            chain.append(scopes[chain[-1]][0])
+        if not module or chain[-1] != "" or "" not in scopes:
+            return None, None
+        chains.append(chain)
+    common = next(name for name in chains[0] if all(name in chain for chain in chains))
+    module = scopes[common][1]
+    return module or None, common if module else None
+
+
 def parse_structural_findings(text: str) -> tuple[synth_waivers.StructuralFinding, ...]:
     """Read the hook's lines: one finding per latch cell and per DRC violation.
 
-    A violation whose cells sit in several instances, or in none the hook could
-    name, carries no module and no instance. Lines without the tag are ignored.
+    A violation whose cells sit in several instances carries the deepest instance
+    holding them all and its module, and lists its owners in ``instances``. One
+    whose cells sit in none the hook could name, or in an owner without a module
+    or parent chain, carries no module and no instance. Lines without the tag
+    are ignored.
     """
+    scopes: dict[str, tuple[str, str]] = {}
     latches: list[synth_waivers.StructuralFinding] = []
     violations: dict[tuple[str, str], list[tuple[str, str]]] = {}
     for line in text.splitlines():
@@ -187,6 +221,9 @@ def parse_structural_findings(text: str) -> tuple[synth_waivers.StructuralFindin
                     synth_waivers.StructuralFindingKind.LATCH, module or None, instance
                 )
             )
+        elif fields[1:2] == ["scope"] and len(fields) == 5:
+            _, _, instance, parent, module = fields
+            scopes[instance] = (parent, module)
         elif fields[1:2] in (["loop"], ["multi_driven"]) and len(fields) == 6:
             _, kind, number, cell, instance, module = fields
             owners = violations.setdefault((kind, number), [])
@@ -196,11 +233,16 @@ def parse_structural_findings(text: str) -> tuple[synth_waivers.StructuralFindin
             raise ValueError(f"fpga: unreadable Synth Waiver netlist query line: {line!r}")
     findings = list(latches)
     for (kind, _number), cells in violations.items():
-        module, instance = _owner(cells)
+        owners = sorted(set(cells))
+        spans = kind == "loop" and len(owners) > 1
+        module, instance = _common_owner(owners, scopes) if spans else _owner(cells)
+        instances = tuple((name, owner or None) for name, owner in owners) if spans else ()
         finding_kind = (
             synth_waivers.StructuralFindingKind.COMB_LOOP
             if kind == "loop"
             else synth_waivers.StructuralFindingKind.MULTI_DRIVEN
         )
-        findings.append(synth_waivers.StructuralFinding(finding_kind, module, instance))
+        findings.append(
+            synth_waivers.StructuralFinding(finding_kind, module, instance, instances=instances)
+        )
     return tuple(findings)

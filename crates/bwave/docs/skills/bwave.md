@@ -24,8 +24,9 @@ Narrow the query rather than raising the limit.
 - **Sessions**: put the alias *first*, `bwave @dut find ...`; with no alias
   a query reads the default session, the last traced sim
   (`reference/sessions`).
-- **Patterns**: a bare `-s` name matches a suffix at any depth; a glob is
-  anchored at the `# scope:` line (`reference/patterns`).
+- **Patterns**: a bare `-s` name matches a suffix at any depth, or only the
+  signal whose full name it is; a glob is anchored at the `# scope:` line
+  (`reference/patterns`).
 - **Sync mode (default)**: rows are clock cycles, sampled after each edge,
   starting after reset deasserts; the clock and reset are auto-detected
   (`--clock`, `--reset`, `--with-reset` override). Run `bwave overview`

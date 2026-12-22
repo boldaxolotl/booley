@@ -371,7 +371,7 @@ def test_simulation_record_build_timeout_publishes_terminal_infrastructure_resul
     assert HEAD_LINE not in failure.detail
     simulation_record, result = _published_build_result(tmp_path, monkeypatch, outcome)
 
-    assert simulation_record.observations[0]["detail"]["reason"].splitlines()[0] == TIMEOUT_REASON
+    assert simulation_record.observations[0].reason.splitlines()[0] == TIMEOUT_REASON
     observation = result["observation"]
     assert observation["message"] == TIMEOUT_REASON
     assert observation["detail"]["text"].splitlines()[0] == TIMEOUT_REASON
@@ -646,7 +646,7 @@ def test_large_batch_build_failure_publishes_bounded_terminal_result(tmp_path) -
     assert _first_build_result(SimulatorBundleStore(store.root))["observation"]["detail"][
         "build_stage"
     ]["timed_out"]
-    assert "compiler failed:" in simulation_record.observations[0]["detail"]["reason"]
+    assert "compiler failed:" in simulation_record.observations[0].reason
 
 
 def test_escaped_build_metadata_stays_within_canonical_detail_budget(

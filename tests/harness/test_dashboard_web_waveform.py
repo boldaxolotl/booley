@@ -419,6 +419,24 @@ def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
         assert not trace.exists()
 
 
+def test_unchecked_store_is_refused_with_the_check_failure(
+    tmp_path, monkeypatch, real_store_check
+):
+    from booley.harness.dashboard import web_waveform
+
+    fake = fake_native_binary(tmp_path / "native", monkeypatch)
+    fake.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    store = tmp_path / "trace.fst"
+    store.write_bytes(MINIMAL_FST_BYTES)
+
+    with pytest.raises(web_waveform.WaveformRefusedError) as refused:
+        web_waveform._require_usable_store(store)
+
+    assert refused.value.status == 409
+    assert "could not be checked" in str(refused.value)
+    assert "unrecognized subcommand" in str(refused.value)
+
+
 def test_trace_info_reads_a_job_that_finished_after_a_refusal(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
     reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports"
@@ -774,7 +792,7 @@ def _setup_long_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
 def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_routes(
     world, tmp_path, monkeypatch, capsys
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -783,7 +801,7 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
 
     # 1) Long selection spills over to a worktree-scoped view record.
     _named(world.main)
-    bwave.cmd_gui(_gui_ns("@a", signals=["*"]))
+    gui_view.cmd_gui(_gui_ns("@a", signals=["*"]))
     long_url = capsys.readouterr().out.strip()
     assert len(long_url) <= vu.MAX_INLINE_URL_LENGTH
     long_ref = _record_ref(long_url)
@@ -791,9 +809,9 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     # 2) Direct unregistered .fst trace yields a worktree-scoped view record, even for a short selection.
     direct_fst = tmp_path / "unregistered.fst"
     direct_fst.write_bytes(MINIMAL_FST_BYTES)
-    bwave.cmd_gui(_gui_ns(str(direct_fst)))
+    gui_view.cmd_gui(_gui_ns(str(direct_fst)))
     fst_ref = _record_ref(capsys.readouterr().out.strip())
-    bwave.cmd_gui(_gui_ns(str(direct_fst), signals=["clk"]))
+    gui_view.cmd_gui(_gui_ns(str(direct_fst), signals=["clk"]))
     short_fst_ref = _record_ref(capsys.readouterr().out.strip())
     from booley.bwave import gui_view, view_records
 
@@ -808,7 +826,7 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     raw_vcd.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
     sibling_fst = tmp_path / "raw.fst"
     sibling_fst.write_bytes(b"keep-sibling-bytes")
-    bwave.cmd_gui(_gui_ns(str(raw_vcd)))
+    gui_view.cmd_gui(_gui_ns(str(raw_vcd)))
     vcd_ref = _record_ref(capsys.readouterr().out.strip())
     assert sibling_fst.read_bytes() == b"keep-sibling-bytes"
 
@@ -818,7 +836,7 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
     bad_sibling = tmp_path / "bad.fst"
     bad_sibling.write_bytes(b"keep-on-failure")
     with pytest.raises(SystemExit):
-        bwave.cmd_gui(_gui_ns(str(bad_vcd)))
+        gui_view.cmd_gui(_gui_ns(str(bad_vcd)))
     assert bad_sibling.read_bytes() == b"keep-on-failure"
 
     with _client(world) as client:
@@ -829,14 +847,14 @@ def test_bwave_gui_spillover_and_unregistered_trace_resolve_through_dashboard_ro
 def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
     world, tmp_path, monkeypatch, capsys
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     _engine(tmp_path, monkeypatch)
     trace = _named(world.wt)
     monkeypatch.chdir(world.wt)
 
-    bwave.cmd_gui(_gui_ns("@a"))
+    gui_view.cmd_gui(_gui_ns("@a"))
     url = capsys.readouterr().out.strip()
     params = dict(waveform_query(url))
     assert "trace" in params and "record" not in params
@@ -854,7 +872,7 @@ def test_bwave_gui_from_linked_worktree_opens_that_worktrees_page(
 def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     world, tmp_path, monkeypatch, capsys
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     _setup_long_fake(tmp_path, monkeypatch)
@@ -864,7 +882,7 @@ def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     sim_ok = tmp_path / "sim_ok"
     sim_ok.mkdir()
     (sim_ok / "trace.vcd").write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
-    bwave.cmd_gui(_gui_ns(str(sim_ok)))
+    gui_view.cmd_gui(_gui_ns(str(sim_ok)))
     out, err = capsys.readouterr()
     assert "[bwave]" not in out
     assert "[bwave]" in err
@@ -875,12 +893,12 @@ def test_bwave_gui_directory_vcd_progress_and_failed_conversion(
     sim_bad.mkdir()
     (sim_bad / "trace.vcd").write_bytes(b"not a vcd")
     with pytest.raises(SystemExit) as exc:
-        bwave.cmd_gui(_gui_ns(str(sim_bad)))
+        gui_view.cmd_gui(_gui_ns(str(sim_bad)))
     assert "queryable .fst store" in str(exc.value)
 
 
 def test_bwave_gui_refuses_missing_worktree_booley_dir(world, tmp_path, monkeypatch):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     monkeypatch.setenv("BOOLEY_DIR", str(world.booley))
@@ -891,14 +909,14 @@ def test_bwave_gui_refuses_missing_worktree_booley_dir(world, tmp_path, monkeypa
     raw_vcd = tmp_path / "uninit.vcd"
     raw_vcd.write_bytes(b"$timescale 1ns $end\n$enddefinitions $end\n#0\n")
     with pytest.raises(SystemExit) as exc:
-        bwave.cmd_gui(_gui_ns(str(raw_vcd)))
+        gui_view.cmd_gui(_gui_ns(str(raw_vcd)))
     assert "no Booley Directory" in str(exc.value)
     assert not (world.wt / ".booley").exists()
 
     direct_fst = tmp_path / "uninit.fst"
     direct_fst.write_bytes(MINIMAL_FST_BYTES)
     with pytest.raises(SystemExit) as exc:
-        bwave.cmd_gui(_gui_ns(str(direct_fst)))
+        gui_view.cmd_gui(_gui_ns(str(direct_fst)))
     assert "ERROR:" in str(exc.value)
     assert not (world.wt / ".booley").exists()
 
@@ -906,7 +924,7 @@ def test_bwave_gui_refuses_missing_worktree_booley_dir(world, tmp_path, monkeypa
 def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
     world, tmp_path, monkeypatch, capsys
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
     from booley.bwave import view_url as vu
 
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
@@ -941,7 +959,7 @@ def test_bwave_gui_and_dashboard_retry_listing_past_one_million_signals(
     fake.answer("list", "--limit", str(total), stdout=json.dumps(complete))
     fake.answer("list", "--limit", "1000000", stdout=json.dumps(truncated))
 
-    bwave.cmd_gui(_gui_ns("@a"))
+    gui_view.cmd_gui(_gui_ns("@a"))
     pairs = waveform_query(capsys.readouterr().out.strip())
     assert [vu.parse_row(v).name for k, v in pairs if k == "row"] == ["tb.clk", "tb.a"]
 

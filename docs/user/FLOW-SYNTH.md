@@ -194,10 +194,16 @@ reason = "Ring oscillator for the entropy source"
 
 A waiver accepts every latch, or every loop, in every instance of its module,
 in every Target, in synthesis and in
-[FPGA builds](FLOW-FPGA.md#synth-waivers-in-fpga-builds). It never accepts:
+[FPGA builds](FLOW-FPGA.md#synth-waivers-in-fpga-builds). A loop belongs to
+the deepest instance that holds all its cells, so a loop through several
+instances inside one module is the loop of that module. A waiver never
+accepts:
 
-- A loop whose cells are not all in one instance of a waived module, such as
-  a loop through two instances, even when both modules are waived.
+- A loop whose deepest instance holding all its cells is not an instance of a
+  waived module. A loop through two sibling instances in the top module
+  belongs to the top module, even when both instances' modules are waived. A
+  loop wholly inside a child instance belongs to the child, so waiving the
+  parent does not accept it.
 - A latch or loop Booley cannot trace to a module.
 - A multi-driven net. Fix its drivers.
 
@@ -205,6 +211,22 @@ Put each intentional latch or loop in a small wrapper module that holds
 nothing else, and waive that module. A waiver also accepts a second,
 accidental latch or loop in the same module; a module that holds nothing
 else is small enough to check by eye.
+
+A ring oscillator whose stages must be separate instances is waived through
+the module that holds only those instances, not through the stage modules:
+
+```systemverilog
+module ring_osc (input logic en, output logic y);
+  logic s0, s1, s2;
+  nand2 u_nand (.a(s2), .b(en), .y(s0));
+  inv u_inv0 (.a(s0), .y(s1));
+  inv u_inv1 (.a(s1), .y(s2));
+  assign y = s0;
+endmodule
+```
+
+The `ring_osc` waiver above accepts this loop, which runs through three
+instances. Waiving `nand2` and `inv` does not.
 
 Synthesis judges the RTL as you wrote it, before optimization: a latch or
 loop that optimization later removes still fails unless a waiver accepts it.
@@ -214,7 +236,10 @@ Under the Target's row, the run lists what the waivers decided:
 - `WAIVED`: an accepted latch or loop, with the waiver's reason.
 - `CRITICAL`: a latch, loop or multi-driven net that fails. When a waiver
   could accept it, a ready-to-paste `[[synth_waivers]]` entry follows. Add it
-  only if the structure is intended, and replace its `TODO` reason.
+  only if the structure is intended, and replace its `TODO` reason. For a loop
+  through instances in the top module, a hint to move the loop into a wrapper
+  module follows instead, because a top-module waiver would accept every loop
+  there.
 - `NOTE`: a waiver that matched nothing in this Target. It does not change
   the result.
 
