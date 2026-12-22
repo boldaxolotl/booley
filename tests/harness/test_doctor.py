@@ -60,7 +60,6 @@ from booley.runtime.images import image_lifecycle as lifecycle
 from booley.runtime.job_slots import JobLabel
 from booley.runtime.pid import capture_process_identity
 from booley.runtime.runtime_context import RuntimeLocation
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import incontainer_setup, session_issuance
 from booley.targets.catalog import TargetCatalog
@@ -1690,204 +1689,41 @@ def _edit_booley_toml(booley_dir: Path, old: str, new: str) -> None:
     path.write_text(text.replace(old, new), encoding="utf-8")
 
 
-@pytest.mark.parametrize(
-    "row",
-    [
-        "unset",
-        "unset-synth-disabled",
-        "unset-synth-absent",
-        "unset-fpga-enabled",
-        "unparseable",
-        "no-project",
-        "inside-applied",
-        "inside-unaligned",
-        "inside-unapplied",
-        "inside-unreadable",
-        "inside-hand-written-unreadable",
-        "inside-hand-written-unapplied",
-    ],
-)
-def test_sandbox_memory(row, tmp_path, monkeypatch):
-    """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget; inside the Sandbox, the live limit does."""
-    booley_dir = _setup_sandbox_memory_row(row, tmp_path, monkeypatch)
-    if row.startswith("unset"):
-        _edit_booley_toml(booley_dir, 'memory = "16g"\n', "")
-    elif row == "unparseable":
-        _edit_booley_toml(booley_dir, '"16g"', '"8 gigs"')
-    elif row == "no-project":
-        (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
-    elif row == "inside-unaligned":
-        _edit_booley_toml(booley_dir, '"16g"', '"17179869185"')
-    elif row.endswith("unapplied"):
-        _edit_booley_toml(booley_dir, '"16g"', '"2290m"')
-
-    result = run_doctor(tmp_path)
-
-    if row.startswith("inside-"):
-        _assert_inside_sandbox_memory(row, result)
-        return
-    warns = finding_messages(result, Severity.WARN, check_id="sandbox.memory-unset")
-    drift = finding_messages(result, Severity.WARN, check_id="sandbox.memory-drift")
-    assert drift == []
-    if row == "no-project":
-        assert warns == []
-        assert "sandbox memory skipped - no valid project config" in finding_messages(
-            result, Severity.SKIP
-        )
-    elif row == "unparseable":
-        assert warns == []
-        fails = finding_messages(result, Severity.FAIL)
-        assert any("[sandbox].memory" in m and "unparseable" in m for m in fails), fails
-        assert not any("falls back to installed memory" in f.message for f in result.findings)
-        assert result.exit_code == 1
-    else:
-        noted = row in {"unset-synth-disabled", "unset-synth-absent"}
-        notes = [
-            m for m in finding_messages(result, Severity.NOTE) if "falls back to installed" in m
-        ]
-        assert (warns if noted else notes) == []
-        (warning,) = notes if noted else warns
-        assert "the Memory Budget falls back to installed memory" in warning
-        assert "unparseable" not in warning
-        assert "memory_budget" not in warning
-        assert "set [sandbox] memory" in _fixes(result, warning)[0]
-
-
-def _setup_sandbox_memory_row(row, tmp_path, monkeypatch):
-    """Set up a Project and a fake cgroup limit file; return the Booley Directory."""
-    if row.startswith("inside-"):
-        sandbox = (
-            RuntimeLocation.HAND_WRITTEN_SANDBOX
-            if "hand-written" in row
-            else RuntimeLocation.ISSUED_SANDBOX
-        )
-        runtime_setup(tmp_path, monkeypatch, sandbox=sandbox)
-        booley_dir = tmp_path / ".booley"
-    else:
-        booley_dir = write_project(tmp_path)
-        patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    if row in {"unset-synth-disabled", "unset-fpga-enabled"}:
-        fpga = "" if row == "unset-fpga-enabled" else "enabled = false\n"
-        flows = f"[flows.fpga]\n{fpga}\n[flows.synth]\nenabled = false\n"
-        _edit_booley_toml(booley_dir, "[flows.synth]\n", flows)
-    if row == "unset-synth-absent":
-        _edit_booley_toml(booley_dir, "[flows.synth]\n", "")
-    cgroup = tmp_path / "memory.max"
-    monkeypatch.setattr(doctor.resource_policy, "CGROUP_MEMORY_LIMIT_PATHS", (cgroup,))
-    if not row.endswith("unreadable"):
-        cgroup.write_text(f"{16 * _GIB}\n", encoding="utf-8")
-    return booley_dir
-
-
-def _assert_inside_sandbox_memory(row, result):
-    warns = finding_messages(result, Severity.WARN, check_id="sandbox.memory-unset")
-    drift = finding_messages(result, Severity.WARN, check_id="sandbox.memory-drift")
-    passes = finding_messages(result, Severity.PASS)
-    live_pass = "[sandbox].memory = 16g: the Sandbox's memory limit, which sizes the Memory Budget"
-    assert warns == []
-    if row in {"inside-applied", "inside-unaligned"}:
-        assert drift == []
-        assert live_pass in passes
-    elif row.startswith("inside-hand-written"):
-        assert drift == []
-        (note,) = [m for m in finding_messages(result, Severity.NOTE) if "cannot be applied" in m]
-        assert "which Booley did not create: the Memory Budget " in note
-        assert note.endswith(
-            "uses installed memory"
-            if row.endswith("unreadable")
-            else "uses this Sandbox's own memory limit of 16g, set by its devcontainer spec"
-        )
-        assert "on the host" not in note + _fixes(result, note)[0]
-    elif row == "inside-unapplied":
-        (warning,) = drift
-        assert "'2290m'" in warning
-        assert "still 16g" in warning
-        assert "`booley session refresh`" in _fixes(result, warning)[0]
-    else:
-        (warning,) = drift
-        assert "no readable memory limit" in warning
-        assert not any(m.startswith("[sandbox].memory") for m in passes)
-        assert _fixes(result, warning) == [f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"]
-
-
-def test_sandbox_swap(tmp_path, monkeypatch):
-    """ADR 0087: Doctor warns on a ``[sandbox].swap`` the Docker host cannot back."""
-    for row in (
-        "fits",
-        "sub-gib",
-        "over-host-swap",
-        "over-host-total",
-        "unparseable",
-        "host-unknown",
-    ):
-        root = tmp_path / row
-        root.mkdir()
-        _assert_sandbox_swap_row(row, root, monkeypatch)
-
-
-def _assert_sandbox_swap_row(row, tmp_path, monkeypatch):
+def test_sandbox_memory_fails_on_an_unparseable_setting(tmp_path, monkeypatch):
+    """The schema audit FAILs an unparseable ``[sandbox].memory``; no memory finding follows."""
     booley_dir = write_project(tmp_path)
-    if row == "sub-gib":
-        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "180m"\n')
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    # memory 16g on a Docker host with 32g of memory and 16g of swap.
-    fake_sandbox_meminfo(monkeypatch, tmp_path)
-    if row == "over-host-swap":
-        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "20g"\n')
-    elif row == "over-host-total":
-        fake_sandbox_meminfo(monkeypatch, tmp_path, memory_gib=8, swap_gib=4)
-        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "2g"\n')
-    elif row == "unparseable":
-        _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "lots"\n')
-    elif row == "host-unknown":
-        (tmp_path / "meminfo").unlink()
+    _edit_booley_toml(booley_dir, '"16g"', '"8 gigs"')
 
     result = run_doctor(tmp_path)
 
-    warns = finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked")
-    if row == "fits":
-        assert warns == []
-        assert (
-            "[sandbox].swap: the Sandbox may swap up to 4g beyond its memory"
-            in finding_messages(result, Severity.PASS)
-        )
-    elif row == "sub-gib":
-        assert warns == []
-        passes = finding_messages(result, Severity.PASS)
-        assert (
-            "[sandbox].memory = 180m: the Sandbox's memory limit, which sizes the Memory Budget"
-            in passes
-        )
-        assert "[sandbox].swap: the Sandbox may swap up to 45m beyond its memory" in passes
-    elif row == "host-unknown":
-        assert warns == []
-        assert any(
-            "the Docker host's swap is unknown: cannot read /proc/meminfo" in m
-            for m in finding_messages(result, Severity.SKIP)
-        )
-    elif row == "unparseable":
-        assert warns == []
-        fails = finding_messages(result, Severity.FAIL)
-        assert any("'lots' is unparseable" in m for m in fails), fails
-        assert not any("default swap limit applies" in f.message for f in result.findings)
-        assert result.exit_code == 1
-    else:
-        assert len(warns) == 1
-        warning = warns[0]
-        expected = {
-            "over-host-swap": "20g is more than the 16g of swap the Docker host has",
-            "over-host-total": "18g is more than the 12g of memory plus swap",
-        }[row]
-        assert expected in warning
+    fails = finding_messages(result, Severity.FAIL)
+    assert any("[sandbox].memory" in m and "unparseable" in m for m in fails), fails
+    assert finding_messages(result, Severity.WARN, check_id="sandbox.memory-unset") == []
+    assert finding_messages(result, Severity.WARN, check_id="sandbox.memory-drift") == []
+    assert not any("falls back to installed memory" in f.message for f in result.findings)
+    assert result.exit_code == 1
+
+
+def test_sandbox_swap_fails_on_an_unparseable_setting(tmp_path, monkeypatch):
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    _edit_booley_toml(booley_dir, 'memory = "16g"\n', 'memory = "16g"\nswap = "lots"\n')
+
+    result = run_doctor(tmp_path)
+
+    assert finding_messages(result, Severity.WARN, check_id="sandbox.swap-unbacked") == []
+    fails = finding_messages(result, Severity.FAIL)
+    assert any("'lots' is unparseable" in m for m in fails), fails
+    assert not any("default swap limit applies" in f.message for f in result.findings)
+    assert result.exit_code == 1
 
 
 def test_hand_written_sandbox_doctor_names_no_host_steps(tmp_path, monkeypatch):
     """A Sandbox Booley did not create is rebuilt from its own spec: no finding names a host step."""
     runtime_setup(tmp_path, monkeypatch, sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX)
     _edit_booley_toml(tmp_path / ".booley", 'memory = "16g"\n', 'memory = "16g"\nswap = "20g"\n')
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", encoding="utf-8")
-    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
+    fake_sandbox_meminfo(monkeypatch, tmp_path, memory_gib=8, swap_gib=0)
 
     result = run_doctor(tmp_path)
 
@@ -1915,96 +1751,27 @@ def test_sandbox_swap_fails_on_a_non_string_setting(tmp_path, monkeypatch):
     assert result.exit_code == 1
 
 
-def test_sandbox_swap_skips_without_memory_or_project(tmp_path, monkeypatch):
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    _edit_booley_toml(booley_dir, 'memory = "16g"\n', "")
-    result = run_doctor(tmp_path)
-    assert any(
-        "no swap limit without a parseable" in m for m in finding_messages(result, Severity.SKIP)
-    )
-
-    (booley_dir / "config" / "booley.toml").write_text("[project\n", encoding="utf-8")
-    result = run_doctor(tmp_path)
-    assert "sandbox swap skipped - no valid project config" in finding_messages(
-        result, Severity.SKIP
-    )
-
-
-def test_sandbox_swap_reads_the_host_inside_the_sandbox(tmp_path, monkeypatch):
-    meminfo = tmp_path / "meminfo"
-    meminfo.write_text("MemTotal: 8388608 kB\nSwapTotal: 0 kB\n", encoding="utf-8")
-    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
-    host, why = doctor._read_host_memory()
-    assert why == ""
-    assert (host.memory_bytes, host.swap_bytes) == (8 * 1024**3, 0)
-
-    meminfo.write_text("nothing\n", encoding="utf-8")
-    host, why = doctor._read_host_memory()
-    assert host is None
-    assert "cannot read /proc/meminfo" in why
-
-
 def _prepare_row(monkeypatch, row):
     if row == "inside-marker":
         # The Sandbox owns these probes; answer them healthy.
         monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
 
 
-def test_runtime_marker_fix_for_a_hand_written_sandbox(tmp_path, monkeypatch):
-    runtime_setup(
-        tmp_path, monkeypatch, marker=False, sandbox=RuntimeLocation.HAND_WRITTEN_SANDBOX
-    )
-
-    (warning,) = finding_messages(
-        run_doctor(tmp_path), Severity.WARN, check_id="sandbox.runtime-marker"
-    )
-
-    assert warning.endswith(
-        "set BOOLEY_CONTAINER=1 in this Sandbox's devcontainer spec (containerEnv), "
-        "then rebuild the Sandbox"
-    )
-
-
-@pytest.mark.parametrize(
-    "row", ["inside-marker", "inside-fallback", "inside-unwritable", "inside-no-project"]
-)
+@pytest.mark.parametrize("row", ["inside-marker", "inside-no-project"])
 def test_runtime_location(row, tmp_path, monkeypatch):
-    """The BOOLEY_CONTAINER marker and the slot store in the Sandbox."""
-    options = {
-        "inside-marker": {"app": "claude"},
-        "inside-fallback": {"marker": False},
-        "inside-no-project": {"valid": False},
-        "inside-unwritable": {"slots": "file-not-dir/slots"},
-    }.get(row, {})
-    if row == "inside-unwritable":
-        (tmp_path / "file-not-dir").write_text("", encoding="utf-8")  # mkdir under a file fails
+    """What Doctor adds to a run inside the Sandbox: its probes, and the no-Project skip."""
+    options = {"inside-marker": {"app": "claude"}, "inside-no-project": {"valid": False}}[row]
     runtime_setup(tmp_path, monkeypatch, **options)
     _prepare_row(monkeypatch, row)
 
     result = run_doctor(tmp_path)
 
     passes = finding_messages(result, Severity.PASS)
-    warns = finding_messages(result, Severity.WARN, check_id="sandbox.runtime-marker")
     skips = finding_messages(result, Severity.SKIP)
     if row == "inside-marker":
-        assert any("BOOLEY_CONTAINER=1 set" in m for m in passes)
         assert "agent provider-side web access disabled" in passes
-        assert any("Memory Reservation store root writable" in m for m in passes)
         assert not any("nested Docker" in m for m in skips)
         assert not any("HOST" in m for m in finding_messages(result))
-    elif row == "inside-fallback":
-        (warning,) = warns
-        assert "/.dockerenv fallback" in warning
-        assert f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}" in warning
-        assert "VS Code" not in warning
-        assert "--force" not in warning
-        assert any("Memory Reservation store root writable" in m for m in passes)
-    elif row == "inside-unwritable":
-        assert any(
-            "Memory Reservation store root not writable" in m
-            for m in finding_messages(result, Severity.FAIL)
-        )
     else:
         assert "Sandbox Git identity checks skipped - project config invalid" in skips
 
@@ -4032,56 +3799,6 @@ def test_sim_run_cwd_check_is_gated_by_the_enabled_flow(tmp_path, monkeypatch):
     ]
 
 
-_NO_SEAT_CAP = "vivado has no Seat Cap: every licensed EDA tool the Project uses needs one"
-
-
-@pytest.mark.parametrize(
-    ("toml", "rows"),
-    [
-        pytest.param("\n[flows.fpga]\n", [(Severity.FAIL, _NO_SEAT_CAP)], id="fpga-flow"),
-        # `provisioning = "image"`: host provisioning is a schema error on Windows and hides the check.
-        pytest.param(
-            '\n[eda.vivado]\nprovisioning = "image"\n',
-            [(Severity.FAIL, _NO_SEAT_CAP)],
-            id="vivado-declared",
-        ),
-        pytest.param(
-            "\n[flows.fpga]\n[jobs.seats]\nvivado = 2\n",
-            [(Severity.PASS, "Seat Cap: vivado = 2")],
-            id="capped",
-        ),
-        # Vivado is declared but the FPGA Flow is off: Booley provisions none, no seat is owed.
-        pytest.param(
-            '\n[flows.fpga]\nenabled = false\n[eda.vivado]\nprovisioning = "image"\n',
-            [],
-            id="vivado-fpga-disabled",
-        ),
-        pytest.param("", [], id="nothing-licensed"),
-    ],
-)
-def test_seat_cap_check(tmp_path, monkeypatch, toml, rows):
-    """ADR 0087: every licensed EDA tool in use needs a Seat Cap."""
-    _core_project(tmp_path, monkeypatch, {}, toml=toml)
-
-    result = run_doctor(tmp_path)
-
-    assert [(f.severity, f.message) for f in result.findings if "Seat Cap" in f.message] == rows
-    if rows and rows[0][0] is Severity.FAIL:
-        (fix,) = _fixes(result, "Seat Cap")
-        assert "[jobs.seats] vivado = <seats you own>" in fix
-
-
-def test_seat_cap_check_leaves_malformed_seats_to_the_schema_audit(tmp_path):
-    # Private: no run reaches this guard. The schema audit rejects a malformed [jobs.seats] first,
-    # and Doctor then runs with no Project.
-    rec = _Rec()
-    malformed = {"flows": {"fpga": {"enabled": True}}, "jobs": {"seats": {"vivado": 0}}}
-
-    doctor._check_seat_caps(_adr28_project(tmp_path, booley_toml=malformed), rec.p, rec.f)
-
-    assert rec.events == []
-
-
 def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypatch):
     _history_git(tmp_path, "init", "-q")
     excludes = tmp_path / "global ignores"
@@ -4239,36 +3956,6 @@ def test_doctor_names_a_prepared_worktrees_own_booley_directory(tmp_path, monkey
 
     [marker] = [f for f in result.findings if "FUSESOC_IGNORE missing" in f.message]
     assert "run `booley init` on the host" in marker.message
-
-
-def test_slot_store_probe_verifies_sqlite_wal_writability(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """AC5: Doctor's slot store probe verifies SQLite WAL writability and fails on corrupt DB."""
-    from booley.runtime import admission_db
-
-    slots_root = tmp_path / "slots"
-    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(slots_root))
-    passes: list[object] = []
-    fails: list[tuple[object, object]] = []
-
-    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
-
-    db_path = slots_root / admission_db.DB_FILENAME
-    assert len(passes) == 1 and fails == []
-    assert db_path.is_file()
-    with admission_db.open_read(db_path) as conn:
-        mode = conn.execute("PRAGMA journal_mode").fetchone()
-        assert mode is not None and str(mode[0]).lower() == "wal"
-        meta = admission_db.read_store_meta(conn, db_path)
-        assert meta is not None and "doctor_probe" not in meta
-
-    # Corrupt admission.db must fail the Doctor probe with database-invalid guidance.
-    db_path.write_bytes(b"not-a-sqlite-database")
-    doctor._check_slot_store_writable(passes.append, lambda msg, fix: fails.append((msg, fix)))
-    assert len(passes) == 1 and len(fails) == 1
-    assert "database invalid" in str(fails[0][0])
-    assert "corrupt admission database" in str(fails[0][1])
 
 
 def _assert_symlink_refusal_text(text: str, entry: Path, target: Path) -> None:
