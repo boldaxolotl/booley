@@ -1,8 +1,9 @@
 """Reuse the OpenROAD stage of physical synthesis when none of its inputs changed.
 
-Yosys always runs. Then the **OpenROAD reuse key** (SHA-256 over every input
-that can change OpenROAD's result) is compared with the Target's **reuse slot**,
-the last run whose OpenROAD stage completed; on a match its outputs are reused.
+Yosys runs, or is reused (see ``yosys_reuse``). Then the **OpenROAD reuse key**
+(SHA-256 over every input that can change OpenROAD's result) is compared with
+the Target's **reuse slot**, the last run whose OpenROAD stage completed; on a
+match its outputs are reused.
 
 Input closure. An input not proven irrelevant is keyed; one that cannot be
 keyed soundly declines reuse (``collect_openroad_inputs`` returns ``None``).
@@ -100,7 +101,7 @@ class OpenRoadInputs:
 
 @dataclass(frozen=True)
 class Producer:
-    """The run whose OpenROAD outputs a slot holds."""
+    """The run whose stage outputs a slot holds."""
 
     run_id: str
     started_at: str  # UTC RFC 3339 with Z
@@ -154,7 +155,7 @@ def collect_openroad_inputs(
         ("liberty", spec.liberty),
     )
     sdc_files = tuple((f"sdc[{i}]", path) for i, path in enumerate(spec.timing.sdc))
-    environment = _environment_record()
+    environment = environment_record(_ENV_EXACT, _ENV_PREFIXES)
     # Only an SDC configure copied (grammar-accepted then) is read from a private copy.
     staged = plan.build_dir / "sdc"
     reason = _decline_reason(pdk_files, sdc_files) or next(
@@ -190,7 +191,7 @@ def _decline_reason(
     wire_rc = next(path for role, path in pdk_files if role == "wire_rc")
     liberty = next(path for role, path in pdk_files if role == "liberty")
     return _tcl_files_decline_reason((("wire_rc", wire_rc), *sdc_files)) or (
-        _liberty_decline_reason(liberty)
+        liberty_decline_reason(liberty)
     )
 
 
@@ -201,7 +202,7 @@ def sandbox_identity(tool: str, version_flag: str) -> tuple[tuple[str, str], ...
     its version. The first record's role is ``<tool name>_identity``.
     """
     image = _image_identity()
-    identity = _tool_identity(tool, version_flag) if image is not None else None
+    identity = tool_identity(tool, version_flag) if image is not None else None
     if image is None or identity is None:
         return None
     build = current_build_metadata()
@@ -224,7 +225,7 @@ def _tcl_files_decline_reason(files: tuple[tuple[str, Path], ...]) -> str | None
     return None
 
 
-def _liberty_decline_reason(liberty: Path) -> str | None:
+def liberty_decline_reason(liberty: Path) -> str | None:
     try:
         content = liberty.read_bytes()
     except OSError as exc:
@@ -235,8 +236,10 @@ def _liberty_decline_reason(liberty: Path) -> str | None:
     return None
 
 
-def _environment_record() -> str | None:
-    """Sorted ``NAME=value`` lines of the keyed environment; ``None`` declines.
+def environment_record(exact: frozenset[str], prefixes: tuple[str, ...]) -> str | None:
+    """Sorted ``NAME=value`` lines of the environment names in *exact* or starting with *prefixes*.
+
+    ``None`` declines.
 
     Preloaded libraries name code the key would not hash.
     """
@@ -248,14 +251,12 @@ def _environment_record() -> str | None:
         not Path(entry).is_absolute() for entry in os.environ.get("PATH", "").split(os.pathsep)
     ):
         return None
-    names = sorted(
-        name for name in os.environ if name in _ENV_EXACT or name.startswith(_ENV_PREFIXES)
-    )
+    names = sorted(name for name in os.environ if name in exact or name.startswith(prefixes))
     return "\n".join(f"{name}={os.environ[name]}" for name in names)
 
 
-def _tool_identity(tool: str, version_flag: str) -> str | None:
-    """Resolved binary, version and content digests of it and its libraries."""
+def tool_identity(tool: str, *version_args: str) -> str | None:
+    """Resolved binary, the output of ``tool *version_args`` and digests of it and its libraries."""
     found = shutil.which(tool)
     if found is None:
         logger.info("Reuse declined: %s is not on PATH", tool)
@@ -265,7 +266,7 @@ def _tool_identity(tool: str, version_flag: str) -> str | None:
         if binary.read_bytes()[:4] != b"\x7fELF":
             logger.info("Reuse declined: %s is not an ELF binary", binary)
             return None
-        version = _run([found, version_flag])
+        version = _run([found, *version_args])
         libraries = _ldd_paths(_run(["ldd", str(binary)]))
         lines = [str(binary), version, file_sha256(binary)]
         lines += [f"{path} {file_sha256(path)}" for path in libraries]
