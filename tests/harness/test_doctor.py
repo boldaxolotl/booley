@@ -5263,6 +5263,17 @@ def test_a_worktree_folder_reached_through_a_link_is_not_moved_with_the_link(
     assert "linked-wt" not in fix and "elsewhere" not in fix and "git worktree" not in fix
 
 
+def test_worktree_commands_quote_a_path_with_a_space(tmp_path, monkeypatch):
+    """The printed Git commands work for a Project in a folder whose name holds a space."""
+    root = _layout_project(tmp_path, monkeypatch, "worktrees/w1", folder="my project")
+
+    fix = _layout_finding(root).fix
+
+    assert "git worktree unlock '" in fix and "my project" in fix
+    _follow_layout_steps(fix, root)
+    assert _layout_finding(root) is None
+
+
 @pytest.mark.parametrize("case", ["moved-worktree", "deleted-worktree", "moved-job"])
 def test_doctor_fails_after_the_move_while_a_job_or_old_worktree_remains(
     tmp_path, monkeypatch, owners, case
