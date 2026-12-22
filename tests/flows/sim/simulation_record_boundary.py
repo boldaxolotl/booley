@@ -24,6 +24,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
@@ -186,6 +188,30 @@ def _stage_copyto_files(
     return tuple(resolved_files)
 
 
+def _write_edam(
+    handle: Any,
+    toplevel: str,
+    files: tuple[ResolvedFile, ...],
+    eda_tool: str,
+    cocotb_module: str | None,
+    build_root: Path,
+) -> dict[str, str]:
+    """Write the EDAM a reused build is restored from, as production prepare always does."""
+    flow_options = {"tool": eda_tool}
+    if cocotb_module is not None:
+        flow_options["cocotb_module"] = cocotb_module
+    edam = {
+        "name": handle.vlnv,
+        "toplevel": toplevel,
+        "files": [{"name": item.name, "file_type": item.file_type} for item in files],
+        "flow_options": flow_options,
+    }
+    (build_root / "test.eda.yml").write_text(
+        yaml.safe_dump(edam, sort_keys=True), encoding="utf-8", newline="\n"
+    )
+    return flow_options
+
+
 def _install_fakes(
     monkeypatch: Any,
     process: SubprocessResult | ProcessFactory,
@@ -203,16 +229,21 @@ def _install_fakes(
         (build_root / "Vtop").write_bytes(b"image")
         module = inspection.flow_options.get("cocotb_module")
         cocotb_module = module if isinstance(module, str) else None
+        files = _stage_copyto_files(handle, inspection, build_root)
+        eda_tool = inspection.eda_tool or "verilator"
+        flow_options = _write_edam(
+            handle, inspection.toplevel, files, eda_tool, cocotb_module, build_root
+        )
         resolved = ResolvedTarget(
             name=handle.selector,
             vlnv=handle.vlnv,
             toplevel=inspection.toplevel,
-            eda_tool=inspection.eda_tool or "verilator",
-            files=_stage_copyto_files(handle, inspection, build_root),
+            eda_tool=eda_tool,
+            files=files,
             parameters={},
             build_root=build_root,
             edam_path=build_root / "test.eda.yml",
-            flow_options={},
+            flow_options=flow_options,
             cocotb_module=cocotb_module,
         )
         prepared = PreparedSimulationBuild(

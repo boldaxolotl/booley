@@ -67,6 +67,7 @@ from booley.flows.sim.build_session import (
     SimulationBuildSlotError,
     TargetBuildLease,
     TargetCompileSurface,
+    locate_pinned_build,
     preview_generation_root,
     project_compile_surface,
     resolve_target_compile_surface,
@@ -940,6 +941,14 @@ class SimulationExecution:
                     group._release_lease()
                 self._build_session = None
                 self._coverage = None
+
+    def pinned_build_root(self, handle: TargetHandle, recorded: Mapping[str, str]) -> Path:
+        """Return the build root of the generation a record pinned, without taking a lease.
+
+        Raises ``SimulationBuildSlotError`` when that generation is missing or is a different build.
+        """
+        slot = simulation_build_slot(handle, _build_variant(self._options.trace))
+        return locate_pinned_build(slot, recorded)
 
     def build(
         self,

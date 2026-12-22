@@ -120,3 +120,6 @@ def test_registered_flags_are_well_formed() -> None:
         flags.parse_enabled_features({"features": {"enable": ["coverage-resume"]}})
     with pytest.raises(flags.UnknownFeatureFlagError):
         flags.feature_enabled("coverage-resume")
+    assert "setup-command" not in names
+    with pytest.raises(flags.FeatureConfigError, match="setup-command"):
+        flags.parse_enabled_features({"features": {"enable": ["setup-command"]}})
