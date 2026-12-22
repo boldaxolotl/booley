@@ -25,9 +25,7 @@ The module definition is stable.
   the module instance they came from.
 - **The FPGA Flow** reads the post-synthesis netlist. It traces every latch
   cell and every loop alert, allowed by a constraint or not, to its module
-  instance. The query also lists each hierarchical cell's parent, so a loop
-  through several instances finds the instance that holds them all. Booley
-  keeps the hierarchy of waived modules through synthesis.
+  instance. Booley keeps the hierarchy of waived modules through synthesis.
 - **Verdict.** A latch passes when it sits in a module waived for latches. A
   loop belongs to the deepest instance that holds all its cells, and passes
   when that instance's module is waived for loops. A loop through several
@@ -47,7 +45,7 @@ The module definition is stable.
 - **Retirement.** The latch and loop counts under `[flows.synth]` and
   `[flows.fpga]` are refused with an error that points to Synth Waivers.
   Each unwaived but waivable finding prints a ready-to-paste waiver, except a
-  loop through several instances of the top module.
+  loop attributed to the top module through several instances in it.
 
 ## Considered Options
 
