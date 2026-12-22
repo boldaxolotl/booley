@@ -47,7 +47,6 @@ pytestmark = pytest.mark.skipif(shutil.which("git") is None, reason="needs git")
 world = web_tests.world
 
 METRICS_TOML = b"[uart.sim]\ntests_failed_max = 0\n"
-REVIEW_FLAG_TOML = b'[features]\nenable = ["reviewed-commits"]\n'
 
 
 def _commit(repo: Path, rel: str, data: bytes, msg: str) -> str:
@@ -297,7 +296,7 @@ def test_snapshot_measurement_status_states(world, monkeypatch, case):
         }
 
 
-def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
+def test_snapshot_reviewed_commit_status(world, monkeypatch):
     pre_base = git(world.main, "rev-parse", "HEAD")
     _commit(world.main, "main2.txt", b"m2\n", "advance main")
     git(world.wt, "rebase", "-q", "main")
@@ -309,19 +308,13 @@ def test_snapshot_reviewed_commit_status_and_feature_flag(world, monkeypatch):
     _write_review(world.booley, head, "r-err", ERROR)
 
     with _client(world, monkeypatch) as client:
-        # Flag off, even with passing review on anc
+        # HEAD's latest run is open and only pre-base runs are clean
         anc_md = _write_review(world.booley, anc, "r1", PASS, markdown="# Review 1\n")
-        assert "review" not in _snapshot(client, world.wt)["header"]
-        # Unparsable booley.toml -> omitted
-        (world.wt / ".booley" / "config" / "booley.toml").write_bytes(b"[broken\n")
-        assert "review" not in _snapshot(client, world.wt)["header"]
-        # Flag on, but HEAD's latest run is open and only pre-base runs are clean
-        (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
         anc_md.with_suffix(".json").unlink()
         _write_review(world.booley, anc, "r3-req", PASS, requested="b" * 40)
         _write_review(world.booley, anc, "r1-none", NOTHING_TO_REVIEW)
         assert "review" not in _snapshot(client, world.wt)["header"]
-        # Flag on + passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
+        # Passing anc + damaged JSON on head (skipped) -> Reviewed <anc>
         anc_md = _write_review(world.booley, anc, "r2", PASS, markdown="# Review 2\n", older=True)
         (world.booley / "common" / "reviews" / head / "r-bad.json").write_bytes(b"{bad json")
         review = _snapshot(client, world.wt)["header"].get("review")
@@ -353,7 +346,6 @@ def test_reviewed_commit_links_the_run_that_finished_last(world, monkeypatch):
     _write_review(world.booley, head, "r-a", PASS)
     bad = _write_review(world.booley, head, "r-b", PASS).with_suffix(".json")
     bad.write_bytes(bad.read_bytes().replace(b'"2026-12-19T00:00:00Z"', b"null"))
-    (world.wt / ".booley" / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
 
     with _client(world, monkeypatch) as client:
         review = _snapshot(client, world.wt)["header"]["review"]
@@ -393,8 +385,8 @@ def _assert_markdown_report_css(css: str) -> None:
 
 def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeypatch):
     git(world.wt, "checkout", "-q", "-b", "booley/wt's")
-    wt_head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
-    other_head = _commit_metrics(world.other)
+    wt_head = _commit_metrics(world.wt)
+    other_head = _commit_metrics(world.other, b"# other worktree\n")
     digest = "a" * 64
     md_body = (
         "# Heading One\n\n## Subheading\n\n"
@@ -458,14 +450,12 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         assert "<script>" not in body
         assert 'href="javascript:' not in body
         _assert_markdown_report_css(client.get("/assets/dashboard.css").text)
-        # Review report viewer works with flag on, 404 with flag off
+        # Review report viewer works
         rev_url = snap["review"]["report_url"]
         rev_resp = client.get(rev_url)
         assert rev_resp.status_code == 200
         assert '<article class="card markdown-body">' in rev_resp.text
         assert '<div class="table-wrap" tabindex="0"><table>' in rev_resp.text
-        (world.wt / ".booley" / "config" / "booley.toml").unlink()
-        assert client.get(rev_url).status_code == 404
         # 400 validation
         for params in (
             {"kind": "measurement", "report": str(wt_md)},
@@ -476,8 +466,6 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
         ):
             bad = client.get("/report", params=params)
             assert bad.status_code == 400 and "error" in bad.json(), params
-            if params.get("kind") in (None, "bogus"):
-                assert "review" not in bad.json()["error"]
         # 404 scope enforcement without leaking content
         for params in (
             {
@@ -498,7 +486,7 @@ def test_markdown_report_viewer_renders_safely_and_enforces_scope(world, monkeyp
 def test_page_renders_header_status_strip_and_hides_when_absent(world, monkeypatch, tmp_path):
     with _client(world, monkeypatch) as client:
         empty_reply = _reply(client, world.other)
-        head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
+        head = _commit_metrics(world.wt)
         _write_measurement(world.booley, world.wt, head, "m1", [("error", 100)], markdown="# M\n")
         _write_review(world.booley, head, "r1", PASS, markdown="# R\n")
         err_reply = _reply(client, world.wt)
@@ -579,7 +567,7 @@ def test_snapshot_omits_status_on_missing_invalid_or_corrupt_inputs(world, monke
 def test_dashboard_status_and_jobs_in_linked_worktree(
     world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    head = _commit_metrics(world.wt, REVIEW_FLAG_TOML)
+    head = _commit_metrics(world.wt)
     _write_measurement(world.booley, world.wt, head, "m-pass", [("met", 0)])
     _write_review(world.booley, head, "r-pass", PASS)
     short = head[:7]
@@ -593,7 +581,6 @@ def test_dashboard_status_and_jobs_in_linked_worktree(
 
     _check_status(world.wt)
     (world.booley / "config" / "metrics.toml").write_bytes(METRICS_TOML)
-    (world.booley / "config" / "booley.toml").write_bytes(REVIEW_FLAG_TOML)
     no_local, ext = tmp_path / "no-local", tmp_path / "ext-booley"
     git(world.main, "worktree", "add", "-q", "-b", "no-local", str(no_local), head)
     shutil.rmtree(no_local / ".booley")

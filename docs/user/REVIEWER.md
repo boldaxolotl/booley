@@ -9,6 +9,8 @@ tests that pass without checking anything. Each review covers one focus, so it
 looks hard at one kind of problem instead of skimming for everything at once.
 It reads code and never edits it. For a pass/fail verdict from an EDA tool, use
 a [Flow](FLOW_REFERENCE.md) instead.
+To have the agent run the Declared Reviews on a commit and report a verdict, see
+[Ask for a Reviewed Commit](#ask-for-a-reviewed-commit).
 
 ## Choosing a focus
 
@@ -121,7 +123,8 @@ your rules and Booley's conflict, yours win.
 `reviews.toml` sits at `config/reviews.toml` in the Booley Directory
 (`.booley/config/reviews.toml` at the top of your Project). It lists, for each
 Target, the reviews Booley runs on it, so you write them once instead of in
-each request. No released version runs them yet. Without the file, a Project
+each request. They drive
+[Reviewed Commits](#ask-for-a-reviewed-commit). Without the file, a Project
 declares no reviews.
 
 A Target's reviews are a `[<target>.review]` table. Its keys:
@@ -171,6 +174,77 @@ Booley refuses a file it cannot use and names the table and key. Each glob in
 `exclude` or `paths` must match a file of the Target and nothing outside it, so
 write the file type (`rtl/*.sv`, not `rtl/**`); a README in `rtl/` is then not
 matched.
+
+## Ask for a Reviewed Commit
+
+A **Reviewed Commit** is a commit whose Declared Reviews ran on its change and
+left nothing you set out to resolve open. Ask the agent: *"Give me a Reviewed
+Commit."* The agent follows its `booley-reviewed-commit` skill and runs every
+review through its `booley_review` MCP tool, which runs `booley review`.
+
+1. The agent commits the work. A review never sees uncommitted changes.
+2. Discovery reviews the files the commit changed since its Base with the
+   Declared Reviews. Only findings the change introduced block the commit.
+3. When nothing is open at or above `resolve`, the commit is Reviewed and the
+   agent reports at once. When no Declared Review covers the change, or a file
+   lost a review it had at the Base, the agent tells you and stops.
+4. Otherwise the agent fixes each finding at or above `resolve`, or proposes a
+   waiver when the finding is wrong, commits, and runs one verify. Verify
+   re-checks only those findings and adds none.
+5. The agent gives you the path of the Review Report and summarizes the
+   waivers first. Anything still open is yours to decide; a new loop on the fix
+   commit is your call.
+
+### What makes a commit Reviewed
+
+The commit's latest Review Run against the default Base, discovery or verify,
+left no finding open at or above `resolve` and had no failed review. These
+never make one:
+
+- a run that reviewed nothing, because no Declared Review covers a changed file;
+- a run in which a changed file lost a Declared Review it had at the Base;
+- a verify run that did not re-check a covered file changed since discovery;
+- a run with a requested `--base`.
+
+### The Review Report
+
+Each Review Run writes a Review Report to `common/reviews/<commit>/<run id>.md`
+in the Main Booley Directory (`.booley/common/reviews/` of the main checkout).
+It lists waivers first, every fix made for a finding, and the changed files no
+Declared Review covers. A verify report also lists every file changed since
+discovery and whether a review read it.
+
+### On the Dashboard
+
+A worktree's header shows `Reviewed <commit> (<kind> Review Run <id>)` for the
+newest Reviewed Commit between HEAD and its Base, and links to its Review
+Report. A Reviewed Commit before the Base is not shown.
+
+### Limits
+
+Review Runs are stored in the clone that ran them, shared by its linked
+worktrees. A Reviewed Commit is local to one clone: another clone, a pull
+request reviewer and CI cannot check it. A rewritten commit (amend, rebase,
+squash) has a new SHA and needs a new review. The verdict is advisory because
+the agent may waive findings, so read the waivers first. It is independent of a
+Measured Commit.
+
+### Checking a Reviewed Commit by hand
+
+In a container terminal:
+
+```bash
+booley review                                  # discovery on HEAD
+booley review --verify --waive <finding-id> "<reason>"   # re-check once
+booley review --status                         # is HEAD a Reviewed Commit?
+booley review <sha> --base <sha>               # another commit, another Base
+```
+
+It exits 0 when no finding the change introduced is open at or above
+`resolve`, 1 when one is open or a fix changed a covered file no review read,
+and 2 when a review failed or the options were refused. With `--status` it
+exits 0 only when the commit is Reviewed and 1 otherwise. Every option is in the
+[CLI reference](CLI-REFERENCE.md#booley-review).
 
 ## Running it yourself
 

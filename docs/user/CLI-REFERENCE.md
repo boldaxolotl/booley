@@ -20,6 +20,7 @@ in the wrong place stops and prints how to run it in the right one.
 | [`booley doctor`](#booley-doctor) | Sandbox | Run setup and environment health checks |
 | [`booley flow`](#booley-flow) | Sandbox | Run a Booley Flow directly (e.g. `booley flow lint --target lint_soc`) |
 | [`booley measure`](#booley-measure) | Sandbox | Measure a commit against the Target Metrics rules in metrics.toml |
+| [`booley review`](#booley-review) | Sandbox | Review a commit with the Declared Reviews in reviews.toml |
 | [`booley specialist`](#booley-specialist) | Sandbox | Run a Specialist directly inside the Sandbox |
 | [`booley worktree`](#booley-worktree) | Sandbox | Prepare a linked worktree made with Git or Booley UI |
 | [`booley cheat`](#booley-cheat) | Host or Sandbox | Print quick-reference cheatsheet |
@@ -75,6 +76,9 @@ booley doctor                     # check setup and environment health
 booley doctor --deep              # also run short real simulations, lints, syntheses, and FPGA implementations
 booley measure                    # measure HEAD against its committed metrics.toml and store the run
 booley measure <sha> --base <sha> # measure another commit; compare with another Base
+booley review                     # review HEAD with the Declared Reviews in reviews.toml and store the run
+booley review --verify            # re-check the open findings of the latest discovery run
+booley review --status            # say whether HEAD is a Reviewed Commit
 ```
 
 - `booley dashboard` serves a page and JSON on `127.0.0.1` until you stop it,
@@ -92,6 +96,8 @@ booley measure <sha> --base <sha> # measure another commit; compare with another
   `metrics.toml`
   declares Target Metrics, the header shows its Measurement status and links to
   the rendered Measurement Report when one exists.
+- `booley review` and its options are in
+  [Reviewed Commits](REVIEWER.md#ask-for-a-reviewed-commit).
 
 Sessions and parallel work are explained in
 [Several agents at once](USAGE.md#several-agents-at-once), and measuring in
@@ -338,6 +344,18 @@ Run ASIC synthesis for one or more Targets. Use it for a quick PPA (power, perfo
 | `--target <name>` | Measure only this Target's tables; the run is kept with the Job, never stored or Measured |
 | `--json` | Print the report as JSON |
 | `--validate` | Check the working tree's metrics.toml against the Flows, Targets and tests; measure nothing |
+
+### `booley review`
+
+| Option | Description |
+|---|---|
+| `<sha>` | The commit to review (default: HEAD); uncommitted work is never reviewed |
+| `--base <sha>` | Compare with this commit instead of the default Base; the run never makes a Reviewed Commit |
+| `--target <name>` | Run only this Target's reviews; the run is printed, never stored |
+| `--json` | Print the Review Run as JSON (not with --status) |
+| `--verify` | Re-check the open findings of the latest discovery Review Run of &lt;sha&gt; or an ancestor; add no finding |
+| `--status` | Print whether &lt;sha&gt; is a Reviewed Commit; exit 0 if it is, 1 if not |
+| `--waive <finding-id> <justification>` | With --verify: propose waiving an open finding; the Reviewer accepts or refuses it. Repeatable |
 
 ### `booley specialist`
 

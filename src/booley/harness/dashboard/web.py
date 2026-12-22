@@ -574,10 +574,9 @@ def _report_page_response(
 
 def _markdown_report_response(main: Path, booley_dir: Path, request: Request) -> Response:
     worktree, branch = _accepted_worktree(main, request.query_params.get("worktree"))
-    kind_hint, kind_error = web_report.kind_error_detail(worktree)
-    kind = _required(request.query_params, "kind", kind_hint)
+    kind = _required(request.query_params, "kind", "measurement or review")
     if kind not in web_report.REPORT_KINDS:
-        raise _RefusalError(400, kind_error)
+        raise _RefusalError(400, "kind must be 'measurement' or 'review'")
     wanted = _required(request.query_params, "report", "use a report link from the Dashboard")
     path = web_report.resolve_markdown_report(worktree, kind, wanted, main_booley_dir=booley_dir)
     try:

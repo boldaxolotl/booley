@@ -2,9 +2,7 @@
 
 The tool starts ``booley review`` as an MCP Job and returns its ``run_id`` at once;
 ``booley_poll`` shows reviews finished of the total and the review running, then the CLI's
-own report and the exit status; ``booley_cancel`` stops the Job and its post-setup hook. The
-tool is gated by the ``reviewed-commits`` Feature Flag (ADR 0095): while it is off the tool is
-absent from the catalog.
+own report and the exit status; ``booley_cancel`` stops the Job and its post-setup hook.
 """
 
 from __future__ import annotations

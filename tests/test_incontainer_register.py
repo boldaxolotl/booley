@@ -760,12 +760,18 @@ def _skills(source, *names):
 
 
 def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
-    tmp_path, skill_sources, first_run, feature_flags
+    tmp_path, monkeypatch, skill_sources, first_run, feature_flags
 ):
-    gated = "booley-reviewed-commit"
-    _skills(skill_sources["packaged"][1], "booley-a", gated)
-    feature_flags.enable(first_run.booley_dir, "reviewed-commits")
+    from booley.runtime import skill_links
+
+    gated = "booley-gated"
+    # GATED_SKILLS is empty by design; no shipped flag gates a skill, so register one.
+    monkeypatch.setitem(skill_links.GATED_SKILLS, gated, "test-flag")
+    _skills(skill_sources["packaged"][1], "booley-a", "booley-reviewed-commit", gated)
+    feature_flags.register("test-flag")
     assert reg.deploy_skills("claude", tmp_path) == 2
+    feature_flags.enable(first_run.booley_dir, "test-flag")
+    assert reg.deploy_skills("claude", tmp_path) == 1
 
     # An earlier package location still resolves, so only the name decides ownership.
     link = tmp_path / ".claude" / "skills" / gated
@@ -776,7 +782,10 @@ def test_a_gated_skill_is_linked_only_while_its_project_enables_its_flag(
     (first_run.booley_dir / "config" / "booley.toml").write_bytes(b"")
 
     assert reg.deploy_skills("claude", tmp_path) == 0
-    assert [path.name for path in link.parent.iterdir()] == ["booley-a"]
+    assert sorted(path.name for path in link.parent.iterdir()) == [
+        "booley-a",
+        "booley-reviewed-commit",
+    ]
 
 
 @pytest.mark.parametrize("kind", ["packaged", "host"])

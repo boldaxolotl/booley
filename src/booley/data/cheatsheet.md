@@ -13,6 +13,7 @@ and nested actions.
 | `booley doctor` | Check Project, Sandbox, and toolchain health |
 | `booley flow` | List or directly run deterministic Booley Flows |
 | `booley measure` | Measure a commit against `metrics.toml`; `--validate` checks the file |
+| `booley review` | Review a commit with the Declared Reviews in `reviews.toml`; `--verify` re-checks its open findings, `--status` says whether it is a Reviewed Commit |
 | `booley specialist` | List or directly run visible Specialists |
 | `booley worktree` | Prepare a linked worktree made with Git or Booley UI (copies the main checkout's `.booley/` configuration unless Git tracks it) |
 
@@ -247,6 +248,7 @@ do not need these files.
 |-------|-------------|--------|
 | `/booley-setup` | Set up an initialized Project; start on the host | `SETUP-PLAN.md`; configured Project; Doctor audit |
 | `/booley-heal` | Doctor or Flow health has drifted | Repair safe findings; verify Doctor |
+| `/booley-reviewed-commit` | You ask for a Reviewed Commit | Discovery review, fixes, one verify; the Review Report path |
 | `/booley-feedback` | Report bugs, friction, praise, or ideas | Draft sanitized GitHub issue for manual submission |
 
 ### Sandbox & Docker

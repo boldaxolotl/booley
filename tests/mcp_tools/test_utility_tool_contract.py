@@ -9,7 +9,6 @@ from typing import Any
 import pytest
 
 _FIXTURE = Path(__file__).with_name("fixtures") / "utility_tool_schemas.json"
-_FEATURES = frozenset({"reviewed-commits"})
 
 
 def test_utility_tools_match_the_committed_schemas() -> None:
@@ -19,7 +18,7 @@ def test_utility_tools_match_the_committed_schemas() -> None:
 
     expected: dict[str, Any] = json.loads(_FIXTURE.read_text(encoding="utf-8"))
     exposures = (
-        catalog.Exposure(features=_FEATURES),
+        catalog.Exposure(),
         catalog.Exposure(
             nested=frozenset({catalog.COVERAGE_EVIDENCE_TOOL_NAME}),
             coverage_record=True,
@@ -60,7 +59,7 @@ def test_cli_command_tools_match_cli_options(tool: str, command: str, cli_only: 
 
     to_argv = {"measure": measure_argv, "review": review_argv}[command]
     properties = catalog.utility_tool_def(tool)["schema"]["properties"]
-    parser = _build_parser(_FEATURES)
+    parser = _build_parser()
     assert parser._subparsers is not None
     choices: Any = parser._subparsers._group_actions[0].choices
     dests = {action.dest for action in choices[command]._actions}
