@@ -117,9 +117,10 @@ With several Jobs running, the Developer Agent calls `booley_poll` with no
 `run_id` and handles whichever of its Jobs finishes first, passing a `run_id`
 only to wait for one specific Job; it never waits with `sleep` loops or log
 tails. Calls it makes back to back share one inline wait (240 s by default), so
-a later call can hand back its `run_id` at once: it starts several Targets in
-one call (`target="a,b"`, CLI: `--target a,b`) and waits on several Jobs with
-one `booley_poll` without a `run_id`.
+a later call can hand back its `run_id` at once. Where a tool accepts several
+Targets, the Developer Agent starts them in one call (`target="a,b"`, CLI:
+`--target a,b`); it waits on several Jobs with one `booley_poll` without a
+`run_id`.
 
 #### Test Runs
 

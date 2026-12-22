@@ -29,7 +29,7 @@
         "type": "number",
         "minimum": 0,
         "maximum": 270,
-        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default), so a later call can hand back its run_id at once: start several Targets in one call (comma-separated 'target'), and wait on several Jobs with one booley_poll without a run_id."
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default): no call waits longer than what is left of it, so a later call can hand back its run_id at once. Wait on several Jobs with one booley_poll without a run_id."
       }
     },
     "additionalProperties": false
@@ -118,7 +118,7 @@
         "type": "number",
         "minimum": 0,
         "maximum": 270,
-        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default), so a later call can hand back its run_id at once: start several Targets in one call (comma-separated 'target'), and wait on several Jobs with one booley_poll without a run_id."
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default): no call waits longer than what is left of it, so a later call can hand back its run_id at once. Wait on several Jobs with one booley_poll without a run_id."
       }
     },
     "additionalProperties": false
@@ -235,7 +235,7 @@
         "type": "number",
         "minimum": 0,
         "maximum": 270,
-        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default), so a later call can hand back its run_id at once: start several Targets in one call (comma-separated 'target'), and wait on several Jobs with one booley_poll without a run_id."
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default): no call waits longer than what is left of it, so a later call can hand back its run_id at once. Wait on several Jobs with one booley_poll without a run_id."
       }
     },
     "additionalProperties": false
@@ -283,7 +283,7 @@
         "type": "number",
         "minimum": 0,
         "maximum": 270,
-        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default), so a later call can hand back its run_id at once: start several Targets in one call (comma-separated 'target'), and wait on several Jobs with one booley_poll without a run_id."
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default): no call waits longer than what is left of it, so a later call can hand back its run_id at once. Wait on several Jobs with one booley_poll without a run_id."
       }
     },
     "additionalProperties": false
@@ -330,7 +330,7 @@
         "type": "number",
         "minimum": 0,
         "maximum": 270,
-        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default), so a later call can hand back its run_id at once: start several Targets in one call (comma-separated 'target'), and wait on several Jobs with one booley_poll without a run_id."
+        "description": "Inline wait: block up to this many seconds for the Job to finish before returning a run_id handoff (0-270; longer would die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. Omit to use the server default inline wait (BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, 240s). Calls you make back to back share one wait (240s by default): no call waits longer than what is left of it, so a later call can hand back its run_id at once. Wait on several Jobs with one booley_poll without a run_id."
       }
     },
     "required": [

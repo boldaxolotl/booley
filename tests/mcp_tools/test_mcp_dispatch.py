@@ -1023,13 +1023,13 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
     async def scenario():
         # Inline dispatch would block on the gate, so bound the call.
         call = app(name, {"target": "a"}, None, None)
-        handoff = _text(await asyncio.wait_for(call, hang_guard_s()))
-        run_id = _run_id_from(handoff)
+        run_id = _run_id_from(handoff := _text(await asyncio.wait_for(call, hang_guard_s())))
         first = _text(await _poll(app, run_id))
         assert store.refresh(waiter).state == job_slots.HOLDING
         second = _text(await _poll(app, run_id))
         release.set()
-        await asyncio.sleep(CHAIN_GAP_SECONDS + 0.2)  # the earlier calls' shared wait is spent
+        await asyncio.sleep(CHAIN_GAP_SECONDS + 0.2)  # a pause ends the chain
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
         return run_id, handoff, first, second, _text(await _poll(app, run_id, hang_guard_s()))
 
     run_id, handoff, first, second, done = asyncio.run(scenario())

@@ -37,5 +37,5 @@ def test_poll_surfaces_teach_argument_free_wait(monkeypatch):
     # #7701: calls made back to back share one wait.
     assert "back to back" in description and "without a run_id" in description
     wait_property = _plain(schema_extractor.JOB_WAIT_SECONDS_PROPERTY["description"])
-    for phrase in ("back to back", "several Targets in one call", "without a run_id"):
+    for phrase in ("back to back", "what is left of it", "without a run_id"):
         assert phrase in wait_property

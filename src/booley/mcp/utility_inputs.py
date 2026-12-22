@@ -104,8 +104,9 @@ class PollInput(BaseModel):
         "programmatic exec yields while this MCP call is still running, keep waiting on the same "
         "running cell in short slices; do not start another booley_poll call. A finished Job "
         "returns the full result (EXIT_CODE + report), exactly as the original call would have. "
-        "Calls you make back to back share one wait (240s by default): wait on several Jobs "
-        "with one call without a run_id, not one call per run_id. "
+        "Calls you make back to back share one wait (240s by default, the inline wait): no call "
+        "waits longer than what is left of it, whatever 'wait_seconds' or the poll window say. "
+        "Wait on several Jobs with one call without a run_id, not one call per run_id. "
         "Safe to call across a server restart: Jobs are tracked on disk, so a poll always "
         "returns a definite answer."
     )
