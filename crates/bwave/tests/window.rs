@@ -1032,9 +1032,9 @@ fn measure(args: &[&str], out: &Path) -> (u64, Duration, String) {
 }
 
 /// Windows of a large store stay bounded and never run the clock probe
-/// (a probe decodes the whole `clk` stream). `BWAVE_WINDOW_STEPS` sets the
-/// trace length: 4,000,000 steps by default (about 100 MB of VCD), and
-/// 40,000,000 (about 1 GB) for a manual run.
+/// (a probe decodes the whole `clk` stream), and `seek next` stops early.
+/// `BWAVE_WINDOW_STEPS` sets the trace length: 4,000,000 steps by default
+/// (about 100 MB of VCD), and 40,000,000 (about 1 GB) for a manual run.
 #[cfg(target_os = "linux")]
 #[test]
 fn window_reads_of_a_large_store_stay_bounded() {
