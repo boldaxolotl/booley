@@ -8,6 +8,7 @@ pub mod parser;
 mod profile;
 pub mod reset;
 pub mod scope_index;
+pub mod seek;
 pub mod signal;
 pub mod slice;
 pub mod vcd_chunk;

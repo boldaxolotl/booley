@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use crate::reset::{Deassertion, Reset};
@@ -440,14 +441,16 @@ impl ColumnCache {
 
     /// Stream the writes of window rows to `sink(row, tick, value)`, where
     /// `row` indexes `indices` (stored signals only): one pass from the block
-    /// holding `start` (from tick 0 for an unmarked B-Wave store), with nothing kept. A window past the trace end is read
-    /// from its last block, so the final value still reaches `sink`.
+    /// holding `start` (from tick 0 for an unmarked B-Wave store), with
+    /// nothing kept. A window past the trace end is read from its last block,
+    /// so the final value still reaches `sink`. A sink that returns
+    /// `ControlFlow::Break` ends the pass.
     pub fn read_window(
         &self,
         indices: &[usize],
         start: u64,
         end: u64,
-        mut sink: impl FnMut(usize, u64, &str),
+        mut sink: impl FnMut(usize, u64, &str) -> ControlFlow<()>,
     ) {
         let mut rows_of: rustc_hash::FxHashMap<usize, Vec<usize>> =
             rustc_hash::FxHashMap::default();
@@ -462,8 +465,9 @@ impl ColumnCache {
         self.fst
             .read_window(&handles, seek, end, |handle, tick, value| {
                 for &row in &rows_of[&handle] {
-                    sink(row, tick, &value);
+                    sink(row, tick, &value)?;
                 }
+                ControlFlow::Continue(())
             });
     }
 
