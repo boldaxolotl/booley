@@ -1,12 +1,15 @@
 """The Sandbox resources owner returns complete reports; its rules need no Doctor.
 
 Every assertion reads the returned ``DiagnosticReport``: severity, message, fix
-and check ID. Nothing here patches Doctor; the inputs are the environment, the venue, a cgroup limit file, a
+and check ID. The owner module is imported inside helpers so this file collects,
+and each test fails on its own, before the owner exists. Nothing here patches
+Doctor; the inputs are the environment, the venue, a cgroup limit file, a
 meminfo file and the slot store directory.
 """
 
 from __future__ import annotations
 
+import importlib
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +19,6 @@ from tests.sandbox_venue_fake import place
 
 from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
-from booley.runtime import sandbox_resources as owner
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 
@@ -28,6 +30,7 @@ _SANDBOX = {"memory": "16g"}
 
 def _inspect(booley_toml: dict[str, Any] | None, *, fpga_covered: bool = False) -> list[_ROW]:
     """Run the owner and return its findings as (severity, message, fix, check ID) rows."""
+    owner = importlib.import_module("booley.runtime.sandbox_resources")
     report: DiagnosticReport = owner.inspect_sandbox_resources(
         owner.SandboxResourcesRequest(booley_toml, fpga_covered=fpga_covered)
     )
@@ -312,6 +315,7 @@ def test_sandbox_swap(row, tmp_path, monkeypatch):
         tmp_path,
         venue=_HAND_WRITTEN if row == "hand-written" else RuntimeLocation.ISSUED_SANDBOX,
     )
+    owner = importlib.import_module("booley.runtime.sandbox_resources")
     meminfo = tmp_path / "meminfo"
     if row == "over-host-total":
         fake_sandbox_meminfo(monkeypatch, tmp_path, memory_gib=8, swap_gib=4)
@@ -329,6 +333,7 @@ def test_sandbox_swap(row, tmp_path, monkeypatch):
         assert message.startswith(
             "sandbox swap skipped - the Docker host's swap is unknown: cannot read /proc/meminfo"
         )
+        assert meminfo == owner._PROC_MEMINFO
     else:
         assert rows == [_SWAP_ROWS[row][1:]]
 
@@ -388,6 +393,7 @@ def test_doctor_defines_no_sandbox_resource_rule():
         "_MEMORY_DRIFT_FIX",
         "_PROC_MEMINFO",
     )
+    owner = importlib.import_module("booley.runtime.sandbox_resources")
 
     assert [name for name in moved if hasattr(doctor, name)] == []
     assert all(hasattr(owner, name) for name in owner.__all__)
