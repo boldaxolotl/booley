@@ -2040,6 +2040,7 @@ impl Command {
             | Self::Register(_)
             | Self::Markers(_)
             | Self::Window(_)
+            | Self::Seek(_)
             | Self::Schema
             | Self::Docs(_)
             | Self::Skill => None,
