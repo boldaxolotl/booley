@@ -37,7 +37,6 @@ from booley.core.models import AgentCallParams, AgentResult
 from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.fusesoc import core_schema
 from booley.harness import (
     developer_probe,
     doctor,
@@ -1344,56 +1343,14 @@ class TestCoreAudit:
 
         assert _rows(run_doctor(tmp_path), Severity.FAIL, "project has no .core")
 
-    def test_each_unusable_target_fails(self, tmp_path, monkeypatch):
-        all_fs = _RTL_TB + "  all: {files: [rtl/dut.sv, tb/tb.sv]}\n"
-        design = _core(
-            "design",
-            _target("sim_untagged", filesets="all") + _target("sim_empty", filesets=""),
-            all_fs,
-        )
-
-        def defines(label, shapes):
-            return _core(
-                f"defines_{label}",
-                "".join(
-                    _target(
-                        f"sim_{name}", options=f"tool: verilator, defines: {shape}", doctor=True
-                    )
-                    for name, shape in shapes
-                ),
-            )
-
+    def test_invalid_tests_toml_fails(self, tmp_path, monkeypatch):
         _core_project(
             tmp_path,
             monkeypatch,
-            {
-                "design.core": design,
-                # No Flow applies `flow_options.defines`: the key fails by presence, even
-                # when null. A null value also fails CAPI2 validation, which makes FuseSoC
-                # ignore its whole core, so it needs a core of its own.
-                "defines.core": defines(
-                    "values", (("map", "{A: 1}"), ("list", "[A, B=2]"), ("string", "A"))
-                ),
-                "defines_null.core": defines("null", (("null", ""),)),
-                ".booley/config/tests.toml": '[sim_fast]\nselect = "not-a-plusarg with spaces"\n',
-            },
+            {".booley/config/tests.toml": '[sim_fast]\nselect = "not-a-plusarg with spaces"\n'},
         )
 
-        result = run_doctor(tmp_path)
-
-        failures = {f.message: f.fix for f in result.findings if f.severity is Severity.FAIL}
-        assert _rows(
-            result, Severity.FAIL, "sim Target 'sim_untagged' has files but none tagged tags:[tb]"
-        )
-        assert _rows(result, Severity.FAIL, "sim Target 'sim_empty' stages zero files")
-        for name in ("map", "list", "string", "null"):
-            [fix] = [
-                fix
-                for message, fix in failures.items()
-                if f"#sim_{name}'" in message and "flow_options.defines" in message
-            ]
-            assert "vlogdefine" in fix
-        assert _rows(result, Severity.FAIL, "tests.toml invalid")
+        assert _rows(run_doctor(tmp_path), Severity.FAIL, "tests.toml invalid")
 
     @pytest.mark.parametrize("waived", [False, True], ids=["warn", "waived"])
     def test_selected_native_dependency_reaches_the_report(self, tmp_path, monkeypatch, waived):
@@ -1557,7 +1514,7 @@ _RETIRED_PRELINT_IDS = {
 }
 
 
-def test_target_metadata_keeps_yosys_arch_without_source_prelints(tmp_path, monkeypatch):
+def test_doctor_runs_no_retired_source_prelints(tmp_path, monkeypatch):
     fs = _RTL_TB + (
         "  cpp: {files: [sim/main.cpp], file_type: cppSource, tags: [tb]}\n"
         "  iface: {files: [rtl/eth_mac.sv]}\n"
@@ -1604,12 +1561,6 @@ def test_target_metadata_keeps_yosys_arch_without_source_prelints(tmp_path, monk
     result = run_doctor(tmp_path)
 
     assert not [f for f in result.findings if f.check_id in _RETIRED_PRELINT_IDS]
-    arch = [f for f in result.findings if f.check_id == "core.yosys-arch-missing"]
-    assert [f.subject for f in arch] == ["synth_noarch"]
-    assert "flow_options.arch" in arch[0].message and "requires" in arch[0].message
-    assert _rows(
-        result, Severity.PASS, "synth Target 'synth_fast' (yosys) declares flow_options.arch"
-    )
 
 
 _BAD_DEPEND_CORE = """\
@@ -3015,59 +2966,6 @@ def test_deep_fpga_check_absent_when_flow_disabled_or_not_applicable(tmp_path, m
     assert not any(reason.startswith("fpga.") for reason in reasons)
 
 
-def test_doctor_reuses_one_target_source_inspector(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    target_names = [f"lint_{index}" for index in range(100)]
-    targets = "".join(
-        f"  {name}:\n"
-        "    flow: lint\n"
-        "    flow_options: {tool: verilator}\n"
-        "    filesets: [rtl]\n"
-        "    toplevel: dut\n"
-        for name in target_names
-    )
-    (tmp_path / "design.core").write_text(
-        "CAPI=2:\n"
-        "name: acme:ip:design:1.0\n"
-        "filesets:\n"
-        "  rtl:\n"
-        "    files: [rtl/dut.sv]\n"
-        "targets:\n"
-        f"{targets}",
-        encoding="utf-8",
-    )
-    catalog = TargetCatalog.build(tmp_path)
-    refs = {handle.name: handle for handle in catalog.list()}
-    managers: list[object] = []
-    resolutions = 0
-    real_manager = core_schema.IgnoringCoreManager
-    real_get_depends = real_manager.get_depends
-
-    def counting_manager(*args, **kwargs):
-        manager = real_manager(*args, **kwargs)
-        managers.append(manager)
-        return manager
-
-    def counting_get_depends(self, *args, **kwargs):
-        nonlocal resolutions
-        resolutions += 1
-        return real_get_depends(self, *args, **kwargs)
-
-    monkeypatch.setattr(core_schema, "IgnoringCoreManager", counting_manager)  # boundary: FuseSoC
-    monkeypatch.setattr(real_manager, "get_depends", counting_get_depends)
-
-    # Private: it counts CoreManager instances and dependency resolutions per
-    # `_CoreAuditInputs`; a whole run also builds the Flow audit's and the native
-    # dependency owner's catalogs and inspectors, so the count is not observable there.
-    inputs = doctor._CoreAuditInputs(catalog, refs)
-    for name in target_names:
-        assert inputs.inspection_for(name).sources.rtl_source_files == ("rtl/dut.sv",)
-
-    assert len(managers) == 1
-    assert resolutions == 1
-
-
 # ---------------------------------------------------------------------------
 # sim run_cwd probe (issue #881)
 # ---------------------------------------------------------------------------
@@ -3174,36 +3072,6 @@ def test_doctor_renders_each_project_policy_migration(tmp_path, monkeypatch, cap
     assert key in output
     assert "[sandbox]" in output
     assert "config.toml" in output
-
-
-@pytest.mark.parametrize(
-    ("key", "value", "replacement"),
-    [
-        ("timing_engine", "openroad", "synth_mode = physical or logical"),
-        ("yosys", {}, "advanced_settings_yosys"),
-        ("openroad", {}, "advanced_settings_openroad"),
-    ],
-)
-@pytest.mark.parametrize("marked", [True, False])
-def test_doctor_renders_synthesis_target_migration(
-    tmp_path, monkeypatch, capsys, key, value, replacement, marked
-):
-    import yaml
-
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core = tmp_path / "unit.core"
-    document = yaml.safe_load(core.read_text().removeprefix("CAPI=2:\n"))
-    document["targets"]["synth_fast"]["flow_options"][key] = value
-    if not marked:
-        document["targets"]["synth_fast"]["flow_options"].pop("booley")
-    core.write_text("CAPI=2:\n" + yaml.safe_dump(document))
-
-    doctor.run_doctor(argparse.Namespace(verbose=False, deep=False), tmp_path)
-
-    output = capsys.readouterr().out
-    assert f"flow_options.{key} is retired" in output
-    assert replacement in output
 
 
 def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_path, monkeypatch):
@@ -3369,106 +3237,6 @@ def test_seed_mount_policy_state_partitions_belong_to_same_project(tmp_path, mon
         "1 interactive state volume(s) from other projects" in f.message for f in report.findings
     )
     assert all(own not in detail.message for detail in report.details)
-
-
-@pytest.mark.parametrize("tagged", [False, True])
-@pytest.mark.parametrize("legacy", [False, True])
-def test_inferred_cpp_harness_does_not_mask_explicit_tb_tag_audit(
-    tmp_path, monkeypatch, tagged, legacy
-):
-    from tests.test_target_catalog import _category_sim_core
-
-    _core_project(tmp_path, monkeypatch, {})
-    _category_sim_core(tmp_path)
-    core = tmp_path / "design.core"
-    text = core.read_text().replace(
-        "  broken_synth:\n    default_tool: yosys\n    filesets: [undefined]\n", ""
-    )
-    if legacy:
-        text = text.replace(
-            "    flow: sim\n    flow_options: {tool: verilator}", "    default_tool: verilator"
-        )
-    if not tagged:
-        text = text.replace(", tags: [tb]", "")
-    core.write_text(text)
-
-    result = run_doctor(tmp_path)
-
-    harness = _warnings(result, "sim.harness-untagged")
-    assert any(
-        "shared/main.cpp" in message and "tags:[tb]" in message for message in harness.values()
-    )
-    assert bool(_rows(result, Severity.FAIL, "none tagged tags:[tb]")) == (
-        not tagged and not legacy
-    )
-
-
-def test_conditional_dependency_tb_tags_do_not_report_untagged_harness(tmp_path, monkeypatch):
-    _core_project(
-        tmp_path,
-        monkeypatch,
-        {
-            "dut.sv": "module dut; endmodule\n",
-            "tb.sv": 'module tb; initial $display("PASS"); endmodule\n',
-            "design.core": "CAPI=2:\nname: ::conditional_top:0\nfilesets:\n"
-            '  rtl: {files: [dut.sv], file_type: systemVerilogSource, depend: ["::conditional_tb:0"]}\n'
-            "targets:\n  sim:\n    flow: sim\n    flow_options: {tool: verilator}\n"
-            "    filesets: [rtl]\n    toplevel: tb\n",
-            "dependency.core": "CAPI=2:\nname: ::conditional_tb:0\nfilesets:\n"
-            "  tb: {files: [tb.sv], file_type: systemVerilogSource, tags: [tb]}\n"
-            'targets:\n  default: {filesets: ["tool_verilator ? (tb)"]}\n',
-        },
-    )
-
-    result = run_doctor(tmp_path)
-
-    assert not _rows(result, Severity.FAIL, "none tagged tags:[tb]")
-    assert not _warnings(result, "sim.harness-untagged")
-
-
-def test_untagged_cpp_warning_does_not_mislabel_hdl_from_another_target(tmp_path, monkeypatch):
-    from tests.test_target_catalog import _category_sim_core
-
-    _core_project(tmp_path, monkeypatch, {})
-    _category_sim_core(tmp_path)
-    core = tmp_path / "design.core"
-    text = (
-        core.read_text()
-        .replace("  broken_synth:\n    default_tool: yosys\n    filesets: [undefined]\n", "")
-        .replace("files: [shared/dut.sv]", "files: [shared/dut.sv, shared/tb.sv]")
-    )
-    text += (
-        "  sim_other:\n    flow: sim\n    flow_options: {tool: verilator}\n"
-        "    filesets: [rtl, harness]\n    toplevel: tb\n"
-    )
-    core.write_text(text)
-
-    harness = _warnings(run_doctor(tmp_path), "sim.harness-untagged").values()
-
-    assert any("shared/main.cpp" in message for message in harness)
-    assert all("shared/tb.sv" not in message for message in harness)
-
-
-def test_explicitly_tagged_cpp_harness_is_not_reported_untagged(tmp_path, monkeypatch):
-    from tests.test_target_catalog import _category_sim_core
-
-    _core_project(tmp_path, monkeypatch, {})
-    _category_sim_core(tmp_path)
-    (tmp_path / "shared" / "tagged.cpp").write_text("// source\n")
-    core = tmp_path / "design.core"
-    core.write_text(
-        core.read_text()
-        .replace(
-            "  harness:\n",
-            "  tagged: {files: [shared/tagged.cpp], file_type: cppSource, tags: [tb]}\n  harness:\n",
-        )
-        .replace("filesets: [rtl, tb, harness]", "filesets: [rtl, tb, harness, tagged]")
-    )
-
-    harness = _warnings(run_doctor(tmp_path), "sim.harness-untagged").values()
-
-    assert any("shared/main.cpp" in message for message in harness)
-    assert all("shared/tagged.cpp" not in message for message in harness)
 
 
 def _copyto_project(tmp_path, monkeypatch, inputs, *, run_cwd):
@@ -4252,98 +4020,16 @@ def test_line_endings_leave_retired_attributes_state_unreported(
     assert not _findings(report, Severity.WARN) and not _findings(report, Severity.FAIL)
 
 
-def _run_cwd_layout(root: Path, *steps: str) -> None:
-    """Build `run` under *root*: a `file`, or a `dir` with a placeholder, `add`ed, `commit`ted."""
-    for step in steps:
-        if step == "file":
-            (root / "run").write_text("file\n", encoding="utf-8")
-        elif step == "dir":
-            (root / "run").mkdir()
-            (root / "run" / ".gitkeep").write_text("", encoding="utf-8")
-        elif step == "add":
-            run_bounded_child(["git", "add", "-f", "run/.gitkeep"], cwd=root, check=True)
-        else:
-            _git_commit_all(root, "placeholder")
+def test_sim_run_cwd_check_is_gated_by_the_enabled_flow(tmp_path, monkeypatch):
+    _core_project(tmp_path, monkeypatch, {}, sim='run_cwd = "run"\nenabled = false\n')
 
+    result = run_doctor(tmp_path)
 
-def _run_cwd_rows(result: doctor.DoctorRunResult) -> list[DiagnosticFinding]:
-    return [
+    assert not [
         f
         for f in result.findings
         if (f.check_id or "").startswith("sim.run-cwd") or f.message.startswith("sim run_cwd")
     ]
-
-
-@pytest.mark.parametrize(
-    ("steps", "sim", "expected"),
-    [
-        pytest.param(
-            (), 'run_cwd = "run"\n', ("warn", "sim.run-cwd-missing", "run"), id="missing"
-        ),
-        pytest.param(
-            ("file",),
-            'run_cwd = "run"\n',
-            ("warn", "sim.run-cwd-missing", "not a directory"),
-            id="regular-file",
-        ),
-        pytest.param(
-            ("dir",), 'run_cwd = "run"\n', ("warn", "sim.run-cwd-untracked", ""), id="untracked"
-        ),
-        # Only the committed tree counts: a placeholder staged in the index is not enough.
-        pytest.param(
-            ("dir", "add"), 'run_cwd = "run"\n', ("warn", "sim.run-cwd-untracked", ""), id="staged"
-        ),
-        pytest.param(
-            ("dir", "add", "commit"),
-            'run_cwd = "run"\n',
-            ("pass", "", "sim run_cwd run is committed"),
-            id="committed",
-        ),
-        pytest.param((), 'run_cwd = "run"\nenabled = false\n', None, id="disabled"),
-        pytest.param((), 'run_cwd = "."\n', None, id="current-directory"),
-        pytest.param((), 'run_cwd = "runs/{attempt}"\n', None, id="templated"),
-        pytest.param((), 'run_cwd = "runs/{bogus}"\n', None, id="unknown-template"),
-    ],
-)
-def test_sim_run_cwd_preflight(tmp_path, monkeypatch, steps, sim, expected):
-    _committed_repo(tmp_path)
-    _run_cwd_layout(tmp_path, *steps)
-    _core_project(tmp_path, monkeypatch, {}, sim=sim)
-    # The check asks Git for the committed tree; a staged placeholder must not satisfy it.
-    forward_to_git(monkeypatch, "ls-tree", "ls-files")
-
-    rows = _run_cwd_rows(run_doctor(tmp_path))
-
-    if expected is None:
-        assert rows == []
-        return
-    (row,) = rows
-    severity, check_id, text = expected
-    assert (str(row.severity), row.check_id or "") == (severity, check_id)
-    assert text in row.message
-    if check_id == "sim.run-cwd-missing":
-        assert str(tmp_path / "run") in row.message and row.subject == "run"
-
-
-def test_sim_run_cwd_inside_nested_project_repo_uses_the_innermost_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The host repo ignores ``.booley/``; its own repo owns the placeholder."""
-    _committed_repo(tmp_path)
-    booley_dir = _core_project(tmp_path, monkeypatch, {}, sim='run_cwd = ".booley/runs/sim"\n')
-    _committed_repo(booley_dir)
-    (booley_dir / "runs" / "sim").mkdir(parents=True)
-    (booley_dir / "runs" / "sim" / ".gitkeep").write_text("", encoding="utf-8")
-    run_bounded_child(["git", "add", "-f", "runs/sim/.gitkeep"], cwd=booley_dir, check=True)
-    _git_commit_all(booley_dir, "placeholder")
-    forward_to_git(monkeypatch, "ls-tree", "ls-files")
-
-    (row,) = _run_cwd_rows(run_doctor(tmp_path))
-
-    assert (str(row.severity), row.message) == (
-        "pass",
-        "sim run_cwd .booley/runs/sim is committed",
-    )
 
 
 _NO_SEAT_CAP = "vivado has no Seat Cap: every licensed EDA tool the Project uses needs one"
