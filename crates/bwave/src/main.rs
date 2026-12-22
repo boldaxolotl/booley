@@ -19,6 +19,7 @@ use std::os::unix::fs::FileTypeExt;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+mod markers;
 mod registered_trace;
 mod time_args;
 mod trace_registration;
@@ -93,6 +94,9 @@ enum Command {
     Stuck(StuckArgs),
     /// Register a trace file under an alias as a session
     Register(RegisterArgs),
+    /// Set, list, or delete named cycles on a session
+    #[command(after_help = MARKERS_EXAMPLES)]
+    Markers(MarkersArgs),
     /// Print the JSON Schema describing `--format json` envelopes
     Schema,
     /// Browse embedded narrative documentation
@@ -284,6 +288,25 @@ struct RegisterArgs {
     /// Build the .fst store beside a .vcd and register that
     #[arg(long)]
     build: bool,
+}
+
+const MARKERS_EXAMPLES: &str = "\
+Actions:
+  set NAME CYCLE   Name a cycle: bwave markers @dut set irq_start 120
+  list             Show the named cycles, earliest first: bwave markers @dut list
+  delete NAME      Remove a name: bwave markers @dut delete irq_start
+
+Without @ALIAS the last registered trace is used.";
+
+#[derive(Args, Debug)]
+struct MarkersArgs {
+    /// `[@ALIAS] set NAME CYCLE`, `[@ALIAS] list`, or `[@ALIAS] delete NAME`
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    extra: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -1734,7 +1757,7 @@ fn with_registered_trace(
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
         let first_is_store = names_a_store(&subcommand, false)
             && !META_SUBCOMMANDS.contains(&subcommand.as_str())
-            && !["window", "help"].contains(&subcommand.as_str());
+            && !["window", "help", "markers"].contains(&subcommand.as_str());
         if first_is_store
             && token(&args, 2).is_some_and(|next| QUERY_SUBCOMMANDS.contains(&next.as_str()))
         {
@@ -1815,6 +1838,7 @@ fn main() {
         Command::Overview(a) => run_overview(a),
         Command::Stuck(a) => run_stuck(a),
         Command::Register(a) => trace_registration::run(&a.file, &a.alias, a.build),
+        Command::Markers(a) => markers::run(&a.extra),
         Command::Schema => run_schema(),
         Command::Docs(a) => run_docs(a),
         Command::Skill => run_skill(),

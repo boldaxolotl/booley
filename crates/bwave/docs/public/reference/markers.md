@@ -13,7 +13,7 @@ columns where an annotation can be rendered.
 
 This matrix concerns the native option. A persisted marker name remains usable
 as a time reference on other commands; see
-[Wrapper integration](#wrapper-integration-bwave-markers).
+[Persisted markers](#persisted-markers-bwave-markers).
 
 ## Native `wave` usage
 
@@ -36,10 +36,11 @@ $ bwave wave trace.fst -s clk -s data -t 4:9 --marker err_start 5 --marker done 
 data[7:0]  3          4  5  6     7
 ```
 
-## Wrapper integration: `bwave markers`
+## Persisted markers: `bwave markers`
 
-The Booley Python wrapper persists named cycle references per registered trace
-alias, and each checkout has its own:
+`bwave markers [@ALIAS] set|list|delete` persists named cycle references per
+registered trace alias, and each checkout has its own. The native binary and the
+Booley Python wrapper write the same sessions:
 
 1. Register a trace: `bwave register sim.fst --as dut`. A traced
    `booley flow sim` run registers `@<target>` and the default alias itself;
@@ -74,7 +75,7 @@ the current `wave` output.
 
 ## Examples
 
-Persist markers through the wrapper and reuse them across commands:
+Persist markers and reuse them across commands (the wrapper resolves the names):
 
 ```bash
 bwave markers @dut set err_start 1234

@@ -575,3 +575,68 @@ fn register_replaces_a_linked_gitignore() {
         .is_symlink());
     assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
 }
+
+#[test]
+fn markers_edit_one_alias_and_keep_the_rest() {
+    let world = World::new();
+    let sessions = sessions_path(&world);
+    fs::create_dir_all(sessions.parent().unwrap()).unwrap();
+    let old = "{\n    \"trace\": \"/x/b\\udcff.fst\",\n    \"markers\": {\n      \"big\": 18446744073709551617\n    }\n  }";
+    let dut = "{\n    \"trace\": \"/x/dut.fst\",\n    \"registered_at\": \"2026-01-01T00:00:00Z\",\n    \"note\": [1, 2],\n    \"markers\": {\n      \"m\": 5\n    }\n  }";
+    fs::write(
+        &sessions,
+        format!("{{\n  \"old\": {old},\n  \"dut\": {dut}\n}}\n"),
+    )
+    .unwrap();
+
+    let (out, err, code) = world.run(&["markers", "@dut", "set", "start", "10"]);
+    assert_eq!((code, out), (0, "@dut: start = 10\n".to_string()), "{err}");
+    let (out, err, code) = world.run(&["markers", "@dut", "delete", "m"]);
+    assert_eq!(
+        (code, out),
+        (0, "@dut: deleted marker 'm'\n".to_string()),
+        "{err}"
+    );
+
+    let text = fs::read_to_string(&sessions).unwrap();
+    assert!(text.contains(old), "{text}");
+    let parsed: serde_json::Value = serde_json::from_str(&text.replace(old, "null")).unwrap();
+    assert_eq!(parsed["dut"]["markers"], json!({"start": 10}));
+    assert_eq!(parsed["dut"]["note"], json!([1, 2]));
+    assert_eq!(parsed["dut"]["trace"], json!("/x/dut.fst"));
+    assert_eq!(
+        parsed["dut"]["registered_at"],
+        json!("2026-01-01T00:00:00Z")
+    );
+
+    // A path named `markers` in the working directory does not turn the command into a query.
+    fs::create_dir(world.cwd.path().join("markers")).unwrap();
+    fs::write(&sessions, "{\"_last\": {\"trace\": \"/x/t.fst\"}}\n").unwrap();
+    let (out, err, code) = world.run(&["markers", "list"]);
+    assert_eq!(
+        (code, out),
+        (0, "@_last: no markers\n".to_string()),
+        "{err}"
+    );
+
+    // An unreadable store is no store: nothing is registered and nothing is moved aside.
+    fs::write(&sessions, "{ not json").unwrap();
+    let (_, err, code) = world.run(&["markers", "@dut", "set", "a", "1"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("No registered alias '@dut'"), "{err}");
+    assert_eq!(fs::read_to_string(&sessions).unwrap(), "{ not json");
+    let kept = fs::read_dir(sessions.parent().unwrap())
+        .unwrap()
+        .filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+        .filter(|name| name.contains(".unreadable-"))
+        .count();
+    assert_eq!(kept, 0);
+
+    // Markers holding a key this bwave cannot rewrite are left untouched.
+    let locked = "{\"dut\": {\"trace\": \"/x\", \"markers\": {\"a\\udcff\": 1}}}";
+    fs::write(&sessions, locked).unwrap();
+    let (_, err, code) = world.run(&["markers", "@dut", "set", "start", "10"]);
+    assert_eq!(code, 1);
+    assert!(err.contains("cannot rewrite"), "{err}");
+    assert_eq!(fs::read_to_string(&sessions).unwrap(), locked);
+}
