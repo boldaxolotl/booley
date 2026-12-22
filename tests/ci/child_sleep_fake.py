@@ -1,10 +1,4 @@
-"""Run a CI script as a child process whose `time.sleep` returns at once.
-
-Usage: `python tests/ci/child_sleep_fake.py <script> <arguments...>`. The script runs as
-`python <script> <arguments...>` would, so a retry's backoff in the script never waits for
-real. The wrapper patches `time.sleep` rather than the script's own names so it imports
-nothing from the script's side.
-"""
+"""Run a CI script as a child process whose `time.sleep` returns at once (retry backoff)."""
 
 from __future__ import annotations
 

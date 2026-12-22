@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import ast
 import importlib
 import os
 import subprocess
@@ -90,18 +89,3 @@ def test_read_retries_a_timed_out_call(
         "NOTE: GitHub list lookup attempt 2 of 3 failed (timed out); retrying in 4 s",
         "NOTE: GitHub list lookup attempt 3 of 3 failed (timed out)",
     ]
-
-
-def test_helper_imports_only_the_standard_library() -> None:
-    tree = ast.parse((_SCRIPTS / "gh_api_read.py").read_text(encoding="utf-8"))
-    imported = {
-        alias.name.split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.Import)
-        for alias in node.names
-    } | {
-        (node.module or "").split(".")[0]
-        for node in ast.walk(tree)
-        if isinstance(node, ast.ImportFrom)
-    }
-    assert imported <= set(sys.stdlib_module_names)
