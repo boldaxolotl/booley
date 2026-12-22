@@ -40,16 +40,16 @@ a browser.
   Flow declares for the card (ADR 0093).
 - **Scoped views, edited in the page.** The viewer opens the view the
   Developer Agent chose: its signals, groups, radix, colors, time window,
-  Markers, Bracket and cursor. In the page the engineer can add, remove and
+  Markers, Bracket and Cursor. In the page the engineer can add, remove and
   reorder signal rows; change a row's radix and color; move the time window
   (zoom, pan, fit, zoom to a chosen interval, jump to an edge or a value);
-  place the cursor; and place, move and remove Markers, including ones the
+  place the Cursor; and place, move and remove Markers, including ones the
   agent placed. Every such edit changes the selection the URL carries, and
   the page offers an updated link for the edited view. The agent's original
-  link is unchanged, so a URL alone still says what a view shows. Groups and
-  the Bracket stay as the agent set them. Page preferences that do not change
-  what the view shows, such as the theme or column widths, stay out of the
-  URL.
+  link is unchanged, so a URL alone still says what a view shows. The page has
+  no edit for groups or the Bracket; removing a grouped row takes it out of
+  its group. Page preferences that do not change what the view shows, such as
+  the theme or column widths, stay out of the URL.
 
 ## Considered options
 

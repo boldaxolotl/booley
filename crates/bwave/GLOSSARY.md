@@ -37,4 +37,4 @@ _Avoid_: primary cursor, time cursor, playhead
 The highlighted tick interval a Developer Agent sets on a Waveform Viewer view
 to point the engineer at a span of time. Distinct from the view's time window,
 the span the viewer draws.
-_Avoid_: highlight, region, selection
+_Avoid_: highlight, region
