@@ -80,6 +80,32 @@ def test_mirrored_text_trims_the_report_first(text_bytes, report_extra):
         assert trimmed > before["omitted_artifact_entries"]["count"]
 
 
+def test_mirrored_text_shrinks_the_checkpoint_before_the_artifacts():
+    encoder = ReportEncoder()
+    active = [
+        {"target": f"t{i}", "stage": "run", "log": f"logs/{i}-{'x' * 80}.log"} for i in range(400)
+    ]
+    report = {
+        "flow": "sim",
+        "run_id": "run-1",
+        "complete": False,
+        "passed": False,
+        "artifacts": {"log": "run.log"},
+        "active": active,
+        "report_text": "y" * STRUCTURED_LIMIT,
+    }
+    payload = encoder.structured_report(report)
+    assert payload is not None
+    assert payload["active"]
+
+    mirrored = encoder.mirror_text(["t" * 40_000], payload)
+
+    assert mirrored["run_id"] == "run-1"
+    assert mirrored["artifacts"] == {"log": "run.log"}
+    assert mirrored["active"]
+    assert mirrored["omitted_active_entries"] > payload.get("omitted_active_entries", 0)
+
+
 def test_mirrored_text_keeps_a_report_that_fits():
     encoder = ReportEncoder()
     payload = encoder.structured_report(_mirror_report())

@@ -45,9 +45,10 @@ in order, in its leading `text` field: the health warning, the poll head, the
 card, the still-running list, and the unread-Job notice. The report fields
 follow it. `booley.mcp._bootstrap.call_registered_tool` copies the blocks once
 the response is final, so a new endpoint or text step needs nothing more.
-Past the 64 KB budget, Booley trims the report first. The text, the `run_id`,
-and the artifact pointers stay, so the payload can exceed the budget by the
-text's excess plus 4 KB.
+Past the 64 KB budget, Booley trims the report first: live-checkpoint entries,
+then artifact pointers (counted in `omitted_artifact_entries`). The text and the
+`run_id` stay, so the payload can exceed the budget by the text's excess plus
+4 KB.
 
 ## Discovery and visibility
 

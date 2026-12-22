@@ -898,6 +898,7 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     assert payload.content[0].text.startswith("HEALTH WARNING:")
     assert payload.content[1].text.startswith(f"EXIT_CODE: {exit_code}")
     assert payload.is_error is (exit_code != 0)
+    assert (payload.structured_content is not None) is (tool == "lint")
     assert "HEALTH WARNING:" in fake.model_view(payload)
 
 

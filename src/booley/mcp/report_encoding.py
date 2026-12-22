@@ -22,7 +22,7 @@ _DEFAULT_MAX_STDERR_BYTES = 4_000
 # verdict and artifact pointers so the agent can still open the durable report.
 _MAX_STRUCTURED_REPORT_BYTES = 64 * 1024
 # The report part keeps at least this much when the mirrored text takes the budget, so the
-# verdict scalars, ``run_id`` and the artifact pointers always survive.
+# verdict scalars and ``run_id`` always survive; artifact pointers are trimmed last, with a tally.
 _MIN_RECOVERY_BYTES = 4 * 1024
 
 
@@ -235,6 +235,22 @@ def _live_checkpoint_summary(
     return summary
 
 
+def _shrink_active(payload: dict[str, Any], budget: int) -> None:
+    """Drop live-checkpoint entries from an already-truncated *payload* until it fits.
+
+    Runs before ``_enforce_structured_budget`` so a second trim keeps the artifact pointers
+    and the checkpoint's other fields instead of clearing everything but the verdict.
+    """
+    active = payload.get("active")
+    if not isinstance(active, list):
+        return
+    omitted = payload.get("omitted_active_entries", 0)
+    while active and _payload_size(payload) > budget:
+        active.pop()
+        omitted += 1
+        payload["omitted_active_entries"] = omitted
+
+
 def _structured_from_report(
     report: dict[str, Any] | None, budget: int = _MAX_STRUCTURED_REPORT_BYTES
 ) -> dict[str, Any] | None:
@@ -400,5 +416,6 @@ class ReportEncoder:
         rebuilt = _structured_from_report(reports[0], budget) if reports else None
         if rebuilt is None:
             rebuilt = copy.deepcopy(payload)
+            _shrink_active(rebuilt, budget)
             _enforce_structured_budget(rebuilt, budget)
         return {"text": texts, **rebuilt}
