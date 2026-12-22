@@ -15,7 +15,7 @@ from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import Any, Protocol, cast
+from typing import Any, cast
 
 from booley.core.atomic_files import atomic_write_once
 from booley.core.directories import make_directories
@@ -79,7 +79,7 @@ from booley.flows.sim.verilator_coverage import (
     not_run_test_run,
 )
 
-from .bundle import verify_build_record, verify_pinned_image
+from .bundle import recorded_generation, verify_build_record, verify_pinned_image
 from .checkpoint import CheckpointRecovery, recover_simulation_checkpoint
 from .codec import SimulationRecordIntegrityError, canonical_json_bytes
 from .coordinator import WorkExecutionRequest, coverage_attempt_directory, publish_pre_sim_firing
@@ -98,10 +98,10 @@ from .store_records import (
     BuildFailureInfo,
     CoverageBundleVerificationError,
     RecordWorkExecutor,
-    RecoveredSharedBuild,
     SettledSharedBuild,
     SharedBuildFailure,
     SharedBuildMemo,
+    SharedBuildRecoveryStore,
     SharedReadyBundle,
     blocked_shared_result,
     capture_build_execution,
@@ -293,17 +293,6 @@ def _launch_paths(bundle: SimulatorBundle) -> tuple[str, ...]:
     )
 
 
-def _generation_identity(document: Mapping[str, object]) -> tuple[str, str] | None:
-    """The pinned generation and build identity key *document* records, if it records them."""
-    recorded = document.get("build_generation")
-    if not isinstance(recorded, Mapping):
-        return None
-    generation, key = recorded.get("generation"), recorded.get("build_identity_key")
-    if isinstance(generation, str) and isinstance(key, str):
-        return generation, key
-    return None
-
-
 def _kept_test_run_builds(
     manifest: SimulationRecordManifest, recovery: CheckpointRecovery
 ) -> _KeptBuildExpectations:
@@ -322,7 +311,7 @@ def _kept_test_run_builds(
             has_blocked = True
         else:
             bundle_ids.add(cast(str, bid))
-            generations.add(_generation_identity(item.result))
+            generations.add(recorded_generation(item.result))
     if len(bundle_ids) > 1 or (bundle_ids and has_blocked):
         raise CoverageBundleVerificationError(
             "kept Test Run results disagree on Simulator Bundle identity"
@@ -356,7 +345,7 @@ def _validate_recovered_ready_bundle(
         raise CoverageBundleVerificationError(
             "recovered Simulator Bundle disagrees with kept Test Run results"
         )
-    recorded = _generation_identity(result.document)
+    recorded = recorded_generation(result.document)
     if recorded is None:
         raise CoverageBundleVerificationError(
             "coverage build records no build generation; it was written before Booley pinned builds"
@@ -439,7 +428,7 @@ def _verify_pinned_build(
     pinned_root: Callable[[Mapping[str, str]], Path],
 ) -> None:
     """Check once that the pinned generation still holds the recorded launch image."""
-    identity = _generation_identity(result.document)
+    identity = recorded_generation(result.document)
     assert identity is not None, "a validated ready build records its generation"
     try:
         root = pinned_root({"generation": identity[0], "build_identity_key": identity[1]})
@@ -448,16 +437,8 @@ def _verify_pinned_build(
         raise CoverageBundleVerificationError(str(exc)) from exc
 
 
-class _SharedBuildRecoveryStore(Protocol):
-    """Structural view of ``SimulatorBundleStore.recover_shared_build``."""
-
-    def recover_shared_build(
-        self, build_variant_id: str, producer_invocation_id: int | None
-    ) -> RecoveredSharedBuild | None: ...
-
-
 def verify_resumed_coverage_bundle(
-    store: _SharedBuildRecoveryStore,
+    store: SharedBuildRecoveryStore,
     manifest: SimulationRecordManifest,
     recovery: CheckpointRecovery,
     *,
@@ -643,7 +624,6 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
                 validate_failure=lambda failure: _validate_recovered_design_failure(
                     failure, _kept_state()[1]
                 ),
-                cross_invocation=True,
             )
         except CoverageBundleVerificationError:
             raise
@@ -664,7 +644,7 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         _validate_recovered_ready_bundle(
             request.manifest, variant_id, base.bundle, base.result, kept
         )
-        identity = _generation_identity(base.result.document)
+        identity = recorded_generation(base.result.document)
         assert identity is not None, "a validated ready build records its generation"
         execution = self._execution(request)
         trace = cast(bool, request_workload(request)["trace"])

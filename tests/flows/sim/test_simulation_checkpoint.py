@@ -1167,12 +1167,12 @@ def _assert_first_build_stays_recorded(root: Path, sim_json: Path) -> None:
     checkpoint = _read_json(sim_json)["checkpoint"]
     t0, t1 = (item["result"]["build_generation"] for item in checkpoint["work_item_states"])
     assert t0["build_identity_key"] == t1["build_identity_key"] == UNKEYED_KEY
-    assert t0["generation"] != t1["generation"]  # the resume rebuilt
+    assert t0 == t1  # the resume reused the build
+    assert len(list(root.glob("**/build-variants/*/attempts/*/build-result.json"))) == 1
     (variant,) = {item["build_variant_id"] for item in checkpoint["work_items"]}
     assert checkpoint["build_generations"] == {variant: t0}
-    for built in (t0, t1):
-        pattern = f".booley/build/edalize/sim/*/g/{built['generation']}"
-        assert len(list(root.glob(pattern))) == 1
+    pattern = f".booley/build/edalize/sim/*/g/{t0['generation']}"
+    assert len(list(root.glob(pattern))) == 1
 
 
 def _run_kept(run: Path) -> bool:
