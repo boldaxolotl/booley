@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 from booley.config import synth_waivers as waiver_config
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.core.boundary import (
     BoundaryError,
     as_dict,
@@ -88,7 +89,7 @@ from booley.flows.reservation_phases import report_phase_end
 from booley.flows.result_table import MISSING, TARGET_WIDTH, note_line, status_cell
 from booley.flows.run_log import RUN_LOG_NAME, persist_run_log
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.flows.synth import openroad_reuse
+from booley.flows.synth import openroad_reuse, yosys_reuse
 from booley.flows.synth.backends.openroad.reporting import OpenRoadResults
 from booley.flows.synth.backends.pipeline import (
     READ_SLANG_LOG,
@@ -137,6 +138,7 @@ from booley.flows.terminal_progress import (
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import target_setup
 from booley.presentation.terminal_table import render_table
+from booley.runtime.commit_export import measurement_git_refusal_marker
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -268,8 +270,21 @@ def _require_external_inputs_unchanged(
 
 
 @dataclass(frozen=True)
+class _Reuse:
+    """What one stage's reuse needs after interpretation."""
+
+    #: Set on a hit: the run whose outputs were restored.
+    producer: openroad_reuse.Producer | None = None
+    #: Set on a fresh run with a provable pre-run key: store under it.
+    key: str | None = None
+    identity: tuple[tuple[str, str], ...] | None = None
+    #: The stage ran to the end: exit 0, in time, every required output.
+    completed: bool = False
+
+
+@dataclass(frozen=True)
 class _SynthRun:
-    """One run of the stages plus what OpenROAD reuse needs after interpretation."""
+    """One run of the stages plus what stage reuse needs after interpretation."""
 
     result: SubprocessResult
     #: The tool last attempted or restored.
@@ -278,11 +293,8 @@ class _SynthRun:
     failure: EdaFailure | None = None
     #: ``(tool, index in the judged records)`` of each stage command recorded.
     started: tuple[tuple[str, int], ...] = ()
-    #: Set on a hit: the run whose OpenROAD outputs were restored.
-    producer: openroad_reuse.Producer | None = None
-    #: Set on a fresh OpenROAD run with a provable pre-run key: store under it.
-    key: str | None = None
-    identity: tuple[tuple[str, str], ...] | None = None
+    openroad: _Reuse | None = None
+    yosys: _Reuse | None = None
     #: What a complete structure check found; None when none completed.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
 
@@ -301,6 +313,7 @@ class _StageProgress:
     results: list[SubprocessResult] = field(default_factory=list[SubprocessResult])
     started: list[tuple[str, int]] = field(default_factory=list[tuple[str, int]])
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
+    yosys: _Reuse | None = None
 
     def budget(self) -> int:
         """The next command's timeout: the whole budget, then what is left of it."""
@@ -310,22 +323,34 @@ class _StageProgress:
         return max(1, int(self.timeout - (time.monotonic() - self.start)))
 
     def finish(
-        self,
-        stage: str,
-        failure: EdaFailure | None = None,
-        *,
-        producer: openroad_reuse.Producer | None = None,
-        key: str | None = None,
-        identity: tuple[tuple[str, str], ...] | None = None,
+        self, stage: str, failure: EdaFailure | None = None, *, openroad: _Reuse | None = None
     ) -> _SynthRun:
         """The run ending at *stage*; a *failure* the Flow found exits 2."""
         result = _fold_stage_results(self.results, self.started_unix)
         if failure is not None:
             result = replace(result, returncode=2)
-        run = _SynthRun(
-            result, stage, failure, tuple(self.started), producer, key=key, identity=identity
+        return _SynthRun(
+            result,
+            stage,
+            failure,
+            tuple(self.started),
+            openroad=openroad,
+            yosys=self.yosys,
+            structural_findings=self.structural_findings,
         )
-        return replace(run, structural_findings=self.structural_findings)
+
+
+def _parse_structure(
+    plan: SynthPlan, report: Path
+) -> tuple[synth_waivers.StructuralFinding, ...] | None:
+    """The findings of *report*, a structure check's output; None unless it completed."""
+    return parse_structure_report(
+        report.read_text(encoding="utf-8", errors="replace"),
+        frontend=plan.spec.frontend,
+        top=plan.spec.design_name,
+        flatten=plan.spec.flatten,
+        traced=structure_traces_instances(plan.spec),
+    )
 
 
 def _fold_stage_results(
@@ -528,6 +553,8 @@ class SynthMetrics:
     #: Set only when OpenROAD was reused: ``producer_run_id`` and
     #: ``producer_started_at`` (UTC RFC 3339) of the run that produced its outputs.
     openroad_reuse: dict[str, str] | None = None
+    #: Set only when Yosys was reused: the same two keys as ``openroad_reuse``.
+    yosys_reuse: dict[str, str] | None = None
     #: Latches, loops and multi-driven nets per module definition, before
     #: optimization; None without a complete structure check.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
@@ -1088,6 +1115,8 @@ def _target_summary(metrics: SynthMetrics, baseline: SynthMetrics | None = None)
     }
     if metrics.unconstrained is not None:
         summary["unconstrained"] = metrics.unconstrained.to_detail()
+    if metrics.yosys_reuse:
+        summary["yosys_reuse"] = dict(metrics.yosys_reuse)
     if metrics.openroad_reuse:
         summary["openroad_reuse"] = dict(metrics.openroad_reuse)
     if baseline is not None:
@@ -1242,6 +1271,8 @@ def _build_report_dict(
         report["io_bound_critical"] = True
     if metrics.unconstrained is not None:
         report["unconstrained"] = metrics.unconstrained.to_detail()
+    if metrics.yosys_reuse:
+        report["yosys_reuse"] = dict(metrics.yosys_reuse)
     if metrics.openroad_reuse:
         report["openroad_reuse"] = dict(metrics.openroad_reuse)
     if "synth_mode_override" in metrics.recipe_snapshot:
@@ -1292,6 +1323,11 @@ def _boundary_failure(
     return classify_eda_failure(
         replace(result, stdout=output, stderr=""), expected_stage=stage, expected_executable=stage
     )
+
+
+def _producer_detail(producer: openroad_reuse.Producer) -> dict[str, str]:
+    """The report's label for a reused stage."""
+    return {"producer_run_id": producer.run_id, "producer_started_at": producer.started_at}
 
 
 def _judge_stage_commands(
@@ -1749,6 +1785,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 target, plan, run, elapsed, commands=commands, project_paths=paths
             )
         metrics = self._attach_recipe_evidence(target, metrics)
+        self._store_yosys_result(target, plan, metrics, run)
         self._store_openroad_result(target, plan, metrics, run)
         return metrics, output
 
@@ -1777,7 +1814,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 stopped = self._run_stage(target, plan, command, progress)
                 if stopped is not None:
                     return stopped
-                if command.tool == "yosys":
+                if command.tool == "yosys" and not (progress.yosys and progress.yosys.producer):
                     self._record_structure(target, plan, progress)
                 if all(later.tool in planned for later in stages[position + 1 :]):
                     # Yosys also ends a planned sv2v that its slang frontend skips.
@@ -1802,9 +1839,17 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return progress.finish(tool, failure)
         if tool == "openroad":
             return self._run_or_reuse_openroad(target, plan, command, progress)
+        if (
+            tool == "yosys"
+            and self._yosys_reuse_on()
+            and self._reuse_yosys(target, plan, progress)
+        ):
+            return None
         failure = self._spawn_stage(target, plan, command, progress)
         last = progress.results[-1]
         if failure is None and last.returncode == 0 and not last.timed_out:
+            if progress.yosys is not None:
+                progress.yosys = replace(progress.yosys, completed=True)
             return None
         return progress.finish(tool, failure)
 
@@ -1844,13 +1889,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # A missing report is stale too; a timed-out run exits -1.
         stale = self._is_stale_artifact(report, result.dispatched_unix or None)
         if result.returncode == 0 and not stale:
-            progress.structural_findings = parse_structure_report(
-                report.read_text(encoding="utf-8", errors="replace"),
-                frontend=plan.spec.frontend,
-                top=plan.spec.design_name,
-                flatten=plan.spec.flatten,
-                traced=structure_traces_instances(plan.spec),
-            )
+            progress.structural_findings = _parse_structure(plan, report)
         progress.start += time.monotonic() - start
 
     def _spawn_stage(
@@ -1883,6 +1922,108 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         root = work_root_for(self.args.work_dir, self.name, target, variant="openroad_reuse")
         return openroad_reuse.ReuseSlot(root)
 
+    def _yosys_reuse_on(self) -> bool:
+        """Whether this run reads and writes the Yosys slot.
+
+        Not a baseline (its commit export dies with it) and not a ``booley measure``
+        child (every Measurement Run starts from a fresh export).
+        """
+        return (
+            getattr(self, "_execution_role", "candidate") == "candidate"
+            and measurement_git_refusal_marker() is None
+            and feature_enabled(yosys_reuse.FLAG, readable_features(Path(self.args.work_dir)))
+        )
+
+    def _yosys_slot(self, target: str) -> openroad_reuse.ReuseSlot:
+        """The Target's Yosys slot, beside its work root (which every run wipes)."""
+        root = work_root_for(self.args.work_dir, self.name, target, variant="yosys_reuse")
+        return openroad_reuse.ReuseSlot(root)
+
+    def _reuse_yosys(self, target: str, plan: SynthPlan, progress: _StageProgress) -> bool:
+        """Restore Yosys's outputs from the Target's slot; whether they were reused.
+
+        The slot is invalidated unless it hit, so a run that declines, fails,
+        times out or is interrupted leaves no slot that can hit.
+        """
+        inputs = yosys_reuse.collect_yosys_inputs(plan)
+        key = openroad_reuse.openroad_reuse_key(inputs)
+        identity = yosys_reuse.identity_of(inputs) if inputs is not None else None
+        progress.yosys = _Reuse(key=key, identity=identity)
+        slot = self._yosys_slot(target)
+        entry = slot.lookup(key) if key is not None and not self.args.no_cache else None
+        if entry is not None:
+            announce_unit("candidate: Yosys reused", target=target)
+            if self._restore_yosys(plan, slot, entry, progress):
+                progress.yosys = _Reuse(producer=entry.producer)
+                return True
+        slot.invalidate()
+        return False
+
+    def _restore_yosys(
+        self,
+        plan: SynthPlan,
+        slot: openroad_reuse.ReuseSlot,
+        entry: openroad_reuse.SlotEntry,
+        progress: _StageProgress,
+    ) -> bool:
+        """Restore *entry* into the build dir and keep its findings; ``False`` leaves no file.
+
+        Unusable outputs must not stay: a fresh Yosys that then fails to write a
+        file would otherwise pass the stale guard on the restored one.
+        """
+        if not slot.restore(entry, plan.build_dir):
+            return False
+        report = plan.build_dir / structure_report_name(plan.spec.design_name)
+        findings = _parse_structure(plan, report)
+        if (
+            findings is not None
+            and missing_stage_output(plan.spec, plan.build_dir, "yosys") is None
+        ):
+            progress.structural_findings = findings
+            return True
+        for name in entry.files:
+            (plan.build_dir / name).unlink(missing_ok=True)
+        return False
+
+    def _store_yosys_result(
+        self, target: str, plan: Any, metrics: SynthMetrics, run: _SynthRun
+    ) -> None:
+        """Refresh the Yosys slot after a fresh Yosys run that completed cleanly.
+
+        Stores only when Yosys and the structure check completed, the run ended in
+        a verdict that restoring reproduces (Synth Waivers are applied fresh), and
+        the key recomputed now equals the one computed before Yosys ran. A store
+        failure never fails the run.
+        """
+        reuse = run.yosys
+        if (
+            reuse is None
+            or reuse.key is None
+            or not reuse.completed
+            or run.structural_findings is None
+            or metrics.termination not in {"completed", "design_failure"}
+        ):
+            return
+        post = openroad_reuse.openroad_reuse_key(
+            yosys_reuse.collect_yosys_inputs(plan, reuse.identity)
+        )
+        if post != reuse.key:
+            logger.info("Synth %s: Yosys inputs changed during the run; not stored", target)
+            return
+        producer = openroad_reuse.Producer(
+            run_id=str(metrics.run_evidence.get("run_id", "")),
+            started_at=rfc3339_from_epoch(run.result.dispatched_unix),
+        )
+        try:
+            self._yosys_slot(target).store(
+                reuse.key,
+                plan.build_dir,
+                yosys_reuse.yosys_outputs(plan.build_dir, plan.spec.design_name),
+                producer,
+            )
+        except OSError:
+            logger.warning("Synth %s: could not store the Yosys result", target, exc_info=True)
+
     def _run_or_reuse_openroad(
         self, target: str, plan: SynthPlan, command: StageCommand, progress: _StageProgress
     ) -> _SynthRun:
@@ -1905,11 +2046,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 if slot.restore(entry, plan.build_dir):
                     self._end_phases(target, "openroad")
                     failure = missing_stage_output(plan.spec, plan.build_dir, "openroad")
-                    return progress.finish("openroad", failure, producer=entry.producer)
+                    reuse = _Reuse(producer=entry.producer)
+                    return progress.finish("openroad", failure, openroad=reuse)
             slot.invalidate()
         failure = self._spawn_stage(target, plan, command, progress)
         self._end_phases(target, "openroad")
-        return progress.finish("openroad", failure, key=key, identity=identity)
+        reuse = _Reuse(key=key, identity=identity)
+        return progress.finish("openroad", failure, openroad=reuse)
 
     def _store_openroad_result(
         self, target: str, plan: Any, metrics: SynthMetrics, run: _SynthRun
@@ -1920,17 +2063,22 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         before OpenROAD ran, so an input changed during the run stores
         nothing. A store failure never fails the run.
         """
-        if run.key is None or not (
-            metrics.termination == "completed"
-            and metrics.returncode == 0
-            and metrics.timing_complete
-            and metrics.ppa_complete
+        reuse = run.openroad
+        if (
+            reuse is None
+            or reuse.key is None
+            or not (
+                metrics.termination == "completed"
+                and metrics.returncode == 0
+                and metrics.timing_complete
+                and metrics.ppa_complete
+            )
         ):
             return
         post = openroad_reuse.openroad_reuse_key(
-            openroad_reuse.collect_openroad_inputs(plan, run.identity)
+            openroad_reuse.collect_openroad_inputs(plan, reuse.identity)
         )
-        if post != run.key:
+        if post != reuse.key:
             logger.info("Synth %s: OpenROAD inputs changed during the run; not stored", target)
             return
         producer = openroad_reuse.Producer(
@@ -1939,7 +2087,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
         try:
             self._openroad_slot(target).store(
-                run.key,
+                reuse.key,
                 plan.build_dir,
                 openroad_reuse.openroad_outputs(plan.build_dir, plan.spec.design_name),
                 producer,
@@ -2195,24 +2343,28 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
         The run's recorded commands are judged from that interpretation.
 
-        A run with a producer restored the OpenROAD outputs from the reuse slot;
+        A run with a producer restored a stage's outputs from its reuse slot;
         they are interpreted exactly as a fresh run's, and labelled.
         """
-        proc_result, producer = run.result, run.producer
+        proc_result = run.result
         outcome, output = self._read_boundary_output(plan, run, project_paths)
         metrics = _stage_metrics(outcome.results, elapsed, SynthMode(plan.spec.timing.mode))
         metrics.structural_findings = run.structural_findings
         metrics.synth_waivers = self._checkout_synth_waivers()
-        if producer is not None:
-            # At the end: run.log keeps only the tail of very long output.
+        # At the end: run.log keeps only the tail of very long output.
+        if run.yosys is not None and run.yosys.producer is not None:
+            producer = run.yosys.producer
+            output += (
+                f"\nBOOLEY_YOSYS_REUSED: run_id={producer.run_id} started_at={producer.started_at}"
+            )
+            metrics.yosys_reuse = _producer_detail(producer)
+        if run.openroad is not None and run.openroad.producer is not None:
+            producer = run.openroad.producer
             output += (
                 f"\nBOOLEY_OPENROAD_REUSED: run_id={producer.run_id} "
                 f"started_at={producer.started_at}"
             )
-            metrics.openroad_reuse = {
-                "producer_run_id": producer.run_id,
-                "producer_started_at": producer.started_at,
-            }
+            metrics.openroad_reuse = _producer_detail(producer)
         failure = self._apply_boundary_completion(metrics, outcome, proc_result, output)
         _judge_stage_commands(commands, run, metrics, outcome, failure)
         self._record_boundary_diagnostics(
@@ -2738,8 +2890,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if cur.warning_summary.total_warnings:
             lines.append(self._format_warning_line(tgt, cur))
             lines.extend(self._removed_warning_lines(tgt, cur))
+        if cur.yosys_reuse:
+            lines.append(self._format_reuse_line(tgt, "Yosys", cur.yosys_reuse))
         if cur.openroad_reuse:
-            lines.append(self._format_reuse_line(tgt, cur.openroad_reuse))
+            lines.append(self._format_reuse_line(tgt, "OpenROAD", cur.openroad_reuse))
         if cur.failure_output:
             lines.append(self._format_failure_output(tgt, cur))
         if cur.log_path:
@@ -2981,11 +3135,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         return f"{pct:+.1f}%" if pct is not None else MISSING
 
     @staticmethod
-    def _format_reuse_line(tgt: str, producer: dict[str, str]) -> str:
-        """Name the run whose OpenROAD results this run reused."""
+    def _format_reuse_line(tgt: str, tool: str, producer: dict[str, str]) -> str:
+        """Name the run whose *tool* results this run reused."""
         when = format_clock(producer.get("producer_started_at"))
         run = producer.get("producer_run_id")
-        return note_line(tgt, "REUSED", f"OpenROAD results reused from run {run} ({when})")
+        return note_line(tgt, "REUSED", f"{tool} results reused from run {run} ({when})")
 
     def _constraint_note_lines(self, tgt: str, cur: SynthMetrics) -> list[str]:
         """The I/O-bound and unconstrained-timing NOTEs, when they apply."""
