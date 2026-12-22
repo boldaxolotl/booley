@@ -250,7 +250,7 @@ impl PatternScope {
             }
         }
         Self {
-            prefix: scope_prefix_of(&names),
+            prefix: common_scope_prefix(&names),
             full_names,
         }
     }
@@ -399,11 +399,7 @@ pub fn signals_in_scope(signals: &[SignalMeta], scope: &str) -> Vec<SignalMeta> 
 /// Find the deepest common hierarchical prefix shared by all signal names.
 /// Returns prefix with trailing dot (e.g. "tb.dut.") or empty string.
 /// Truncated to dot boundary so partial leaf names are never split.
-pub fn common_scope_prefix(names: &[String]) -> String {
-    scope_prefix_of(names)
-}
-
-fn scope_prefix_of<S: AsRef<str>>(names: &[S]) -> String {
+pub fn common_scope_prefix<S: AsRef<str>>(names: &[S]) -> String {
     if names.is_empty() {
         return String::new();
     }
@@ -458,16 +454,16 @@ mod tests {
 
     #[test]
     fn test_common_scope_prefix() {
-        let names = vec!["tb.dut.a".into(), "tb.dut.b".into()];
+        let names: Vec<String> = vec!["tb.dut.a".into(), "tb.dut.b".into()];
         assert_eq!(common_scope_prefix(&names), "tb.dut.");
 
-        let names = vec!["tb.dut.sub.flag".into()];
+        let names: Vec<String> = vec!["tb.dut.sub.flag".into()];
         assert_eq!(common_scope_prefix(&names), "tb.dut.sub.");
 
         let names: Vec<String> = vec![];
         assert_eq!(common_scope_prefix(&names), "");
 
-        let names = vec!["a".into(), "b".into()];
+        let names: Vec<String> = vec!["a".into(), "b".into()];
         assert_eq!(common_scope_prefix(&names), "");
     }
 
