@@ -76,15 +76,18 @@
 .wave-notice p { margin: 0.15rem 0; }
 .wave-view {
   display: grid;
-  grid-template-columns: minmax(10rem, max-content) 8rem minmax(0, 1fr);
+  grid-template-columns: var(--wave-names-width, minmax(160px, max-content)) var(--wave-values-width, 128px) minmax(160px, 1fr);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   background: var(--wave-bg);
   overflow: hidden;
 }
 .wave-view[data-state="loading"] canvas { visibility: hidden; }
-.wave-labels { max-width: 40vw; border-right: 1px solid var(--border); background: var(--card); }
-.wave-values { min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
+.wave-labels { position: relative; min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
+.wave-values { position: relative; min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
+.wave-splitter { position: absolute; top: 0; bottom: 0; right: -4px; width: 7px; z-index: 2; cursor: col-resize; touch-action: none; }
+.wave-splitter:hover, .wave-splitter[data-dragging="true"] { background: var(--primary); opacity: 0.5; }
+.wave-view[data-resizing="true"] { cursor: col-resize; user-select: none; }
 .wave-corner, .wave-group, .wave-label, .wave-value {
   display: block;
   padding: 0 0.6rem;
