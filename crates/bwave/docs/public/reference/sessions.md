@@ -13,9 +13,8 @@ bwave @dut value --at 500 -s "tb.dut.*"
 bwave list                 # no alias: the default session
 ```
 
-An alias is only resolved in that first position. `markers` and the
-wrapper's `gui` take the alias after their name, for
-example `bwave markers @dut set err_start 1234`.
+An alias is only resolved in that first position. `markers` and `gui` take the
+alias after their name, for example `bwave markers @dut set err_start 1234`.
 
 ## Where sessions come from
 
