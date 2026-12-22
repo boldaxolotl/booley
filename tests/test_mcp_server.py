@@ -872,7 +872,15 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     (booley / "config" / "booley.toml").write_text(
         '[project]\nname = "health-test"\n', encoding="utf-8"
     )
-    fake.install(monkeypatch, answer)
+
+    async def child(cmd, **_kwargs):
+        # A report makes the result carry structuredContent, the only part some clients show.
+        directory = tmp_path / "runtime" / "flow-reports" / "lint" / "1"
+        directory.mkdir(parents=True)
+        (directory / "report.json").write_bytes(b'{"flow": "lint", "passed": false}')
+        return answer
+
+    fake.install(monkeypatch, child if tool == "lint" else answer)
     app = fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_LINT])
     failing = DiagnosticFinding(Severity.FAIL, "probe unavailable", "reviewed", "test.health", "x")
     health.publish_result(
@@ -890,6 +898,7 @@ def test_changed_health_warning_leads_the_result(monkeypatch, tmp_path, tool, an
     assert payload.content[0].text.startswith("HEALTH WARNING:")
     assert payload.content[1].text.startswith(f"EXIT_CODE: {exit_code}")
     assert payload.is_error is (exit_code != 0)
+    assert "HEALTH WARNING:" in fake.model_view(payload)
 
 
 class TestBooleyTargets:

@@ -33,6 +33,63 @@ def test_structured_budget_boundary(offset):
         assert payload["flow"] == "lint"
 
 
+def _mirror_report(**fields):
+    return {"flow": "lint", "run_id": "run-1", "passed": False, **fields}
+
+
+def _size(payload):
+    return len(json.dumps(payload).encode())
+
+
+@pytest.mark.parametrize(
+    ("text_bytes", "report_extra"),
+    [
+        pytest.param(1_024, {}, id="fits-alone"),
+        pytest.param(70 * 1_024, {}, id="text-over-cap"),
+        pytest.param(
+            8 * 1_024,
+            {"artifacts": {f"artifact-{i:04d}-{'x' * 100}": "run.log" for i in range(2_000)}},
+            id="already-trimmed",
+        ),
+    ],
+)
+def test_mirrored_text_trims_the_report_first(text_bytes, report_extra):
+    encoder = ReportEncoder()
+    report = _mirror_report(**{"artifacts": {"log": "run.log"}, "report_text": "", **report_extra})
+    overhead = _size({"reports": [report], "passed": False})
+    # Sized to fit alone, unless the artifact map already forces the first trim.
+    report["report_text"] = "y" * max(STRUCTURED_LIMIT - overhead, 0)
+    texts = ["t" * text_bytes]
+    payload = encoder.structured_report(report)
+    assert payload is not None
+    before = copy.deepcopy(payload)
+
+    mirrored = encoder.mirror_text(texts, payload)
+
+    assert payload == before
+    assert next(iter(mirrored)) == "text"
+    assert mirrored["text"] == texts
+    assert mirrored["run_id"] == "run-1"
+    assert mirrored["truncated"] is True
+    assert mirrored["reports"] == []
+    assert _size(mirrored) <= max(STRUCTURED_LIMIT, _size({"text": texts}) + 4 * 1_024)
+    if not report_extra:
+        assert mirrored["artifacts"] == {"log": "run.log"}
+    else:
+        trimmed = mirrored["omitted_artifact_entries"]["count"]
+        assert trimmed > before["omitted_artifact_entries"]["count"]
+
+
+def test_mirrored_text_keeps_a_report_that_fits():
+    encoder = ReportEncoder()
+    payload = encoder.structured_report(_mirror_report())
+    assert payload is not None
+
+    mirrored = encoder.mirror_text(["card"], payload)
+
+    assert mirrored == {"text": ["card"], **payload}
+
+
 @pytest.mark.parametrize("offset", [-1, 0, 1])
 def test_unicode_budget_counts_serialized_json_bytes(offset):
     report = {"report_text": "λ" * 100}
