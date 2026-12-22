@@ -960,10 +960,11 @@ def _lay_out_stores(layout: str, sim: Path, cache: Path) -> tuple[Path | None, P
     "layout", ["published", "cached", "both", "locked-tmpdir", "ambiguous", "ambiguous-cache"]
 )
 def test_register_sim_dir_selects_the_store(
-    tmp_path, capsys, monkeypatch, fake_native, session_file, registrar, layout
+    tmp_path, capsys, monkeypatch, fake_native, real_store_check, session_file, registrar, layout
 ):
     """The sim directory's store wins over the cache's; two viable stores in one are refused."""
     _sim_dir_fakes(fake_native)
+    fake_native.answer("inspect", stdout="viable\n")  # the stores are real FST files
     sim = tmp_path / "sim"
     sim.mkdir()
     locked = tmp_path / "locked-tmp"
