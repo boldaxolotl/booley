@@ -123,7 +123,7 @@ RETIRED_COMMAND_POINTERS = {
 
 
 # Command word -> the Feature Flag that hides it (ADR 0095).
-GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits", "setup": "setup-command"}
+GATED_COMMANDS: dict[str, str] = {"review": "reviewed-commits"}
 
 
 def _gated_off(command: str, features: frozenset[str]) -> bool:
