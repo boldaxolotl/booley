@@ -1,6 +1,7 @@
-//! `bwave window`, the mode that lists every change of exact signals
-//! in a tick window, thinned to columns. Runs the compiled binary on stores
-//! built from the fixture VCDs.
+//! `bwave window` and `bwave seek`, the modes that list every change of exact
+//! signals in a tick window, thinned to columns, and find the next or previous
+//! change of one exact signal. Runs the compiled binary on stores built from
+//! the fixture VCDs.
 
 #[cfg(target_os = "linux")]
 use std::io::Write;
@@ -54,6 +55,37 @@ fn window(store: &Path, args: &[&str]) -> Value {
     let (out, err, code) = run(&all);
     assert_eq!(code, 0, "{err}");
     serde_json::from_str(out.trim_end()).expect("one JSON object")
+}
+
+/// Run `bwave seek` and parse its one JSON line.
+fn seek(store: &Path, args: &[&str]) -> Value {
+    let mut all = vec!["seek", store.to_str().unwrap()];
+    all.extend_from_slice(args);
+    let (out, err, code) = run(&all);
+    assert_eq!(code, 0, "{err}");
+    serde_json::from_str(out.trim_end()).expect("one JSON object")
+}
+
+/// The `change` of one seek answer.
+fn found(store: &Path, signal: &str, from: &str, direction: &str, matching: &str) -> Value {
+    seek(
+        store,
+        &[
+            "-s",
+            signal,
+            "--from",
+            from,
+            "--direction",
+            direction,
+            "--match",
+            matching,
+        ],
+    )["change"]
+        .clone()
+}
+
+fn at(tick: u64, bits: &str, value: &str) -> Value {
+    json!({"tick": tick, "bits": bits, "value": value})
 }
 
 fn ch(tick: u64, count: u64, bits: &str, value: &str) -> Value {
@@ -567,6 +599,268 @@ fn window_resolves_open_negative_and_large_bounds() {
 }
 
 #[test]
+fn seek_answers_next_and_previous_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let basic = store(&dir, "test_basic.vcd");
+    let data = "data[7:0]";
+    let next = |from: &str| found(&basic, data, from, "next", "change");
+    let previous = |from: &str| found(&basic, data, from, "previous", "change");
+    assert_eq!(next("0t"), at(20, "00000001", "1"));
+    assert_eq!(next("20t"), at(30, "00000010", "2"));
+    assert_eq!(previous("30t"), at(20, "00000001", "1"));
+    assert_eq!(previous("25t"), at(20, "00000001", "1"));
+    assert_eq!(previous("0t"), Value::Null);
+    assert_eq!(previous("20t"), Value::Null);
+    assert_eq!(next("180t"), Value::Null);
+    assert_eq!(next("200t"), Value::Null);
+    assert_eq!(previous("200t"), at(180, "11111111", "FF"));
+    assert_eq!(
+        found(&basic, "data[7:0]%d", "200t", "previous", "change"),
+        at(180, "11111111", "255")
+    );
+    assert_eq!(
+        seek(
+            &basic,
+            &[
+                "-s",
+                data,
+                "--from",
+                "20t",
+                "--direction",
+                "next",
+                "--match",
+                "change"
+            ]
+        ),
+        json!({
+            "name": "tb.data[7:0]", "width": 8, "from": 20, "direction": "next",
+            "match": "change", "change": at(30, "00000010", "2"),
+        })
+    );
+    let xz = store(&dir, "test_xz.vcd");
+    assert_eq!(
+        found(&xz, data, "0t", "next", "change"),
+        at(10, "zzzzzzz0", "z0")
+    );
+    assert_eq!(
+        found(&xz, "tb.tristate", "30t", "next", "change"),
+        at(40, "x", "x")
+    );
+    let glitch = store(&dir, GLITCH_VCD);
+    let sig = "tb.a.sig";
+    assert_eq!(
+        found(&glitch, sig, "10t", "next", "change"),
+        at(15, "1", "1")
+    );
+    assert_eq!(
+        found(&glitch, sig, "20t", "previous", "change"),
+        at(15, "0", "0")
+    );
+    assert_eq!(found(&glitch, sig, "15t", "next", "change"), Value::Null);
+    let big = store(
+        &dir,
+        "$timescale 1ns $end\n$scope module tb $end\n$var wire 1 ! en $end\n$upscope $end\n\
+         $enddefinitions $end\n#0\n0!\n#9223372036854775808\n1!\n#18446744073709551615\n0!\n",
+    );
+    assert_eq!(
+        found(&big, "en", "9223372036854775808t", "next", "change"),
+        at(u64::MAX, "0", "0")
+    );
+    assert_eq!(
+        found(&big, "en", "18446744073709551615t", "previous", "change"),
+        at(9223372036854775808, "1", "1")
+    );
+    assert_eq!(
+        found(&big, "en", "18446744073709551615t", "next", "change"),
+        Value::Null
+    );
+}
+
+#[test]
+fn seek_matches_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let basic = store(&dir, "test_basic.vcd");
+    let data = "data[7:0]";
+    for literal in ["'hFF", "'d255", "'b11111111", "8'hff"] {
+        let hit = at(180, "11111111", "FF");
+        assert_eq!(found(&basic, data, "0t", "next", literal), hit, "{literal}");
+        assert_eq!(
+            found(&basic, data, "200t", "previous", literal),
+            hit,
+            "{literal}"
+        );
+    }
+    assert_eq!(
+        found(&basic, data, "0t", "next", "'d16"),
+        at(170, "00010000", "10")
+    );
+    assert_eq!(found(&basic, data, "60t", "previous", "'d5"), Value::Null);
+    assert_eq!(found(&basic, data, "60t", "next", "'d5"), Value::Null);
+    assert_eq!(
+        found(&basic, data, "59t", "next", "'d5"),
+        at(60, "00000101", "5")
+    );
+    assert_eq!(found(&basic, data, "0t", "next", "'d99"), Value::Null);
+    let xz = store(&dir, "test_xz.vcd");
+    assert_eq!(
+        found(&xz, data, "0t", "next", "'hx"),
+        at(30, "0000001x", "1x")
+    );
+    assert_eq!(found(&xz, data, "30t", "previous", "'hx"), Value::Null);
+    assert_eq!(
+        found(&xz, data, "0t", "next", "'dz"),
+        at(10, "zzzzzzz0", "z0")
+    );
+    assert_eq!(
+        found(&xz, data, "40t", "previous", "'bz"),
+        at(10, "zzzzzzz0", "z0")
+    );
+    assert_eq!(
+        found(&xz, data, "0t", "next", "'b1x"),
+        at(30, "0000001x", "1x")
+    );
+    assert_eq!(
+        found(&xz, "tb.tristate", "0t", "next", "'hx"),
+        at(40, "x", "x")
+    );
+}
+
+#[test]
+fn seek_takes_exact_names() {
+    let dir = tempfile::tempdir().unwrap();
+    let s = store(
+        &dir,
+        "$timescale 1ns $end\n$scope module top $end\n$var wire 1 ! x $end\n\
+         $scope module u $end\n$scope module top $end\n$var wire 1 \" x $end\n\
+         $upscope $end\n$upscope $end\n$upscope $end\n$enddefinitions $end\n\
+         #0\n0!\n0\"\n#5\n1\"\n#10\n1!\n#20\n0\"\n#30\n0!\n",
+    );
+    for name in ["top.x", "x"] {
+        let next = seek(
+            &s,
+            &[
+                "-s",
+                name,
+                "--from",
+                "1t",
+                "--direction",
+                "next",
+                "--match",
+                "change",
+            ],
+        );
+        assert_eq!(next["name"], "top.x", "{name}");
+        assert_eq!(next["change"], at(10, "1", "1"), "{name}");
+        assert_eq!(
+            found(&s, name, "25t", "previous", "change"),
+            at(10, "1", "1"),
+            "{name}"
+        );
+    }
+    for name in ["top.u.top.x", "u.top.x"] {
+        let next = seek(
+            &s,
+            &[
+                "-s",
+                name,
+                "--from",
+                "1t",
+                "--direction",
+                "next",
+                "--match",
+                "change",
+            ],
+        );
+        assert_eq!(next["name"], "top.u.top.x", "{name}");
+        assert_eq!(next["change"], at(5, "1", "1"), "{name}");
+        assert_eq!(
+            found(&s, name, "25t", "previous", "change"),
+            at(20, "0", "0"),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn seek_rejects_bad_requests() {
+    let dir = tempfile::tempdir().unwrap();
+    let basic = store(&dir, "test_basic.vcd");
+    let path = basic.to_str().unwrap();
+    // (signal, from, direction, match, stderr fragment)
+    let cases = [
+        ("da*", "20t", "next", "change", "seek 'da*' is a glob"),
+        ("nope", "20t", "next", "change", "no signal is named 'nope'"),
+        ("data", "20t", "next", "change", "no signal is named 'data'"),
+        ("data[3:0]", "20t", "next", "change", "selects bits [3:0]"),
+        (
+            "data[7:0]",
+            "20t",
+            "next",
+            "'hG",
+            "invalid Verilog literal ''hG'",
+        ),
+        ("data[7:0]", "20t", "next", "'d1x", "''d1x'"),
+        (
+            "data[7:0]",
+            "20t",
+            "next",
+            "rising",
+            "--match takes change or a Verilog literal, not 'rising'",
+        ),
+        ("data[7:0]", "abc", "next", "change", "--from 'abc'"),
+        ("data[7:0]", "20", "next", "change", "--from '20'"),
+        ("data[7:0]", "2c", "next", "change", "--from '2c'"),
+        (
+            "data[7:0]",
+            "-5t",
+            "next",
+            "change",
+            "--from '-5t': a reference tick cannot be negative",
+        ),
+        (
+            "data[7:0]",
+            "18446744073709551616t",
+            "next",
+            "change",
+            "--from '18446744073709551616t'",
+        ),
+        ("data[7:0]", "20t", "up", "change", "invalid value 'up'"),
+    ];
+    for (signal, from, direction, matching, fragment) in cases {
+        let (out, err, code) = run(&[
+            "seek",
+            path,
+            "-s",
+            signal,
+            "--from",
+            from,
+            "--direction",
+            direction,
+            "--match",
+            matching,
+        ]);
+        assert_eq!(code, 2, "{signal} {from} {matching}: {err}");
+        assert_eq!(out, "", "{signal} {from} {matching}");
+        assert!(err.contains(fragment), "{fragment}: {err}");
+    }
+    let (out, err, code) = run(&[
+        "seek",
+        path,
+        "-s",
+        "clk",
+        "-s",
+        "rstn",
+        "--from",
+        "20t",
+        "--direction",
+        "next",
+        "--match",
+        "change",
+    ]);
+    assert_eq!((code, out.as_str()), (2, ""), "{err}");
+}
+
+#[test]
 fn window_is_hidden_from_help() {
     for args in [["--help"], ["help"]] {
         let (out, _, code) = run(&args);
@@ -581,6 +875,20 @@ fn window_is_hidden_from_help() {
     assert!(
         out.contains("--columns")
             && out.contains("Internal Dashboard engine command")
+            && out.contains("not part of the public surface"),
+        "{out}"
+    );
+    for args in [["--help"], ["help"]] {
+        let (out, _, _) = run(&args);
+        assert!(
+            !out.lines().any(|l| l.trim_start().starts_with("seek")),
+            "{out}"
+        );
+    }
+    let (out, _, code) = run(&["seek", "--help"]);
+    assert_eq!(code, 0);
+    assert!(
+        out.contains("Internal Dashboard engine command")
             && out.contains("not part of the public surface"),
         "{out}"
     );
@@ -724,9 +1032,9 @@ fn measure(args: &[&str], out: &Path) -> (u64, Duration, String) {
 }
 
 /// Windows of a large store stay bounded and never run the clock probe
-/// (a probe decodes the whole `clk` stream). `BWAVE_WINDOW_STEPS` sets the
-/// trace length: 4,000,000 steps by default (about 100 MB of VCD), and
-/// 40,000,000 (about 1 GB) for a manual run.
+/// (a probe decodes the whole `clk` stream), and `seek next` stops early.
+/// `BWAVE_WINDOW_STEPS` sets the trace length: 4,000,000 steps by default
+/// (about 100 MB of VCD), and 40,000,000 (about 1 GB) for a manual run.
 #[cfg(target_os = "linux")]
 #[test]
 fn window_reads_of_a_large_store_stay_bounded() {
@@ -796,5 +1104,45 @@ fn window_reads_of_a_large_store_stay_bounded() {
                 "{label} window took {time:?} of {base_time:?}"
             );
         }
+    }
+    // `seek` next stops at its answer; `previous` from the end reads the
+    // whole range through the same path, so it bounds an unstopped read.
+    let seek_args = |from: &str, direction: &'static str| {
+        [
+            "seek",
+            store.to_str().unwrap(),
+            "-s",
+            "tb.cnt[31:0]",
+            "--from",
+            from,
+            "--direction",
+            direction,
+            "--match",
+            "change",
+        ]
+        .map(str::to_string)
+    };
+    let run_seek = |from: String, direction: &'static str| {
+        let args = seek_args(&from, direction);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let (rss, time, text) = measure(&args, &dir.path().join("seek.json"));
+        let answer = serde_json::from_str::<Value>(text.trim_end()).unwrap();
+        (rss, time, answer["change"]["tick"].as_u64())
+    };
+    let (_, whole_time, last) = run_seek(format!("{end}t"), "previous");
+    assert_eq!(last, Some(end - 5));
+    let half = 5 * (steps / 2);
+    for (from, tick) in [(0, 5), (half, half + 5)] {
+        let (rss, time, got) = run_seek(format!("{from}t"), "next");
+        eprintln!(
+            "seek next from {from}: {} KiB, {time:?}; previous from the end {whole_time:?}",
+            rss / 1024
+        );
+        assert_eq!(got, Some(tick));
+        assert!(rss <= 64 << 20, "seek next used {rss} bytes");
+        assert!(
+            time <= whole_time / 4,
+            "seek next took {time:?} of {whole_time:?}"
+        );
     }
 }
