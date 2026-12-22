@@ -8,15 +8,17 @@ nothing. Virtual Signal definitions have their own grammar:
 ## Bare names match a suffix
 
 A pattern with no `*`, `?` or `[` matches the end of the full hierarchical
-name, as if it started with `*`. Matching is case-sensitive.
+name, as if it started with `*`, unless it is a signal's full name (below).
+Matching is case-sensitive.
 
 - `dmem_addr` matches `tb.dut.dmem_addr`, but not `tb.dut.dmem_addr_next`.
 - The suffix need not start at a scope boundary: `bit` matches
   `tb.dut.state_bit`.
-- A bare name matches at every depth, so `o_data` returns both `o_data` and
-  `tb.dut.o_data`. Anchor it (`tb.dut.o_data`) when you know the scope. When a
-  bare name matches in two or more scopes, the query prints a `# NOTE:`
-  listing up to three of them (JSON: `warnings`).
+- A bare name matches at every depth, so `o_data` returns both `tb.o_data` and
+  `tb.dut.o_data`. When a bare name matches in two or more scopes, the query
+  prints a `# NOTE:` listing up to three of them (JSON: `warnings`).
+- A bare name that is a signal's full name, such as `tb.dut.o_data`, matches
+  only that signal; use it to pick one.
 - A trailing bit range is optional: `counter` matches `counter[7:0]`.
 
 ## Globs match a whole path

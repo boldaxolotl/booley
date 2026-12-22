@@ -554,7 +554,7 @@ Common filters and options (consumer subcommands accept these):
 
 find / sample modifiers:
   --include-stopped  Include stopped grid points in literal trigger matches.
-  --first            Stop after first match.
+  --first            Return only the earliest match.
   --last             Return only the last match.
   --before N         Implies --last, sets -t :N (bare int — cycle/tick).
   --after N          Implies --first, sets -t N: (bare int — cycle/tick).

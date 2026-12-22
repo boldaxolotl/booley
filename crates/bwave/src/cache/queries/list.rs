@@ -192,7 +192,7 @@ pub(in crate::cache) fn list_result(
         ..Default::default()
     };
     let cfg = resolve_clock_config(cache, &cfg, diagnostics);
-    let matchers = crate::signal::compile_patterns(patterns, cache.scope_prefix())
+    let matchers = crate::signal::compile_patterns(patterns, cache.pattern_scope())
         .map_err(QueryError::BadPattern)?;
     let mut rows = matching_rows(cache, &matchers);
     // A total miss on a non-empty store: `list` stays exit 0, but names the
