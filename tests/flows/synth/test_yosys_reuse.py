@@ -183,6 +183,13 @@ def _dangling_share_link(bench: Bench, _: pytest.MonkeyPatch) -> None:
         pytest.skip("cannot create a symbolic link")
 
 
+def _home_abc_rc(bench: Bench, mp: pytest.MonkeyPatch) -> None:
+    home = bench.root / "home"
+    home.mkdir()
+    (home / ".abc.rc").write_text("x")
+    mp.setenv("HOME", str(home))
+
+
 _UNKEYABLE: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "slang": _use_slang,
     "no_yosys_abc": lambda b, _: (b.root / "bin" / "yosys-abc").unlink(),
@@ -195,6 +202,11 @@ _UNKEYABLE: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "ld_preload": lambda _, mp: mp.setenv("LD_PRELOAD", "/lib/libx.so"),
     "readmem": lambda b, _: setattr(b, "sv2v", b.sv2v + '// initial $readmemh("m.hex", mem);\n'),
     "abc_script": lambda b, _: b.argv.extend(["--abc-script", "+strash"]),
+    "abc_skip_file": lambda b, _: b.build_extras.update(
+        {"NangateOpenCellLibrary.skip": "NAND2_X1"}
+    ),
+    "abc_rc_in_build": lambda b, _: b.build_extras.update({".abc.rc": "x"}),
+    "abc_rc_in_home": _home_abc_rc,
     "relative_path_entry": lambda b, mp: mp.setenv("PATH", f".:{b.root / 'bin'}:/usr/bin:/bin"),
 }
 

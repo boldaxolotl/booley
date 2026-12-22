@@ -106,6 +106,8 @@ class Bench:
     sdc_in_place: bool = False
     #: Runs after the sv2v stage's file writes when set.
     on_sv2v: Callable[[], None] | None = None
+    #: Extra files (name -> text) the sv2v stage leaves in the build dir.
+    build_extras: dict[str, str] = field(default_factory=dict)
     #: Runs after the Yosys stage's file writes when set; may return a result.
     on_yosys: Callable[[], SubprocessResult | None] | None = None
     #: Runs in place of the OpenROAD stage's file writes when set; may return a result.
@@ -195,6 +197,8 @@ class Bench:
         elif tool == "sv2v":
             (build / "sv2v.log").write_text("")
             (build / "sv2v_converted.v").write_text(self.sv2v)
+            for name, text in self.build_extras.items():
+                (build / name).write_text(text)
             if self.on_sv2v:
                 self.on_sv2v()
         elif tool == "yosys":

@@ -44,8 +44,14 @@ Not keyed: ``TMPDIR`` (a fresh random directory per run; ABC uses it for scratch
 files only); the absolute build dir (script paths are cwd-relative and a slot
 belongs to one Target in one checkout); the synthesis mode (it is not in the
 scripts, so a logical run fills the slot a physical run reuses); the thread
-count (the Flow passes none to Yosys); startup files (the abc pass starts
-``yosys-abc -s``, which skips ``abc.rc``, in a fresh temporary directory).
+count (the Flow passes none to Yosys, and varying it changes no output).
+
+ABC reads files that no script names, relative to its working directory (the
+build dir) or ``$HOME``: ``<library>.skip`` (``yosys-abc -s`` reads it and a
+present one changes the netlist) and ``abc.rc``/``.abc.rc`` (read by the
+``yosys-abc -c read_lib`` that fills the scl cache). Any of them declines reuse
+(:func:`_abc_file_reason`); only Booley writes the build dir, so a hit there
+is rare, but ``$HOME`` is the user's.
 
 Record 6 is computed once per run; the other records are re-read after Yosys
 so a change during the run stores nothing.
@@ -54,6 +60,7 @@ so a change during the run stores nothing.
 from __future__ import annotations
 
 import logging
+import os
 import shutil
 from pathlib import Path
 
@@ -167,7 +174,17 @@ def _decline_reason(plan: pipeline.SynthPlan, sv2v_output: Path) -> str | None:
         return f"{sv2v_output} is unreadable: {exc}"
     if readmem:
         return "the design reads a memory initialization file"
-    return openroad_reuse.liberty_decline_reason(spec.liberty)
+    return _abc_file_reason(plan.build_dir) or openroad_reuse.liberty_decline_reason(spec.liberty)
+
+
+def _abc_file_reason(build_dir: Path) -> str | None:
+    """Why a file ABC reads on its own exists, or ``None``."""
+    home = os.environ.get("HOME")
+    candidates = [*build_dir.glob("*.skip")]
+    for folder in (build_dir, *((Path(home),) if home else ())):
+        candidates += [folder / ".abc.rc", folder / "abc.rc"]
+    present = next((path for path in candidates if path.exists()), None)
+    return None if present is None else f"{present} is a file ABC reads implicitly"
 
 
 def yosys_outputs(build_dir: Path, design: str) -> list[str]:
