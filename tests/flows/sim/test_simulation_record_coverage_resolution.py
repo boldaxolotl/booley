@@ -43,4 +43,5 @@ def test_one_outcome_resolves_its_coverage_reference_once_for_its_projection(
 
     public = outcome.target_root / "coverage.json"
     assert "coverage_record" in json.loads((public.parent / "simulation.json").read_bytes())
-    assert calls == {"resolve": 1, "encode": 1, "hash": 1, "owner": 1}
+    # Two encodings: the resolved public reference and the outcome's, whose bytes must agree.
+    assert calls == {"resolve": 1, "encode": 2, "hash": 1, "owner": 1}
