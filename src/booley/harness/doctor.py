@@ -78,6 +78,7 @@ from booley.harness import (
     doctor_shared,
     egress_probes,
     host_doctor,
+    layout_preconditions,
     sandbox_git_identity,
     upgrade_cli,
     upgrade_review,
@@ -463,12 +464,13 @@ def _warn_common_state_in_worktree(
     hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
     if hidden > 0:
         shown += f", and {hidden} more"
+    worktree = quote_arg(str(booley_dir.parent))
     warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
         f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
         "Booley Directory, so these copies are stale",
         f"save anything you still need from these paths, then delete them from {booley_dir}; "
-        "remove a Git worktree under worktrees/ or t3-worktrees/ with `git worktree remove`, "
-        "not by deleting its directory",
+        f"to remove this worktree, run {layout_preconditions.writable_first(worktree)}"
+        f"`git worktree remove {worktree}`, not delete its directory",
     )
 
 

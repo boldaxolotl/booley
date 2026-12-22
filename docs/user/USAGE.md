@@ -340,7 +340,10 @@ main checkout.
 
 Deleting the last thread that uses a worktree in Booley UI deletes the
 worktree. To remove one made with Git, run `git worktree remove <worktree>`
-from the main checkout or another worktree.
+from the main checkout or another worktree. On Linux and macOS, run
+`chmod -R u+w <worktree>` first if the worktree holds a build a Simulation
+Record kept: that build is read-only, and the removal stops halfway with
+"Permission denied".
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
 and build trees kept in it, and uncommitted edits in its Booley Directory. Its

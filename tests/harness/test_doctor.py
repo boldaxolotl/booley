@@ -46,6 +46,7 @@ from booley.harness import (
     doctor_shared,
     host_doctor,
     host_doctor_cmd,
+    layout_preconditions,
     web_isolation,
     worktree_cmd,
 )
@@ -64,6 +65,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import incontainer_setup, session_issuance
+from booley.runtime.worktrees import WorktreeEntry
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 from tests.adapter_call_support import adapter_call
@@ -4796,8 +4798,10 @@ def _follow_layout_steps(fix: str, root: Path) -> None:
     for claim in re.findall(r"Then delete ((?:`[^`]+`(?:, )?)+),", fix):
         for path in re.findall(r"`([^`]+)`", claim):
             Path(path).unlink()
-    for command in re.findall(r"`git (worktree (?:unlock|remove|repair) [^`]+)`", fix):
-        run_bounded_child(["git", *shlex.split(command)], cwd=root, check=True)
+    for command in re.findall(
+        r"`((?:chmod -R u\+w|git worktree (?:unlock|remove|repair)) [^`]+)`", fix
+    ):
+        run_bounded_child(shlex.split(command), cwd=root, check=True)
     for path in _LAYOUT_STEP.findall(fix):
         shutil.rmtree(path)
     for folder in _CREATE_STEP.findall(fix):
@@ -5214,7 +5218,9 @@ def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeyp
         and "`docker stop <container>`" in fix
     )
     assert "sim-1 (sim, top)" in fix
-    assert "could not list the Git worktrees" in fix and "`git worktree remove <path>`" in fix
+    chmod = "" if os.name == "nt" else _CHMOD_PHRASE.format(target="<path>")
+    assert "could not list the Git worktrees" in fix
+    assert f"with {chmod}`git worktree remove <path>` before that step" in fix
     assert "if tracked, or move it without overwriting existing files if untracked" in fix
 
 
@@ -5261,12 +5267,50 @@ def test_a_worktree_folder_reached_through_a_link_is_not_moved_with_the_link(
 def test_worktree_commands_quote_a_path_with_a_space(tmp_path, monkeypatch):
     """The printed Git commands work for a Project in a folder whose name holds a space."""
     root = _layout_project(tmp_path, monkeypatch, "worktrees/w1", folder="my project")
+    sealed = root / ".booley" / "worktrees" / "w1" / "sealed"
+    sealed.mkdir()
+    (sealed / "sim.bin").write_bytes(b"kept build\n")
+    with (root / ".git" / "info" / "exclude").open("a", encoding="utf-8", newline="\n") as out:
+        out.write("sealed/\n")
+    if os.name != "nt":  # A kept Simulation Record build is sealed read-only.
+        (sealed / "sim.bin").chmod(0o444)
+        sealed.chmod(0o555)
 
     fix = _layout_finding(root).fix
 
     assert "git worktree unlock '" in fix and "my project" in fix
     _follow_layout_steps(fix, root)
     assert _layout_finding(root) is None
+
+
+_CHMOD_PHRASE = (
+    "`chmod -R u+w {target}` (if it holds a read-only build a Simulation Record kept), then "
+)
+
+
+@pytest.mark.parametrize("host", ["posix", "nt"])
+def test_only_posix_makes_a_present_worktree_writable_before_removal(tmp_path, monkeypatch, host):
+    """A present worktree's removal step is preceded by `chmod` on POSIX; a gone one never is."""
+    booley_dir = tmp_path / ".booley"
+    kept, gone = booley_dir / "worktrees" / "kept", booley_dir / "worktrees" / "gone"
+    kept.mkdir(parents=True)
+    with monkeypatch.context() as patched:
+        patched.setattr(os, "name", host)
+        kept_step, gone_step = layout_preconditions.worktree_steps(
+            [WorktreeEntry(kept), WorktreeEntry(gone)], booley_dir, moved=False
+        )
+        quoted_kept, quoted_gone = quote_arg(str(kept)), quote_arg(str(gone))
+    chmod = _CHMOD_PHRASE.format(target=quoted_kept)
+    if host == "posix":
+        assert f"remove it with {chmod}`git worktree remove {quoted_kept}`" in kept_step
+    else:
+        assert "chmod" not in kept_step
+        assert f"remove it with `git worktree remove {quoted_kept}`" in kept_step
+    assert gone_step == (
+        f"`{gone}` is a registered Git worktree whose folder is gone: "
+        f"`git worktree remove {quoted_gone}` "
+        "(do not prune: that drops every missing registration)."
+    )
 
 
 @pytest.mark.parametrize("case", ["moved-worktree", "deleted-worktree", "moved-job"])
