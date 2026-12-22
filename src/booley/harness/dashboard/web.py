@@ -43,7 +43,12 @@ row the trace lacks.
 are spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. All
 waveform routes accept at most 256 rows, and window/point routes cap engine output at 16 MiB
 (window ``columns`` up to 8192). A newer window or point request for a view stops the older engine
-process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
+process of that kind. ``GET /api/waveform/jump`` takes ``?worktree=&trace=&view=
+&row=NAME%RADIX&tick=&direction=next|previous`` and optionally ``&match=change|LITERAL``; it
+answers the engine's ``{"change": null | {"tick", "bits", "value"}, ...}`` for the next or previous
+change of that one row, with the window route's named-trace rule, engine cap, deadline, and output
+cap, and a newer jump of a view stops the older one. The Host of these routes must be
+``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
 engine process past its deadline). ``GET /waveform`` also offers a hierarchy browser and a Copy link action for the changed view:
@@ -514,6 +519,14 @@ def _waveform_routes(
         Route(
             "/api/waveform/point",
             served(lambda wt, q: JSONResponse(web_waveform.point(queries, recorded, wt, q))),
+        ),
+        Route(
+            "/api/waveform/jump",
+            served(
+                lambda wt, q: Response(
+                    web_waveform.jump(queries, recorded, wt, q), media_type="application/json"
+                )
+            ),
         ),
         *_waveform_picker_routes(main, queries, recorded, served),
     ]

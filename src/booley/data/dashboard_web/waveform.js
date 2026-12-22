@@ -140,6 +140,13 @@ function buildPointRequest(selection, tick, viewId, recordId = null) {
   pt.append('tick', BigInt(tick).toString());
   return `/api/waveform/point?${pt}`;
 }
+function buildJumpRequest(selection, row, tick, direction, viewId) {
+  const jump = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
+  jump.append('row', `${row.name}%${row.radix}`);
+  jump.append('tick', BigInt(tick).toString());
+  jump.append('direction', direction);
+  return `/api/waveform/jump?${jump}`;
+}
 function buildScopeRequest(worktree, trace, scopePath = null) {
   const p = new URLSearchParams({ worktree, trace });
   if (scopePath) p.set('scope', scopePath);
@@ -556,14 +563,17 @@ const SHORTCUTS = [
   { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
   { gesture: 'Drag the waveform', does: 'Pan' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
+  { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
+  { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
   { gesture: 'Click a row name', does: 'Select the row' },
   { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
   { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name', does: 'Open the Remove menu' },
+  { gesture: 'Right-click a row name', does: 'Open the row menu' },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
+const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
 const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→' };
 function createShortcutHelp(controlsEl) {
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
@@ -731,6 +741,7 @@ function boot() {
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '';
+  let jumpController = null, jumpSeq = 0, jumpLanding = null;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -760,10 +771,15 @@ function boot() {
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
-  const removeBtn = Object.assign(document.createElement('button'), { id: 'wave-row-remove', type: 'button', textContent: 'Remove' });
-  removeBtn.setAttribute('role', 'menuitem');
-  removeBtn.addEventListener('click', () => removePickedRows());
-  menuEl.appendChild(removeBtn);
+  const menuItem = (id, text, onClick) => {
+    const btn = Object.assign(document.createElement('button'), { id, type: 'button', textContent: text });
+    btn.setAttribute('role', 'menuitem');
+    btn.addEventListener('click', onClick);
+    menuEl.appendChild(btn);
+  };
+  menuItem('wave-row-previous', 'Previous edge', () => jumpToChange('previous'));
+  menuItem('wave-row-next', 'Next edge', () => jumpToChange('next'));
+  menuItem('wave-row-remove', 'Remove', () => removePickedRows());
   document.querySelector('.wave-main').appendChild(menuEl);
   const clearRows = () => { rowPick = { seq: 0, rows: new Set(), anchor: null }; menuEl.hidden = true; markRows(); };
   function pickRow(idx, keys) {
@@ -929,11 +945,13 @@ function boot() {
         const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
         const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
         committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
-        clearTransientError(); redraw(); flushLinkRefresh();
+        clearTransientError(); redraw();
+        if (jumpLanding) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
+        flushLinkRefresh();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
-        windowBusy = false;
+        windowBusy = false; jumpLanding = null;
         if (isReady()) {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
@@ -946,6 +964,7 @@ function boot() {
   }
   const navigateTo = (next) => {
     if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
+    jumpLanding = null;
     viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
   };
   const keyActions = {
@@ -954,6 +973,7 @@ function boot() {
     zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
+    jump: (direction) => jumpToChange(direction),
     // Escape closes the topmost layer only: the help first, then the row selection.
     escape: () => { if (help.isOpen()) help.close(); else clearRows(); },
     toggleHelp: () => help.toggle(),
@@ -977,6 +997,43 @@ function boot() {
         cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
+  }
+  // Places the cursor and, as a canvas click does, offers a fresh link when the shown view changed.
+  function placeJumpCursor(tick) {
+    const before = shownViewKey();
+    placeCursor(tick);
+    if (shownViewKey() !== before) viewChanged();
+  }
+  function jumpToChange(direction) {
+    if (!isReady()) return;
+    const picked = [...pickedRows()];
+    if (picked.length !== 1) { rowNotice = JUMP_ONE_ROW_NOTICE; redraw(); return; }
+    const target = committed, row = allRows(target.sel)[picked[0]];
+    // The cursor the last drawing placed, else the window's edge the jump moves away from.
+    const from = shown && shown.cursor ? BigInt(shown.cursor.tick) : (direction === 'next' ? viewStart : viewEnd);
+    if (jumpController) jumpController.abort();
+    const ctrl = (jumpController = new AbortController()), seq = ++jumpSeq;
+    jumpLanding = null;
+    if (rowNotice) { rowNotice = ''; redraw(); }
+    fetch(buildJumpRequest(target.sel, row, from, direction, viewId), { cache: 'no-store', signal: ctrl.signal })
+      .then((res) => readResponse(res, parseWindowJson))
+      .then((data) => {
+        if (fatal || seq !== jumpSeq || !committed || committed.seq !== target.seq || target.seq !== selSeq) return;
+        if (!data.change) {
+          rowNotice = `No ${direction} change of "${row.name}" ${direction === 'next' ? 'after' : 'before'} tick ${from}.`;
+          redraw();
+        } else if (data.change.tick >= viewStart && data.change.tick <= viewEnd) placeJumpCursor(data.change.tick);
+        else {
+          const tick = data.change.tick, span = viewEnd - viewStart;
+          navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, tick - span / 2n - viewStart));
+          jumpLanding = { tick };
+        }
+      })
+      .catch((err) => {
+        if (fatal || seq !== jumpSeq || (err && err.name === 'AbortError')) return;
+        showTransientError(err);
+      })
+      .finally(() => { if (jumpController === ctrl) jumpController = null; });
   }
   function requestUpdatedLink(targetSel, targetSelSeq) {
     if (linkController) linkController.abort();
@@ -1027,7 +1084,7 @@ function boot() {
     applySelection(res.selection);
   }
   function applySelection(next) {
-    selection = next; selSeq += 1; rowNotice = ''; clearRows();
+    selection = next; selSeq += 1; rowNotice = ''; jumpLanding = null; clearRows();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     refreshOwed = linkTimer !== null || linkDue || refreshOwed;
@@ -1132,9 +1189,7 @@ function boot() {
     if (!wasDrag && isReady()) {
       const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
-      const before = shownViewKey();
-      placeCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
-      if (shownViewKey() !== before) viewChanged();
+      placeJumpCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
@@ -1211,7 +1266,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
     zoomWindow, panWindow, fitWindow, xToTick, fitColumns, buildDrawing, renderWaveform, readPalette,
-    MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildScopeRequest, buildLinkRequest,
+    MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildJumpRequest, buildScopeRequest, buildLinkRequest,
     selectionPayload, toggleSignalInSelection, signalDisplayName, filterLoadedScopes,
   };
 } else { boot(); }

@@ -1,4 +1,4 @@
-"""The Dashboard's waveform routes: view record, default open, trace info, window, point, scope, and link.
+"""The Dashboard's waveform routes: view record, open, trace info, window, point, jump, scope, link.
 
 These routes answer only for a trace one of the worktree's own B-Wave sessions, view records, or
 finished Simulation Jobs names (a Job names the waveforms its Test Runs recorded), from a store
@@ -702,6 +702,58 @@ def point(
         status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
         raise WaveformRefusedError(status, f"B-Wave refused the point: {_engine_error(done)}")
     return _decode_point(done.stdout, query.tick, at_end=query.at_end)
+
+
+@dataclass(frozen=True)
+class JumpQuery:
+    """One jump request: the view it belongs to and the engine seek options it asks for."""
+
+    view: str
+    options: tuple[str, ...]
+
+
+def _jump_query(params: QueryParams, rows: list[str]) -> JumpQuery:
+    """The jump request *params* and *rows* spell; a 400 naming the parameter that is wrong."""
+    view = _require_view(params)
+    values = _validate_rows(rows, empty_message="row is required: name a signal as NAME%RADIX")
+    if len(values) != 1:
+        raise WaveformRefusedError(400, "row: a jump takes exactly one row")
+    try:
+        row = view_url.parse_row(values[0])
+    except view_url.ViewUrlError as exc:
+        raise WaveformRefusedError(400, str(exc)) from exc
+    tick = _parse_tick(params.get("tick"))
+    direction = params.get("direction")
+    if direction not in ("next", "previous"):
+        raise WaveformRefusedError(400, "direction: must be next or previous")
+    match = params.get("match", "change")
+    if "\0" in match:  # no process argument can carry it
+        raise WaveformRefusedError(400, "match: must not contain a NUL character")
+    options = (f"--signal={row.name}%{row.radix}", f"--from={tick}t")
+    return JumpQuery(view, (*options, f"--direction={direction}", f"--match={match}"))
+
+
+def jump(
+    queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
+) -> bytes:
+    """The engine seek's output: the next or previous change of one row of a named trace.
+
+    Accepts one ``row``, a ``tick`` to start from, a ``direction``, and a ``match`` (``change`` by
+    default, or a literal the engine judges); 16 MiB of stdout at most.
+    """
+    store = _named_store(worktree, params.get("trace"), recorded)
+    query = _jump_query(params, params.getlist("row"))
+    command = [_native_binary(), "seek", *query.options, "--", str(store)]
+    done = queries.run(
+        command,
+        timeout_s=WINDOW_TIMEOUT_S,
+        view=f"jump:{query.view}",
+        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    )
+    if done.returncode != 0:
+        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
+        raise WaveformRefusedError(status, f"B-Wave refused the jump: {_engine_error(done)}")
+    return done.stdout
 
 
 def _scope_options(params: QueryParams) -> tuple[str, ...]:
