@@ -960,10 +960,11 @@ def _lay_out_stores(layout: str, sim: Path, cache: Path) -> tuple[Path | None, P
     "layout", ["published", "cached", "both", "locked-tmpdir", "ambiguous", "ambiguous-cache"]
 )
 def test_register_sim_dir_selects_the_store(
-    tmp_path, capsys, monkeypatch, fake_native, session_file, registrar, layout
+    tmp_path, capsys, monkeypatch, fake_native, real_store_check, session_file, registrar, layout
 ):
     """The sim directory's store wins over the cache's; two viable stores in one are refused."""
     _sim_dir_fakes(fake_native)
+    fake_native.answer("inspect", stdout="viable\n")  # the stores are real FST files
     sim = tmp_path / "sim"
     sim.mkdir()
     locked = tmp_path / "locked-tmp"
@@ -994,6 +995,24 @@ def test_register_sim_dir_selects_the_store(
     assert code == 0, err
     assert f"@dut -> {expected}" in out
     assert not (sim / "trace.fst").exists()
+
+
+def test_register_names_a_store_check_that_could_not_run(
+    tmp_path, capsys, session_file, monkeypatch, real_store_check
+):
+    """No verdict is not a verdict: a good store is not called header-only."""
+    fake = fake_native_binary(tmp_path / "native", monkeypatch)
+    fake.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    trace = tmp_path / "trace.fst"
+    trace.write_bytes(MINIMAL_FST_BYTES)
+
+    code, _out, msg = _register_file(capsys, "wrapper", trace)
+
+    assert code == 2
+    assert "could not be checked" in msg
+    assert "unrecognized subcommand" in msg
+    assert "header-only" not in msg
+    assert not session_file.exists()
 
 
 @pytest.mark.parametrize("registrar", RESOLVERS)
