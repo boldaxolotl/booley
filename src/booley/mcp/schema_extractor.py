@@ -58,7 +58,11 @@ JOB_WAIT_SECONDS_PROPERTY: dict[str, Any] = {
         f"before returning a run_id handoff (0-{WAIT_SECONDS_MAX}; longer would "
         "die at the HTTP layer's ~300s cap). 0 returns the run_id immediately. "
         "Omit to use the server default inline wait "
-        f"(BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, {DEFAULT_JOB_INLINE_WAIT_SECONDS:g}s)."
+        f"(BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS, {DEFAULT_JOB_INLINE_WAIT_SECONDS:g}s). "
+        f"Calls you make back to back share one wait ({DEFAULT_JOB_INLINE_WAIT_SECONDS:g}s "
+        "by default): no call waits longer than what is left of it, so a later call can "
+        "hand back its run_id at once. Wait on several Jobs with one booley_poll without "
+        "a run_id."
     ),
 }
 
