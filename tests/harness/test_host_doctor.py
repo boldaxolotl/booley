@@ -418,8 +418,8 @@ def test_host_doctor_and_doctor_module_boundaries() -> None:
             and node.value.id == "host_doctor"
         }
 
-    # Doctor runs in the Sandbox: it calls no host producer, only two shared helpers.
-    assert host_doctor_names("doctor.py") == {"image_stale_remedy", "RUNTIME_MARKER_FIX"}
+    # Doctor runs in the Sandbox: it calls no host producer, only one shared helper.
+    assert host_doctor_names("doctor.py") == {"image_stale_remedy"}
     # `booley host doctor` and the credential section it runs call every producer.
     referenced = host_doctor_names("host_doctor_cmd.py") | host_doctor_names(
         "doctor_agent_credentials.py"
