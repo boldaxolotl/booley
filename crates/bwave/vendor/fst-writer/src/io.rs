@@ -1067,7 +1067,7 @@ fn write_time_table(
     let compressed = miniz_oxide::deflate::compress_to_vec_zlib(time_table, ZLIB_LEVEL);
 
     // is compression worth it?
-    if compressed.len() > time_table.len() {
+    if compressed.len() >= time_table.len() {
         // it is more space efficient to stick with the uncompressed version
         output.write_all(time_table)?;
         write_u64(output, time_table.len() as u64)?;

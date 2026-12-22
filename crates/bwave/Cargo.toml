@@ -35,6 +35,8 @@ path = "src/lib.rs"
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
+miniz_oxide = "0.9"
+upstream-fst-reader = { package = "fst-reader", version = "=0.17.1" }
 
 [[bench]]
 name = "micro"
