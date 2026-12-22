@@ -95,17 +95,34 @@ fn session_checkout(cwd: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// The store outside a Project, in the temporary directory current now.
-fn temporary_store() -> PathBuf {
+/// Whether a file can be created in `directory` (`tempfile._candidate_tempdir_list` probes the same).
+fn takes_files(directory: &Path) -> bool {
+    tempfile::Builder::new().tempfile_in(directory).is_ok()
+}
+
+/// The temporary directory current now, chosen as `tempfile.gettempdir()` does:
+/// the first of `TMPDIR`, `TEMP`, `TMP`, `/tmp`, `/var/tmp`, `/usr/tmp` and
+/// the current directory that takes a new file.
+pub(crate) fn temporary_directory() -> PathBuf {
+    let current = std::env::current_dir().ok();
     let directory = ["TMPDIR", "TEMP", "TMP"]
         .iter()
         .filter_map(std::env::var_os)
+        .filter(|value| !value.is_empty())
         .map(PathBuf::from)
         .chain(["/tmp", "/var/tmp", "/usr/tmp"].map(PathBuf::from))
-        .find(|path| path.is_dir())
+        .chain(current)
+        .map(|path| std::path::absolute(&path).unwrap_or(path))
+        .find(|path| takes_files(path))
         .unwrap_or_else(std::env::temp_dir);
-    let directory = std::path::absolute(&directory).unwrap_or(directory);
-    directory.join("bwave").join("bwave_sessions.json")
+    std::path::absolute(&directory).unwrap_or(directory)
+}
+
+/// The store outside a Project, in the temporary directory current now.
+fn temporary_store() -> PathBuf {
+    temporary_directory()
+        .join("bwave")
+        .join("bwave_sessions.json")
 }
 
 /// The store file, and its checkout root (`None` for the temporary store).
