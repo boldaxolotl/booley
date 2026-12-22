@@ -168,12 +168,14 @@ version = "0.6.0"
 dependencies = [
  "clap",
  "criterion",
- "fst-reader",
+ "fst-reader 0.17.1",
+ "fst-reader 0.17.1 (registry+https://github.com/rust-lang/crates.io-index)",
  "fst-writer",
  "globset",
  "include_dir",
  "libc",
  "memchr",
+ "miniz_oxide 0.9.1",
  "proptest",
  "rayon",
  "rustc-hash",
@@ -459,6 +461,18 @@ checksum = "3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1"
 [[package]]
 name = "fst-reader"
 version = "0.17.1"
+dependencies = [
+ "lz4_flex 0.13.2",
+ "miniz_oxide 0.9.1",
+ "num_enum",
+ "thiserror",
+]
+
+[[package]]
+name = "fst-reader"
+version = "0.17.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a9875223756618df05c8e7aae5e6a704fab17940337eb5b2fb962ed03853b4ce"
 dependencies = [
  "lz4_flex 0.13.2",
  "miniz_oxide 0.9.1",
