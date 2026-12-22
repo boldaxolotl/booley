@@ -16,7 +16,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.bwave import cli
+from booley.bwave import gui_selection, native_query
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.subprocess_budget import run_bounded_child
 
@@ -168,11 +168,11 @@ def test_gui_resolves_relative_glob(
     store: Path, monkeypatch: pytest.MonkeyPatch, globs: list[str]
 ) -> None:
     """AC1/AC3: ``gui --signals dut.*`` resolves the same tree, even beside a missing selector."""
-    monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
+    monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
     # Private: `bwave gui` reaches the viewer bridge after resolving, and #4757 replaces that
     # path; the resolver is the only entry that stops before the viewer.
     try:
-        signals, _listing = cli._resolve_signal_globs(str(store), globs, 100)
+        signals, _listing = gui_selection._resolve_signal_globs(str(store), globs, 100)
     except SystemExit as error:
         outcome: object = error.code
     else:
@@ -195,11 +195,11 @@ def test_gui_total_miss_suggests_anchored_form(
     store: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     """AC5: ``gui`` relays the suggestion in its own total-miss error."""
-    monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
+    monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
     # Private: `bwave gui` reaches the viewer bridge after resolving, and #4757 replaces that
     # path; the resolver is the only entry that stops before the viewer.
     with pytest.raises(SystemExit) as raised:
-        cli._resolve_signal_globs(str(store), ["u_core.*"], 100)
+        gui_selection._resolve_signal_globs(str(store), ["u_core.*"], 100)
     assert raised.value.code == 2
     assert "did you mean 'TOP.tb.dut.u_core.*'?" in capsys.readouterr().err
 
@@ -220,10 +220,10 @@ def test_bare_name_suffix_match_unchanged(store: Path) -> None:
 
 def _resolve_gui(store: Path, glob: str, monkeypatch: pytest.MonkeyPatch) -> set[str]:
     """Names ``gui --signals glob`` resolves on the built binary."""
-    monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
+    monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
     # Private: `bwave gui` reaches the viewer bridge after resolving, and #4757 replaces that
     # path; the resolver is the only entry that stops before the viewer.
-    signals, _listing = cli._resolve_signal_globs(str(store), [glob], 100)
+    signals, _listing = gui_selection._resolve_signal_globs(str(store), [glob], 100)
     return {signal.bwave_name for signal in signals}
 
 
@@ -243,14 +243,14 @@ def test_gui_refuses_bit_slice(
     store: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], group: bool
 ) -> None:
     """#4898: ``gui`` takes whole signals, so a bit-slice selector exits 2."""
-    monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
+    monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
     # Private: `bwave gui` reaches the viewer bridge after resolving, and #4757 replaces that
     # path; the resolver is the only entry that stops before the viewer.
     with pytest.raises(SystemExit) as raised:
         if group:
-            cli._resolve_signal_groups(str(store), ["G=dut.count[3:0]"], 100)
+            gui_selection._resolve_signal_groups(str(store), ["G=dut.count[3:0]"], 100)
         else:
-            cli._resolve_signal_globs(str(store), ["dut.count[3:0]"], 100)
+            gui_selection._resolve_signal_globs(str(store), ["dut.count[3:0]"], 100)
     assert raised.value.code == 2
     err = capsys.readouterr().err
     assert "bwave gui" in err
