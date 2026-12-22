@@ -103,7 +103,7 @@ fn stores_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(viable)
 }
 
-/// The note on `*.fst` files the search skipped as unqueryable (`_headeronly_store_note`), or "".
+/// The note on `*.fst` files the search skipped as unqueryable, or "".
 fn unqueryable_store_note(directory: &Path) -> String {
     let Ok(listed) = names_ending(directory, ".fst") else {
         return String::new();

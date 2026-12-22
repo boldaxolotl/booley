@@ -59,8 +59,8 @@ BEYOND_RANGE_MARKER = "beyond simulation range"
 NO_SIGNALS_IN_STORE_MARKER = "has no signals"
 
 # Prefix of the stderr line naming the common scope of the listed signals
-# ("# scope: <top>"). bwave_sessions._trace_identity parses the design
-# identity out of `list --tree` stderr through this prefix.
+# ("# scope: <top>"). native `bwave register` reads the design identity
+# out of `list --tree` stderr through this prefix.
 SCOPE_LINE_PREFIX = "# scope: "
 
 

@@ -124,9 +124,6 @@ def test_gui_help_advertises_composable_radix_and_color_suffixes(capsys):
     assert "@red/@blue/@green" in help_text
 
 
-# ── resolution (reuses _resolve_trace; keep lean) ─────────────────────────
-
-
 def test_gui_unknown_alias_errors(tmp_path):
     _write_sessions({"dut": _make_entry(str(_make_trace(tmp_path)))})
 
@@ -155,8 +152,7 @@ def test_gui_nonexistent_path_errors_not_falls_back(tmp_path):
 
 
 def test_gui_empty_alias_errors_not_default_session(tmp_path):
-    # `bwave open @` must not silently resolve `_last` — an empty alias is
-    # a typo. (Guard lives in shared _resolve_trace, so `query` gets it too.)
+    # `bwave gui @` must not silently resolve `_last`: an empty alias is a typo.
     _write_sessions({"_last": _make_entry(str(_make_trace(tmp_path)))})
 
     with pytest.raises(SystemExit) as exc:
@@ -819,15 +815,6 @@ def test_long_inner_output_is_tail_capped(tmp_path, failing_rust):
     assert len(msg) < 5000
 
 
-# ── name → (instance_path, msb, lsb) ────────────────────────────────────────
-
-
-# ── the `open` → `gui` rename ───────────────────────────────────────────────
-
-
-# ── venue guard ─────────────────────────────────────────────────────────────
-
-
 def test_gui_is_container_only(monkeypatch, capsys):
     """`gui` runs only in the Sandbox: on the host it refuses before any selection."""
     from booley.bwave import gui_view
@@ -839,9 +826,6 @@ def test_gui_is_container_only(monkeypatch, capsys):
 
     assert exc.value.code == 2
     assert "Sandbox" in capsys.readouterr().err
-
-
-# ── tier 2: subprocess smoke ────────────────────────────────────────────────
 
 
 def test_list_envelope_refuses_native_usage_error(monkeypatch, capsys):

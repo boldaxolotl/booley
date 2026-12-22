@@ -232,7 +232,7 @@ def test_value_past_the_trace_end_is_exit_usage_plus_marker(store: Path) -> None
 
 
 def test_list_tree_stderr_carries_the_scope_line(store: Path) -> None:
-    """bwave_sessions._trace_identity parses `# scope: <top>` off stderr."""
+    """`bwave register` reads `# scope: <top>` off stderr."""
     result = _run("list", str(store), "--tree")
     assert result.returncode == EXIT_OK, result.stderr
     scope_lines = [

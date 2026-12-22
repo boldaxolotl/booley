@@ -76,8 +76,7 @@ def _exit_with_inner_error(
 
     The Rust binary writes genuinely useful diagnostics — e.g. an ERROR line
     plus a did-you-mean HINT — and some failures exit with no JSON on stdout,
-    some even with status 0. A
-    generic "non-JSON output" message would hide the hint the user needed and leak
+    some even with status 0. A generic "non-JSON output" message would hide the hint the user needed and leak
     internal plumbing. So: the inner text is the error; *plumbing* (which internal query broke, and
     how) goes to the debug channel only.
     """

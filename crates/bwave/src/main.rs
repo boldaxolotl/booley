@@ -1966,7 +1966,8 @@ fn expand_grep(
 }
 
 /// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
-/// trace, and `bwave STORE <subcommand>` take its store first: the store lands right after the subcommand, where clap expects it.
+/// trace, and `bwave STORE <subcommand>` take its store first: the store lands
+/// right after the subcommand, where clap expects it.
 ///
 /// The Markers are `Some` when the trace came from `@ALIAS` or the default
 /// session: only then does `main` cap the query's `--limit`.

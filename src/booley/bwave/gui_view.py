@@ -52,7 +52,6 @@ _DISCOVERY_ERRORS = (
 )
 
 
-GUI_SUMMARY = "Build a scoped Waveform Viewer URL for T3 Code's preview panel"
 _GUI_TIME_HELP = (
     "Time range to bracket; same time tokens as query -t "
     "(cycles, Nc/Nt/Nns..., markers); requires --signals or --group; "
