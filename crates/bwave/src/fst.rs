@@ -200,6 +200,8 @@ pub struct FstBacking {
     /// `prefetch_to`; serves every windowed read with `tick_max <= max_tick`
     /// without another file pass.
     prefix: Mutex<Option<PrefixMemo>>,
+    /// Window reads start at tick 0: see `reads_windows_from_tick_zero`.
+    windows_from_tick_zero: bool,
 }
 
 struct PrefixMemo {
@@ -354,8 +356,8 @@ impl FstBacking {
 
     /// Stream every change of `handles` in `(start, end]`, plus the values in
     /// effect at `start`, in one pass that begins at the block holding
-    /// `start`: earlier blocks are skipped, and the vendored reader supplies
-    /// that block's frame. Nothing is kept: `sink(handle, tick, value)` sees
+    /// `start` (at tick 0 for an unmarked B-Wave store): earlier blocks are
+    /// skipped, and the reader supplies that block's frame. Nothing is kept: `sink(handle, tick, value)` sees
     /// each write in file order, frame and earlier changes of the first block
     /// first (they carry ticks `<= start`). A read error ends the stream, as
     /// for the other query-time reads, and so does a sink that returns
@@ -371,9 +373,14 @@ impl FstBacking {
             .iter()
             .map(|&h| FstSignalHandle::from_index(h))
             .collect();
+        let from = if self.windows_from_tick_zero {
+            0
+        } else {
+            start
+        };
         let mut reader = self.reader.lock().unwrap();
         let _ = reader.read_signals(
-            &FstFilter::new(start, end, filter),
+            &FstFilter::new(from, end, filter),
             |time, h, value| -> Result<(), ()> {
                 let index = h.get_index();
                 if time <= end {
@@ -661,6 +668,16 @@ fn check_block_lengths(file: &mut File, size: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A B-Wave store without `UPSTREAM_SECTIONS_MARKER` lists each later
+/// section's start tick first, so `fst-reader` skips that section's frame:
+/// only a read from tick 0 gives exact window values.
+fn reads_windows_from_tick_zero(version: &str) -> bool {
+    version.starts_with("bwave ")
+        && !version
+            .split(' ')
+            .any(|word| word == UPSTREAM_SECTIONS_MARKER)
+}
+
 /// Load a plain FST file behind the `ColumnCache` interface.
 /// Returns the cause if the file is missing, truncated or not a readable FST.
 pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
@@ -888,6 +905,7 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
         is_real_by_handle,
         memo: Mutex::new(memo),
         prefix: Mutex::new(None),
+        windows_from_tick_zero: reads_windows_from_tick_zero(&header.version),
     };
 
     let mut cache = ColumnCache::new_fst_backed(
@@ -1001,7 +1019,7 @@ impl VcdIdLookup {
 /// small traces stay single-section, which keeps windowed reads cheap.
 const FST_FLUSH_THRESHOLD: usize = 256 << 20;
 /// Header version suffix of stores whose later sections list only ticks after
-/// their start, which upstream `fst-reader` needs to read their frames.
+/// their start, which `fst-reader` needs to read their frames.
 const UPSTREAM_SECTIONS_MARKER: &str = "upstream-sections";
 const SERIAL_VCD_CHUNK_TARGET: usize = 4 << 20;
 pub const PARALLEL_VCD_CHUNK_TARGET: usize = 4 << 20;
@@ -3366,6 +3384,18 @@ $enddefinitions $end\n";
         match load_fst(path) {
             Err(StoreLoadError::Unreadable(cause)) => cause,
             other => panic!("expected Unreadable, got {:?}", other.map(|_| ())),
+        }
+    }
+
+    #[test]
+    fn only_unmarked_bwave_stores_read_windows_from_tick_zero() {
+        for (version, old) in [
+            ("bwave 0.6.0 upstream-sections", false),
+            ("bwave 0.6.0", true),
+            ("bwave test", true),
+            ("Verilator 5.024 2024-04-05", false),
+        ] {
+            assert_eq!(reads_windows_from_tick_zero(version), old, "{version}");
         }
     }
 
