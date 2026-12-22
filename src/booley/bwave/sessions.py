@@ -55,6 +55,7 @@ from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
 from booley.bwave.waveform_store import (
     ExistingStorePolicy,
+    StoreStructure,
     conversion_failure_messages,
     convert_vcd,
     discover_waveform,
@@ -574,10 +575,10 @@ def cmd_register(args: argparse.Namespace) -> None:
         # suffix; a header-only .fst then answered every query with silence.
         # Gate on the same store validation the directory search applies
         # (find_trace filters through structural inspection).
-        if (
-            target.suffix == ".fst"
-            and not inspect_store(target, probe_reader=False).structurally_usable
-        ):
+        inspection = inspect_store(target, probe_reader=False) if target.suffix == ".fst" else None
+        if inspection is not None and inspection.structure is StoreStructure.UNCHECKED:
+            _exit_usage(f"ERROR: {target} could not be checked: {inspection.detail}")
+        if inspection is not None and not inspection.structurally_usable:
             _exit_usage(
                 f"ERROR: {target} is not a queryable waveform store: the "
                 "FST header is missing or it contains no signal data.\n"

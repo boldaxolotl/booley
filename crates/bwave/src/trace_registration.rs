@@ -44,42 +44,88 @@ pub(crate) fn shell_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\"'\"'"))
 }
 
-/// Whether `path` is a store with a header block and a value-change block
-/// soon after it (`_inspect_structure`).
-pub(crate) fn structurally_usable(path: &Path) -> bool {
-    let scan = || -> std::io::Result<bool> {
-        let size = fs::metadata(path)?.len();
-        if !fs::metadata(path)?.is_file() || size < FST_MIN_SIZE {
-            return Ok(false);
+/// How far a store gets as an FST: the structural verdict `bwave inspect` prints.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StoreStructure {
+    Missing,
+    NotRegular,
+    TooSmall,
+    Malformed,
+    NoValueChanges,
+    Viable,
+}
+
+impl StoreStructure {
+    /// The spelling the Booley wrapper reads.
+    pub(crate) fn token(self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::NotRegular => "not_regular",
+            Self::TooSmall => "too_small",
+            Self::Malformed => "malformed",
+            Self::NoValueChanges => "no_value_changes",
+            Self::Viable => "viable",
         }
-        let mut file = File::open(path)?;
-        let mut block = [0u8; 9];
-        file.read_exact(&mut block)?;
-        let length = |block: &[u8; 9]| u64::from_be_bytes(block[1..].try_into().unwrap());
-        if block[0] != 0 || length(&block) != FST_HEADER_LENGTH {
-            return Ok(false);
-        }
-        let mut offset = 1 + FST_HEADER_LENGTH;
-        for _ in 0..FST_MAX_BLOCK_SCAN {
-            if offset >= size {
-                return Ok(false);
-            }
-            file.seek(SeekFrom::Start(offset))?;
-            file.read_exact(&mut block)?;
-            if FST_VALUE_CHANGE_BLOCKS.contains(&block[0]) {
-                return Ok(true);
-            }
-            let next = length(&block)
-                .checked_add(1 + offset)
-                .filter(|next| length(&block) > 0 && *next <= size);
-            match next {
-                Some(next) => offset = next,
-                None => return Ok(false),
-            }
-        }
-        Ok(false)
+    }
+}
+
+/// Classify `path`: a store is viable with a header block and a value-change
+/// block soon after it. Metadata follows symlinks, so a broken link is
+/// missing and a link loop is not regular.
+pub(crate) fn store_structure(path: &Path) -> StoreStructure {
+    let metadata = match fs::metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == ErrorKind::NotFound => return StoreStructure::Missing,
+        Err(_) => return StoreStructure::NotRegular,
     };
-    scan().unwrap_or(false)
+    if !metadata.is_file() {
+        return StoreStructure::NotRegular;
+    }
+    let size = metadata.len();
+    if size < FST_MIN_SIZE {
+        return StoreStructure::TooSmall;
+    }
+    scan_blocks(path, size).unwrap_or_else(|error| {
+        if error.kind() == ErrorKind::UnexpectedEof {
+            StoreStructure::Malformed
+        } else {
+            StoreStructure::NotRegular
+        }
+    })
+}
+
+fn scan_blocks(path: &Path, size: u64) -> std::io::Result<StoreStructure> {
+    let mut file = File::open(path)?;
+    let mut block = [0u8; 9];
+    file.read_exact(&mut block)?;
+    let length = |block: &[u8; 9]| u64::from_be_bytes(block[1..].try_into().unwrap());
+    if block[0] != 0 || length(&block) != FST_HEADER_LENGTH {
+        return Ok(StoreStructure::Malformed);
+    }
+    let mut offset = 1 + FST_HEADER_LENGTH;
+    for _ in 0..FST_MAX_BLOCK_SCAN {
+        if offset >= size {
+            return Ok(StoreStructure::NoValueChanges);
+        }
+        file.seek(SeekFrom::Start(offset))?;
+        file.read_exact(&mut block)?;
+        if FST_VALUE_CHANGE_BLOCKS.contains(&block[0]) {
+            return Ok(StoreStructure::Viable);
+        }
+        let next = length(&block)
+            .checked_add(1 + offset)
+            .filter(|next| length(&block) > 0 && *next <= size);
+        match next {
+            Some(next) => offset = next,
+            None => return Ok(StoreStructure::Malformed),
+        }
+    }
+    Ok(StoreStructure::Malformed)
+}
+
+/// Whether `path` is a viable store (`store_structure`).
+pub(crate) fn structurally_usable(path: &Path) -> bool {
+    store_structure(path) == StoreStructure::Viable
 }
 
 /// The tail of `trace_status.json` or `trace_incident.txt` in `folder`, or "".

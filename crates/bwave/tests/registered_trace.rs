@@ -512,6 +512,65 @@ fn register_refuses_what_the_wrapper_refuses() {
 }
 
 #[test]
+fn inspect_prints_the_structural_verdict() {
+    let world = World::new();
+    let dir = world.cwd.path();
+    let header = || {
+        let mut bytes = vec![0u8];
+        bytes.extend(329u64.to_be_bytes());
+        bytes.extend([0u8; 321]);
+        bytes
+    };
+    let with_block = |tag: u8, length: u64, count: usize| {
+        let mut bytes = header();
+        for _ in 0..count {
+            bytes.push(tag);
+            bytes.extend(length.to_be_bytes());
+        }
+        bytes
+    };
+    let mut viable = with_block(1, 16, 1);
+    viable.extend([0u8; 8]);
+    for (name, bytes, want) in [
+        ("empty.fst", Vec::new(), "too_small"),
+        ("junk.fst", b"not-an-fst".repeat(4), "malformed"),
+        ("header.fst", header(), "no_value_changes"),
+        ("viable.fst", viable, "viable"),
+        ("overrun.fst", with_block(9, 999, 1), "malformed"),
+        ("zero.fst", with_block(9, 0, 1), "malformed"),
+        ("scan-limit.fst", with_block(9, 8, 10_000), "malformed"),
+        (
+            "short-block.fst",
+            [header(), vec![9u8; 4]].concat(),
+            "malformed",
+        ),
+    ] {
+        fs::write(dir.join(name), bytes).unwrap();
+        let (out, err, code) = world.run(&["inspect", "--", name]);
+        assert_eq!(
+            (code, err.as_str(), out.trim_end()),
+            (0, "", want),
+            "{name}"
+        );
+    }
+    fs::create_dir(dir.join("dir.fst")).unwrap();
+    for (name, want) in [("gone.fst", "missing"), ("dir.fst", "not_regular")] {
+        let (out, err, code) = world.run(&["inspect", "--", name]);
+        assert_eq!(
+            (code, err.as_str(), out.trim_end()),
+            (0, "", want),
+            "{name}"
+        );
+    }
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("loop.fst", dir.join("loop.fst")).unwrap();
+        let (out, _, code) = world.run(&["inspect", "--", "loop.fst"]);
+        assert_eq!((code, out.trim_end()), (0, "not_regular"));
+    }
+}
+
+#[test]
 fn register_survives_a_store_it_cannot_rewrite() {
     let world = World::new();
     let sessions = sessions_path(&world);
