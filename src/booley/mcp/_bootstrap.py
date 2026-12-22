@@ -245,7 +245,7 @@ async def call_registered_tool(
     agent: AgentThread | None = None,
     finalize: ToolFinalize | None = None,
 ) -> CallToolResult:
-    """Validate and dispatch one tool call through the registered catalog."""
+    """Validate and dispatch one tool call, then mirror the final text into structured content."""
     entry = tools.get(name)
     if entry is None:
         raise MCPError(
@@ -259,8 +259,8 @@ async def call_registered_tool(
             arguments = _with_routed_work_dir(arguments, entry.tool.input_schema, checkout)
         result = await dispatch(name, arguments, entry.source, checkout, agent)
     if finalize is not None:
-        return finalize(result, agent)
-    return result
+        result = finalize(result, agent)
+    return _subprocess_runner.mirror_text(result)
 
 
 def _make_tool_dispatch(

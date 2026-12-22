@@ -1344,7 +1344,10 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
                     "/api/waveform/window": [
-                        _ok({**point_window, "start": 0, "end": 100, "columns": 400})
+                        _ok(
+                            {**point_window, "start": 0, "end": 100, "columns": 400},
+                            echoTicks=True,
+                        )
                     ],
                     "/api/waveform/point": [{**_ok(pt_resp.json()), "held": True}],
                 },
@@ -1363,6 +1366,8 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
+    # The values narrowed the plot after the first fetch: the page asks again at the width it draws.
+    assert _window_columns(out) == ["400", "320"] and out["errorHidden"] is True
     assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(80% 0.18 75)" for o in out["ops"])
 
 
@@ -1534,6 +1539,16 @@ def _link_view(
         _LINK_PATH: [_ok({"url": f"{url}&x={tag}", "record": None}, **h) for tag, h in links],
     }
     return {"mode": "page", "url": url, "width": 400, "routes": routes, "steps": steps}
+
+
+def _window_columns(out: dict[str, Any], view: int | None = None) -> list[str]:
+    """The `columns` of each window request made up to a view snapshot (default: all)."""
+    count = len(out["fetches"]) if view is None else out["views"][view]["fetchCount"]
+    return [
+        parse_qs(urlsplit(f["url"]).query)["columns"][0]
+        for f in out["fetches"][:count]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
 
 
 def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
@@ -2416,3 +2431,95 @@ def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, 
         assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
         if "300000000" in spec:
             assert all(len(label) <= 8 for label in want[0])
+
+
+def _splitter(col: str, *moves: int, release: bool = True) -> dict[str, Any]:
+    return {"splitter": {"id": f"wave-{col}-splitter", "moves": list(moves), "release": release}}
+
+
+def test_column_splitters_resize_redraw_then_refetch_once_and_persist(world, tmp_path):
+    steps = [
+        {"key": "+"},
+        {"advance": 300},
+        _splitter("values", 40, 200, release=False),
+        {"splitterUp": "wave-values-splitter"},
+        _splitter("values", 400),
+        _splitter("names", -500),
+        _splitter("names", 900),
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["layout"] = {"view": 1000, "names": 160}
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    views = out["views"]
+    link = views[2]["linkHref"]
+    assert link.endswith("&x=A") and views[2]["linkCopyDisabled"] is False
+    assert len(_link_posts(out)) == 1
+    # Dragging redraws the waves at the plot's new width without asking for a window.
+    assert views[3]["columns"] == {"names": "", "values": "328px"}
+    assert (
+        _window_columns(out, 3) == ["712", "712"] and views[3]["canvas"]["styleWidth"] == "512px"
+    )
+    assert _window_columns(out, 4) == ["712", "712", "512"] and views[4]["storage"] == {
+        "values": 328
+    }
+    # A value column can grow until the plot keeps its minimum; names never collapse.
+    assert views[5]["columns"]["values"] == "680px" and views[5]["canvas"]["styleWidth"] == "160px"
+    assert views[6]["columns"]["names"] == "80px"
+    assert views[7]["columns"] == {"names": "160px", "values": "680px"}
+    assert _window_columns(out)[2:] == ["512", "160", "240", "160"]
+    assert out["storage"] == {"names": 160, "values": 680}
+    # The widths are not part of the view: same link, no new link request, same page URL.
+    assert (
+        len(_link_posts(out)) == 1 and out["linkHref"] == link and out["linkCopyDisabled"] is False
+    )
+    assert out["url"] == scenario["url"] and out["errorHidden"] is True
+
+
+@pytest.mark.parametrize(
+    ("case", "storage", "view", "columns", "first"),
+    [
+        pytest.param(
+            "restored",
+            {"names": 200, "values": 300},
+            1000,
+            ("200px", "300px"),
+            "500",
+            id="restored",
+        ),
+        pytest.param("clamped", {"values": 900}, 700, ("", "380px"), "160", id="clamped"),
+        pytest.param("throws", "throws", 1000, ("", "228px"), "712", id="throws"),
+    ],
+)
+def test_column_widths_restore_clamp_and_fall_back(
+    world, tmp_path, case, storage, view, columns, first
+):
+    steps = [_splitter("values", 100)] if case == "throws" else []
+    scenario = _link_view(world, [], steps)
+    scenario["layout"] = {"view": view, "names": 160}
+    scenario["storage"] = storage
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert (out["columns"]["names"], out["columns"]["values"]) == columns
+    assert out["viewState"] == "ready" and out["errorHidden"] is True
+    assert _window_columns(out) == ([first, "612"] if case == "throws" else [first])
+    assert out["storage"] == (None if case == "throws" else storage)
+
+
+def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, tmp_path):
+    path = "/api/waveform/window"
+    steps = [
+        {"key": "+"},
+        {"advance": 300},
+        {"failNext": path},
+        {"holdNext": path},
+        _splitter("values", 40),
+        _splitter("values", 100),
+        {"release": path},
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["layout"] = {"view": 1000, "names": 160}
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
+    assert _window_columns(out)[2:] == ["672", "572"]

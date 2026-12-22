@@ -156,15 +156,25 @@ def test_dispatch_error_preserves_text_and_structured_content() -> None:
             [TextContent(type="text", text="EXIT_CODE: 2")], {"exit_code": 2}, is_error=True
         )
 
+    def finalize(result, agent):
+        return _subprocess_runner.prepend_text_block(
+            result, TextContent(type="text", text="NOTICE")
+        )
+
     tools = _bootstrap.register_tools([_definition()], on_discovery_error=pytest.fail)
     result = asyncio.run(
-        _bootstrap.call_registered_tool(tools, "echo", {"text": "x"}, dispatch=dispatch)
+        _bootstrap.call_registered_tool(
+            tools, "echo", {"text": "x"}, dispatch=dispatch, finalize=finalize
+        )
     )
 
     assert isinstance(result, CallToolResult)
-    assert isinstance(result.content[0], TextContent)
-    assert result.content[0].text == "EXIT_CODE: 2"
-    assert result.structured_content == {"reports": [{"exit_code": 2}]}
+    assert [block.text for block in result.content] == ["NOTICE", "EXIT_CODE: 2"]
+    assert result.structured_content == {
+        "text": ["NOTICE", "EXIT_CODE: 2"],
+        "reports": [{"exit_code": 2}],
+    }
+    assert next(iter(result.structured_content)) == "text"
     assert result.is_error is True
 
 

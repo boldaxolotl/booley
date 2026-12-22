@@ -18,7 +18,6 @@ from .checkpoint import (
 )
 from .codec import SimulationRecordIntegrityError
 from .coordinator import (
-    AcceptanceFacts,
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
@@ -30,7 +29,7 @@ from .coordinator import (
     SimulationRecordRecoveryStatus,
 )
 from .model import SimulationRecordManifest, SimulationRecordPlan
-from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
+from .observation import SimulationRecordObservation
 from .pre_sim_evidence import collect_pre_sim_firings
 from .projection import SIMULATION_PROJECTION_SCHEMA, decode_simulation_projection
 from .resume import ValidatedResumeManifest, validate_resume_manifest
@@ -40,22 +39,20 @@ __all__ = [
     "CHECKPOINT_MAX_BYTES",
     "SIMULATION_CHECKPOINT_SCHEMA",
     "SIMULATION_PROJECTION_SCHEMA",
-    "AcceptanceFacts",
     "ArtifactReferenceError",
     "CheckpointRecovery",
     "CheckpointWorkItemRecovery",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",
-    "OutcomeObservation",
     "SimulationCheckpointWriter",
     "SimulationRecord",
     "SimulationRecordBatchError",
     "SimulationRecordCancellationError",
     "SimulationRecordIntegrityError",
     "SimulationRecordManifest",
+    "SimulationRecordObservation",
     "SimulationRecordOutcome",
-    "SimulationRecordOutcomeView",
     "SimulationRecordPlan",
     "SimulationRecordPolicy",
     "SimulationRecordRecoveryStatus",

@@ -287,6 +287,8 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
+- **Resize columns:** drag the borders between the signal names, the Value
+  column, and the waveform. The viewer remembers the widths in this browser.
 - **Add or remove signals:** click a signal in the **Signals** panel.
 - **Share the view:** after any zoom, pan, cursor, or signal change, **View
   changed** in the header opens the view as it is now; the copy button beside

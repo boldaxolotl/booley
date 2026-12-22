@@ -1397,7 +1397,7 @@ def test_coordinator_final_recovery_coverage_and_facts_read_the_checkpoint(tmp_p
     outcome = coordinator.SimulationRecord(_CallbackExecutor(_pass)).run(req)
     assert outcome.complete is True and outcome.aggregate_grade == "pass"
     assert outcome.manifest == manifest and outcome.target_root == tdir
-    consumed = cast(list[dict[str, Any]], outcome.acceptance_facts.document["consumed_results"])
+    consumed = cast(list[dict[str, Any]], outcome.consumed_results)
     assert len(consumed) == 2
     assert all(entry["result"]["path"] == "targets/sim/simulation.json" for entry in consumed)
 

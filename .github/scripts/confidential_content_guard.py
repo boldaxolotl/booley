@@ -49,6 +49,7 @@ from confidential_vocabulary import (
     sealed_key_id,
     unseal_vocabulary,
 )
+from gh_api_read import read_gh_api
 
 _CONFIG_PATH_ENV = "BOOLEY_LEAK_GUARD_CONFIG"
 _KEY_B64_ENV = "BOOLEY_LEAK_GUARD_KEY_B64"
@@ -104,6 +105,8 @@ _LOOKUP_TIMEOUT_SECONDS = 10
 _HEAD_SHARED_EXIT = 3
 _EVENT_SUPERSEDED_EXIT = 4
 _GH_TIMEOUT_SECONDS = 120
+# One attempt of a read-only lookup; `read_gh_api` makes up to three.
+_GH_READ_TIMEOUT_SECONDS = 30
 # What `_scan_text` and `_commit_*` locations look like: drop the volatile parts
 # (commit prefix, trailing line number) so an amended or rebased commit keeps its digest.
 _LOCATION_COMMIT_RE = re.compile(r"^commit [0-9a-f]{12} ")
@@ -928,7 +931,7 @@ def _open_pulls_with_head(pull_request: dict[str, object]) -> list[object]:
     head_sha = _nested(pull_request, "head", "sha")
     if not isinstance(head_sha, str) or _OID_RE.fullmatch(head_sha) is None:
         raise GuardError("the pull-request head revision is invalid")
-    output = _gh_api(
+    output = _gh_api_read(
         ["--paginate", f"repos/{full_name}/pulls?state=open&per_page=100", "--jq", _OPEN_PULLS_JQ],
         "head-commit lookup",
     )
@@ -989,10 +992,9 @@ def _github_pull_request(full_name: str, number: int) -> dict[str, object] | Non
     if _REPOSITORY_NAME_RE.fullmatch(full_name) is None:
         return None
     try:
-        result = subprocess.run(
-            ["gh", "api", f"repos/{full_name}/pulls/{number}"],
-            capture_output=True,
-            check=False,
+        result = read_gh_api(
+            [f"repos/{full_name}/pulls/{number}"],
+            "candidate pull-request lookup",
             env=_gh_env(),
             timeout=_LOOKUP_TIMEOUT_SECONDS,
         )
@@ -1299,7 +1301,7 @@ def _advisory_comment_body(marker: str, rows: list[AdvisoryRow]) -> str:
 
 
 def _gh_api(arguments: list[str], what: str, stdin: bytes | None = None) -> bytes:
-    """Run ``gh api``; any failure is a ``GuardError`` that never echoes ``gh`` output."""
+    """Run ``gh api`` once, for a write; any failure is a ``GuardError`` that never echoes ``gh`` output."""
     try:
         result = subprocess.run(
             ["gh", "api", *arguments],
@@ -1311,6 +1313,20 @@ def _gh_api(arguments: list[str], what: str, stdin: bytes | None = None) -> byte
         )
     except (OSError, subprocess.SubprocessError) as exc:
         raise GuardError(f"the GitHub {what} could not run") from exc
+    return _gh_output(result, what)
+
+
+def _gh_api_read(arguments: list[str], what: str) -> bytes:
+    """Read through ``gh api``, retrying a transient failure; errors are as for ``_gh_api``."""
+    try:
+        result = read_gh_api(arguments, what, env=_gh_env(), timeout=_GH_READ_TIMEOUT_SECONDS)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise GuardError(f"the GitHub {what} could not run") from exc
+    return _gh_output(result, what)
+
+
+def _gh_output(result: subprocess.CompletedProcess[bytes], what: str) -> bytes:
+    """The output of a successful ``gh api`` call, else a ``GuardError`` that never echoes it."""
     if result.returncode != 0:
         raise GuardError(f"the GitHub {what} failed")
     return result.stdout
@@ -1333,7 +1349,7 @@ def _advisory_posted(full_name: str, number: int, marker: str) -> bool:
     table can suppress the advisory. ``--jq`` runs once per page, so each comment
     is emitted as one JSON line (``@json`` never emits a raw newline) and filtered here.
     """
-    output = _gh_api(
+    output = _gh_api_read(
         [
             "--paginate",
             f"repos/{full_name}/issues/{number}/comments",

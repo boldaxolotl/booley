@@ -3,7 +3,7 @@
 A Simulation Record keeps a Test Run's evidence under its work item's accepted attempt:
 ``work-items/<NNNN>-<digest>/attempts/<NNNN>-<attempt id>/``. The names there
 say nothing about the Test Run, so reports and tools ask this module instead
-of searching. The accepted attempt is the one the acceptance facts consumed:
+of searching. The accepted attempt is the one the outcome consumed:
 each entry in ``consumed_results`` carries the accepted attempt's identity,
 evidence references, and diagnostics from the ``simulation.json`` checkpoint.
 
@@ -17,11 +17,12 @@ import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 
 from .codec import SimulationRecordIntegrityError, validate_relative_path
+from .observation import SimulationRecordObservation
 from .record_paths import attempt_directory_name, work_item_directory_name
 
 __all__ = ["TestRunFiles", "simulation_record_test_run_files"]
@@ -60,49 +61,22 @@ class TestRunFiles:
 _NO_FILES = TestRunFiles(None, None)
 
 
-class _Facts(Protocol):
-    @property
-    def document(self) -> Mapping[str, object]: ...
-
-
-class _Outcome(Protocol):
-    @property
-    def target_root(self) -> Path | None: ...
-
-    @property
-    def observations(self) -> tuple[Mapping[str, object], ...]: ...
-
-    @property
-    def acceptance_facts(self) -> _Facts: ...
-
-
-def simulation_record_test_run_files(outcome: _Outcome) -> tuple[TestRunFiles, ...]:
-    """The files of each observation of *outcome*, aligned with ``outcome.observations``.
+def simulation_record_test_run_files(
+    target_root: Path,
+    observations: Sequence[SimulationRecordObservation],
+    consumed_results: Sequence[Mapping[str, object]],
+) -> tuple[TestRunFiles, ...]:
+    """The files of each of *observations*, in their order.
 
     The Test Runs of one Cocotb batch share its work item, so they share its
     log and waveform. A work item without a consumed result (it never ran, or
     the record was interrupted) has no files.
     """
-    target_root = getattr(outcome, "target_root", None)
-    if not isinstance(target_root, Path):
-        return (_NO_FILES,) * len(outcome.observations)
-    facts = getattr(getattr(outcome, "acceptance_facts", None), "document", None)
-    raw_consumed = facts.get("consumed_results", ()) if isinstance(facts, Mapping) else ()
-    consumed: Sequence[object] = (
-        raw_consumed
-        if isinstance(raw_consumed, Sequence) and not isinstance(raw_consumed, str | bytes)
-        else ()
-    )
     by_work_item: dict[str, TestRunFiles] = {}
-    for item in consumed:
-        if isinstance(item, Mapping) and isinstance(wid := item.get("work_item_id"), str):
-            by_work_item[wid] = _work_item_files(target_root, cast(Mapping[str, object], item))
-    return tuple(
-        by_work_item.get(wid, _NO_FILES)
-        if isinstance(wid := observation.get("work_item_id"), str)
-        else _NO_FILES
-        for observation in outcome.observations
-    )
+    for item in consumed_results:
+        if isinstance(wid := item.get("work_item_id"), str):
+            by_work_item[wid] = _work_item_files(target_root, item)
+    return tuple(by_work_item.get(item.work_item_id, _NO_FILES) for item in observations)
 
 
 def _relative(path: Path | None, base: Path) -> str | None:

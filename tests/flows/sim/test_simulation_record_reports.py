@@ -97,7 +97,7 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
     ]
     base = [
         outcome_stub(
-            item.target["selector"],
+            item.target.selector,
             target_root=item.target_root,
             aggregate_grade=item.aggregate_grade,
             observations=[],
@@ -160,24 +160,31 @@ def test_large_persisted_count_mapping_survives_actual_readers(tmp_path, monkeyp
     from dataclasses import replace
 
     from booley.flows.endpoint_reporting import write_report
+    from booley.flows.sim.record.model import SimulationRecordManifest
+    from booley.flows.sim.record.observation import SimulationRecordObservation
+    from booley.flows.sim.record_files import canonical_json
     from booley.mcp._subprocess_runner import structured_from_report
     from tests.flows.sim.test_endpoint_record_lifecycle import _public_cycle_simulation_record
 
     simulation_record = _public_cycle_simulation_record(tmp_path, monkeypatch)
     observations = tuple(
-        dict(
-            simulation_record.observations[0],
-            test=None if i == 0 else '\\"é' * 100 + str(i),
-            cycle_count=i,
+        SimulationRecordObservation.from_fact(
+            dict(
+                simulation_record.observations[0].document,
+                test=None if i == 0 else '\\"é' * 100 + str(i),
+                cycle_count=i,
+            )
         )
         for i in range(2000)
     )
+
+    def named(selector: str) -> SimulationRecordManifest:
+        document = json.loads(canonical_json(simulation_record.manifest.document))
+        document["target"]["selector"] = selector
+        return SimulationRecordManifest(document)
+
     outcomes = [
-        replace(
-            simulation_record,
-            target=dict(simulation_record.target, selector=name),
-            observations=observations,
-        )
+        replace(simulation_record, manifest=named(name), observations=observations)
         for name in ("one", "two")
     ]
     flow = SimulateFlow()
@@ -613,7 +620,6 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
     # `_cycle_display_line`, `_attach_published_pre_sim` and
     # `_simulation_record_endpoint_outcome`, which a public run calls in one step.
     from booley.flows.sim import record_presentation
-    from booley.flows.sim.record import OutcomeObservation
     from booley.runtime.endpoint_execution import EndpointOutcome
 
     baseline = EndpointOutcome(
@@ -622,9 +628,7 @@ def _published_hook_budget_boundary(flow, candidate, roomy):
         )
     )
     baseline = flow._attach_published_pre_sim(baseline)
-    line = record_presentation._cycle_display_line(
-        OutcomeObservation(candidate.observations[0]), 10000
-    )
+    line = record_presentation._cycle_display_line(candidate.observations[0], 10000)
     allowance = len(line.encode()) + 1 + len(b"  1 cycle counts omitted") + 1
     budget = len(baseline.report_text.encode()) + 2 + (allowance if roomy else 0)
     assert len(baseline.report_text.encode()) + 2 <= budget
@@ -721,7 +725,16 @@ def test_initialized_empty_hook_authority_keeps_authenticated_counts(tmp_path, m
     from tests.flows.sim.test_endpoint_record_lifecycle import _public_cycle_simulation_record
 
     outcome = _public_cycle_simulation_record(tmp_path, monkeypatch)
-    outcome = replace(outcome, observations=(dict(outcome.observations[0], cycle_count=count),))
+    from booley.flows.sim.record.observation import SimulationRecordObservation
+
+    outcome = replace(
+        outcome,
+        observations=(
+            SimulationRecordObservation.from_fact(
+                dict(outcome.observations[0].document, cycle_count=count)
+            ),
+        ),
+    )
     flow = SimulateFlow()
     flow._args = SimRequest(target="sim")
     flow._reserved_invocation_dir = outcome.producer_invocation_directory

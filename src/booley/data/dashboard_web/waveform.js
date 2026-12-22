@@ -12,6 +12,9 @@ const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
 const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
+// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css.
+const NAMES_MIN = 80, VALUES_MIN = 48, PLOT_MIN = 160, NAMES_AUTO_MIN = 160, VALUES_DEFAULT = 128;
+const COLUMNS_KEY = 'booley-waveform-columns';
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -21,6 +24,31 @@ function singleParam(pairs, key) {
   return values[0];
 }
 const optParam = (pairs, key) => { const vs = pairs.filter(([k]) => k === key).map(([, v]) => v); if (vs.length > 1) throw new Error(`${key}: must appear at most once`); return vs[0] ?? null; };
+
+// Fit the names and Value widths (px) into the view, leaving the plot its minimum. `keep` names the
+// column that must not change (the other one yields first); with none, names yield before values.
+function fitColumns(widths, viewWidth, keep = null) {
+  const mins = { names: NAMES_MIN, values: VALUES_MIN };
+  const out = { names: Math.max(NAMES_MIN, widths.names), values: Math.max(VALUES_MIN, widths.values) };
+  let excess = out.names + out.values - Math.max(0, viewWidth - PLOT_MIN);
+  for (const col of ['names', 'values']) {
+    if (col === keep || excess <= 0) continue;
+    const cut = Math.min(excess, out[col] - mins[col]);
+    out[col] -= cut; excess -= cut;
+  }
+  return { names: Math.round(out.names), values: Math.round(out.values) };
+}
+// Stored widths: a throwing or malformed store gives no preference, so the defaults apply.
+function readColumns() {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(COLUMNS_KEY) || '{}'), prefs = {};
+    for (const col of ['names', 'values']) if (Number.isFinite(raw?.[col]) && raw[col] > 0) prefs[col] = raw[col];
+    return prefs;
+  } catch (_err) { return {}; }
+}
+function writeColumns(prefs) {
+  try { window.localStorage.setItem(COLUMNS_KEY, JSON.stringify(prefs)); } catch (_err) { /* storage blocked: keep the widths for this page only */ }
+}
 
 function parseRow(value, recover, notices) {
   const split = value.lastIndexOf('%');
@@ -707,6 +735,7 @@ function boot() {
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
+  let columnPrefs = readColumns(), colDrag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
@@ -724,7 +753,7 @@ function boot() {
   const picker = createHierarchyPicker({
     mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
-    onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
+    onToggleVisibility: () => { applyColumns(); if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
   const help = createShortcutHelp(document.querySelector?.('.wave-controls') || null);
   // Row indexes are valid only while the drawn rows are the pending selection's rows.
@@ -828,6 +857,16 @@ function boot() {
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
+  const splitters = { names: byId('wave-names-splitter'), values: byId('wave-values-splitter') };
+  const setColumn = (col, px) => viewEl.style.setProperty(`--wave-${col}-width`, `${px}px`);
+  // Apply the stored widths, clamped to this view; the stored preference itself is left as the user set it.
+  function applyColumns() {
+    const stored = Object.keys(columnPrefs);
+    if (!stored.length || !viewEl.clientWidth) return;
+    const keep = stored.length === 2 ? null : (columnPrefs.names === undefined ? 'names' : 'values');
+    const fit = fitColumns({ names: columnPrefs.names ?? NAMES_AUTO_MIN, values: columnPrefs.values ?? VALUES_DEFAULT }, viewEl.clientWidth, keep);
+    for (const col of stored) setColumn(col, fit[col]);
+  }
   const tipEl = Object.assign(document.createElement('div'), { id: 'wave-tip', className: 'wave-tip', hidden: true });
   tipEl.setAttribute('role', 'tooltip');
   plotEl.appendChild(tipEl);
@@ -869,6 +908,8 @@ function boot() {
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
+    // The page changed the plot's width itself (wider names, a released splitter): ask for that width once.
+    if (postWidth !== requestedWidth && !windowBusy && !colDrag) fetchWindow(postWidth);
     if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
@@ -910,6 +951,8 @@ function boot() {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
+          // A width released while this request ran was deferred: fetch it now (never the failed width again).
+          if (currentWidth() !== requestedWidth && !colDrag) fetchWindow(currentWidth());
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
@@ -1059,6 +1102,7 @@ function boot() {
     showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
     populateValues(null);
     picker.start(selection);
+    applyColumns();
     const initialWidth = currentWidth();
     fetch(buildRequests(selection, initialWidth, viewId, null, activeRecordId).infoUrl, { cache: 'no-store' })
       .then((res) => readResponse(res, parseWindowJson))
@@ -1133,6 +1177,34 @@ function boot() {
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  function finishColumnDrag(pointerId) {
+    if (!colDrag || pointerId !== colDrag.pointerId) return;
+    const { col, width } = colDrag;
+    delete splitters[col].dataset.dragging; delete viewEl.dataset.resizing;
+    colDrag = null;
+    if (width !== undefined) { columnPrefs[col] = width; writeColumns(columnPrefs); }
+    redraw(); // fetches once at the final plot width; the view and its link are unchanged
+  }
+  for (const col of ['names', 'values']) {
+    const handle = splitters[col], other = col === 'names' ? 'values' : 'names';
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || colDrag) return;
+      e.preventDefault();
+      colDrag = { col, other, pointerId: e.pointerId, startX: e.clientX, startWidth: handle.parentNode.offsetWidth, otherWidth: splitters[other].parentNode.offsetWidth, width: undefined };
+      if (handle.setPointerCapture) handle.setPointerCapture(e.pointerId);
+      handle.dataset.dragging = 'true'; viewEl.dataset.resizing = 'true';
+    });
+    handle.addEventListener('lostpointercapture', (e) => finishColumnDrag(e.pointerId));
+  }
+  window.addEventListener('pointermove', (e) => {
+    if (!colDrag || e.pointerId !== colDrag.pointerId) return;
+    const { col, other } = colDrag;
+    colDrag.width = fitColumns({ [col]: colDrag.startWidth + e.clientX - colDrag.startX, [other]: colDrag.otherWidth }, viewEl.clientWidth, other)[col];
+    setColumn(col, colDrag.width);
+    hideTip(); redraw();
+  });
+  window.addEventListener('pointerup', (e) => finishColumnDrag(e.pointerId));
+  window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
   canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#wave-help, #wave-help-popover')) help.close();
@@ -1140,7 +1212,7 @@ function boot() {
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
-    else if (!e.target.closest('.wave-row-menu, .wave-help, button, input, a, canvas')) clearRows();
+    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-splitter, button, input, a, canvas')) clearRows();
   });
   document.addEventListener('contextmenu', (e) => {
     const label = e.target.closest('.wave-label');
@@ -1168,6 +1240,7 @@ function boot() {
   window.addEventListener('booley-theme-change', () => redraw());
   window.addEventListener('resize', () => {
     if (fatal || !selection) return;
+    applyColumns();
     const nextWidth = currentWidth();
     if (nextWidth !== requestedWidth) fetchWindow(nextWidth);
   });
@@ -1176,7 +1249,7 @@ function boot() {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
-    zoomWindow, panWindow, fitWindow, intervalWindow, xToTick, buildDrawing, renderWaveform, readPalette,
+    zoomWindow, panWindow, fitWindow, intervalWindow, xToTick, fitColumns, buildDrawing, renderWaveform, readPalette,
     MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildScopeRequest, buildLinkRequest,
     selectionPayload, toggleSignalInSelection, signalDisplayName, filterLoadedScopes,
   };
