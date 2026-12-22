@@ -8,7 +8,7 @@ import os
 import shutil
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 from starlette.testclient import TestClient
@@ -2036,8 +2036,10 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         # The keys the viewer acted on before the list existed, plus "?".
         assert set(all_keys) == {
             "ArrowLeft", "ArrowRight", "Home", "End", "+", "=", "-", "_", "0", "f", "F",
-            "Delete", "Backspace", "Escape", "?",
+            "Delete", "Backspace", "Escape", "?", "ArrowUp", "ArrowDown",
         }  # fmt: skip
+        moves = [r for r in shown["views"][1]["help"]["rows"] if "ArrowUp" in r["keys"]]
+        assert [r["text"] for r in moves] == [["Alt+↑", "Alt+↓"]]
         assert any("gesture" in e for e in shortcuts)
         gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
         assert gestures["Shift-click the waveform"] == "Place a marker"
@@ -2051,8 +2053,11 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
             {"clickRow": {"index": 0}},
             {"rebind": {"from": "+", "to": "y"}},
             {"key": "y"},
+            {"key": "y", "altKey": True},  # Alt does not fire an entry without it
+            {"key": "ArrowDown"},  # and the move entry needs Alt
             {"unbindAll": True},
             *[{"key": k} for k in [*all_keys, "y"]],
+            {"key": "ArrowDown", "altKey": True},
         ]
         out = _run_probe(assets, scenario, tmp_path / "b")
 
@@ -2068,9 +2073,94 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
     assert views[3]["keyPrevented"] is True and views[3]["fetchCount"] == fetched + 1
     assert ticks == ["0:100", "25:75"]  # and nothing after "y" was unbound
     # With every key unbound, no original key does anything.
-    for view in views[5:]:
+    for view in views[4:]:
         assert view["keyPrevented"] is False and view["fetchCount"] == fetched + 1
         assert view["help"]["hidden"] is True and _picked(view) == "10000"
+
+
+def _titles(layout: str) -> list[str]:
+    """Row names of a layout: a lowercase letter is row tb.<letter>, a [G] word is a group name."""
+    return [
+        f"tb.{x}" if x.isalpha() and len(x) == 1 and x.islower() else x[1:-1]
+        for x in layout.split()
+    ]
+
+
+def test_picked_rows_move_one_step_across_group_edges_and_stay_picked(world, tmp_path):
+    win = "/api/waveform/window"
+    down, up = {"key": "ArrowDown", "altKey": True}, {"key": "ArrowUp", "altKey": True}
+
+    def click(i: int, **keys: bool) -> dict[str, Any]:
+        return {"clickRow": {"index": i, **keys}}
+
+    # (step, layout shown after it, picks after it); a [G] word is a group's name line.
+    table: list[tuple[dict[str, Any], str, str]] = [
+        (click(3), "a b [G] c d [H] e", "00010"),
+        ({"holdNext": win}, "a b [G] c d [H] e", "00010"),
+        (down, "a b [G] c d [H] e", "00000"),  # the old commit is drawn, the pick hidden
+        (down, "a b [G] c d [H] e", "00000"),  # inactive until the redraw
+        ({"release": win}, "a b [G] c [H] d e", "00010"),
+        ({"contextRow": 3}, "a b [G] c [H] d e", "00010"),
+        ({"clickButton": "wave-row-move-up"}, "a b [G] c d [H] e", "00010"),
+        ({**down, "targetTag": "INPUT"}, "a b [G] c d [H] e", "00010"),
+        (click(2), "a b [G] c d [H] e", "00100"),
+        (click(3, ctrlKey=True), "a b [G] c d [H] e", "00110"),
+        (up, "a b c d [H] e", "00110"),  # G is emptied and dropped
+        (up, "a c d b [H] e", "01100"),
+        (up, "c d a b [H] e", "11000"),
+        (up, "c d a b [H] e", "11000"),  # top edge
+        ({"failNext": win}, "c d a b [H] e", "11000"),
+        (down, "c d a b [H] e", "00000"),  # the failed move is rolled back
+        (click(3), "c d a b [H] e", "00010"),
+        (down, "c d a [H] b e", "00010"),
+        (click(2, ctrlKey=True), "c d a [H] b e", "00110"),
+        (down, "c d [H] a e b", "00101"),  # straddling picks: one step each
+        (down, "c d [H] a e b", "00101"),  # bottom edge
+    ]
+    moves = ["a b [G] c [H] d e", "a b [G] c d [H] e", "a b c d [H] e", "a c d b [H] e"]
+    moves += ["c d a b [H] e", "a c d b [H] e", "c d a [H] b e", "c d [H] a e b"]
+    names = [f"tb.{x}" for x in "abcde"]
+    signals = [{"name": n, "width": 8} for n in names]
+    windows = [
+        _ok(_picker_window([(n, 8, "00") for n in _titles(m) if n in names])) for m in moves
+    ]
+    link = _ok({"url": "/waveform?worktree=w", "record": None})
+    trace = wf._named(world.wt)
+    scenario = {
+        "mode": "page",
+        "url": f"/waveform?worktree={world.wt}&trace={trace}&row=tb.a%25h&row=tb.b%25h&group=G"
+        "&row=tb.c%25h&row=tb.d%25h&group=H&row=tb.e%25h&ticks=0:100",
+        "width": 400,
+        "routes": {
+            "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": signals})],
+            "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
+            win: [_ok(_picker_window([(n, 8, "00") for n in names])), *windows],
+            "/api/waveform/link": [link] * len(moves),
+        },
+        "steps": [step for step, _, _ in table],
+    }
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "move")
+        bodies = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        reopened = wf._link(client, world.wt, bodies[-1])
+
+    views = out["views"]
+    for view, (step, layout, picks) in zip(views[1:], table, strict=True):
+        assert [x["title"] for x in view["labels"]] == _titles(layout), step
+        assert _picked(view) == picks, step
+    idle = {i for i in range(1, 22) if views[i]["fetchCount"] == views[i - 1]["fetchCount"]}
+    assert {4, 8, 14, 21} <= idle and not {3, 7, 11, 12, 13, 16, 18, 20} & idle
+    assert views[6]["rowMenuHidden"] is False and views[7]["rowMenuHidden"] is True
+    sent = [parse_qs(urlsplit(f["url"]).query)["row"] for f in out["fetches"] if win in f["url"]]
+    assert sent[1:] == [[f"{n}%h" for n in _titles(m) if n in names] for m in moves]
+    assert [r["name"] for r in bodies[-1]["rows"]] == ["tb.c", "tb.d"]
+    assert [g["name"] for g in bodies[-1]["groups"]] == ["H"]
+    assert [r["name"] for r in bodies[-1]["groups"][0]["rows"]] == ["tb.a", "tb.e", "tb.b"]
+    params = parse_qsl(urlsplit(reopened.json()["url"]).query)
+    assert [(k, v.split("%")[0]) for k, v in params if k in ("row", "group")] == [
+        ("row", "tb.c"), ("row", "tb.d"), ("group", "H"), ("row", "tb.a"), ("row", "tb.e"),
+        ("row", "tb.b"),
+    ]  # fmt: skip
 
 
 def _marker_scenario(world: Any, markers: str, steps: list[Any], **routes: Any) -> dict[str, Any]:

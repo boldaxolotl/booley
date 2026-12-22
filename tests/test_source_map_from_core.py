@@ -229,6 +229,6 @@ def test_no_core_raises(tmp_path: Path):
     # Never guess the partition - a silently wrong one fed the Specialist Source
     # Isolation boundary.
     with pytest.raises(
-        FuseSocError, match=r"category isolation requires a usable \.core; run booley setup"
+        FuseSocError, match=r"category isolation requires a usable \.core; run /booley-setup"
     ):
         source_dirs_from_core(tmp_path)

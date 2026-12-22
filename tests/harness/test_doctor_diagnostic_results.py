@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -32,6 +33,7 @@ from tests.harness.doctor_run_support import (
     patch_host_doctor_environment,
     run_doctor,
     run_host_doctor,
+    runtime_setup,
     write_project,
 )
 from tests.subprocess_budget import run_bounded_child
@@ -905,4 +907,98 @@ def test_flow_runtime_rows_render_unchanged(tmp_path, monkeypatch, capsys, scena
     start = lines.index(f"  ✓  {flow} executes in the Sandbox")
     end = next(i for i in range(start, len(lines)) if " dry-run" in lines[i])
     assert lines[start : end + 1] == rows
+    assert result.exit_code == exit_code
+
+
+_REFRESH = (
+    "run `booley session refresh` on the host; with your own image, follow the "
+    "steps in https://booley.dev/docs/sandbox/#applying-sandbox-changes"
+)
+_UNSET_MEMORY = [
+    "·  sandbox swap skipped - no swap limit without a parseable [sandbox].memory",
+    "",
+]
+_UNSET_MEMORY_FIX = '→ set [sandbox] memory = "<size>" (booley resources shows Job peaks)'
+_SANDBOX_RESOURCE_ROWS = {
+    "faults": (
+        1,
+        [
+            "!  container detected only via the /.dockerenv fallback — BOOLEY_CONTAINER=1 is "
+            "missing; the image predates the Sandbox runtime marker; recreate the Sandbox: "
+            f"{_REFRESH}  sandbox.runtime-marker",
+            "✗  Memory Reservation store root not writable: <tmp>/file-not-dir/slots (<oserror>)",
+            "→ fix ownership/permissions on <tmp>/file-not-dir/slots",
+            "!  [sandbox] memory = '2290m' is not in effect: the Sandbox's memory limit is "
+            "still 16g, and the Memory Budget comes from it  sandbox.memory-drift",
+            f"→ recreate the Sandbox: {_REFRESH}",
+            "!  [sandbox].swap = 20g is more than the 16g of swap the Docker host has     "
+            "sandbox.swap-unbacked",
+            '→ lower [sandbox].swap ("0" disables swap) or add host swap, '
+            "then run `booley session refresh`",
+            "✗  vivado has no Seat Cap: every licensed EDA tool the Project uses needs one",
+            "→ add [jobs.seats] vivado = <seats you own> to booley.toml; "
+            "only you know how many seats you own",
+            "",
+        ],
+    ),
+    "unset-warn": (
+        0,
+        [
+            "✓  BOOLEY_CONTAINER=1 set (authoritative runtime detection)",
+            "✓  Memory Reservation store root writable: <tmp>/slots",
+            "!  [sandbox].memory is unset: the Memory Budget falls back to installed memory  "
+            "sandbox.memory-unset",
+            _UNSET_MEMORY_FIX,
+            *_UNSET_MEMORY,
+        ],
+    ),
+    "unset-note": (
+        0,
+        [
+            "✓  BOOLEY_CONTAINER=1 set (authoritative runtime detection)",
+            "✓  Memory Reservation store root writable: <tmp>/slots",
+            "·  [sandbox].memory is unset: the Memory Budget falls back to installed memory",
+            _UNSET_MEMORY_FIX,
+            *_UNSET_MEMORY,
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", _SANDBOX_RESOURCE_ROWS)
+def test_sandbox_resource_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario):
+    """The Sandbox resource rows keep their text, order, check IDs and exit code.
+
+    Each scenario sits between the runtime marker row and the ``Container checks``
+    header. ``faults`` has a missing marker, an unwritable slot store, a
+    ``[sandbox].memory`` below the Sandbox's live limit, a swap setting the host
+    cannot back and a licensed tool with no Seat Cap.
+    """
+    exit_code, rows = _SANDBOX_RESOURCE_ROWS[scenario]
+    faults = scenario == "faults"
+    if faults:
+        (tmp_path / "file-not-dir").write_text("", encoding="utf-8")  # mkdir under a file fails
+    runtime_setup(
+        tmp_path, monkeypatch, marker=not faults, slots="file-not-dir/slots" if faults else "slots"
+    )
+    config = tmp_path / ".booley" / "config" / "booley.toml"
+    text = config.read_text(encoding="utf-8")
+    if faults:
+        (tmp_path / "design.core").write_text(_FPGA_CORE, encoding="utf-8", newline="\n")
+        text = text.replace('memory = "16g"', 'memory = "2290m"\nswap = "20g"')
+        text += "\n[flows.fpga]\n"
+    else:
+        text = text.replace('memory = "16g"\n', "")
+        if scenario == "unset-note":
+            text = text.replace("[flows.synth]\n", "")
+    config.write_text(text, encoding="utf-8", newline="\n")
+
+    result = run_doctor(tmp_path, record_clean=True)
+
+    out = colors.strip_ansi(capsys.readouterr().out).replace(str(tmp_path), "<tmp>")
+    out = re.sub(r"\(\[(?:Errno|WinError) [^\n]*\)", "(<oserror>)", out.replace("\\", "/"))
+    lines = [line.strip() for line in out.splitlines()]
+    start = next(i for i, line in enumerate(lines) if "BOOLEY_CONTAINER" in line)
+    end = lines.index("Container checks")
+    assert lines[start:end] == rows
     assert result.exit_code == exit_code

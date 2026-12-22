@@ -306,6 +306,9 @@ Inside the Waveform Viewer:
   radix (**Hex**, **Decimal**, or **Binary**) or a color (**Default**, **Red**,
   **Blue**, or **Green**) for all of them. A check marks the value every
   selected row already has. **Default** removes the color.
+- **Move rows:** select rows as above, then press `Alt`+Up or `Alt`+Down, or
+  right-click and choose **Move up** or **Move down**. A row at a group's edge
+  moves into or out of that group; a group left with no rows disappears.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.

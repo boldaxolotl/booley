@@ -444,7 +444,7 @@ const snap = () => ({
     expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
     rows: els['wave-help-popover'].children.map((row) => {
       const [how, does] = row.children;
-      return { keys: how.children.map((k) => k.dataset.key), how: how.children.length ? '' : how.textContent, does: does.textContent };
+      return { keys: how.children.map((k) => k.dataset.key), text: how.children.map((k) => k.textContent), how: how.children.length ? '' : how.textContent, does: does.textContent };
     }),
   } : null,
 });
@@ -532,7 +532,7 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     } else if (s.key !== undefined) {
       lastKeyPrevented = false;
       emitWin('keydown', {
-        key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
+        key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: Boolean(s.altKey),
         target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() { lastKeyPrevented = true; },
       });
     } else if (s.clickScope !== undefined) {
