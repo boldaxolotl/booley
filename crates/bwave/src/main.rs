@@ -1878,7 +1878,12 @@ impl Command {
             Self::Stats(a) => Some(&mut a.global),
             Self::Overview(a) => Some(&mut a.global),
             Self::Stuck(a) => Some(&mut a.global),
-            Self::Build(_) | Self::Window(_) | Self::Schema | Self::Docs(_) | Self::Skill => None,
+            Self::Build(_)
+            | Self::Register(_)
+            | Self::Window(_)
+            | Self::Schema
+            | Self::Docs(_)
+            | Self::Skill => None,
         }
     }
 }
