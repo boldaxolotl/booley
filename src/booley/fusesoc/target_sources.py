@@ -823,7 +823,7 @@ def _classification_documents(root: Path, *, strict: bool) -> dict[Path, Mapping
         _validate_classification_doc(doc, core_file)
         documents[core_file] = doc
     if not documents:
-        raise FuseSocError("category isolation requires a usable .core; run booley setup")
+        raise FuseSocError("category isolation requires a usable .core; run /booley-setup")
     return documents
 
 

@@ -184,15 +184,14 @@ An optional cross-check (Step 5) follows, and with `--report` a report (Step
 6). The skill cleans up its scratch files itself, and stops for your approval
 only once, after Step 0.
 
-- **0 · Plan · host.** The agent runs `booley setup scan`, reads your repository
-  where the scan leaves questions open, and checks, for each Flow (simulation,
-  lint, ASIC synthesis, FPGA), whether Booley can run it: green (works as is),
-  yellow (possible, but something is missing, such as a timing constraints
-  file), or red (not supported, such as a VHDL-only design). It then settles
-  every choice the later steps need. It asks you only a few questions and
-  proposes defaults for the rest, which you can accept in one go. When your
-  repository has no synthesis flow of its own, ASIC synthesis and FPGA stay off
-  unless you ask for them. It writes the result to
+- **0 · Plan · host.** The agent reads your repository and checks, for each Flow
+  (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it: green
+  (works as is), yellow (possible, but something is missing, such as a timing
+  constraints file), or red (not supported, such as a VHDL-only design). It
+  then settles every choice the later steps need. It asks you only a few
+  questions and proposes defaults for the rest, which you can accept in one
+  go. When your repository has no synthesis flow of its own, ASIC synthesis and
+  FPGA stay off unless you ask for them. It writes the result to
   `.booley/common/SETUP-PLAN.md` and stops for your approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:
@@ -220,28 +219,6 @@ you'd rather write it by hand.
 
 Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
-
-### See what Booley finds in a repository
-
-`booley setup scan` lists what Project Setup can start from in an existing
-repository, so you can check what Booley finds before you port it. Run it in a
-host or container terminal from anywhere inside the Git repository, before or
-after `booley init`:
-
-```bash
-booley setup scan
-```
-
-It prints one JSON object of candidates: `.core` files with their Targets and
-filesets, filelists and include directories, the EDA tools and synthesis
-commands your build scripts name, top-level modules, testbenches with their
-pass and fail strings, Python requirement files, submodules, and firmware.
-Each candidate names the file and line it came from. The scan reports what the
-files say and does not pick among candidates. It reads only the files Git
-tracks or does not ignore, and writes nothing.
-
-Step 0 of the `booley-setup` skill runs this scan first and starts from its
-candidates.
 
 ### A new IP: greenfield mode
 
