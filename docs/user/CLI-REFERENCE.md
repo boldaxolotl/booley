@@ -140,7 +140,7 @@ booley setup scan                 # list Project Setup candidates in this Git re
 ```
 
 Targets are explained in [TARGETS.md](TARGETS.md), resource history in
-[Job resource history](CONFIG.md#job-resource-history), and the coverage
+[Job resource history](CONFIG.md#job-resource-history), the coverage
 listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points),
 and the repository scan in
 [See what Booley finds in a repository](SETUP.md#see-what-booley-finds-in-a-repository).
