@@ -11,6 +11,7 @@ inverter loop. The loops capture has its own RTL, and a ``named`` one for named 
 
 from __future__ import annotations
 
+import re
 from collections import Counter
 from pathlib import Path
 
@@ -133,8 +134,8 @@ _RO_WRAP = [
 ]
 _LOOPS = [
     *_RO_WRAP,
-    (None, None, (("u_i0", "inv"), ("u_i1", "inv"))),
-    (None, None, (("u_m", "inv"), ("u_n", "nand2"))),
+    ("dut", "", (("u_i0", "inv"), ("u_i1", "inv"))),
+    ("dut", "", (("u_m", "inv"), ("u_n", "nand2"))),
     ("gated", "u_g", (("u_g", "gated"),)),
     ("vring", "u_v", (("u_v", "vring"),)),
 ]
@@ -153,7 +154,7 @@ _LOOPS = [
 def test_captured_loops(frontend, flatten, options):
     # One wrapper twice (once in a generate block): one loop per instance. A
     # ring through two instances of one definition, kept by keep_hierarchy, and
-    # one through two definitions: no single module. A constant-gated loop
+    # one through two definitions: the top module. A constant-gated loop
     # stays; a feed-forward chain is none; a 4-bit ring is one loop, not four.
     text = load_capture("structure_loops_yosys_0_71.txt")[f"{frontend}/structure_dut.txt"]
 
@@ -166,6 +167,41 @@ def test_captured_loops(frontend, flatten, options):
     else:
         # Untraced cells name no instance: every loop fails rather than misattributes.
         assert _loops(findings) == Counter({(None, None, ((None, None),)): 6})
+
+
+@pytest.mark.parametrize(
+    ("frontend", "flatten"),
+    [
+        pytest.param("sv2v", True, id="sv2v-flat"),
+        pytest.param("sv2v", False, id="sv2v-hier"),
+        pytest.param("slang", True, id="slang-flat"),
+        pytest.param("slang", False, id="slang-hier"),
+    ],
+)
+def test_captured_ring_of_instances(frontend, flatten):
+    # A wrapper whose ring runs through a nand2 and two inv instances, one in a
+    # generate block: the loop belongs to the wrapper. A stage whose definition
+    # Yosys cannot name leaves the loop unattributed.
+    text = load_capture("structure_loops_yosys_0_71.txt")[f"ring/{frontend}/structure_dut.txt"]
+    stages = (("u_ring.g[0].u_inv", "inv"), ("u_ring.u_inv0", "inv"), ("u_ring.u_nand", "nand2"))
+
+    findings = _parse(frontend, flatten=flatten, text=text)
+
+    assert findings is not None
+    assert _loops(findings) == Counter([("ring_ro", "u_ring", stages)])
+
+    unknown = {"sv2v": "$abstract\\nand2", "slang": "nand2$other.x"}[frontend]
+    renamed = re.sub(
+        r'(u_ring\.u_nand\n(?:  .*\n)*?  \(\* module=")[^"]+',
+        lambda match: match.group(1) + unknown,
+        text,
+    )
+    assert renamed != text
+
+    findings = _parse(frontend, flatten=flatten, text=renamed)
+
+    assert findings is not None
+    assert _loops(findings) == Counter([(None, None, (*stages[:2], ("u_ring.u_nand", None)))])
 
 
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])

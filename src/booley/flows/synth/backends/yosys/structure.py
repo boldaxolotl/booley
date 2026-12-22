@@ -4,7 +4,7 @@
 runs in its own Yosys process after the main stage, before ``synth`` optimizes
 anything. :func:`parse_structure_report` attributes each latch and multi-driven
 net of the per-module ``check`` to its definition, and each loop of the
-flattened copy's ``check`` to the instances its cells come from.
+flattened copy's ``check`` to the deepest instance holding all its cells.
 """
 
 from __future__ import annotations
@@ -251,7 +251,7 @@ def _loop_findings(
         if _is_hold_loop(body) and len(origins) == 1:
             continue
         loops[cells] = origins if traced and origins else _UNTRACED
-    findings = [_loop_finding(origins) for origins in loops.values()]
+    findings = [_loop_finding(origins, scopes) for origins in loops.values()]
     return tuple(sorted(findings, key=lambda f: [str(part) for part in f.instances]))
 
 
@@ -269,13 +269,30 @@ def _cell_origin(cell: str, scopes: Mapping[str, str | None]) -> _Origin:
     return (None, None) if cell.startswith(_FLATTENED) else ("", scopes[""])
 
 
-def _loop_finding(origins: frozenset[_Origin]) -> _Finding:
-    """A loop's finding: its module and instance only when one traced instance holds it."""
+def _loop_finding(origins: frozenset[_Origin], scopes: Mapping[str, str | None]) -> _Finding:
+    """A loop's finding: the deepest instance holding all its cells, and its module.
+
+    An origin Booley could not trace, or whose definition it could not name,
+    leaves the loop unattributed.
+    """
     instances = tuple(sorted(origins, key=lambda origin: [str(part) for part in origin]))
-    (path, module), *others = instances
-    single = not others and path is not None and module is not None
+    paths: list[str] = []
+    for path, module in instances:
+        if path is None or module is None:
+            return _Finding(_Kind.COMB_LOOP, None, None, instances=instances)
+        paths.append(path)
+    # "" holds every cell; the instances that hold them all nest, so the longest path is deepest.
+    common = max(
+        (
+            scope
+            for scope in scopes
+            if scope == "" or all(path == scope or path.startswith(f"{scope}.") for path in paths)
+        ),
+        key=len,
+    )
+    module = scopes[common]
     return _Finding(
-        _Kind.COMB_LOOP, module if single else None, path if single else None, instances=instances
+        _Kind.COMB_LOOP, module, None if module is None else common, instances=instances
     )
 
 

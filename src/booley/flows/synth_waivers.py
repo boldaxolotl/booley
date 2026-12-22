@@ -25,18 +25,24 @@ class StructuralFindingKind(StrEnum):
     MULTI_DRIVEN = "multi_driven"
 
 
+TOP_COMB_LOOP_HINT = (
+    "Put an intentional loop in a dedicated wrapper module that holds nothing else, "
+    "and name it in [[synth_waivers]]."
+)
+
+
 @dataclass(frozen=True)
 class StructuralFinding:
     """A latch, combinational loop or multi-driven net, traced to a module definition."""
 
     kind: StructuralFindingKind
     module: str | None  # None when the module definition could not be traced
-    # The instance path, "" for the top module; None when the finding spans instances
-    # or Booley could not trace it.
+    # The instance path of the module that holds the whole finding, "" for the top module;
+    # None when Booley could not trace it.
     instance: str | None = None
     # The latched signal or conflicting net; None for an internal net (two such are two findings).
     signal: str | None = None
-    # A comb_loop's sorted (instance path, module definition) origins; None marks what
+    # A comb_loop's sorted (instance path, module definition) cell origins; None marks what
     # Booley could not trace. Other kinds leave it empty.
     instances: tuple[tuple[str | None, str | None], ...] = ()
 
@@ -77,19 +83,20 @@ def report_rows(
     """``(label, text)`` report rows: each waived finding, each failing one, each unused waiver.
 
     A failing finding a waiver could accept is followed, once per module and kind,
-    by its ready-to-paste entry as indented lines (or *top_comb_loop_note* for a
-    top-attributed combinational loop when supplied).
+    by its ready-to-paste entry as indented lines. A combinational loop attributed to
+    the top module gets *top_comb_loop_note* when supplied, else, if it spans
+    instances, :data:`TOP_COMB_LOOP_HINT`.
     """
     rows = [
         ("WAIVED", f"{describe_finding(finding)}: {waiver.reason}")
         for finding, waiver in match.waived
     ]
-    offered: set[tuple[str | None, StructuralFindingKind]] = set()
+    offered: set[str] = set()
     for finding in match.unwaived:
         text = _failing(finding)
         detail = _failing_detail(finding, top_comb_loop_note=top_comb_loop_note)
-        if detail is not None and (finding.module, finding.kind) not in offered:
-            offered.add((finding.module, finding.kind))
+        if detail is not None and detail not in offered:
+            offered.add(detail)
             text += "".join(f"\n    {line}" for line in detail.splitlines())
         rows.append(("CRITICAL", text))
     rows.extend(
@@ -104,14 +111,16 @@ def report_rows(
 
 
 def _failing_detail(finding: StructuralFinding, *, top_comb_loop_note: str | None) -> str | None:
-    """Indented guidance under a failing finding: a flattening note or ready-to-paste waiver."""
+    """Indented guidance under a failing finding: a note on the top module or a ready-to-paste waiver."""
     if (
-        top_comb_loop_note is not None
-        and finding.kind is StructuralFindingKind.COMB_LOOP
+        finding.kind is StructuralFindingKind.COMB_LOOP
         and finding.module is not None
         and finding.instance == ""
     ):
-        return top_comb_loop_note
+        if top_comb_loop_note is not None:
+            return top_comb_loop_note
+        if len(finding.instances) > 1:
+            return TOP_COMB_LOOP_HINT
     return waiver_entry(finding)
 
 
@@ -139,15 +148,15 @@ def unwaived_summary(unwaived: Sequence[StructuralFinding]) -> str:
 
 
 def describe_finding(finding: StructuralFinding) -> str:
-    """``<kind> in <module>``, plus a loop's one instance: ``comb_loop in ro_wrap (u_r0)``."""
+    """``<kind> in <module>``, plus a loop's instance: ``comb_loop in ro_wrap (u_r0)``."""
     text = f"{finding.kind.value} in {finding.module or 'unattributed'}"
     return text if finding.instance is None else f"{text} ({finding.instance or 'top'})"
 
 
 def _failing(finding: StructuralFinding) -> str:
-    """A failing finding: its place, then the instances of an unattributed loop or its signal."""
+    """A failing finding: its place, then the instances of a loop spanning them or its signal."""
     place = describe_finding(finding)
-    if finding.module is None and finding.instances:
+    if (finding.module is None and finding.instances) or len(finding.instances) > 1:
         return f"{place}: " + ", ".join(
             _origin(path, module) for path, module in finding.instances
         )

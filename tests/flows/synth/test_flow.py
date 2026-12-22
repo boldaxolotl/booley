@@ -4859,7 +4859,7 @@ def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
             _LOOPS_STRUCTURE,
             "u_i0.",
             _waiver("inv", "comb_loop"),
-            "comb_loop in unattributed: u_i0 (inv), u_i1 (inv)",
+            "comb_loop in dut (top): u_i0 (inv), u_i1 (inv)",
             0,
             id="two-instances",
         ),
@@ -4867,9 +4867,17 @@ def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
             _LOOPS_STRUCTURE,
             "u_m.",
             _waiver("inv", "comb_loop") + _waiver("nand2", "comb_loop"),
-            "comb_loop in unattributed: u_m (inv), u_n (nand2)",
+            "comb_loop in dut (top): u_m (inv), u_n (nand2)",
             0,
-            id="unattributed",
+            id="two-definitions",
+        ),
+        pytest.param(
+            _LOOPS_STRUCTURE,
+            "u_bank.",
+            _waiver("ro_bank", "comb_loop"),
+            "comb_loop in ro_wrap (u_bank.g[0].u_r)",
+            1,
+            id="waived-parent",
         ),
     ],
 )
@@ -4887,10 +4895,38 @@ def test_each_unwaived_or_unattributable_finding_fails(
     conditions = report["implementation"]["conditions"]
     unwaived = {"latches": int(row.startswith("latch ")), "comb_loops": int("loop" in row)}
     assert {kind: conditions[f"unexpected_{kind}"] for kind in unwaived} == unwaived
-    assert text.count("[[synth_waivers]]") == entries
+    assert _pasted_entries(text).count("[[synth_waivers]]") == entries
+    # A loop through instances in the top module names no entry, but where to put it.
+    assert ("dedicated wrapper module that holds nothing else" in text) == (" (top):" in row)
     assert len(re.findall(r"Synth Waiver \S+ \(comb_loop\) is unused", text)) == waivers.count(
         "[[synth_waivers]]"
     )
+
+
+def test_waived_wrapper_accepts_its_ring_of_instances(synth_cli: SynthCli) -> None:
+    # Real Yosys 0.71 output: a wrapper whose ring runs through a nand2 and two
+    # inv instances, one in a generate block.
+    structure = load_capture("structure_loops_yosys_0_71.txt")["ring/sv2v/structure_dut.txt"]
+
+    first, _ = _judged_case(synth_cli, structure)
+
+    assert first.exit_code == EXIT_FAILURE
+    assert _critical_rows(first.report_text) == [
+        "  lite: CRITICAL -- comb_loop in ring_ro (u_ring): "
+        "u_ring.g[0].u_inv (inv), u_ring.u_inv0 (inv), u_ring.u_nand (nand2)"
+    ]
+    waivers = _pasted_entries(first.report_text)
+    assert waivers.count("[[synth_waivers]]") == 1
+    assert 'module = "ring_ro"' in waivers
+
+    second, report = _judged_case(synth_cli, structure, waivers)
+
+    text = second.report_text
+    assert second.exit_code == EXIT_SUCCESS
+    assert report["passed"] is True
+    assert "WAIVED -- comb_loop in ring_ro (u_ring): TODO:" in text
+    assert _critical_rows(text) == []
+    assert "is unused" not in text
 
 
 @pytest.mark.parametrize("case", ["removed", "survives", "check-failed"])
