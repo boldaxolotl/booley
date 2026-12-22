@@ -396,6 +396,7 @@ const snap = () => ({
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
+  rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
   help: els['wave-help-popover'] ? {
     hidden: els['wave-help-popover'].hidden,

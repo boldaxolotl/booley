@@ -2303,3 +2303,91 @@ def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, 
         assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
         if "300000000" in spec:
             assert all(len(label) <= 8 for label in want[0])
+
+
+def _edit_rows(body: dict[str, Any]) -> list[str]:
+    rows = [*body["rows"], *(r for g in body["groups"] for r in g["rows"])]
+    return [f"{r['name']}%{r['radix']}" + (f"@{r['color']}" if r["color"] else "") for r in rows]
+
+
+def test_row_menu_sets_the_radix_and_color_of_the_picked_rows_only(world, tmp_path):
+    bus = [(f"tb.{n}", 8, "170" if n in "bc" else "00") for n in "abecd"]
+    scenario = _row_scenario(
+        world,
+        windows=[_ok(_picker_window(bus))] * 3,
+        **{
+            "/api/waveform/point": [_ok(_picker_point(bus))] * 4,
+            _LINK_PATH: [_ok({"url": "/w", "record": None})] * 3,
+        },
+    )
+    scenario["steps"] = [
+        {"clickCanvas": {"x": 100}},  # 1: the cursor
+        {"clickRow": {"index": 1}},
+        {"clickRow": {"index": 3, "ctrlKey": True}},
+        {"contextRow": 3},  # 4: b and c, both Hex and uncolored
+        {"clickButton": "wave-row-radix-d"},  # 5
+        {"clickRow": {"index": 1}},
+        {"clickRow": {"index": 3, "ctrlKey": True}},
+        {"contextRow": 3},  # 8
+        {"clickButton": "wave-row-color-red"},  # 9
+        {"clickRow": {"index": 0}},
+        {"clickRow": {"index": 1, "shiftKey": True}},
+        {"contextRow": 1},  # 12: a and b differ in radix and color
+        {"clickButton": "wave-row-color-default"},  # 13
+    ]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "radix_color")
+        posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        reopened = wf._link(client, world.wt, posts[-1]).json()["url"] if posts else ""
+    views, ops = out["views"], out["ops"]
+    assert [views[i]["rowMenuChecked"] for i in (4, 8, 12)] == [
+        ["wave-row-radix-h", "wave-row-color-default"], ["wave-row-radix-d", "wave-row-color-default"], [],
+    ]  # fmt: skip
+    sent = [f["url"] for f in out["fetches"] if "/api/waveform/window?" in f["url"]]
+    assert [parse_qs(urlsplit(u).query)["row"] for u in sent[1:]] == [_edit_rows(posts[0])] * 3
+    assert "170" in [o["args"][0] for o in ops[views[4]["opCount"] :] if o["op"] == "fillText"]
+    assert [[x["color"] for x in views[i]["labels"]] for i in (9, 13)] == [
+        [None, "red", None, None, "red", None], [None, None, None, None, "red", None],
+    ]  # fmt: skip
+    assert "oklch(72% 0.19 25)" in {o["stroke"] for o in ops[views[8]["opCount"] :]}
+    final = ["tb.a%h", "tb.b%d", "tb.e%h", "tb.c%d@red", "tb.d%h"]
+    assert [_edit_rows(b) for b in posts] == [  # the cursor click shares the first edit's link
+        ["tb.a%h", "tb.b%d", "tb.e%h", "tb.c%d", "tb.d%h"],
+        ["tb.a%h", "tb.b%d@red", "tb.e%h", "tb.c%d@red", "tb.d%h"], final,
+    ]  # fmt: skip
+    assert parse_qs(urlsplit(reopened).query)["row"] == final
+
+
+def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, tmp_path):
+    from booley.bwave import view_records, view_url
+
+    names = [f"tb.long_signal_name_{i:03d}_bus" for i in range(94)]
+    rows = tuple(view_url.ViewRow(n, "h") for n in [names[0], *names])  # names[0] fills rows 0, 1
+    sel = view_url.ViewSelection(str(world.wt), str(wf._named(world.wt)), rows, 0, 100)
+    rec, fresh = view_records.write_view_record(world.wt, sel), ["f" * 32, "0123456789abcdef" * 2]
+    signals = [{"name": n, "width": 8} for n in names]
+    with wf._client(world) as client:
+        params = {"worktree": str(world.wt), "record": rec.record_id}
+        record = _ok(client.get("/api/waveform/record", params=params).json())
+        routes = {
+            "/api/waveform/record": [record],
+            "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
+            "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
+            "/api/waveform/window": [_ok(_picker_window([(r.name, 8, "00") for r in rows]))] * 3,
+            _LINK_PATH: [_ok({"url": f"/waveform?record={r}", "record": r}) for r in fresh],
+        }
+        steps = [{"contextRow": 0}, {"clickButton": "wave-row-radix-b"}, {"contextRow": 1}]
+        steps.append({"clickButton": "wave-row-color-green"})
+        scenario = {"mode": "page", "url": rec.url, "width": 400, "routes": routes, "steps": steps}
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "stored")
+    posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+    urls = [f["url"] for f in out["fetches"] if "/api/waveform/window?" in f["url"]]
+    assert [parse_qs(urlsplit(u).query)["record"] for u in urls] == [
+        [rec.record_id],
+        [fresh[0]],
+        [fresh[1]],
+    ]
+    n0, n1 = names[:2]
+    assert [_edit_rows(b)[:3] for b in posts] == [
+        [f"{n0}%b", f"{n0}%h", f"{n1}%h"], [f"{n0}%b", f"{n0}%h@green", f"{n1}%h"],
+    ]  # fmt: skip

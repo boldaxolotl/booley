@@ -286,13 +286,17 @@ Inside the Waveform Viewer:
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
 - **Add or remove signals:** click a signal in the **Signals** panel.
-- **Share the view:** after any zoom, pan, cursor, or signal change, **View
-  changed** in the header opens the view as it is now; the copy button beside
-  it copies its link to share.
+- **Share the view:** after any zoom, pan, cursor, signal, radix, or color
+  change, **View changed** in the header opens the view as it is now; the copy
+  button beside it copies its link to share.
 - **Remove rows:** click a row name to select it (`Shift`-click for a range,
   `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
   `Backspace`, or right-click and choose **Remove**. `Escape` clears the
   selection. The view keeps at least one row.
+- **Radix and color:** select rows as above, then right-click and choose a
+  radix (**Hex**, **Decimal**, or **Binary**) or a color (**Default**, **Red**,
+  **Blue**, or **Green**) for all of them. A check marks the value every
+  selected row already has. **Default** removes the color.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.
