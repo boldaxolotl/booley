@@ -776,6 +776,13 @@ def _fresh_target_catalogs(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_image_t3_policies() -> None:
+    issuance = sys.modules.get("booley.runtime.session.session_issuance")
+    if issuance is not None:  # private: no production entry point forgets the memo
+        getattr(issuance, "_IMAGE_T3_POLICIES", {}).clear()
+
+
+@pytest.fixture(autouse=True)
 def _memory_budget_is_measurable_everywhere(monkeypatch: pytest.MonkeyPatch) -> None:
     """Admission tests must not depend on the host exposing ``/proc/meminfo``."""
     measure_or_fall_back(monkeypatch)
