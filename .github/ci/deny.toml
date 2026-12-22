@@ -22,7 +22,7 @@ ignore = []
 allow = [
     "Apache-2.0", # the project license
     "MIT", # permissive, notice only
-    "BSD-3-Clause", # permissive, notice only (vendored fst-reader, fst-writer)
+    "BSD-3-Clause", # permissive, notice only (fst-reader, vendored fst-writer)
     "Zlib", # permissive, no notice required in binaries
     "Unicode-3.0", # permissive data license (unicode-ident tables)
 ]

@@ -441,9 +441,10 @@ impl ColumnCache {
 
     /// Stream the writes of window rows to `sink(row, tick, value)`, where
     /// `row` indexes `indices` (stored signals only): one pass from the block
-    /// holding `start`, with nothing kept. A window past the trace end is read
-    /// from its last block, so the final value still reaches `sink`. A sink
-    /// that returns `ControlFlow::Break` ends the pass.
+    /// holding `start` (from tick 0 for an unmarked B-Wave store), with
+    /// nothing kept. A window past the trace end is read from its last block,
+    /// so the final value still reaches `sink`. A sink that returns
+    /// `ControlFlow::Break` ends the pass.
     pub fn read_window(
         &self,
         indices: &[usize],
