@@ -16,6 +16,9 @@ sampling cycle. Literals match every equal sample; `rising`, `falling`, and
 serving as baseline. Glitches between samples are invisible. `--async`
 queries observe raw transitions instead.
 
+`--first` and `--after` return the earliest match across all matched signals,
+`--last` and `--before` the latest. A tie goes to the signal that comes first
+in `bwave list` order, with Virtual Signals last.
 `--first`, `--last`, `--before`, and `--after` are mutually exclusive, and
 `--before`/`--after` cannot be combined with `-t`. `--count` combines with
 any of them.

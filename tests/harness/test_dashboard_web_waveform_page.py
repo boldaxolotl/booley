@@ -578,6 +578,22 @@ def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp
         ("boot", "20", 100),
         ("sync", "20", 100),
     ]
+    assert d["markerTimes"] == [
+        {"name": "boot", "text": "boot -0.30 ns", "title": "-30 ticks (-300ps)"},
+        {"name": "sync", "text": "sync -0.30 ns", "title": "-30 ticks (-300ps)"},
+        {"name": "late", "text": "late +1.00 ns", "title": "+100 ticks (+1000ps)"},
+    ]
+    (flag,) = d["flags"]
+    first, second = flag["parts"]
+    assert (flag["tick"], flag["label"], flag["x"]) == ("20", "boot, sync", 100)
+    assert [first["index"], first["name"], second["index"], second["name"]] == [
+        0,
+        "boot",
+        1,
+        "sync",
+    ]
+    assert (first["x0"], first["x1"], second["x1"]) == (flag["x0"], second["x0"], flag["x1"])
+    assert flag["x0"] < 100 < flag["x1"] and flag["x1"] - flag["x0"] == 74
     assert d["bracket"] == {
         "start": "40",
         "end": "120",
@@ -1032,6 +1048,110 @@ def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(
     assert windows == ["0:100", "25:125"]
 
 
+def _window_ticks(out: dict[str, Any]) -> list[str]:
+    return [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+
+
+def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    win, pt = "/api/waveform/window", "/api/waveform/point"
+
+    def pointer(kind: str, x: int, y: int | None = None) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": y}}
+
+    steps: list[dict[str, Any]] = [
+        pointer("down", 100, 10),  # 1
+        pointer("move", 150),  # 2
+        pointer("up", 150),  # 3
+        {"drag": {"fromX": 0, "toX": 200, "y": 44, "shiftKey": True}},  # 4
+        {"drag": {"fromX": 200, "toX": 0, "y": 44}},  # 5
+        pointer("down", 100, 10),  # 6
+        pointer("move", 300),  # 7
+        {"key": "Escape"},  # 8
+        pointer("up", 300),  # 9
+        pointer("down", 96, 10),  # 10
+        pointer("move", 100),  # 11
+        pointer("up", 100),  # 12
+        {"clickCanvas": {"x": 50, "y": 44, "shiftKey": True}},  # 13
+        {
+            "clickCanvas": {"x": 200, "y": 30}
+        },  # 14: the Shift-click above placed a Marker, so the ruler is lower
+        {"holdNext": win},  # 15
+        {"key": "0"},  # 16
+        pointer("down", 0, 30),  # 17
+        pointer("move", 400),  # 18
+        {"release": win},  # 19
+        pointer("up", 400),  # 20
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:400",
+            "width": 400,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                win: [_ok(_win_range(0, 1), echoTicks=True)],
+                pt: [_ok(_picker_point([("tb.clk", 1, "1")], tick=119))],
+            },
+        },
+        tmp_path / "zoom",
+    )
+    views = out["views"]
+
+    def band(i: int) -> tuple[dict[str, Any], str]:
+        return views[i]["zoomBand"], (views[i]["zoomReadout"] or {}).get("text", "")
+
+    # AC3: the band and readout follow the drag, in the ruler's unit.
+    assert band(2) == (
+        {"hidden": False, "left": "100px", "width": "50px"},
+        "100 ns \u2013 150 ns (length 50 ns)",
+    )
+    assert views[2]["fetchCount"] == views[1]["fetchCount"] and views[2]["dragging"] == "zoom"
+    assert views[3]["zoomBand"]["hidden"] and views[3]["zoomReadout"]["hidden"]  # AC1
+    assert views[3]["range"].startswith("100 ns")
+    assert views[4]["range"].startswith("100 ns") and views[4]["range"].endswith("125 ns")  # AC2
+    assert views[5]["range"].startswith("112 ns")  # AC5: a plain drag pans
+    # AC4: Escape hides the band and the release then changes nothing.
+    assert views[7]["zoomBand"]["hidden"] is False and views[8]["zoomBand"]["hidden"] is True
+    assert (
+        views[9]["fetchCount"] == views[8]["fetchCount"] and views[9]["range"] == views[5]["range"]
+    )
+    # A sub-tick interval still zooms to one tick.
+    assert views[11]["zoomReadout"]["text"] == "118 ns \u2013 119 ns (length 1 ns)"
+    # AC5: Shift-click changes neither the window nor the cursor (it places a Marker); a ruler click places the cursor.
+    assert views[13]["fetchCount"] == views[12]["fetchCount"] and views[13]["cursorText"] == ""
+    ticks = [f["url"] for f in out["fetches"] if urlsplit(f["url"]).path == pt]
+    assert [parse_qs(urlsplit(u).query)["tick"] for u in ticks] == [["119"]]
+    # The selection is held in ticks: a window that lands mid-drag moves the band and unit.
+    assert band(18) == (
+        {"hidden": False, "left": "0px", "width": "400px"},
+        "118 ns \u2013 119 ns (length 1 ns)",
+    )
+    assert views[19]["zoomBand"] == {"hidden": False, "left": "47.19921875px", "width": "1px"}
+    assert (
+        views[19]["zoomReadout"]["text"]
+        == "0.118 \u00b5s \u2013 0.119 \u00b5s (length 0.001 \u00b5s)"
+    )
+    assert _window_ticks(out) == [
+        "0:400",
+        "100:150",
+        "100:125",
+        "112:137",
+        "118:119",
+        "0:1000",
+        "118:119",
+    ]
+    assert out["dragging"] == ""
+
+
 def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -1043,6 +1163,9 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"fn": "fitWindow", "args": [_big(0)]},
         {"fn": "fitWindow", "args": [_big(big_end)]},
         {"fn": "xToTick", "args": [200, _big(mid), _big(big_end), 400]},
+        {"fn": "intervalWindow", "args": [_big(150), _big(100), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(1000), _big(1000), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(900), _big(1200), _big(1000)]},
     ]
     nav = _run_probe(assets, {"mode": "nav", "calls": calls}, tmp_path / "nav")["results"]
     assert all(r["ok"] for r in nav), nav
@@ -1054,6 +1177,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"start": "0", "end": big_end},
     ]
     assert int(nav[5]["value"]) == (1 << 63) + ((1 << 63) // 2)
+    assert [r["value"] for r in nav[6:]] == [
+        {"start": "100", "end": "150"},  # dragged right to left
+        {"start": "999", "end": "1000"},  # sub-tick at the trace end
+        {"start": "900", "end": "1000"},  # clamped to the trace
+    ]
 
     url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=200:400"
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1457,6 +1585,9 @@ def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
         pytest.param({"clickButton": "wave-zoom-in"}, "250:350", None, id="zoom-in"),
         pytest.param({"key": "-"}, "100:500", None, id="zoom-out-key"),
         pytest.param({"drag": {"fromX": 200, "toX": 0}}, "300:500", None, id="drag-pan"),
+        pytest.param(
+            {"drag": {"fromX": 100, "toX": 300, "y": 10}}, "250:350", None, id="ruler-drag-zoom"
+        ),
         pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
         pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
         pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),
@@ -1908,6 +2039,10 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
             "Delete", "Backspace", "Escape", "?", ",", ".",
         }  # fmt: skip
         assert any("gesture" in e for e in shortcuts)
+        gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
+        assert gestures["Shift-click the waveform"] == "Place a marker"
+        assert gestures["Drag a marker flag"] == "Move the marker"
+        assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
         echo = _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
@@ -2071,6 +2206,164 @@ def test_jump_without_a_change_or_one_picked_row_says_so_and_changes_nothing(wor
     assert views[14]["errorHidden"] is False and views[14]["cursorTitle"].startswith("Tick 70 ")
     assert views[14]["range"] == views[13]["range"]  # rolled back to the window before the pan
     assert [q["tick"] for q in _requests(out, "/api/waveform/point")] == [["70"]]
+
+
+def _marker_scenario(world: Any, markers: str, steps: list[Any], **routes: Any) -> dict[str, Any]:
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=0:100"
+    return {
+        "mode": "page",
+        "url": url + markers,
+        "width": 400,
+        "steps": steps,
+        "routes": {
+            "/api/waveform/info": [_ok(info)],
+            "/api/waveform/window": [_ok(_win_range(0, 1), echoTicks=True)],
+            **routes,
+        },
+    }
+
+
+def _marker_times(view: dict[str, Any]) -> list[str]:
+    return [t["text"] for t in view["markerTimes"]]
+
+
+def _count(out: dict[str, Any], path: str) -> int:
+    return sum(1 for f in out["fetches"] if urlsplit(f["url"]).path == path)
+
+
+def test_shift_click_places_markers_named_around_existing_ones_and_times_them_from_the_cursor(
+    world, tmp_path
+):
+    win, point = "/api/waveform/window", "/api/waveform/point"
+    shift = {"x": 100, "y": 60, "shiftKey": True}
+    steps: list[Any] = [
+        {"clickCanvas": shift},
+        {"clickCanvas": {"x": 320, "y": 60, "shiftKey": True}},
+        {"clickCanvas": {"x": 200, "y": 60}},
+        {"holdNext": win},
+        {"drag": {"fromX": 200, "fromY": 60, "toX": 0}},
+        {"clickCanvas": {"x": 40, "y": 60, "shiftKey": True}},
+        {"release": win},
+        {"clickCanvas": {"x": 40, "y": 10, "shiftKey": True}},
+        {"drag": {"fromX": 40, "fromY": 10, "toX": 0, "shiftKey": True}},
+    ]
+    scenario = _marker_scenario(
+        world,
+        "&cursor=40&marker=M1:30&marker=M3:60",
+        steps,
+        **{point: [_ok(_picker_point([("tb.clk", 1, "1")], tick=50))]},
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    views = out["views"]
+    first = views[0]
+    assert _marker_times(first) == ["M1 -10 ns", "M3 +20 ns"]
+    assert [t["title"] for t in first["markerTimes"]] == ["-10 ticks (-10ns)", "+20 ticks (+20ns)"]
+    assert first["cursorText"] == "Cursor: 40 ns"
+    # Shift-click names the lowest unused M<n>, and a Marker edit asks for no data.
+    assert _marker_times(views[1]) == ["M1 -10 ns", "M3 +20 ns", "M2 -15 ns"]
+    assert _marker_times(views[2]) == ["M1 -10 ns", "M3 +20 ns", "M2 -15 ns", "M4 +40 ns"]
+    assert views[2]["fetchCount"] == first["fetchCount"] and views[2]["values"] == first["values"]
+    assert views[2]["cursorText"] == "Cursor: 40 ns" and views[2]["linkBarHidden"] is True
+    # A plain click still places the Cursor and adds no Marker.
+    assert _marker_times(views[3]) == ["M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns"]
+    assert views[3]["cursorText"] == "Cursor: 50 ns"
+    assert views[3]["fetchCount"] == views[2]["fetchCount"] + 1
+    # A plain drag still pans; a Marker placed while its window is in flight survives the answer.
+    assert views[5]["fetchCount"] == views[3]["fetchCount"] + 1
+    assert views[5]["range"] == views[3]["range"] == "0 ns \u2013 100 ns"
+    assert _marker_times(views[6])[-1] == "M5 -40 ns" and views[6]["range"] == views[5]["range"]
+    assert views[7]["range"] == "50 ns \u2013 150 ns"
+    assert _marker_times(views[7]) == [
+        "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 -40 ns"
+    ]  # fmt: skip
+    assert views[6]["fetchCount"] == views[5]["fetchCount"] and _count(out, point) == 1
+    # Shift on a flag neither places a Marker nor moves it: a click does nothing, a drag zooms to the interval.
+    assert (
+        _marker_times(views[8]) == _marker_times(views[7])
+        and views[8]["range"] == views[7]["range"]
+    )
+    assert (
+        views[8]["cursorText"] == views[7]["cursorText"]
+        and views[8]["fetchCount"] == views[7]["fetchCount"]
+    )
+    assert _marker_times(views[9]) == _marker_times(views[7])
+    assert (
+        views[9]["range"] != views[8]["range"]
+        and views[9]["fetchCount"] == views[8]["fetchCount"] + 1
+    )
+
+
+def test_wide_shared_flag_keeps_every_marker_draggable(world, tmp_path):
+    markers = "&cursor=0&marker=a:50&marker=" + "w" * 100 + ":50&marker=z:50"
+    steps: list[Any] = [
+        {"drag": {"fromX": 6, "fromY": 10, "toX": 100}},
+        {"drag": {"fromX": 394, "fromY": 10, "toX": 200}},
+    ]
+    with wf._client(world) as client:
+        scenario = _marker_scenario(world, markers, steps)
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    v = out["views"]
+    assert v[1]["markerTimes"][0]["text"] == "a +25 ns"
+    assert v[2]["markerTimes"][2]["text"] == "z +50 ns"
+    assert v[2]["range"] == v[0]["range"] and v[2]["fetchCount"] == v[0]["fetchCount"]
+
+
+def test_marker_flags_move_and_remove_each_marker_and_the_link_reopens_them(world, tmp_path):
+    steps: list[Any] = [
+        {"clickCanvas": {"x": 160, "y": 60}},  # 1
+        {"contextCanvas": {"x": 5, "y": 10}},  # 2
+        {"clickMenuItem": "Remove Marker a"},  # 3
+        {"contextCanvas": {"x": 120, "y": 10}},  # 4
+        {"clickEmpty": True},  # 5
+        {"drag": {"fromX": 140, "fromY": 10, "toX": 200, "moves": [150, 200]}},  # 6
+        {"contextCanvas": {"x": 120, "y": 10}},  # 7
+        {"clickMenuItem": "Remove Marker boot"},  # 8
+        {"drag": {"fromX": 200, "fromY": 10, "toX": 240, "loseCapture": True}},  # 9
+        {"clickCanvas": {"x": 100, "y": 60, "shiftKey": True}},  # 10
+        {"advance": 300},  # 11
+    ]
+    scenario = _marker_scenario(
+        world,
+        "&marker=a:0&marker=b:1&marker=boot:30&marker=sync:30",
+        steps,
+        **{
+            "/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "1")], tick=40))],
+            _LINK_PATH: [_ok({"url": "/waveform?x=1", "record": None})],
+        },
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+        posts = _link_posts(out)
+        assert len(posts) == 1, "Marker edits must request one updated link"
+        body = posts[0][1]
+        served = wf._link(client, world.wt, body).json()["url"]
+    v = out["views"]
+    assert v[0]["markerTimes"] == []  # no Cursor, no times
+    assert _marker_times(v[1]) == ["a -40 ns", "b -39 ns", "boot -10 ns", "sync -10 ns"]
+    # Flags of ticks 0 and 1 overlap: the menu lists both, and removing one keeps the other.
+    assert v[2]["markerMenu"] == {"hidden": False, "items": ["Remove Marker a", "Remove Marker b"]}
+    assert v[3]["markerMenu"]["hidden"] is True
+    assert _marker_times(v[3]) == ["b -39 ns", "boot -10 ns", "sync -10 ns"]
+    # Markers sharing a tick are removable one by one.
+    assert v[4]["markerMenu"]["items"] == ["Remove Marker boot", "Remove Marker sync"]
+    assert v[4]["markerMenu"]["hidden"] is False and v[5]["markerMenu"]["hidden"] is True
+    # Dragging a name off a shared flag moves only that Marker and pans nothing.
+    assert _marker_times(v[6]) == ["b -39 ns", "boot -10 ns", "sync +10 ns"]
+    assert v[6]["fetchCount"] == v[5]["fetchCount"] and v[6]["range"] == v[5]["range"]
+    assert v[7]["markerMenu"]["items"] == ["Remove Marker boot"]
+    assert _marker_times(v[8]) == ["b -39 ns", "sync +10 ns"]
+    assert v[8]["markerMenu"]["hidden"] is True
+    assert _marker_times(v[9]) == ["b -39 ns", "sync +20 ns"]  # losing capture keeps the move
+    assert _marker_times(v[10]) == ["b -39 ns", "sync +20 ns", "M1 -15 ns"]
+    assert _count(out, "/api/waveform/window") == 1 and _count(out, "/api/waveform/point") == 1
+    marks = [(m["name"], m["tick"]) for m in body["markers"]]
+    assert marks == [("b", "1"), ("sync", "60"), ("M1", "25")] and body["cursor"] == "40"
+    assert (body["start"], body["end"]) == ("0", "100")
+    query = parse_qs(urlsplit(served).query)
+    assert query["marker"] == ["b:1", "sync:60", "M1:25"] and query["cursor"] == ["40"]
+    assert out["url"].endswith("&marker=a:0&marker=b:1&marker=boot:30&marker=sync:30")
 
 
 def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):

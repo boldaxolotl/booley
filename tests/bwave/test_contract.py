@@ -277,14 +277,14 @@ def test_env_errors_stay_exit_env(tmp_path: Path) -> None:
 def test_native_open_ended_range_includes_tail_clock_events(
     store: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.bwave import cli
+    from booley.bwave import gui_selection, native_query, sessions
 
-    # Private: `_TickResolver` converts the `--time` viewport of scoped `bwave gui`, which
+    # Private: `gui_selection.TickResolver` converts the `--time` viewport of scoped `bwave gui`, which
     # #4757 replaces; no public entry stops before the viewer bridge. `_load_sessions` is
     # stubbed so the resolver takes no Markers from the host's session file.
-    monkeypatch.setattr(cli, "_load_sessions", lambda *_args: {})
-    monkeypatch.setattr(cli, "native_bwave_binary", _native_bwave_binary)
-    resolver = cli.TickResolver(str(store), "test")
+    monkeypatch.setattr(sessions, "_load_sessions", lambda *_args: {})
+    monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
+    resolver = gui_selection.TickResolver(str(store), "test")
     assert resolver.range_to_ticks("170ns:") == (170, 200)
     result = _run(
         "find", str(store), "clk", "rising", "--async", "-t", "170t:200t", "--format", "json"

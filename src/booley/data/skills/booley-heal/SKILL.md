@@ -226,8 +226,10 @@ finish with the Doctor rerun:
    (hand off `docker stop` or host claim cleanup when inside the Sandbox), and
    resolve every registered Git worktree Doctor lists under a moving path
    (`git worktree unlock` if locked, then `git worktree remove`,
-   `git worktree move`, or `git worktree repair` as printed; never
-   `git worktree prune`).
+   `git worktree move`, or `git worktree repair` as printed; on Linux and
+   macOS, the printed `chmod -R u+w <worktree>` comes before
+   `git worktree remove`, because a build a Simulation Record kept is
+   read-only; never `git worktree prune`).
 2. **Nested coverage waiver dirs:** relocate any waiver directory Doctor lists
    first, before its enclosing Build or Common folder is deleted or moved.
 3. **Delete Build Booley State:** delete each Build Booley State path Doctor

@@ -928,6 +928,27 @@ fn blocks(store: &Path) -> Vec<(u64, u64)> {
 }
 
 #[test]
+fn window_reads_a_store_written_before_8092_exactly() {
+    // `bwave build test_section_repeat_timestamp.vcd --chunk-bytes 31
+    // --section-bytes 89` by B-Wave 0.6.0 before #8092: each later block's time
+    // table starts at the block's start tick.
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let old = fixtures.join("pre_8092_sections.fst");
+    let dir = tempfile::tempdir().unwrap();
+    let one = store(&dir, "test_section_repeat_timestamp.vcd");
+    let ranges = blocks(&old);
+    assert!(ranges.len() >= 3, "{ranges:?}");
+    for &(start, end) in &ranges[1..] {
+        for lo in [start, start + 1, (start + end) / 2] {
+            let text = format!("{lo}t:");
+            let mut args = vec!["-s", "tb.clk", "-s", "tb.held", "-s", "tb.count[23:0]"];
+            args.extend(["--columns", "1000", "-t", &text]);
+            assert_eq!(window(&old, &args), window(&one, &args), "{text}");
+        }
+    }
+}
+
+#[test]
 fn window_seeking_matches_a_single_block_store() {
     let dir = tempfile::tempdir().unwrap();
     let mut vcd = String::from(

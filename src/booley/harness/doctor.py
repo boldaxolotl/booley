@@ -31,6 +31,7 @@ from booley.audit import (
     eda_environment,
     resource_policy,
     target_matrix,
+    target_metadata_inspection,
 )
 from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
 from booley.audit.doctor_waivers import warning
@@ -61,23 +62,20 @@ from booley.flows import runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
 from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
-from booley.flows.sim import selftest_overlay
+from booley.flows.sim import selftest_overlay, setup_inspection
 from booley.flows.sim.backends import cocotb_target_checks
-from booley.flows.sim.config import (
-    LITERAL_RUN_CWD_REMEDY,
-    parse_run_cwd_template,
-    resolve_sim_build_timeout_ms,
-    resolve_sim_timeout_ms,
-)
+from booley.flows.sim.config import resolve_sim_build_timeout_ms, resolve_sim_timeout_ms
+from booley.flows.synth import target_arch_inspection
 from booley.flows.target_test_plan_inspection import TargetTestPlanInspectionRequest
 from booley.flows.test_runs import parse_test_selector
-from booley.fusesoc import core_discovery, core_schema, target_sources
+from booley.fusesoc import core_schema
 from booley.harness import (
     doctor_agent_credentials,
     doctor_deep,
     doctor_shared,
     egress_probes,
     host_doctor,
+    layout_preconditions,
     sandbox_git_identity,
     upgrade_cli,
     upgrade_review,
@@ -122,14 +120,7 @@ from booley.runtime.resource_history import DOCTOR_RUN_ENV
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
-from booley.targets.domain import (
-    LINT_EDA_TOOL_FAMILIES,
-    CoreSources,
-    FuseSocError,
-    TargetHandle,
-    TargetInspection,
-    flow_can_drive,
-)
+from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
 from booley.targets.selection import TargetSectionConflictError
 
@@ -188,25 +179,6 @@ _DEEP_FLOW_CHECK_ID = "flow.deep-check"
 _SELFTEST_CHECK_ID = "flow.selftest"
 FailWithId = Callable[..., None]
 Diagnostics = Callable[[DiagnosticReport], None]
-
-
-class _CoreAuditInputs:
-    """Reuse Target source partitions within one core-audit run."""
-
-    def __init__(self, catalog: TargetCatalog, refs: dict[str, TargetHandle]) -> None:
-        self.catalog = catalog
-        self.refs = refs
-        self._inspections: dict[str, TargetInspection] = {}
-
-    def inspection_for(self, name: str) -> TargetInspection:
-        """Return the inspection of the Target enumerated as *name*."""
-        return self.inspection_of(self.refs[name])
-
-    def inspection_of(self, handle: TargetHandle) -> TargetInspection:
-        """Return one Target inspection, reading it once per audit."""
-        if handle.identity not in self._inspections:
-            self._inspections[handle.identity] = self.catalog.inspect(handle)
-        return self._inspections[handle.identity]
 
 
 def _announce_long_check(label: str, expectation: str) -> None:
@@ -463,12 +435,13 @@ def _warn_common_state_in_worktree(
     hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
     if hidden > 0:
         shown += f", and {hidden} more"
+    worktree = quote_arg(str(booley_dir.parent))
     warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
         f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
         "Booley Directory, so these copies are stale",
         f"save anything you still need from these paths, then delete them from {booley_dir}; "
-        "remove a Git worktree under worktrees/ or t3-worktrees/ with `git worktree remove`, "
-        "not by deleting its directory",
+        f"to remove this worktree, run {layout_preconditions.writable_first(worktree)}"
+        f"`git worktree remove {worktree}`, not delete its directory",
     )
 
 
@@ -1478,9 +1451,9 @@ def _check_container_runtime_payload(
         "rebuild sandbox image",
     )
     check(
-        "bwave CLI on PATH is the wrapper (`bwave gui`)",
+        "`bwave gui` runs from PATH",
         ["bwave", "gui", "--help"],
-        "rebuild the sandbox image — its ~/.cargo/bin/bwave shadows the wrapper on PATH",
+        "rebuild the sandbox image — its bwave on PATH has no `gui` command",
     )
     check(
         "booley package in container", ["python3", "-c", "import booley"], "rebuild sandbox image"
@@ -1577,11 +1550,11 @@ def _run_container_tool_checks(
     _container_check("ripgrep", ["rg", "--version"], "rebuild sandbox image")
     # Two distinct things, and an image can have one without the other:
     #   - the native binary, off PATH, which every query/FIFO caller runs;
-    #   - the Python wrapper, the only `bwave` on PATH, which owns the `gui`
-    #     verb. Images built before the binary moved out of ~/.cargo/bin have
-    #     it shadowing the wrapper on PATH, so `bwave gui` fails for a human
-    #     at a shell while the MCP tool (which calls the wrapper directly)
-    #     keeps working — exactly the asymmetry this check makes visible.
+    #   - the `bwave` on PATH, wrapper or native binary, which must answer `gui`.
+    #     Images built before the binary gained `gui` have a `bwave` on PATH
+    #     without it, so `bwave gui` fails for a human at a shell while the MCP
+    #     tool (which calls the wrapper directly) keeps working: exactly the
+    #     asymmetry this check makes visible.
     _check_container_runtime_payload(_container_check, web_policy)
 
     # Conditional: only a project with a Cocotb Target needs
@@ -2083,7 +2056,11 @@ def _run_flow_audit(
                     "each sim run (BOOLEY_* env contract)"
                 )
         if flow_name == "sim":
-            _check_sim_run_cwd(project, _pass, _warn)
+            _diagnostics(
+                setup_inspection.inspect_sim_run_cwd(
+                    setup_inspection.SimRunCwdRequest(project.project_root, project.booley_toml)
+                )
+            )
         targets = _check_doctor_targets(
             project, flow_name, _fail, _skip=_skip, rejected_cores=rejected_cores
         )
@@ -2125,72 +2102,12 @@ def _run_flow_runtime_inspection(
         _diagnostics(runtime_reality.inspect_flow_runtime_reality(request))
 
 
-def _doctor_target_incompatibility(
-    target: str, flow_name: str, handle: TargetHandle
-) -> tuple[str, str] | None:
-    """Return the diagnostic for an invalid Doctor Target/Flow pairing."""
-    if flow_name in handle.drivable_by:
-        return None
-    return (
-        f"Target {target!r} selects incompatible Doctor Flow {flow_name!r} "
-        f"(CAPI2 flow={handle.flow or '?'}, EDA tool={handle.eda_tool or '?'})",
-        f"remove {flow_name!r} from flow_options.booley.doctor or fix the "
-        "Target's `flow` and `flow_options.tool` fields",
-    )
-
-
-def _check_doctor_target_compatibility(root: Path, _pass: Check, _fail: Fail) -> None:
-    """Validate every explicit Doctor Target/Flow pairing."""
-    handles = TargetCatalog.build(root).list(include_rejected=True)
-    selected = 0
-    for handle in handles:
-        for flow_name in handle.doctor_flows:
-            selected += 1
-            failure = _doctor_target_incompatibility(handle.name, flow_name, handle)
-            if failure:
-                _fail(*failure)
-    if selected:
-        _pass(f"Doctor Target matrix valid: {selected} Target/Flow pair(s)")
-    else:
-        _pass("Doctor Target matrix is empty")
-
-
-def _check_sim_target_setup(
-    project: ProjectAudit, inputs: _CoreAuditInputs, _pass: Check, _warn: Check, _fail: Fail
-) -> None:
-    """Run source-backed setup checks for every simulation Target."""
-    for name, ref in sorted(inputs.refs.items()):
-        if not flow_can_drive("sim", ref):
-            continue
-        try:
-            inspection = inputs.inspection_for(name)
-        except FuseSocError:
-            continue  # malformed CAPI2 is already reported by the schema audit
-        explicit = target_sources.explicit_target_sources(project.project_root, ref)
-        inferred = sorted(
-            item.path
-            for item in inspection.inputs
-            if item.file_type.lower() in {"cppsource", "csource"}
-            and "tb" in item.tags
-            and target_sources.canonical_project_path(project.project_root, item.path)
-            not in explicit.tb_files
-        )
-        if inferred:
-            warning_sink(_warn, "sim.harness-untagged", subject=name)(
-                f"sim Target '{name}' untagged C/C++ harness files: {', '.join(inferred)}; add tags:[tb] to their fileset"
-            )
-        if ref.flow != "sim":
-            continue  # preserve legacy setup auditing while still warning on inferred roles
-        _check_sim_target_tb_staging(name, explicit, _pass, _fail)
-
-
 def _enumerate_core_audit_targets(
     root: Path, _pass: Check, _fail: Fail
-) -> tuple[TargetCatalog, dict[str, TargetHandle]] | None:
+) -> dict[str, TargetHandle] | None:
     """Enumerate selectable Targets, reporting structural failures."""
     try:
-        catalog = TargetCatalog.build(root)
-        handles = catalog.list(include_rejected=True)
+        handles = TargetCatalog.build(root).list(include_rejected=True)
     except FuseSocError as exc:
         _fail(f".core enumeration failed: {exc}", "fix the malformed .core")
         return None
@@ -2207,92 +2124,7 @@ def _enumerate_core_audit_targets(
         )
     else:
         _pass(f".core Targets enumerated: {', '.join(sorted(refs))}")
-    return catalog, refs
-
-
-@dataclass(frozen=True)
-class _CoreAuditContext:
-    """Project and reporting sinks shared by one authored-core audit."""
-
-    project: ProjectAudit
-    pass_: Check
-    warn: Check
-    skip: Check
-    fail: Fail
-
-    @property
-    def root(self) -> Path:
-        """Return the audited Project Root."""
-        return self.project.project_root
-
-
-def _check_target_metadata(
-    audit: _CoreAuditContext, refs: dict[str, TargetHandle], diagnostics: Diagnostics
-) -> None:
-    """Check Target declarations that do not need source partitions."""
-    _check_doctor_target_compatibility(audit.root, audit.pass_, audit.fail)
-    _check_synth_recipe_migrations(refs, audit.warn)
-    _check_target_flow_option_defines(audit.root, audit.fail)
-    _check_yosys_targets_have_arch(refs, audit.pass_, audit.warn)
-    diagnostics(
-        cocotb_target_checks.inspect_cocotb_targets(
-            cocotb_target_checks.CocotbTargetRequest(
-                tuple(refs.values()), _load_tests_toml_normalized(audit.project)
-            )
-        )
-    )
-
-
-def _check_target_flow_option_defines(root: Path, _fail: Fail) -> None:
-    """FAIL a Doctor-selected Target whose `flow_options` sets `defines`.
-
-    No Flow applies the key, so it would be silently ignored. Presence is
-    tested rather than truthiness so an empty value is caught too.
-    """
-    from booley.core.boundary import as_dict
-
-    for handle in TargetCatalog.build(root).list(include_rejected=True):
-        if not handle.doctor_flows:
-            continue
-        try:
-            document = core_discovery.read_core(handle.core_file)
-        except FuseSocError:
-            continue  # The owning core audit reports unreadable declarations.
-        targets = as_dict(document.get("targets"), default={}) or {}
-        target = as_dict(targets.get(handle.name), default={}) or {}
-        options = as_dict(target.get("flow_options"), default={}) or {}
-        if "defines" in options:
-            _fail(
-                f"Target {handle.identity!r} sets flow_options.defines, which no Flow applies "
-                f"({handle.core_file.name})",
-                "delete flow_options.defines and declare each define as a vlogdefine "
-                "parameter on the Target",
-            )
-
-
-def _check_synth_recipe_migrations(refs: dict[str, TargetHandle], warn: Check) -> None:
-    """Surface recipe fixes even when Sandbox resolution cannot reach the Flow.
-
-    These advisories leave the Flow's existing rejection and exit code intact.
-    """
-    from booley.core.boundary import as_dict
-    from booley.flows.synth.recipe_migrations import retired_option_message
-
-    for name, ref in sorted(refs.items()):
-        if not flow_can_drive("synth", ref):
-            continue
-        try:
-            document = core_discovery.read_core(ref.core_file)
-        except FuseSocError:
-            continue  # The owning core audit reports unreadable declarations.
-        targets = as_dict(document.get("targets"), default={}) or {}
-        target = as_dict(targets.get(name), default={}) or {}
-        options = as_dict(target.get("flow_options"), default={}) or {}
-        for key in ("timing_engine", "yosys", "openroad"):
-            if key in options:
-                warning_sink(warn, "core.synth-recipe-migration", subject=f"{name}:{key}")(
-                    retired_option_message(key, f"Target {name!r} flow_options")
-                )
+    return refs
 
 
 def _run_core_audit(
@@ -2305,7 +2137,6 @@ def _run_core_audit(
     _diagnostics: Diagnostics,
 ) -> None:
     """Coordinate the structural, security, and metadata core audits."""
-    audit = _CoreAuditContext(project, _pass, _warn, _skip, _fail)
     _diagnostics(
         core_tree_inspection.inspect_core_tree(
             core_tree_inspection.CoreTreeInspectionRequest(
@@ -2313,14 +2144,35 @@ def _run_core_audit(
             )
         )
     )
-    catalog_and_refs = _enumerate_core_audit_targets(audit.root, _pass, _fail)
-    if catalog_and_refs is None:
+    refs = _enumerate_core_audit_targets(project.project_root, _pass, _fail)
+    if refs is None:
         return
-    catalog, refs = catalog_and_refs
     if refs:
-        inputs = _CoreAuditInputs(catalog, refs)
-        _check_target_metadata(audit, refs, _diagnostics)
-        _check_sim_target_setup(audit.project, inputs, audit.pass_, audit.warn, audit.fail)
+        targets = tuple(refs.values())
+        _diagnostics(
+            target_metadata_inspection.inspect_target_metadata(
+                target_metadata_inspection.TargetMetadataInspectionRequest(
+                    project.project_root, targets
+                )
+            )
+        )
+        _diagnostics(
+            target_arch_inspection.inspect_yosys_target_arch(
+                target_arch_inspection.YosysTargetArchRequest(targets)
+            )
+        )
+        _diagnostics(
+            cocotb_target_checks.inspect_cocotb_targets(
+                cocotb_target_checks.CocotbTargetRequest(
+                    targets, _load_tests_toml_normalized(project)
+                )
+            )
+        )
+        _diagnostics(
+            setup_inspection.inspect_sim_target_setup(
+                setup_inspection.SimTargetSetupRequest(project.project_root, targets)
+            )
+        )
         _diagnostics(
             core_repository_hygiene.inspect_core_repository_hygiene(
                 core_repository_hygiene.CoreRepositoryHygieneRequest(project.project_root)
@@ -2337,138 +2189,6 @@ def _run_core_audit(
         )
     )
     _diagnostics(inspect_native_dependencies(_native_dependency_request(project)))
-
-
-def _check_sim_target_tb_staging(
-    name: str, sources: CoreSources, _pass: Check, _fail: Fail
-) -> None:
-    """Fail a sim Target whose staged fileset carries no usable testbench.
-
-    Two shapes of the same defect — a sim Target that cannot produce a
-    verdict, caught at setup time instead of as a runtime error blamed on
-    the design:
-
-    - files staged but none tagged ``tags:[tb]``: Source
-      Isolation would mis-classify the TB as RTL (the Mutation Flow would
-      mutate it).
-    - ZERO files staged at all: the untagged-TB predicate needs RTL files to
-      fire, so a sim Target whose filesets list stages nothing (e.g. the tb
-      fileset dropped from ``filesets:``) slipped past it and died at run
-      time with a toplevel-not-found error pointing at the design.
-    """
-    if sources.rtl_source_files and not sources.tb_files:
-        _fail(
-            f"sim Target '{name}' has files but none tagged tags:[tb]",
-            "tag the testbench fileset tags:[tb] so Source Isolation can partition RTL vs TB",
-        )
-    elif not sources.tb_files:
-        _fail(
-            f"sim Target '{name}' stages zero files — no testbench "
-            "(or design) ever reaches the simulator",
-            "list the rtl + tb filesets in the Target's filesets: "
-            "entry (the tb fileset tagged tags:[tb])",
-        )
-    else:
-        _pass(f"sim Target '{name}' TB fileset tagged")
-
-
-def _check_yosys_targets_have_arch(refs: dict, _pass: Check, _warn: Check) -> None:
-    """Warn when a Yosys synth Target omits the mandatory ``flow_options.arch``.
-
-    edalize's Yosys backend requires an ``arch`` option (it selects the
-    ``synth_<arch>`` pass); a ``.core`` that drops it is valid CAPI2 and passes
-    enumeration, then fails only at ``--deep`` resolution with the opaque
-    ``yosys requires tool option 'arch'``. A warn (not fail): the ``.core`` is
-    structurally sound and Booley's own synth script overrides the pass, but the
-    field must be present for edalize to configure. Reads flow_options host-side.
-    """
-    yosys_targets = [
-        (name, ref)
-        for name, ref in sorted(refs.items())
-        if (ref.eda_tool or "").lower() == "yosys"
-    ]
-    if not yosys_targets:
-        return
-    for name, ref in yosys_targets:
-        try:
-            doc = core_discovery.read_core(ref.core_file)
-        except FuseSocError:
-            continue
-        arch = core_discovery.core_target_flow_option(doc, name, "arch")
-        if arch:
-            _pass(f"synth Target '{name}' (yosys) declares flow_options.arch")
-        else:
-            warning_sink(_warn, "core.yosys-arch-missing", subject=name)(
-                f"synth Target '{name}' (yosys) has no flow_options.arch — "
-                "edalize's yosys backend requires it and --deep resolution will "
-                "fail with \"yosys requires tool option 'arch'\"; add e.g. "
-                "flow_options: {tool: yosys, arch: xilinx}"
-            )
-
-
-def _git_output(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str] | None:
-    """Run one read-only git command; None when git is missing or times out."""
-    try:
-        return subprocess.run(
-            ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=15, check=False
-        )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return None
-
-
-def _literal_sim_run_cwd(project: ProjectAudit) -> str | None:
-    """Return the configured literal sim ``run_cwd``; None when unset, ``.``, or templated."""
-    flows = project.booley_toml.get("flows", {})
-    sim = config_section(flows, "sim") if isinstance(flows, dict) else {}
-    configured = str(sim.get("run_cwd") or ".")
-    if configured == ".":
-        return None
-    try:
-        # Templated values are Booley-owned; an invalid template is rejected by planning.
-        return None if parse_run_cwd_template(configured) else configured
-    except ValueError:
-        return None
-
-
-def _check_sim_run_cwd(project: ProjectAudit, _pass: Check, _warn: Check) -> None:
-    """Warn when a literal ``[flows.sim].run_cwd`` will be missing at run time.
-
-    Booley never creates a literal ``run_cwd`` (docs/user/FLOW-SIM.md), so it must
-    exist in every checkout and Goal worktree. That means a real directory that
-    holds at least one *committed* file: an empty directory, a gitignored one, or
-    one whose placeholder is only staged vanishes in a fresh checkout. Unset,
-    ``.``, and templated values (Booley-owned) are not checked.
-    """
-    configured = _literal_sim_run_cwd(project)
-    if configured is None:
-        return
-    from booley.flows.sim.execution import literal_run_cwd_problem
-
-    path = (project.project_root / configured).absolute()
-    problem = literal_run_cwd_problem(project.project_root)
-    if problem is not None:
-        warning_sink(_warn, "sim.run-cwd-missing", subject=configured)(
-            problem, LITERAL_RUN_CWD_REMEDY
-        )
-        return
-    if not path.resolve().is_relative_to(project.project_root.resolve()):
-        _pass(f"sim run_cwd {configured} is outside the checkout (shared by every worktree)")
-        return
-    inside = _git_output(["rev-parse", "--is-inside-work-tree"], path)
-    if inside is None or inside.returncode != 0:
-        return  # not in a repository: tracking is unknowable, stay quiet
-    # The committed tree (not the index): a staged-only placeholder does not count.
-    # git resolves the innermost repository that owns the directory.
-    tree = _git_output(["ls-tree", "-r", "--name-only", "HEAD", "--", "."], path)
-    if tree is None or tree.returncode != 0 or not tree.stdout.strip():
-        warning_sink(_warn, "sim.run-cwd-untracked", subject=configured)(
-            f"sim run_cwd {configured} exists but contains no committed file "
-            "(gitignored, untracked, or only staged), so it will be missing in a "
-            "fresh checkout or worktree",
-            LITERAL_RUN_CWD_REMEDY,
-        )
-        return
-    _pass(f"sim run_cwd {configured} is committed")
 
 
 def _load_tests_toml_normalized(project: ProjectAudit) -> dict[str, dict]:
@@ -3527,7 +3247,9 @@ def _check_doctor_targets(
         except FuseSocError as exc:
             _fail(f"{flow_name} Doctor Target {target!r} does not resolve: {exc}", "fix the .core")
             continue
-        failure = _doctor_target_incompatibility(target, flow_name, handle)
+        failure = target_metadata_inspection.doctor_target_incompatibility(
+            target, flow_name, handle
+        )
         if failure:
             _fail(*failure)
             continue

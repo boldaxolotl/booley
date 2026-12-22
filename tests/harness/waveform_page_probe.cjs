@@ -164,7 +164,7 @@ function makeEl(tag, hidden, id = '') {
 
 const staticIds = new Set([
   'wave-header', 'wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor',
-  'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
+  'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status', 'wave-marker-times',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
   'wave-names-splitter', 'wave-values-splitter',
@@ -186,7 +186,7 @@ controlsEl.className = 'wave-controls';
 for (const id of ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view']) mainEl.appendChild(byId(id));
 for (const id of ['wave-zoom-in', 'wave-zoom-out', 'wave-fit']) controlsEl.appendChild(byId(id));
 for (const id of ['wave-trace', 'wave-trace-copy']) byId('wave-header').appendChild(byId(id));
-for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(byId(id));
+for (const id of ['wave-range', 'wave-cursor', 'wave-marker-times']) byId('wave-view').appendChild(byId(id));
 byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
@@ -384,6 +384,8 @@ const snap = () => ({
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
   cursorTitle: byId('wave-cursor').title,
+  markerTimes: byId('wave-marker-times').children.map((c) => ({ text: c.textContent, title: c.title })),
+  markerMenu: els['wave-marker-menu'] ? { hidden: els['wave-marker-menu'].hidden, items: els['wave-marker-menu'].children.map((c) => c.textContent) } : null,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,
@@ -400,6 +402,8 @@ const snap = () => ({
   headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  zoomBand: els['wave-zoom-band'] ? { hidden: els['wave-zoom-band'].hidden, left: els['wave-zoom-band'].style.left, width: els['wave-zoom-band'].style.width } : null,
+  zoomReadout: els['wave-zoom-readout'] ? { hidden: els['wave-zoom-readout'].hidden, text: els['wave-zoom-readout'].textContent } : null,
   tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
@@ -481,6 +485,11 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       emitDoc('click', { target: rowName(index), ...keys });
     } else if (s.contextRow !== undefined) {
       emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
+    } else if (s.contextCanvas !== undefined) {
+      emitDoc('contextmenu', { target: canvas, clientX: s.contextCanvas.x, clientY: s.contextCanvas.y });
+    } else if (s.clickMenuItem !== undefined) {
+      const item = (els['wave-marker-menu']?.children || []).find((b) => b.textContent === s.clickMenuItem);
+      if (item) { item._emit('click', { preventDefault() {} }); emitDoc('click', { target: item }); }
     } else if (s.clickEmpty) {
       emitDoc('click', { target: mainEl });
     } else if (s.hover !== undefined) {
@@ -488,20 +497,24 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     } else if (s.leave !== undefined) {
       canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
-      emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+      const at = { clientX: s.clickCanvas.x, clientY: s.clickCanvas.y, shiftKey: Boolean(s.clickCanvas.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, ...at, preventDefault() {} });
+      emitWin('pointerup', { button: 0, pointerId: 1, ...at });
       emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
-      const d = s.drag;
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
-      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x });
+      const d = s.drag, keys = { clientY: d.y ?? d.fromY, shiftKey: Boolean(d.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, ...keys, preventDefault() {} });
+      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x, ...keys });
       if (d.loseCapture) {
         canvas._emit('lostpointercapture', { pointerId: 1 });
       } else {
         const upX = d.releaseOutside ? d.toX + 200 : d.toX;
-        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
+        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX, ...keys });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.pointer !== undefined) {
+      const { type, x, y, shiftKey } = s.pointer, evt = { button: 0, pointerId: 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
+      if (type === 'down') canvas._emit('pointerdown', evt); else emitWin(type === 'up' ? 'pointerup' : 'pointermove', evt);
     } else if (s.splitter !== undefined) {
       byId(s.splitter.id)._emit('pointerdown', { button: 0, pointerId: 1, clientX: 0, preventDefault() {} });
       for (const x of s.splitter.moves) emitWin('pointermove', { pointerId: 1, clientX: x });

@@ -280,7 +280,9 @@ Inside the Waveform Viewer:
 - **Shortcuts:** press `?` or click **?** in the header to list the viewer's
   keys and mouse gestures.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
-  `-`, `0`, and `f` keys.
+  `-`, `0`, and `f` keys. To zoom to a time interval, drag across the time
+  ruler, or hold `Shift` and drag across the waveform; `Escape` cancels the
+  drag.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
@@ -289,12 +291,17 @@ Inside the Waveform Viewer:
   `,` for its previous one, or right-click and choose **Next edge** or
   **Previous edge**. The Cursor moves from where it is (or from the window's
   edge when none is placed), and the view pans when the change is off screen.
+- **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
+  `M2`, and so on. Drag a marker's flag above the waves to move it, or
+  right-click the flag and choose **Remove Marker**. With the cursor placed,
+  the bar under the waves shows each marker's time from the cursor; hover
+  one for the exact tick difference.
 - **Resize columns:** drag the borders between the signal names, the Value
   column, and the waveform. The viewer remembers the widths in this browser.
 - **Add or remove signals:** click a signal in the **Signals** panel.
-- **Share the view:** after any zoom, pan, cursor, or signal change, **View
-  changed** in the header opens the view as it is now; the copy button beside
-  it copies its link to share.
+- **Share the view:** after any zoom, pan, cursor, marker, or signal change,
+  **View changed** in the header opens the view as it is now; the copy button
+  beside it copies its link to share.
 - **Remove rows:** click a row name to select it (`Shift`-click for a range,
   `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
   `Backspace`, or right-click and choose **Remove**. `Escape` clears the
@@ -346,7 +353,10 @@ main checkout.
 
 Deleting the last thread that uses a worktree in Booley UI deletes the
 worktree. To remove one made with Git, run `git worktree remove <worktree>`
-from the main checkout or another worktree.
+from the main checkout or another worktree. On Linux and macOS, run
+`chmod -R u+w <worktree>` first if the worktree holds a build a Simulation
+Record kept: that build is read-only, and the removal stops halfway with
+"Permission denied".
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
 and build trees kept in it, and uncommitted edits in its Booley Directory. Its

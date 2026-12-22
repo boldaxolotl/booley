@@ -5,8 +5,9 @@ Open the URL in Booley UI's preview panel; it is served inside the Sandbox and
 cannot open in a host browser tab. To change what is shown, repeat the full
 selection.
 
-`gui` is a command of the Booley wrapper, not of the native binary. Run
-`bwave gui --help` for the full flag list.
+The native binary hands `gui` and its arguments to Booley's Waveform Viewer
+helper, so `gui` needs Booley installed. Run `bwave gui --help` for the full
+flag list.
 
 ## Target resolution
 
