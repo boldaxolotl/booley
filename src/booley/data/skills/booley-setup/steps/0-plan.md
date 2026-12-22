@@ -96,9 +96,55 @@ item is a command you already know and priced, it is Green. A red flow doesn't
 sink the project: plan the green or yellow flows the user wants. Only an
 all-flows red means Booley isn't a fit for this IP yet.
 
-### Prior Booley footprint (check this first)
+### Start from the scan (run this first)
 
-Before gathering anything else, find out whether someone has already pointed
+From the Project Root, run `booley setup scan` before any other probe, ahead
+of every hand exploration of the repository. It reads the Git repository's own
+files, writes nothing, and prints one JSON object of candidates, each with the
+file and line it came from. Do not save it to a file (this step's only write is
+the plan). When the output is long, read it one key at a time: counts and
+distinct `tool` or `flavor` values first.
+
+Start every determinant below from its candidates and cite their `path:line` as
+evidence. Explore by hand only to settle what the scan leaves ambiguous (several
+candidates, a candidate that may be inert) or does not cover. The scan reports
+what files say and never picks: a candidate is evidence to weigh, not a
+decision. If the command exits 2 (not a Git repository) or is unavailable,
+record the error line in §1 and work the determinants by hand.
+
+| Scan key | Seeds |
+| --- | --- |
+| `hdl_sources` | HDL language (`.vhd`/`.vhdl` counts beside `.sv`/`.v`), design scale (file count) |
+| `eda_tools`, `native_synthesis` | Current EDA tools, the synthesis determinants, commercial EDA |
+| `testbenches`, `sentinels` | Testbench style, sentinel candidates (row 5) |
+| `toplevels` | Toplevel candidates (row 3), the start of the non-scalar-ports read |
+| `cores`, `unreadable_cores`, `filelists`, `include_dirs` | Repository shape, row 2, the prior-footprint `<axis>_<subject>` Target check |
+| `submodules` | Git submodules |
+| `firmware` | Compiled software artifacts (row 8) |
+| `python_requirements` | Sandbox image Python pins (row 7) |
+
+`skipped` and `unreadable_cores` list files the scan could not read: read the
+ones a determinant needs by hand. Still by hand, because the scan does not cover
+them: symlinks (`find . -type l`), `provider:` blocks and YAML-anchor filesets
+in a `.core`, the exception wording of sentinel category 3, category 4, and how
+often the pass sentinel prints, the port shapes of the chosen toplevel,
+submodule state (`git submodule status`), LOC, encrypted or PDK-locked IP,
+license reachability, and sorting `eda_tools` hits into flow scripts, inert
+content, and source-mutating helpers.
+
+**Which `refs/` to load.** The scan's candidates decide, per the `SKILL.md`
+table: `../refs/cocotb.md` when `testbenches` has a `cocotb` item;
+`../refs/synth.md` when `native_synthesis` is non-empty or a
+`cores[].targets[]` item's `tool` is `yosys`, `openroad`, or `vivado`;
+`../refs/commercial-eda.md` when `eda_tools` names `vivado`, `synth_design`,
+or `synth_ip`, or a `cores[].targets[]` item's `tool` is `vivado`;
+`../refs/firmware-builds.md` when `firmware` is non-empty. A flow that Part A's
+hand reading finds (a CI job the scan does not open) and the user's answers
+(row 4 `cocotb`, an `fpga` opt-in) still add a ref.
+
+### Prior Booley footprint (check this next)
+
+Before the determinants, find out whether someone has already pointed
 Booley at this repo — a second setup that assumes a blank slate silently
 overwrites the first one's decisions.
 
@@ -111,12 +157,12 @@ Sandbox specification, no inner git repo (so `.booley/` shows as untracked until
 Step 4 commits it), and one generated block in `.git/info/exclude` under
 `# Booley (generated; local, uncommitted)`.
 
-Tell-tales of a **prior setup** are therefore only things init never writes:
-any actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`,
-`[flows]`, or `[agent]` block), a `.booley/common/docker/` dir, a
-`.booley/config/AGENTS.md` (and its second exclude block,
-`# Booley guidance links` → `/AGENTS.md`, `/CLAUDE.md`), an existing
-`SETUP-PLAN.md`, `<axis>_<subject>` targets in a `.core`, or a **tracked**
+Tell-tales of a **prior setup** are therefore only things init never writes: any
+actual key in `booley.toml`/`tests.toml` (a `[sandbox].image`, `[flows]`, or
+`[agent]` block), a `.booley/common/docker/` dir, a `.booley/config/AGENTS.md`
+(and its second exclude block, `# Booley guidance links` → `/AGENTS.md`,
+`/CLAUDE.md`), an existing `SETUP-PLAN.md`, `<axis>_<subject>` targets in a
+`.core` (the scan's `cores[].targets[].name`), or a **tracked**
 `SETUP-REPORT.md` at the Project Root. Then branch:
 
 **Apply every branch that matches** (a repo can be a hand-set knob *and* a
@@ -148,9 +194,10 @@ tracked artifact); only the first short-circuits the rest.
   Step 6 overwrites.
 - **Placeholders only** — the normal path; carry on.
 
-**Probing rules.** Everything in this step is host-side and read-only:
-`rg --files` inventories, reading docs/CI/Makefiles/filelists, `find . -type l`,
-counting `.core` files, license-daemon reachability. You may NOT yet run EDA
+**Probing rules.** Everything in this step is host-side and read-only. The
+inventory starts from the scan; the hand probes that remain are for what it
+leaves open: `rg --files` inventories, reading docs/CI/Makefiles/filelists,
+`find . -type l`, license-daemon reachability. You may NOT yet run EDA
 tools in the sandbox, resolve targets through real `fusesoc`, or write any file
 outside `.booley/common/SETUP-PLAN.md`. Where only an in-sandbox probe would
 settle a question, record the decision at its honest confidence and add the
@@ -163,22 +210,23 @@ Work through every determinant below. Each is both a feasibility input and a
 seed for a decision-sheet row in Part B; record the evidence (file paths,
 script lines) as you go.
 
-- **HDL language.** SystemVerilog and Verilog work with the built-in engines
-  (`sv2v` ships in the sandbox to convert SV→Verilog where an EDA tool needs
-  it). *SV/Verilog only* is green. *VHDL-only, or genuinely **mixed**-language*
-  (SV and VHDL parts that must elaborate together) is red: no built-in engine
-  reads VHDL. A *twin-language* repo (an SV tree **and** an independent VHDL
-  tree of the *same* unit, often with a GHDL flow of its own) is **not** mixed
-  and **not** red: plan the SV twin and record an explicit **scope-exclusion
-  row** in Part B ("`vhdl/` is out of scope: no Target references it, no VHDL
-  engine is in the matrix, and nothing is lost because the twin implements the
-  same design"). Verify the twin claim first (same module names, same test
-  vectors); a VHDL tree that is a *different* unit the repo needs is red.
-  Generator-based designs (Chisel, SpinalHDL, Amaranth/Migen, HLS) are feasible
-  only if the emitted Verilog is captured as the design source, with the
-  generator run by the post-setup hook (per checkout) or `pre_run_commands`
-  (per test).
-- **Current EDA tools.** Whatever the repo uses today (visible in its Makefiles,
+- **HDL language.** Start from `hdl_sources`. SystemVerilog and Verilog work
+  with the built-in engines (`sv2v` ships in the sandbox to convert SV→Verilog
+  where an EDA tool needs it). *SV/Verilog only* is green. *VHDL-only, or
+  genuinely **mixed**-language* (SV and VHDL parts that must elaborate together)
+  is red: no built-in engine reads VHDL. A *twin-language* repo (an SV tree
+  **and** an independent VHDL tree of the *same* unit, often with a GHDL flow of
+  its own) is **not** mixed and **not** red: plan the SV twin and record an
+  explicit **scope-exclusion row** in Part B ("`vhdl/` is out of scope: no
+  Target references it, no VHDL engine is in the matrix, and nothing is lost
+  because the twin implements the same design"). Verify the twin claim first
+  (same module names, same test vectors); a VHDL tree that is a *different* unit
+  the repo needs is red. Generator-based designs (Chisel, SpinalHDL,
+  Amaranth/Migen, HLS) are feasible only if the emitted Verilog is captured as
+  the design source, with the generator run by the post-setup hook (per
+  checkout) or `pre_run_commands` (per test).
+- **Current EDA tools.** Start from `eda_tools` and `native_synthesis`.
+  Whatever the repo uses today (visible in its Makefiles,
   `*.f` file lists, `scripts/`/`flow/` directories, TCL, and CI configs) maps
   onto the supported EDA tools matrix (`/booley-docs/SUPPORTED-EDA-TOOLS.md`); a
   tool outside it (Xcelium, VCS, Questa/ModelSim, Design Compiler/Genus,
@@ -198,25 +246,27 @@ script lines) as you go.
   work the determinants in `../refs/synth.md` → Step 0 before rating those
   flows; a later opt-in reruns them. Its physical-library Red rule still shapes
   the verdict.
-- **Testbench style.** Booley scores a simulation by matching a stdout sentinel.
-  A self-checking SV/Verilog testbench that prints a clear pass/fail line is
-  green: its wording becomes config in Step 2. UVM is fine as long as it prints
-  a pass/fail line. A **cocotb** (Python) testbench is also green: read
-  `../refs/cocotb.md` → Step 0 (verdicts come from `results.xml`, not
-  sentinels). A *Makefile-orchestrated* sim usually reduces to a `.core` (the
-  RTL/TB filelists) plus `pre_run_commands` (the per-test firmware/vector build
-  the Makefile did before the sim). A directed testbench with no self-check has
-  nothing to score until a sentinel is added. **Sentinel archaeology applies to
-  SV/UVM testbenches only** (a Cocotb Target scores from `results.xml`; see
-  `../refs/cocotb.md`). For an SV TB, work the source **now**: every wrinkle
-  below reads as INCONCLUSIVE, or worse as a false PASS, at the first real run.
-  Booley scans **stdout**, so a TB that writes its verdict only to a log file
-  via `$fwrite` (Ibex does) needs a project-owned adapter, wrapper, or monitor
-  that relays the verdict; treat vendored and upstream sources as preserved
-  inputs, and edit one only with the user's explicit approval. Don't assume a
-  tidy `PASSED` exists (biRISC-V signals success with a final `10. Comparision`
-  line). Enumerate **four** categories from the TB source, never by grepping for
-  "pass":
+- **Testbench style.** Start from `testbenches` and `sentinels`; the scan lists
+  string literals naming pass, fail, or timeout, so the exception wording of
+  category 3, category 4, and the repeat count still come from the TB source.
+  Booley scores a simulation by matching a stdout sentinel. A self-checking
+  SV/Verilog testbench that prints a clear pass/fail line is green: its wording
+  becomes config in Step 2. UVM is fine as long as it prints a pass/fail line. A
+  **cocotb** (Python) testbench is also green: read `../refs/cocotb.md` → Step 0
+  (verdicts come from `results.xml`, not sentinels). A *Makefile-orchestrated*
+  sim usually reduces to a `.core` (the RTL/TB filelists) plus
+  `pre_run_commands` (the per-test firmware/vector build the Makefile did before
+  the sim). A directed testbench with no self-check has nothing to score until a
+  sentinel is added. **Sentinel archaeology applies to SV/UVM testbenches only**
+  (a Cocotb Target scores from `results.xml`; see `../refs/cocotb.md`). For an
+  SV TB, work the source **now**: every wrinkle below reads as INCONCLUSIVE, or
+  worse as a false PASS, at the first real run. Booley scans **stdout**, so a TB
+  that writes its verdict only to a log file via `$fwrite` (Ibex does) needs a
+  project-owned adapter, wrapper, or monitor that relays the verdict; treat
+  vendored and upstream sources as preserved inputs, and edit one only with the
+  user's explicit approval. Don't assume a tidy `PASSED` exists (biRISC-V
+  signals success with a final `10. Comparision` line). Enumerate **four**
+  categories from the TB source, never by grepping for "pass":
   1. **pass** wording;
   2. **fail** wording (assertion/mismatch/error);
   3. **exception / timeout** wording (watchdog fired, `$fatal`, max-cycles);
@@ -250,17 +300,18 @@ script lines) as you go.
     `flow_options.frontend: slang` as the fallback) reads and lowers it. Record
     the row at `medium` confidence with the check attached; only a failed check
     brings a wrapper or the slang frontend into play, under the deviation rule.
-- **Compiled software artifacts.** Does the testbench need pre-built software to
-  run — a firmware `.hex`/`.bin`, a `$readmemh` memory image, other
-  toolchain-generated inputs? This is the single biggest hurdle when porting a
-  **CPU core**: the TB boots a program the repo expects you to compile. Look for
-  the tell-tales: a `$readmemh`/`$readmemb` in the TB, a `firmware/`, `sw/`,
-  `fw/`, or `tests/` dir with `.c`/`.S`/`.asm` sources, a `Makefile` target that
-  emits `.hex`/`.mem`/`.bin`, or a cross-compiler prefix (`riscv*-`,
-  `arm-none-eabi-`, …) in the build scripts. If found, this is a **required
-  toolchain**, not a data file: read `../refs/firmware-builds.md` → Step 0
-  before planning it (build on demand, never vendor a prebuilt blob).
-- **Repository shape.** Three topology traps are worth ten minutes before any
+- **Compiled software artifacts.** Start from `firmware`. Does the testbench
+  need pre-built software to run — a firmware `.hex`/`.bin`, a `$readmemh`
+  memory image, other toolchain-generated inputs? This is the single biggest
+  hurdle when porting a **CPU core**: the TB boots a program the repo expects
+  you to compile. Look for the tell-tales: a `$readmemh`/`$readmemb` in the TB,
+  a `firmware/`, `sw/`, `fw/`, or `tests/` dir with `.c`/`.S`/`.asm` sources, a
+  `Makefile` target that emits `.hex`/`.mem`/`.bin`, or a cross-compiler prefix
+  (`riscv*-`, `arm-none-eabi-`, …) in the build scripts. If found, this is a
+  **required toolchain**, not a data file: read `../refs/firmware-builds.md` →
+  Step 0 before planning it (build on demand, never vendor a prebuilt blob).
+- **Repository shape.** Start from `cores`, then `find . -type l` (the scan
+  reads no symlink). Three topology traps are worth ten minutes before any
   config is planned. *Self-referential symlinks* make the tree infinitely
   recursive for walkers that follow them: run `find . -type l` early.
   *FuseSoC multi-core repos*: count the `.core` files and duplicate target names
@@ -286,7 +337,8 @@ script lines) as you go.
   it with `Illegal character in core name`. `--cores-root` is a *global* flag
   and must come **before** `run`. This raw check is for an in-tree `.core`
   (`<dir>` is the Project Root).
-- **Git submodules.** Run `git submodule status`. If it lists any, add a
+- **Git submodules.** Start from `submodules`; when it lists any, run
+  `git submodule status`. If it lists any, add a
   decision row: every selected submodule must be **present, clean, non-shallow,
   and contain its pinned commit objects** before any worktree work (host-side
   `git submodule update --init --recursive`), `[submodules].paths` is needed
@@ -330,20 +382,34 @@ fpga left out (Vivado present but untargeted)") and surface it in the final
 report: configuring an unwanted flow is cheap to drop, silently skipping a
 wanted one is the failure this fallback avoids.
 
-**No native synthesis flow (row 1).** A native synthesis flow is an ASIC or
-FPGA synthesis script, Makefile or CI target, or TCL flow that the repository's
-build references. When the repository has none that works, the default for
-`synth` and `fpga` is disabled (`enabled = false`), even when Part A rates them
-Green. This overrides the unattended fallback above.
-Interactive: recommend disabled, give that reason, and let the user opt in.
-Unattended: disable both, star row 1 `review` for them, and list them in the
-final summary. With both disabled, rows 10, 10a, and 23 and row 13's synthesis
-calibration resolve `evidence-forced: not applicable`, and Step 4 skips memory
-calibration. An explicit opt-in, either an interactive answer or a hand-set
-`[flows.synth]` or `[flows.fpga]` table that does not disable the Flow,
-configures synthesis as usual.
+**No native synthesis flow (row 1).** A native synthesis flow is an ASIC or FPGA
+synthesis script, Makefile or CI target, or TCL flow that the repository's build
+references. When the repository has none that works, the default for `synth` and
+`fpga` is disabled (`enabled = false`), even when Part A rates them Green. This
+overrides the unattended fallback above. Interactive: recommend disabled, give
+that reason, and let the user opt in. Unattended: disable both, star row 1
+`review` for them, and list them in the final summary. With both disabled, rows
+10, 10a, and 23 and row 13's synthesis calibration are left out of the plan, and
+Step 4 skips memory calibration. An explicit opt-in, either an interactive
+answer or a hand-set `[flows.synth]` or `[flows.fpga]` table that does not
+disable the Flow, configures synthesis as usual.
 
 ## Part B — Decision sheet
+
+**Triggered rows.** Rows 8, 10, 10a, 14, and 23 (with the Tech Cell Replacement
+subsection) are triggered rows: write one only when its trigger holds, and
+otherwise leave it out of the plan. Every later Step reads an absent triggered
+row as not applicable. The triggers:
+
+- *Synthesis* (rows 10, 10a, 23, the subsection, and row 13's synthesis
+  calibration): row 1 enables `synth` or `fpga`.
+- *Commercial EDA* (row 14): the scan's `eda_tools` names `vivado`,
+  `synth_design`, or `synth_ip`; a `cores[].targets[]` item's `tool` is
+  `vivado`; Part A finds another commercial-EDA flow by hand; or row 1 enables
+  `fpga` (a user request or a hand-set `[flows.fpga]` table).
+- *Built inputs* (row 8): the scan's `firmware` is non-empty, or Part A finds a
+  test input built from source or staged data (vectors, a Pre-Sim Commands
+  build).
 
 Turn the evidence into decisions. Every row carries: **decision · proposed
 value · resolution mode · confidence (high/medium/low) · evidence (file paths /
@@ -434,11 +500,11 @@ separate columns (see "How a row resolves"). The standard checklist:
    hidden.
 10. **Constraints** — an SDC per synth Target, an XDC for FPGA; never authored,
     generated, or guessed by a Developer Agent. With `synth` and `fpga` disabled
-    (row 1, "No native synthesis flow") this row is not applicable; otherwise
+    (row 1, "No native synthesis flow") leave this row out; otherwise
     resolve it per `../refs/synth.md` → Step 0.
 10a. **Memory implementation** — classify every memory candidate of each enabled
     ASIC synthesis Target per `../refs/synth.md` → Step 0;
-    `evidence-forced: not applicable` with synthesis disabled.
+    leave the row out with synthesis disabled.
 11. **Lint Targets** — recommend two by default: a Verilator lint Target with
     `verilator_options: [-Wall]` and a Verible style lint Target
     (`flow_options: {tool: verible}`). The user can decline either; record each
@@ -488,7 +554,7 @@ separate columns (see "How a row resolves"). The standard checklist:
     user intends to bill.
 23. **Tech Cell Replacement** — with synthesis enabled, one Project-wide mapping
     and the plan subsection described in `../refs/synth.md` → Step 0; with
-    synthesis disabled, `evidence-forced: not applicable` and no subsection.
+    synthesis disabled, leave out the row and the subsection.
 
 Then add the **repo-specific rows**, numbering on from 24 — everything Part A
 surfaced that the standard list doesn't name: generator steps, **git
@@ -557,8 +623,8 @@ Format every question like this:
 Stop only when the frontier is empty and no row remains silently assumed: every
 row is `evidence-forced`, `pre-set`, `user-confirmed`, or `inferred` at stated
 high or medium confidence (low-confidence rows never land in the defaults
-block). Summarize the resulting shared understanding and ask the user to confirm
-it; do not write the plan or move to Part D before that confirmation.
+block). When the frontier is empty, go straight to Part D; do not ask for a
+separate confirmation of the shared understanding.
 
 ## Part D — Write the plan and get approval
 
@@ -568,19 +634,28 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 - **Header** — write `- **Report:** true | false` next to `- **Mode:**`.
 - **§1 Feasibility** — the per-flow verdict table + determinant evidence.
 - **§2 Decision sheet** — plain label first, with each Booley term explained
-  in plain English on first use. Split the finished rows into
-  **Decisions you made** (`user-confirmed`, and unattended `review` rows),
-  **Defaults accepted** (defaults-block rows, `inferred`), and
-  **Settled by your repo or existing config** (`evidence-forced`, `pre-set`).
-  Use those three `###` headings, the same nine columns, and global numbering;
-  repo-specific rows also need a plain label, explanation, and internal key.
+  in plain English on first use. Core rows (1-7 without 6a, and 19)
+  and any triggered rows are table rows with the nine columns, split into
+  **Decisions you made** (`user-confirmed`, `inferred`, and unattended `review`
+  rows) and **Settled by your repo or existing config** (`evidence-forced`,
+  `pre-set`). The defaults-block rows (6a, 9, 11, 12, 13, 15, 17, 18) go under
+  **Defaults accepted** as one line each (row number, plain label, value,
+  resolution, confidence, one-line evidence) while `inferred` without a star.
+  A defaults row with any other resolution moves to the table group its
+  resolution names. Put each group under its own `###` heading (the template
+  already has **Defaults accepted**) with global numbering; repo-specific rows
+  also need a plain label, explanation, and internal key.
   Include the execution-time checks list.
 - **§3 Approval & deviations** — the approval record; the deviation log starts
   empty and is appended by execution steps.
 
-**Interactive:** show the user the complete plan and ask for exactly one action:
-`approve`, `edit`, or `cancel` (default `cancel` on ambiguity). On `approve`,
-set `status: approved` and continue to execution. **Unattended:** set
+**Interactive:** lead with a short plain-English summary of the shared
+understanding, then show the complete plan and ask for exactly one action:
+`approve`, `edit`, or `cancel` (default `cancel` on ambiguity). This is the
+one gate. `edit` names what to change: apply it (returning to Part C for any
+row it reopens), rewrite the plan, and ask the same single question again.
+`cancel` leaves `status: draft` and stops. On `approve`, set
+`status: approved` and continue to execution. **Unattended:** set
 `status: auto-approved`, leave the `review`-flagged rows in place, and continue;
 do not stall. The approval line records the contract: auto-approved, `N` rows
 starred `review` for the user to audit, the rest `evidence-forced`, `pre-set`,
