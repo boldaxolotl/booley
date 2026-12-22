@@ -121,8 +121,9 @@ pub struct ColumnCache {
     pub(super) stored: usize,
     fst: crate::fst::FstBacking,
     clock_analysis: std::sync::OnceLock<crate::clock::ClockAnalysis>,
-    /// Store-wide common scope (`TOP.tb.`), computed once for `-s` matching.
-    scope_prefix: std::sync::OnceLock<String>,
+    /// Store-wide common scope (`TOP.tb.`) and full names, computed once for
+    /// `-s` matching.
+    pattern_scope: std::sync::OnceLock<crate::signal::PatternScope>,
 }
 
 pub(super) struct SignalSelection {
@@ -218,7 +219,7 @@ impl ColumnCache {
 
     /// The pattern's select as written and the slice rows it asks for.
     fn plan_slices(&self, pattern: &str) -> Result<(String, Vec<(String, SliceOf)>), String> {
-        let matchers = compile_patterns(&[pattern.to_string()], self.scope_prefix())?;
+        let matchers = compile_patterns(&[pattern.to_string()], self.pattern_scope())?;
         let select = matchers[0].select().map(|s| s.text()).unwrap_or_default();
         let rows = crate::slice::plan(&self.signals[..self.stored], &matchers[0], pattern)?;
         Ok((select, rows))
@@ -271,16 +272,20 @@ impl ColumnCache {
             scopes,
             fst: backing,
             clock_analysis: std::sync::OnceLock::new(),
-            scope_prefix: std::sync::OnceLock::new(),
+            pattern_scope: std::sync::OnceLock::new(),
         }
     }
 
     /// The deepest scope shared by every signal (trailing `.`, or empty).
     /// `-s` globs also match relative to it: these are the names `list` prints.
     pub fn scope_prefix(&self) -> &str {
-        self.scope_prefix.get_or_init(|| {
-            let names: Vec<String> = self.signals.iter().map(|s| s.name.clone()).collect();
-            crate::signal::common_scope_prefix(&names)
+        self.pattern_scope().prefix()
+    }
+
+    /// The scope and full names `-s` patterns compile against.
+    pub fn pattern_scope(&self) -> &crate::signal::PatternScope {
+        self.pattern_scope.get_or_init(|| {
+            crate::signal::PatternScope::new(self.signals.iter().map(|s| s.name.as_str()))
         })
     }
 
@@ -322,7 +327,7 @@ impl ColumnCache {
 
     /// Replace the reset with the 1-bit signal `--reset PATTERN` names.
     pub fn select_reset(&mut self, pattern: &str) -> Result<(), String> {
-        let matchers = compile_patterns(&[pattern.to_string()], self.scope_prefix())
+        let matchers = compile_patterns(&[pattern.to_string()], self.pattern_scope())
             .map_err(|e| format!("--reset '{pattern}': {e}"))?;
         self.refuse_slice(pattern, "--reset")?;
         let index = crate::reset::candidate(&self.signals, Some(&matchers))
@@ -355,7 +360,7 @@ impl ColumnCache {
     /// Detect clock period from a cached signal's transitions.
     /// Finds the signal matching `pattern`, reads its rising edges, and returns (period, first_rise, name).
     pub fn detect_clock_from_pattern(&self, pattern: &str) -> Result<(u64, u64, String), String> {
-        let matchers = compile_patterns(&[pattern.to_string()], self.scope_prefix())
+        let matchers = compile_patterns(&[pattern.to_string()], self.pattern_scope())
             .map_err(|e| format!("invalid clock pattern: {}", e))?;
         self.refuse_slice(pattern, "--clock")?;
 
@@ -528,7 +533,7 @@ impl ColumnCache {
         diagnostics: &mut Diagnostics,
     ) -> Result<SignalSelection, QueryError> {
         let matchers =
-            compile_patterns(patterns, self.scope_prefix()).map_err(QueryError::BadPattern)?;
+            compile_patterns(patterns, self.pattern_scope()).map_err(QueryError::BadPattern)?;
         let mut pattern_hit = vec![false; matchers.len()];
         let mut boundary_matches: Vec<Vec<&str>> = vec![Vec::new(); matchers.len()];
         let mut exact = std::collections::HashSet::new();

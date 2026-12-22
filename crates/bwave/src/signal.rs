@@ -1,6 +1,7 @@
 //! Signal metadata, glob matching, and scope prefix utilities.
 
 use globset::{Glob, GlobMatcher};
+use std::collections::HashSet;
 
 /// Metadata for a single VCD signal declaration.
 #[derive(Debug, Clone)]
@@ -201,22 +202,70 @@ fn escape_index_bracket(p: &str, open: usize) -> String {
     format!("{}[[]{}", &p[..open], &p[open + 1..])
 }
 
+/// Whether a pattern has no glob metacharacters, so a bare name gets suffix
+/// matching (a trailing Verilog index is a literal, not a character class).
+pub fn is_bare_pattern(p: &str) -> bool {
+    let meta_scan = match index_suffix_start(p) {
+        Some(open) => &p[..open],
+        None => p,
+    };
+    !(meta_scan.contains('*') || meta_scan.contains('?') || meta_scan.contains('['))
+}
+
 /// Auto-wrap a pattern with a leading `*` if it contains no glob metacharacters.
 /// This gives suffix matching for bare signal names, so a bare name
-/// matches the signal at any hierarchy depth.
+/// matches the signal at any hierarchy depth (`compile_patterns` skips the
+/// wrap for a bare name that is a signal's full name).
 ///   "input_data"  -> "*input_data"  (matches "tb.dut.input_data", NOT "input_data_plain")
 ///   "*input_data" -> "*input_data"  (already has wildcards, keep as-is)
 ///   "*data*"      -> "*data*"       (explicit substring opt-in)
 ///   "words[56]"   -> "*words[56]"   (trailing index is a literal, not a class)
 fn auto_wrap_pattern(p: &str) -> String {
-    let meta_scan = match index_suffix_start(p) {
-        Some(open) => &p[..open],
-        None => p,
-    };
-    if meta_scan.contains('*') || meta_scan.contains('?') || meta_scan.contains('[') {
-        p.to_string()
-    } else {
+    if is_bare_pattern(p) {
         format!("*{}", p)
+    } else {
+        p.to_string()
+    }
+}
+
+/// What pattern compilation needs to know about a store: its common scope and
+/// the names a bare pattern may spell in full.
+#[derive(Debug, Clone, Default)]
+pub struct PatternScope {
+    /// `common_scope_prefix` of the store (trailing `.`), or empty for none.
+    prefix: String,
+    /// Every stored name and the vector base of each, so `top.counter` and
+    /// `top.counter[5:4]` name `top.counter[7:0]` (a trailing range is optional).
+    full_names: HashSet<String>,
+}
+
+impl PatternScope {
+    pub fn new<'a>(names: impl IntoIterator<Item = &'a str>) -> Self {
+        let names: Vec<&str> = names.into_iter().collect();
+        let mut full_names = HashSet::with_capacity(names.len());
+        for name in &names {
+            full_names.insert((*name).to_string());
+            if let Some(base) = vector_base(name) {
+                full_names.insert(base.to_string());
+            }
+        }
+        Self {
+            prefix: scope_prefix_of(&names),
+            full_names,
+        }
+    }
+
+    /// The common scope prefix (trailing `.`), or empty for none.
+    pub fn prefix(&self) -> &str {
+        &self.prefix
+    }
+
+    /// Whether the bare pattern `p` is a stored signal's full name, with or
+    /// without its trailing select.
+    fn names_in_full(&self, p: &str) -> bool {
+        is_bare_pattern(p)
+            && (self.full_names.contains(p)
+                || index_suffix_start(p).is_some_and(|open| self.full_names.contains(&p[..open])))
     }
 }
 
@@ -224,17 +273,28 @@ fn auto_wrap_pattern(p: &str) -> String {
 /// The stripped matcher also has bit-select removed from the pattern itself.
 /// Patterns without glob metacharacters are auto-wrapped with a leading `*` for suffix matching.
 ///
-/// `scope` is the store's `common_scope_prefix` (trailing `.`, or empty). It is
-/// a required argument so no call site keeps full-path-only matching by omission.
+/// A bare name that is a signal's full name (per `scope`) is not wrapped and
+/// matches only that signal, so it can pick one among deeper copies.
+///
+/// `scope` is a required argument so no call site keeps full-path-only matching
+/// by omission.
 ///
 /// Returns Err with the original pattern text and underlying glob error if compilation fails --
 /// previously silently fell back to `*`, which matched every signal (typo `--signals "[bad"`
 /// would dump the entire VCD; `--sample-at "[oops"` safety check never fired).
-pub fn compile_patterns(patterns: &[String], scope: &str) -> Result<Vec<SignalPattern>, String> {
+pub fn compile_patterns(
+    patterns: &[String],
+    scope: &PatternScope,
+) -> Result<Vec<SignalPattern>, String> {
     patterns
         .iter()
         .map(|p| {
-            let mut wrapped = auto_wrap_pattern(p);
+            let full_name = scope.names_in_full(p);
+            let mut wrapped = if full_name {
+                p.clone()
+            } else {
+                auto_wrap_pattern(p)
+            };
             // A trailing Verilog index is compiled as a literal; the stripped
             // matcher below covers only a simulator that dumped the whole
             // vector under its plain base name.
@@ -272,7 +332,11 @@ pub fn compile_patterns(patterns: &[String], scope: &str) -> Result<Vec<SignalPa
                 stripped,
                 base,
                 select,
-                scope: scope.to_string(),
+                scope: if full_name {
+                    String::new()
+                } else {
+                    scope.prefix.clone()
+                },
             })
         })
         .collect()
@@ -306,8 +370,8 @@ pub fn anchored_form<'a>(
     pattern: &str,
     names: impl IntoIterator<Item = &'a str>,
 ) -> Option<String> {
-    let any_depth = compile_patterns(&[format!("*.{pattern}")], "").ok()?;
-    let anchored = compile_patterns(&[pattern.to_string()], "").ok()?;
+    let any_depth = compile_patterns(&[format!("*.{pattern}")], &PatternScope::default()).ok()?;
+    let anchored = compile_patterns(&[pattern.to_string()], &PatternScope::default()).ok()?;
     let name = names
         .into_iter()
         .find(|name| match_signal(name, &any_depth))?;
@@ -336,18 +400,23 @@ pub fn signals_in_scope(signals: &[SignalMeta], scope: &str) -> Vec<SignalMeta> 
 /// Returns prefix with trailing dot (e.g. "tb.dut.") or empty string.
 /// Truncated to dot boundary so partial leaf names are never split.
 pub fn common_scope_prefix(names: &[String]) -> String {
+    scope_prefix_of(names)
+}
+
+fn scope_prefix_of<S: AsRef<str>>(names: &[S]) -> String {
     if names.is_empty() {
         return String::new();
     }
     if names.len() == 1 {
-        return match names[0].rfind('.') {
-            Some(dot) if dot > 0 => names[0][..=dot].to_string(),
+        let only = names[0].as_ref();
+        return match only.rfind('.') {
+            Some(dot) if dot > 0 => only[..=dot].to_string(),
             _ => String::new(),
         };
     }
     // Longest common character prefix, truncated to last dot boundary
-    let first = names.iter().min().unwrap();
-    let last = names.iter().max().unwrap();
+    let first = names.iter().map(AsRef::as_ref).min().unwrap_or("");
+    let last = names.iter().map(AsRef::as_ref).max().unwrap_or("");
     let common_len = first
         .bytes()
         .zip(last.bytes())
@@ -414,30 +483,30 @@ mod tests {
 
     #[test]
     fn test_match_signal() {
-        let pats = compile_patterns(&["*data*".into()], "").unwrap();
+        let pats = compile_patterns(&["*data*".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.data[7:0]", &pats));
         assert!(!match_signal("tb.dut.clk", &pats));
 
-        let pats = compile_patterns(&["*".into()], "").unwrap();
+        let pats = compile_patterns(&["*".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("anything", &pats));
     }
 
     #[test]
     fn test_auto_wrap_bare_pattern() {
         // Bare name (no glob chars) → suffix match
-        let pats = compile_patterns(&["input_data".into()], "").unwrap();
+        let pats = compile_patterns(&["input_data".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.input_data", &pats));
         assert!(match_signal("tb.dut.input_data[7:0]", &pats));
         assert!(match_signal("input_data", &pats));
         assert!(!match_signal("tb.dut.output_data", &pats));
 
         // Explicit glob should not be auto-wrapped
-        let pats = compile_patterns(&["input_data*".into()], "").unwrap();
+        let pats = compile_patterns(&["input_data*".into()], &PatternScope::default()).unwrap();
         assert!(!match_signal("tb.dut.input_data", &pats)); // no leading *
         assert!(match_signal("input_data_bus", &pats));
 
         // Hierarchical bare name
-        let pats = compile_patterns(&["dut.clk".into()], "").unwrap();
+        let pats = compile_patterns(&["dut.clk".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.clk", &pats));
     }
 
@@ -446,7 +515,7 @@ mod tests {
     #[test]
     fn bare_name_suffix_matches() {
         // Bare name suffix-matches the full hierarchical name.
-        let pats = compile_patterns(&["dmem_addr".into()], "").unwrap();
+        let pats = compile_patterns(&["dmem_addr".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.dmem_addr", &pats));
         // Must NOT cross a token boundary — `dmem_addr_next` doesn't end with `dmem_addr`.
         assert!(!match_signal("tb.dut.dmem_addr_next", &pats));
@@ -455,7 +524,7 @@ mod tests {
     #[test]
     fn bare_name_no_substring_match() {
         // `dmem` is not a suffix of `dmem_addr` (which ends in `_addr`).
-        let pats = compile_patterns(&["dmem".into()], "").unwrap();
+        let pats = compile_patterns(&["dmem".into()], &PatternScope::default()).unwrap();
         assert!(!match_signal("tb.dut.dmem_addr", &pats));
         assert!(match_signal("tb.dut.dmem", &pats));
     }
@@ -463,7 +532,7 @@ mod tests {
     #[test]
     fn wildcard_substring_still_works() {
         // Explicit `*X*` retains substring semantics.
-        let pats = compile_patterns(&["*dmem*".into()], "").unwrap();
+        let pats = compile_patterns(&["*dmem*".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.dmem_addr", &pats));
         assert!(match_signal("tb.dut.dmem_addr_next", &pats));
         assert!(match_signal("tb.dut.dmem", &pats));
@@ -472,7 +541,7 @@ mod tests {
     #[test]
     fn wildcard_prefix_anchor() {
         // `*dmem_addr` matches `dmem_addr` but NOT `dmem_addr_next`.
-        let pats = compile_patterns(&["*dmem_addr".into()], "").unwrap();
+        let pats = compile_patterns(&["*dmem_addr".into()], &PatternScope::default()).unwrap();
         assert!(match_signal("tb.dut.dmem_addr", &pats));
         assert!(!match_signal("tb.dut.dmem_addr_next", &pats));
     }
@@ -523,7 +592,7 @@ mod tests {
     fn test_invalid_glob_returns_err() {
         // Typo like "[bad" (unterminated bracket) must NOT silently fall back to '*'
         // (which would match every signal in the VCD).
-        let result = compile_patterns(&["[bad".into()], "");
+        let result = compile_patterns(&["[bad".into()], &PatternScope::default());
         assert!(result.is_err());
         let msg = result.unwrap_err();
         assert!(
@@ -535,8 +604,8 @@ mod tests {
 
     #[test]
     fn glob_matches_path_relative_to_scope() {
-        let scope = "TOP.tb.";
-        let pats = compile_patterns(&["dut.*".into()], scope).unwrap();
+        let scope = PatternScope::new(["TOP.tb.dut.count[7:0]", "TOP.tb.data_bus[7:0]"]);
+        let pats = compile_patterns(&["dut.*".into()], &scope).unwrap();
         assert!(match_signal("TOP.tb.dut.count[7:0]", &pats));
         assert!(match_signal("TOP.tb.dut.u_core.state[3:0]", &pats));
         // Anchored at the scope: not a suffix match, not a sibling, not outside.
@@ -545,19 +614,19 @@ mod tests {
         assert!(!match_signal("OTHER.dut.e", &pats));
 
         // Full-path and `*`-led globs are unchanged.
-        let full = compile_patterns(&["TOP.tb.dut.*".into()], scope).unwrap();
+        let full = compile_patterns(&["TOP.tb.dut.*".into()], &scope).unwrap();
         assert!(match_signal("TOP.tb.dut.count[7:0]", &full));
         assert!(!match_signal("TOP.tb.other.dut.flag", &full));
-        let led = compile_patterns(&["*dut.*".into()], scope).unwrap();
+        let led = compile_patterns(&["*dut.*".into()], &scope).unwrap();
         assert!(match_signal("TOP.tb.other.dut.flag", &led));
 
         // Bare names stay suffix matches: `bus` still finds `data_bus`.
-        let bare = compile_patterns(&["bus".into()], scope).unwrap();
+        let bare = compile_patterns(&["bus".into()], &scope).unwrap();
         assert!(match_signal("TOP.tb.data_bus[7:0]", &bare));
         assert!(!match_signal("TOP.tb.bus_en", &bare));
 
         // No scope: nothing relative to match.
-        let none = compile_patterns(&["dut.*".into()], "").unwrap();
+        let none = compile_patterns(&["dut.*".into()], &PatternScope::default()).unwrap();
         assert!(!match_signal("TOP.tb.dut.count", &none));
     }
 
@@ -575,7 +644,7 @@ mod tests {
         // compiles and matches the signal it was derived from.
         let escaped = form("leaf.*").unwrap();
         assert_eq!(escaped, "TOP.tb.gen[[]0].leaf.*");
-        let pats = compile_patterns(&[escaped], "").unwrap();
+        let pats = compile_patterns(&[escaped], &PatternScope::default()).unwrap();
         assert!(match_signal("TOP.tb.gen[0].leaf.x", &pats));
         // Nothing to suggest.
         assert_eq!(form("missing.*"), None);
@@ -587,7 +656,7 @@ mod tests {
         let escaped = escape_glob_literal("a*b?c{d}e\\f[g].");
         assert_eq!(escaped, "a[*]b[?]c[{]d[}]e[\\]f[[]g].");
         // The escaped prefix compiles and matches the literal name only.
-        let pats = compile_patterns(&[format!("{escaped}*")], "").unwrap();
+        let pats = compile_patterns(&[format!("{escaped}*")], &PatternScope::default()).unwrap();
         assert!(match_signal("a*b?c{d}e\\f[g].x", &pats));
         assert!(!match_signal("aXb?c{d}e\\f[g].x", &pats));
     }
@@ -597,8 +666,37 @@ mod tests {
         // The relative form is tried for every glob, so a full-path glob that
         // already matched also picks up a deeper signal whose scope-relative
         // name matches (the scope's own name recurring below it).
-        let pats = compile_patterns(&["top.x.*".into()], "top.").unwrap();
+        let scope = PatternScope::new(["top.x.y", "top.top.x.y"]);
+        let pats = compile_patterns(&["top.x.*".into()], &scope).unwrap();
         assert!(match_signal("top.x.y", &pats));
         assert!(match_signal("top.top.x.y", &pats));
+    }
+
+    #[test]
+    fn a_bare_full_name_matches_only_that_signal() {
+        let names = [
+            "top.x",
+            "top.u.top.x",
+            "top.counter[7:0]",
+            "top.u.top.counter[7:0]",
+        ];
+        let scope = PatternScope::new(names);
+        assert_eq!(scope.prefix(), "top.");
+        let selected = |pattern: &str| -> Vec<&str> {
+            let pats = compile_patterns(&[pattern.to_string()], &scope).unwrap();
+            names
+                .into_iter()
+                .filter(|name| match_signal(name, &pats))
+                .collect()
+        };
+        assert_eq!(selected("top.x"), ["top.x"]);
+        // A relative name is not a full name: it stays a suffix match.
+        assert_eq!(selected("x"), ["top.x", "top.u.top.x"]);
+        // A vector's full name needs no range, and may carry a select.
+        assert_eq!(selected("top.counter"), ["top.counter[7:0]"]);
+        assert!(scope.names_in_full("top.counter[5:4]"));
+        assert!(!scope.names_in_full("x"));
+        // A glob is never a full name.
+        assert_eq!(selected("*top.x"), ["top.x", "top.u.top.x"]);
     }
 }

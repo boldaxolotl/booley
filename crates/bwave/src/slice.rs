@@ -139,7 +139,10 @@ mod tests {
     }
 
     fn plan_for(signals: &[CachedSignal], text: &str) -> Result<Vec<String>, String> {
-        let pattern = compile_patterns(&[text.to_string()], "").unwrap().remove(0);
+        let pattern =
+            compile_patterns(&[text.to_string()], &crate::signal::PatternScope::default())
+                .unwrap()
+                .remove(0);
         plan(signals, &pattern, text).map(|rows| rows.into_iter().map(|r| r.0).collect())
     }
 
