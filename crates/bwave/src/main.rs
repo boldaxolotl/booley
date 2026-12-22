@@ -529,7 +529,7 @@ struct MatchModifiers {
     #[arg(short = 't', long = "time")]
     time: Option<String>,
 
-    /// Stop after first match
+    /// Return only the earliest match
     #[arg(long)]
     first: bool,
 

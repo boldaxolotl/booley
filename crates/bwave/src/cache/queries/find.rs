@@ -88,16 +88,20 @@ struct Matches<'c> {
     found: Vec<FindMatch>,
     /// The text values beside `found`.
     shown: Vec<String>,
-    /// The latest match and its text value, for `--last`.
-    last: Option<(FindMatch, String)>,
+    /// The walk index of the stream, the match, and its text value that
+    /// `--first` (the earliest over every stream) or `--last` (the latest)
+    /// selects. A tie across streams keeps the earlier-walked one.
+    picked: Option<(usize, FindMatch, String)>,
     truncated: bool,
 }
 
 impl Matches<'_> {
-    /// Record one match with its raw cache value and its text value.
-    fn record(&mut self, time: u64, name: &str, raw: &str, shown: String) {
+    /// Record one match of the stream at walk index `stream`, with its raw
+    /// cache value and its text value.
+    fn record(&mut self, stream: usize, time: u64, name: &str, raw: &str, shown: String) {
         let cfg = self.cfg;
-        if !cfg.count_only && !cfg.last_match && self.found.len() >= cfg.max_lines {
+        let selects = cfg.first_match || cfg.last_match;
+        if !cfg.count_only && !selects && self.found.len() >= cfg.max_lines {
             self.truncated = true;
             return;
         }
@@ -107,8 +111,18 @@ impl Matches<'_> {
             name: name.to_string(),
             value: raw.to_string(),
         };
-        if cfg.last_match {
-            self.last = Some((matched(), shown));
+        if selects {
+            let better = self.picked.as_ref().is_none_or(|(from, held, _)| {
+                if cfg.first_match {
+                    time < held.time
+                } else {
+                    // A later write to the same signal at one tick still wins.
+                    time > held.time || *from == stream
+                }
+            });
+            if better {
+                self.picked = Some((stream, matched(), shown));
+            }
         } else if !cfg.count_only {
             self.found.push(matched());
             self.shown.push(shown);
@@ -147,7 +161,7 @@ pub(in crate::cache) fn find_result(
     // A missing target historically emits its error envelope before validating
     // watched selectors unless resolve_query_config already validated explicit selectors.
     let mut warnings = if cfg.json_format
-        && (!streams.is_empty() || compile_patterns(&cfg.patterns, cache.scope_prefix()).is_ok())
+        && (!streams.is_empty() || compile_patterns(&cfg.patterns, cache.pattern_scope()).is_ok())
     {
         // The selection lines are reported with the watched selection below.
         cache
@@ -165,6 +179,14 @@ pub(in crate::cache) fn find_result(
             warnings,
         ));
     }
+
+    // The same scope-depth note every other `-s` pattern gets.
+    let target = cache.select_signals(
+        std::slice::from_ref(find_pattern),
+        bank.names(),
+        diagnostics,
+    )?;
+    warnings.extend(target.warnings);
 
     let (radix_map, radix_warnings) = resolve_stream_radix_map(cache, &streams, &cfg, diagnostics);
     warnings.extend(radix_warnings);
@@ -193,7 +215,7 @@ pub(in crate::cache) fn find_result(
         count: 0,
         found: Vec::new(),
         shown: Vec::new(),
-        last: None,
+        picked: None,
         truncated: false,
     };
     let grid = SyncGrid::new(cache, &cfg, effective_start);
@@ -203,7 +225,7 @@ pub(in crate::cache) fn find_result(
         .then(|| find_window_ticks(cache, &cfg, &grid, effective_start, use_cycle_walk));
     let mut held = false;
 
-    'outer: for stream in &streams {
+    'outer: for (walk, stream) in streams.iter().enumerate() {
         let transitions = stream.transitions();
         let dname = stream.display_name(&prefix);
 
@@ -224,9 +246,12 @@ pub(in crate::cache) fn find_result(
             for cycle in cycles {
                 let val = grid.value(&transitions, cycle);
                 let dval = stream.format_value(&val, &radix_map);
-                matches.record(cycle, dname, &val, dval);
-                if matches.truncated || cfg.first_match {
+                matches.record(walk, cycle, dname, &val, dval);
+                if matches.truncated {
                     break 'outer;
+                }
+                if cfg.first_match {
+                    break;
                 }
             }
         } else {
@@ -239,9 +264,12 @@ pub(in crate::cache) fn find_result(
                 find_value_str,
             ) {
                 let dval = stream.format_value(val, &radix_map);
-                matches.record(tick, dname, val, dval);
-                if matches.truncated || cfg.first_match {
+                matches.record(walk, tick, dname, val, dval);
+                if matches.truncated {
                     break 'outer;
+                }
+                if cfg.first_match {
+                    break;
                 }
             }
         }
@@ -254,14 +282,19 @@ pub(in crate::cache) fn find_result(
         count,
         mut found,
         mut shown,
-        last,
+        picked,
         truncated,
         ..
     } = matches;
-    // `--last` publishes its single match in `matches`.
-    if let Some((matched, value)) = last {
-        found.push(matched);
-        shown.push(value);
+    // Each stream counted its own earliest match; `--first` found one.
+    let count = if cfg.first_match { count.min(1) } else { count };
+    // `--first` and `--last` publish their single match in `matches`, except
+    // that `--first --count` prints only the count.
+    if let Some((_, matched, value)) = picked {
+        if !(cfg.first_match && cfg.count_only) {
+            found.push(matched);
+            shown.push(value);
+        }
     }
 
     // Why nothing matched, when it can be told: the JSON warning and the

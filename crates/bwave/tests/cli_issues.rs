@@ -2964,11 +2964,12 @@ fn issue_1100_reset_cutoff_reassert_and_first_last_limit() {
     let (_dir, store) = issue_1100_store(body, "parallel");
     assert_eq!(
         issue_1100_query(&store, "find", "*", "change", &["--async", "--first"]),
-        "20 scalar 1"
+        "10 bus 1"
     );
     assert_eq!(
         issue_1100_query(&store, "find", "*", "change", &["--async", "--last"]),
-        "30 bus 3"
+        // Both change at 30: the earlier-walked signal wins the tie.
+        "30 scalar 0"
     );
     assert_eq!(
         issue_1100_query(&store, "find", "*", "change", &["--async", "--limit", "1"]),
@@ -4447,7 +4448,8 @@ fn issue_1421_compressed_full_range_queries() {
     let json: serde_json::Value = serde_json::from_str(&out).unwrap();
     assert_eq!(json["data"]["count"], 199999999996u64);
     assert_eq!(json["data"]["matches"][0]["time"], 100000000000u64);
-    assert_eq!(json["data"]["matches"][0]["name"], "scalar_v");
+    // `scalar` and `scalar_v` match at the same cycle: the earlier-walked wins.
+    assert_eq!(json["data"]["matches"][0]["name"], "scalar");
     assert_eq!(json["data"]["truncated"], false);
     // A single event fills one row exactly: absence of a later event must
     // be established from transitions rather than scanning the clock grid.
