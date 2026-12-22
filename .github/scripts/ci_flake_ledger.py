@@ -14,8 +14,8 @@ import argparse
 import io
 import json
 import math
+import os
 import re
-import shutil
 import subprocess
 import sys
 import zipfile
@@ -30,6 +30,7 @@ from typing import Any
 from xml.etree import ElementTree
 
 from ci_pytest_rerun import HIT_TAGS
+from gh_api_read import read_gh_api
 
 from booley.core.boundary import (
     parse_positive_int_arg,
@@ -55,7 +56,7 @@ _GH_TIMEOUT_SECONDS = 120
 _PUBLISH_STEP = "Publish pytest evidence"
 _LOST_UPLOAD = ("failure", "cancelled")
 
-Gh = Callable[[list[str]], "subprocess.CompletedProcess[bytes]"]
+Gh = Callable[[list[str], str], "subprocess.CompletedProcess[bytes]"]
 
 
 class LedgerError(Exception):
@@ -111,21 +112,17 @@ class Report:
     quarantine: tuple[Qualified, ...]
 
 
-def run_gh(args: list[str]) -> subprocess.CompletedProcess[bytes]:
-    return subprocess.run(
-        [shutil.which("gh") or "gh", *args],
-        capture_output=True,
-        check=False,
-        timeout=_GH_TIMEOUT_SECONDS,
-    )
+def run_gh(args: list[str], where: str) -> subprocess.CompletedProcess[bytes]:
+    """Run ``gh api <args>``; the shared helper retries a transient failure."""
+    return read_gh_api(args, f"lookup for {where}", env=os.environ, timeout=_GH_TIMEOUT_SECONDS)
 
 
 def api_get(gh: Gh, where: str, path: str, **fields: str) -> bytes:
-    args = ["api", "--method", "GET", path]
+    args = ["--method", "GET", path]
     for key, value in fields.items():
         args += ["-f", f"{key}={value}"]
     try:
-        result = gh(args)
+        result = gh(args, where)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise LedgerError(f"{where}: gh did not run: {error}") from error
     if result.returncode != 0:
