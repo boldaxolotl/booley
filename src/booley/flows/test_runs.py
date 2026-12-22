@@ -181,14 +181,6 @@ class TestRun:
             text += f"{SEED_SEPARATOR}{self.seed}"
         return text
 
-    @staticmethod
-    def seed_in_name(name: str) -> int | None:
-        """The seed a resolved :attr:`name` carries; ``None`` when it has none."""
-        _, separator, seed = name.rpartition(SEED_SEPARATOR)
-        if not separator:
-            return None
-        return _parse_bounded_number(seed, what="seed", selector=name)
-
 
 def _parse_bounded_number(text: str, *, what: str, selector: str) -> int:
     """Parse a canonical positive decimal: digits only, no sign, no leading zero."""
@@ -365,7 +357,7 @@ def discovered_test_run(test: str, unnamed: TestRun, *, target: str) -> TestRun:
     own and stays under the unnamed invocation. A result called ``""`` or
     after the Target selector *target* is the unnamed invocation's own result
     (a native simulator names it that way): it is *unnamed*, never a Test of
-    that name. This is the one rule; results, acceptance facts and reports all
+    that name. This is the one rule; results, the outcome's observations and reports all
     name a discovered Test through it.
     """
     if test in {"", target}:

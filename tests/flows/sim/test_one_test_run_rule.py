@@ -34,7 +34,9 @@ def test_results_facts_and_reports_name_a_discovered_test_the_same_way(test, see
 
     item = _item(unnamed)
     ((bound_name, bound_fingerprint),) = observation_test_runs(item, ({"test": test},)) or ()
-    observation = {"work_item_id": "w", "target": _TARGET, "test": test, "test_run": bound_name}
+    observation = SimpleNamespace(
+        work_item_id="w", test=test, test_run=bound_name, document={"target": _TARGET}
+    )
     report = _observed_run(observation, {("w", unnamed.name): unnamed, ("w", ""): unnamed})
 
     assert report == expected
@@ -57,7 +59,9 @@ def test_results_facts_and_reports_bind_the_unnamed_invocations_own_result_to_it
 
     ((bound_name, bound_fingerprint),) = observation_test_runs(_item(unnamed), ({"test": name},))
     # "test_run" names no recorded run, so the report must bind through the Test name.
-    observation = {"work_item_id": "w", "target": _TARGET, "test": name, "test_run": "unrecorded"}
+    observation = SimpleNamespace(
+        work_item_id="w", test=name, test_run="unrecorded", document={"target": _TARGET}
+    )
     report = _observed_run(observation, {("w", unnamed.name): unnamed, ("w", ""): unnamed})
 
     assert report is unnamed

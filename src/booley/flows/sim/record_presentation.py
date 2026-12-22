@@ -40,10 +40,9 @@ from .custom_metrics import CustomSimMetric, custom_metric_declarations
 from .metrics import sim_table_metrics, simulation_flow_metrics
 from .pre_sim_presentation import pre_sim_lines, pre_sim_projection
 from .record import (
-    OutcomeObservation,
     SimulationRecordCancellationError,
+    SimulationRecordObservation,
     SimulationRecordOutcome,
-    SimulationRecordOutcomeView,
 )
 from .record.artifact_reference import report_artifact_reference
 from .record.checkpoint import CHECKPOINT_MAX_BYTES
@@ -53,11 +52,10 @@ from .record.coordinator import (
 )
 from .record.coverage_execution import CoverageAggregateError, endpoint_collection
 from .record.model import FailureClass, simulation_status_from_observations
-from .record.outcome_view import OutcomeCoverageReference
 
 
 def _simulation_record_observation_counts(
-    observations: Sequence[OutcomeObservation],
+    observations: Sequence[SimulationRecordObservation],
 ) -> dict[str, dict[str, int]]:
     """Bounded structured summary preserving independent observation axes."""
     return {
@@ -159,9 +157,9 @@ def _coverage_metrics_line(coverage_record: CoverageRecordMetadata) -> str | Non
 def _coverage_record_lines(outcomes: Sequence[SimulationRecordOutcome]) -> list[str]:
     """One ``Coverage Record:`` line per finished coverage outcome."""
     return [
-        f"  Coverage Record: {view.coverage_report_path.resolve()}"
-        for view in map(SimulationRecordOutcomeView, outcomes)
-        if view.coverage_reference is not None
+        f"  Coverage Record: {outcome.coverage_report_path.resolve()}"
+        for outcome in outcomes
+        if outcome.coverage_reference is not None
     ]
 
 
@@ -208,11 +206,11 @@ def _resolved_coverage_records(
     outcomes: Sequence[SimulationRecordOutcome],
 ) -> dict[str, CoverageRecordMetadata]:
     coverage_records: dict[str, CoverageRecordMetadata] = {}
-    for view in map(SimulationRecordOutcomeView, outcomes):
-        if view.coverage_reference is None:
+    for outcome in outcomes:
+        if outcome.coverage_reference is None:
             continue
-        with open_coverage_record_reference_query(view.coverage_report_path) as resolved:
-            coverage_records[view.target.selector] = resolved.query.metadata
+        with open_coverage_record_reference_query(outcome.coverage_report_path) as resolved:
+            coverage_records[outcome.target.selector] = resolved.query.metadata
     return coverage_records
 
 
@@ -245,7 +243,9 @@ def _simulation_record_report_lines(
     ]
 
 
-def _metric_display_parts(item: OutcomeObservation, metric_order: Sequence[str]) -> list[str]:
+def _metric_display_parts(
+    item: SimulationRecordObservation, metric_order: Sequence[str]
+) -> list[str]:
     parts: list[str] = []
     if item.cycle_count is not None:
         parts.append(f"cycles={item.cycle_count}")
@@ -269,8 +269,8 @@ def _simulation_record_cycle_lines(
     additions: list[list[str]] = [[] for _ in outcomes]
     records = [
         (index, item, parts)
-        for index, view in enumerate(map(SimulationRecordOutcomeView, outcomes))
-        for item in view.observations
+        for index, outcome in enumerate(outcomes)
+        for item in outcome.observations
         if (parts := _metric_display_parts(item, metric_order))
     ]
     has_custom = any(
@@ -295,7 +295,7 @@ def _simulation_record_cycle_lines(
 
 
 def _cycle_display_line(
-    item: OutcomeObservation, budget: int, parts: Sequence[str] | None = None
+    item: SimulationRecordObservation, budget: int, parts: Sequence[str] | None = None
 ) -> str | None:
     try:
         rendered = parts if parts is not None else _metric_display_parts(item, ())
@@ -313,10 +313,10 @@ def _cycle_display_line(
     return f"  {name}{suffix}"
 
 
-def _observation_reasons(view: SimulationRecordOutcomeView) -> list[str]:
-    """Each distinct reason the observations of *view* give, in order."""
+def _observation_reasons(outcome: SimulationRecordOutcome) -> list[str]:
+    """Each distinct reason the observations of *outcome* give, in order."""
     reasons: list[str] = []
-    for observation in view.observations:
+    for observation in outcome.observations:
         reason = observation.reason
         if reason and reason not in reasons:
             reasons.append(reason)
@@ -326,12 +326,7 @@ def _observation_reasons(view: SimulationRecordOutcomeView) -> list[str]:
 def _result_error_lines(outcome: SimulationRecordOutcome, reasons: Sequence[str]) -> list[str]:
     seen = set(reasons)
     lines: list[str] = []
-    consumed = outcome.acceptance_facts.document.get("consumed_results")
-    if not isinstance(consumed, tuple | list):
-        return lines
-    for result in consumed:
-        if not isinstance(result, Mapping):
-            continue
+    for result in outcome.consumed_results:
         diagnostics = result.get("diagnostics")
         if not isinstance(diagnostics, tuple | list):
             continue
@@ -360,20 +355,19 @@ def _simulation_record_report_blocks(
 ) -> list[tuple[list[str], list[str]]]:
     blocks = []
     for outcome in outcomes:
-        view = SimulationRecordOutcomeView(outcome)
-        simulation_record_id = view.simulation_record_id
-        selector = view.target.selector
+        simulation_record_id = outcome.simulation_record_id
+        selector = outcome.target.selector
         label = outcome.aggregate_grade.upper()
-        if view.coverage_reference is not None:
+        if outcome.coverage_reference is not None:
             coverage_record = coverage_records[selector]
             label = f"simulation {label} · {_coverage_report_suffix(coverage_record)}"
         line = f"{selector}: {label} (Simulation Record {simulation_record_id})"
-        reasons = _observation_reasons(view)
+        reasons = _observation_reasons(outcome)
         build_detail = _simulation_record_build_infrastructure_detail([outcome])
         if build_detail and reasons:
             line += f": {reasons[0].splitlines()[0]}"
         coverage_lines: list[str] = []
-        if view.coverage_reference is not None:
+        if outcome.coverage_reference is not None:
             metrics_line = _coverage_metrics_line(coverage_record)
             coverage_lines = [
                 *([metrics_line] if metrics_line else []),
@@ -381,7 +375,7 @@ def _simulation_record_report_blocks(
             ]
         report_lines = [
             line,
-            f"  manifest: {view.simulation_report_path.resolve()}",
+            f"  manifest: {outcome.simulation_report_path.resolve()}",
             *([f"  report: {report_path.resolve()}"] if report_path is not None else []),
             *coverage_lines,
             *(f"  {reason}" for reason in reasons),
@@ -391,7 +385,7 @@ def _simulation_record_report_blocks(
             ),
         ]
         suffix = []
-        if view.coverage_reference is not None:
+        if outcome.coverage_reference is not None:
             suffix.extend(_waiver_block_hint_lines(coverage_record))
             suffix.extend(_absent_waiver_directory_lines(coverage_record))
             suffix.extend(_stale_waiver_lines(coverage_record))
@@ -426,9 +420,7 @@ def _simulation_record_hook_inputs(outcomes, invocation):
 
 
 def _report_metrics_fields(
-    outcome: SimulationRecordOutcome,
-    view: SimulationRecordOutcomeView,
-    custom_metrics: Sequence[CustomSimMetric],
+    outcome: SimulationRecordOutcome, custom_metrics: Sequence[CustomSimMetric]
 ) -> dict[str, object]:
     custom_decls = custom_metric_declarations(custom_metrics)
     fields: dict[str, object] = {
@@ -436,7 +428,7 @@ def _report_metrics_fields(
             lambda: simulation_flow_metrics(outcome, custom_declarations=custom_decls)
         )
     }
-    if view.coverage_reference is not None:
+    if outcome.coverage_reference is not None:
         fields["sim_metrics"] = metrics_document(
             lambda: sim_table_metrics(outcome, custom_declarations=custom_decls)
         )
@@ -449,32 +441,32 @@ def _simulation_record_report_detail(
     *,
     custom_metrics: Sequence[CustomSimMetric] = (),
 ) -> dict[str, object]:
-    view = SimulationRecordOutcomeView(outcome)
-    owner = view.simulation_record_id
-    facts = outcome.acceptance_facts.document
-    origin = facts["origin"]
-    assert isinstance(origin, Mapping)
-    paths = _simulation_record_artifact_paths(view)
+    owner = outcome.simulation_record_id
+    paths = _simulation_record_artifact_paths(outcome)
     artifacts = _simulation_record_report_artifacts(
         paths,
         report_invocation=report_invocation,
-        external_origin_target=view.target_root,
+        external_origin_target=outcome.target_root,
         owner=owner,
     )
-    local = report_invocation is not None and view.target_root.is_relative_to(report_invocation)
+    local = report_invocation is not None and outcome.target_root.is_relative_to(report_invocation)
     detail: dict[str, object] = {
         "simulation_record_id": owner,
-        "manifest_sha256": facts.get("manifest_sha256"),
-        "origin_invocation_id": origin.get("invocation_id"),
+        "manifest_sha256": outcome.manifest_sha256,
+        "origin_invocation_id": outcome.origin_invocation_id,
         "dependency": "local_record" if local else "external_origin_record",
         "dependency_available": "simulation" in artifacts,
         "artifacts": artifacts,
         "grade": outcome.aggregate_grade,
         "complete": outcome.complete,
-        "observation_counts": _simulation_record_observation_counts(view.observations),
-        **_report_metrics_fields(outcome, view, custom_metrics),
+        "observation_counts": _simulation_record_observation_counts(outcome.observations),
+        **_report_metrics_fields(outcome, custom_metrics),
         **_simulation_record_observation_preview(
-            view.observations, simulation_record_test_run_files(outcome), view.target_root
+            outcome.observations,
+            simulation_record_test_run_files(
+                outcome.target_root, outcome.observations, outcome.consumed_results
+            ),
+            outcome.target_root,
         ),
         **_simulation_record_test_run_detail(outcome),
     }
@@ -491,7 +483,7 @@ def _simulation_record_test_runs(outcome: SimulationRecordOutcome) -> list[dict[
     """Per-Test-Run rows of *outcome*; empty for an object that has no manifest."""
     if getattr(outcome, "manifest", None) is None:
         return []
-    return simulation_record_test_run_rows(outcome)
+    return simulation_record_test_run_rows(outcome.manifest, outcome.observations)
 
 
 def _simulation_record_test_run_lines(
@@ -503,7 +495,12 @@ def _simulation_record_test_run_lines(
     """
     if getattr(outcome, "manifest", None) is None:
         return []
-    return simulation_record_test_run_lines(selector, outcome, default_seed=default_seed)
+    files = simulation_record_test_run_files(
+        outcome.target_root, outcome.observations, outcome.consumed_results
+    )
+    return simulation_record_test_run_lines(
+        selector, outcome.manifest, outcome.observations, files, default_seed=default_seed
+    )
 
 
 def _simulation_record_test_run_detail(outcome: SimulationRecordOutcome) -> dict[str, object]:
@@ -519,14 +516,18 @@ def _simulation_record_test_run_detail(outcome: SimulationRecordOutcome) -> dict
 
 
 def _simulation_record_artifact_paths(
-    view: SimulationRecordOutcomeView,
+    outcome: SimulationRecordOutcome,
 ) -> dict[str, tuple[Path, str, int]]:
     paths = {
-        "simulation": (view.simulation_report_path, "simulation_projection", CHECKPOINT_MAX_BYTES)
+        "simulation": (
+            outcome.simulation_report_path,
+            "simulation_projection",
+            CHECKPOINT_MAX_BYTES,
+        )
     }
-    if view.coverage_reference is not None:
+    if outcome.coverage_reference is not None:
         paths["coverage"] = (
-            view.coverage_report_path,
+            outcome.coverage_report_path,
             "coverage_record_reference",
             MAX_REFERENCE_BYTES,
         )
@@ -556,7 +557,7 @@ def _simulation_record_report_artifacts(
 
 
 def _simulation_record_observation_preview(
-    observations: Sequence[OutcomeObservation],
+    observations: Sequence[SimulationRecordObservation],
     files: Sequence[TestRunFiles],
     target_directory: Path,
 ) -> dict[str, object]:
@@ -600,21 +601,23 @@ def _simulation_record_build_infrastructure_detail(
     outcomes: Sequence[SimulationRecordOutcome],
 ) -> dict[str, object]:
     """Preserve the endpoint's first-build diagnostic compatibility interface."""
-    for view in map(SimulationRecordOutcomeView, outcomes):
-        for item in view.observations:
+    for outcome in outcomes:
+        for item in outcome.observations:
             if (
                 item.failure_class is FailureClass.INFRASTRUCTURE
                 and item.build_stage_infrastructure
             ):
                 return {
                     "eda_tool_error": "build_infrastructure",
-                    "target": view.target.selector,
+                    "target": outcome.target.selector,
                     "build_stage": _structured_json(item.build_stage),
                 }
     return {}
 
 
-def _simulation_record_build_stages(observations: Sequence[OutcomeObservation]) -> list[object]:
+def _simulation_record_build_stages(
+    observations: Sequence[SimulationRecordObservation],
+) -> list[object]:
     """Retain bounded, distinct build diagnostics from the complete observation set."""
     stages: list[object] = []
     for item in observations:
@@ -629,7 +632,7 @@ def _simulation_record_build_stages(observations: Sequence[OutcomeObservation]) 
 
 
 def _simulation_record_termination_counts(
-    observations: Sequence[OutcomeObservation],
+    observations: Sequence[SimulationRecordObservation],
 ) -> dict[str, int]:
     """Keep every infrastructure termination visible beyond the bounded preview."""
     counts: dict[str, int] = {}
@@ -664,22 +667,22 @@ def _coverage_compatibility_targets(
         coverage_records if coverage_records is not None else _resolved_coverage_records(outcomes)
     )
     targets: dict[str, object] = {}
-    for view in map(SimulationRecordOutcomeView, outcomes):
-        if view.coverage_reference is None:
+    for outcome in outcomes:
+        if outcome.coverage_reference is None:
             continue
-        selector = view.target.selector
+        selector = outcome.target.selector
         coverage_record = resolved[selector]
         target = {
             "target": selector,
-            "passed": _simulation_record_passed(view),
-            "simulation": view.simulation_status,
+            "passed": _simulation_record_passed(outcome),
+            "simulation": outcome.simulation_status,
             "collection": coverage_record.collection["status"],
             "evaluation": coverage_record.evaluation["status"],
             "coverage_metrics": coverage_metrics(coverage_record),
             "abort_remaining": False,
         }
         reference = _coverage_reference_artifact(
-            view.coverage_report_path, report_invocation, view.simulation_record_id
+            outcome.coverage_report_path, report_invocation, outcome.simulation_record_id
         )
         if reference is not None:
             target["coverage_record"] = reference
@@ -687,9 +690,9 @@ def _coverage_compatibility_targets(
     return targets
 
 
-def _simulation_record_passed(view: SimulationRecordOutcomeView) -> bool | None:
-    status = view.simulation_status
-    return None if status == "not_run" else view.outcome.aggregate_grade == "pass"
+def _simulation_record_passed(outcome: SimulationRecordOutcome) -> bool | None:
+    status = outcome.simulation_status
+    return None if status == "not_run" else outcome.aggregate_grade == "pass"
 
 
 def _coverage_reference_artifact(
@@ -759,7 +762,7 @@ def _publication_failure_detail(
             detail,
             failure.target_root / "coverage.json",
             report_invocation,
-            OutcomeCoverageReference(failure.coverage_reference.document).simulation_record_id,
+            cast(str, failure.coverage_reference.document["simulation_record_id"]),
         )
     return detail
 
@@ -779,11 +782,10 @@ def _coverage_failed_target(
     elif outcome is None:
         detail = _observed_failure_detail(failed, "not_run", [], evaluation)
     else:
-        view = SimulationRecordOutcomeView(outcome)
         detail = _observed_failure_detail(
             failed,
-            view.simulation_status,
-            [_failure_test(item.document) for item in view.observations],
+            outcome.simulation_status,
+            [_failure_test(item.document) for item in outcome.observations],
             evaluation,
         )
     detail.update(error=str(error), abort_remaining=True)
@@ -850,10 +852,10 @@ def _coverage_record_exit_code(
     resolved = (
         coverage_records if coverage_records is not None else _resolved_coverage_records(outcomes)
     )
-    for view in map(SimulationRecordOutcomeView, outcomes):
-        if view.coverage_reference is None:
+    for outcome in outcomes:
+        if outcome.coverage_reference is None:
             continue
-        coverage_record = resolved[view.target.selector]
+        coverage_record = resolved[outcome.target.selector]
         if (
             coverage_record.collection["status"] != "complete"
             or coverage_record.evaluation["status"] == "blocked"
@@ -901,10 +903,10 @@ def simulation_record_detail(
 ) -> dict[str, object]:
     """Expose one canonical artifact map based on the containing report."""
     return {
-        view.target.selector: _simulation_record_report_detail(
-            view.outcome, invocation, custom_metrics=custom_metrics
+        outcome.target.selector: _simulation_record_report_detail(
+            outcome, invocation, custom_metrics=custom_metrics
         )
-        for view in map(SimulationRecordOutcomeView, outcomes)
+        for outcome in outcomes
     }
 
 
@@ -952,13 +954,12 @@ def simulation_record_report(
 
 def coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetOutcome:
     """Authenticate one completed Target's ``coverage.json`` and build its progress entry."""
-    view = SimulationRecordOutcomeView(outcome)
-    public = view.coverage_report_path
+    public = outcome.coverage_report_path
     with open_coverage_record_reference_query(public) as resolved:
         coverage_record = resolved.query.metadata
     return CoverageTargetOutcome(
-        view.target.selector,
-        _coverage_record_exit_code([outcome], {view.target.selector: coverage_record})
+        outcome.target.selector,
+        _coverage_record_exit_code([outcome], {outcome.target.selector: coverage_record})
         or _grade_exit_code(outcome.aggregate_grade),
         public,
         coverage_record.evaluation,

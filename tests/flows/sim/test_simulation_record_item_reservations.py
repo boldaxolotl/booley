@@ -1543,7 +1543,10 @@ def test_items_start_longest_expected_first(
     assert scenario.peak == 1
     assert scenario.state.completion_order == ["beta", "gamma", "delta", "alpha"]
     # The report and the resume status lists stay in manifest order.
-    assert [row["test"] for row in simulation_record_test_run_rows(outcome)] == list(LPT_NAMES)
+    assert [
+        row["test"]
+        for row in simulation_record_test_run_rows(outcome.manifest, outcome.observations)
+    ] == list(LPT_NAMES)
     assert outcome.recovery.completed == create_simulation_record_plan(manifest).work_item_ids
 
 

@@ -364,7 +364,9 @@ def test_coverage_resume_reuses_retained_nested_simulation_record(tmp_path: Path
     assert first.complete is True
     assert resumed.complete is True
     assert len(native.runs) == 2
-    assert resumed.coverage_reference["coverage_record"]["schema"] == ("booley.coverage-record/v1")
+    assert resumed.coverage_reference.document["coverage_record"]["schema"] == (
+        "booley.coverage-record/v1"
+    )
 
 
 class _TimeoutThenMissingInputExecution(NativeExecution):
