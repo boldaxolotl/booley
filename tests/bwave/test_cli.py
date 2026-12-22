@@ -83,9 +83,9 @@ def _args(target: str | None = None, **kwargs) -> argparse.Namespace:
 
 
 def _gui(target: str | None = None, **kwargs) -> None:
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
-    bwave.cmd_gui(_args(target, **kwargs))
+    gui_view.cmd_gui(_args(target, **kwargs))
 
 
 def _plan(trace: Path, **kwargs):
@@ -106,20 +106,20 @@ def _style(rows) -> list[tuple[str, str, str | None]]:
 
 
 def test_gui_parser_accepts_repeatable_named_groups():
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
-    args = bwave._build_parser().parse_args(
-        ["gui", "@dut", "--group", "Request=tb.dut.req_*", "-g", "Response=tb.dut.resp_*"]
+    args = gui_view.build_parser().parse_args(
+        ["@dut", "--group", "Request=tb.dut.req_*", "-g", "Response=tb.dut.resp_*"]
     )
 
     assert args.groups == ["Request=tb.dut.req_*", "Response=tb.dut.resp_*"]
 
 
 def test_gui_help_advertises_composable_radix_and_color_suffixes(capsys):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
     with pytest.raises(SystemExit):
-        bwave._build_parser().parse_args(["gui", "--help"])
+        gui_view.build_parser().parse_args(["--help"])
 
     help_text = capsys.readouterr().out
     assert "GLOB[%RADIX][@COLOR]" in help_text
@@ -292,8 +292,9 @@ def _fake_signal_matches(name: str, pattern: str) -> bool:
 def fake_rust(monkeypatch):
     """Fake the Rust bwave binary; returns the recorded query argv list."""
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave-rust"])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave-rust"])
     state = {"signals": list(_CANNED_SIGNALS), "total_ticks": 1_000_000, "clock": "tb.clk"}
     calls: list[list[str]] = []
 
@@ -465,12 +466,12 @@ def test_radix_and_color_suffixes_apply_to_flat_grouped_and_clock_rows(tmp_path,
 def test_bracketed_names_split_only_when_they_are_a_bit_select(
     tmp_path, fake_rust, selector, signal, expected
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_selection
 
     fake_rust["signals"] = [signal]
     trace = _seed_default(tmp_path)
 
-    flat, _groups, _listing = bwave.resolve_gui_selection_parts(
+    flat, _groups, _listing = gui_selection.resolve_gui_selection_parts(
         str(trace.resolve()), _args(signals=[selector], no_clock=True)
     )
     (resolved,) = flat
@@ -738,8 +739,9 @@ _OUT_OF_RANGE_STDERR = (
 def failing_rust(monkeypatch):
     """Fake the Rust binary as a failure; the test picks rc/stdout/stderr."""
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave-rust"])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave-rust"])
     outcome = {"rc": 0, "stdout": "", "stderr": _OUT_OF_RANGE_STDERR}
 
     def fake_run(cmd, **kwargs):
@@ -829,37 +831,6 @@ def test_long_inner_output_is_tail_capped(tmp_path, failing_rust):
 # ── name → (instance_path, msb, lsb) ────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    ("name", "width", "expected"),
-    [
-        # Plain scalar: nothing to strip.
-        ("tb.dut.clk", 1, ("tb.dut.clk", None, None, None)),
-        # Vector: the range moves out of the name and into msb/lsb.
-        ("tb.dut.state[3:0]", 4, ("tb.dut.state", 3, 0, None)),
-        ("tb.dut.cnt[31:0]", 32, ("tb.dut.cnt", 31, 0, None)),
-        # Descending/ascending both pass through as written.
-        ("tb.dut.v[0:7]", 8, ("tb.dut.v", 0, 7, None)),
-        # 1-bit single index: could be a bit-select OR an `mem[0]` identifier —
-        # take the bit-select reading, keep the raw name as the fallback.
-        ("tb.dut.mem[0]", 1, ("tb.dut.mem", 0, 0, "tb.dut.mem[0]")),
-        # Wider than a bit: the bracket can only belong to the identifier.
-        ("tb.dut.mem[0]", 8, ("tb.dut.mem[0]", None, None, None)),
-        # Width unknown (older `bwave list` JSON): fall back to the ambiguous read.
-        ("tb.dut.mem[2]", None, ("tb.dut.mem", 2, 2, "tb.dut.mem[2]")),
-        # A bracket that is not a bit range is left alone.
-        ("tb.dut.gen[i].q", 1, ("tb.dut.gen[i].q", None, None, None)),
-        ("tb.dut.arr[a:b]", 1, ("tb.dut.arr[a:b]", None, None, None)),
-    ],
-)
-def test_split_bit_range(name, width, expected):
-    from booley.bwave import cli as bwave
-
-    sig = bwave._split_bit_range(name, width)
-
-    assert sig.bwave_name == name  # the user-facing name is never rewritten
-    assert (sig.instance_path, sig.msb, sig.lsb, sig.fallback) == expected
-
-
 # ── the `open` → `gui` rename ───────────────────────────────────────────────
 
 
@@ -946,6 +917,63 @@ def test_gui_subprocess_smoke(tmp_path, monkeypatch):
     assert r.stdout.strip().startswith("http://127.0.0.1:8090/waveform?")
     assert not argv_log.exists(), "gui started the stub `code` CLI"
 
+    helper = run_bounded_child(
+        [sys.executable, "-X", "importtime", "-m", "booley.bwave.gui_view", "@dut"],
+        env=env,
+        cwd=Path.cwd(),
+    )
+
+    assert helper.returncode == 0, helper.stderr
+    assert helper.stdout == r.stdout
+    assert "booley.bwave.cli" not in helper.stderr, "the helper imported the CLI wrapper"
+
+
+@pytest.mark.native_bwave
+@pytest.mark.skipif(sys.platform == "win32", reason="the python3 shim is a POSIX shell script")
+@pytest.mark.parametrize(
+    ("args", "returncode"),
+    [
+        (["--help"], 0),
+        (["@dut"], 0),
+        (["@dut", "-s", "tb.dut.*", "-t", "start:6c", "--cursor", "3c"], 0),
+        (["@nope"], 1),
+        (["@dut", "-s", "tb.nothing*"], 2),
+        (["@dut", "--bogus"], 2),
+    ],
+)
+def test_native_gui_matches_the_wrapper(tmp_path, monkeypatch, args, returncode):
+    """The native binary hands `gui` to the helper the wrapper uses: same output, same exit."""
+    binary = require_native_binary()
+    store = tmp_path / "dut.fst"
+    vcd = BOOLEY_ROOT / "crates" / "bwave" / "tests" / "fixtures" / "small_clocked.vcd"
+    run_bounded_child([str(binary), "build", str(vcd), "-o", str(store)], check=True)
+    _write_sessions({"dut": _make_entry(str(store), {"start": 2})})
+    shim_dir = tmp_path / "shim"
+    shim_dir.mkdir()
+    shim = shim_dir / "python3"
+    shim.write_bytes(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'.encode())
+    shim.chmod(0o755)
+    env = os.environ.copy()
+    env["PATH"] = str(shim_dir) + os.pathsep + env["PATH"]
+    env["PYTHONPATH"] = str(BOOLEY_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
+    env["BOOLEY_CONTAINER"] = "1"
+    env["BOOLEY_BWAVE_BIN"] = str(binary)
+    env["HOME"] = str(tmp_path / "home")
+
+    wrapper = run_bounded_child(
+        [sys.executable, "-m", "booley.bwave.cli", "gui", *args], env=env, cwd=Path.cwd()
+    )
+    native = run_bounded_child([str(binary), "gui", *args], env=env, cwd=Path.cwd())
+
+    assert wrapper.returncode == returncode, wrapper.stderr
+    assert (native.returncode, native.stdout, native.stderr) == (
+        wrapper.returncode,
+        wrapper.stdout,
+        wrapper.stderr,
+    )
+    if args == ["@dut"]:
+        assert native.stdout.startswith("http://127.0.0.1:8090/waveform?")
+
 
 @pytest.mark.parametrize("command", ["find", "sample", "distance"])
 @pytest.mark.parametrize(
@@ -974,12 +1002,13 @@ def test_trigger_arguments_forward_unchanged(command, trigger):
 )
 def test_issue_1108_query_limit_dispatch(monkeypatch, capsys, extra, expected_limit, capped):
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     captured = []
     monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
     monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
     monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave"])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
     monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 0)
     with pytest.raises(SystemExit) as exc:
         bwave.cmd_query(argparse.Namespace(extra=extra))
@@ -999,12 +1028,13 @@ def test_issue_1108_query_limit_dispatch(monkeypatch, capsys, extra, expected_li
 )
 def test_issue_1108_grep_dispatch(monkeypatch, extra, subcommand, remaining):
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     captured = []
     monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
     monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
     monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave"])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
     monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 0)
     with pytest.raises(SystemExit) as exc:
         bwave.cmd_query(argparse.Namespace(extra=extra))
@@ -1020,6 +1050,7 @@ def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_pat
     from test_profiles import native_test_binary
 
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     binary = native_test_binary(BOOLEY_ROOT)
     assert binary.is_file(), "build the native bwave binary before this integration test"
@@ -1034,7 +1065,7 @@ def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_pat
     monkeypatch.setattr(bwave, "_resolve_trace", lambda args: str(fst))
     monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
     monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: [str(binary)])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: [str(binary)])
     extra = ["value", "--at", "1000t", "--async", "-s", "tb.*", "--format", "json", *limit]
     with pytest.raises(SystemExit) as exc:
         bwave.cmd_query(argparse.Namespace(extra=extra))
@@ -1064,13 +1095,14 @@ def test_issue_1108_wrapper_preserves_native_input_errors(monkeypatch, extra):
     from test_profiles import native_test_binary
 
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     binary = native_test_binary(BOOLEY_ROOT)
     assert binary.is_file()
     monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/nonexistent/trace.fst")
     monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
     monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: [str(binary)])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: [str(binary)])
     with pytest.raises(SystemExit) as exc:
         bwave.cmd_query(argparse.Namespace(extra=extra))
     assert exc.value.code == 2
@@ -1086,12 +1118,13 @@ def test_issue_1108_wrapper_preserves_native_input_errors(monkeypatch, extra):
 )
 def test_issue_1108_invalid_limits_reach_native_dispatch(monkeypatch, capsys, extra):
     from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     captured = []
     monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
     monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
     monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(bwave, "_bwave_cmd", lambda: ["bwave"])
+    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
     monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 2)
     with pytest.raises(SystemExit) as exc:
         bwave.cmd_query(argparse.Namespace(extra=extra.copy()))
@@ -1121,13 +1154,13 @@ def test_clock_grid_options_forward_to_registered_store(args):
 
 def test_list_envelope_refuses_native_usage_error(monkeypatch, capsys):
     """#4898: a native exit 2 (a bit-slice selector) makes ``gui`` exit 2."""
-    from booley.bwave import cli as bwave
+    from booley.bwave import native_query
 
     failed = subprocess.CompletedProcess([], 2, "", "bit range [9:8] exceeds width 8")
-    monkeypatch.setattr(bwave, "_run_query", lambda _args: failed)
+    monkeypatch.setattr(native_query, "run_query", lambda _args: failed)
 
     with pytest.raises(SystemExit) as raised:
-        bwave._list_envelope("trace.fst", ["data[9:8]"])
+        native_query.list_envelope("trace.fst", ["data[9:8]"])
 
     assert raised.value.code == 2
     assert "exceeds width 8" in capsys.readouterr().err

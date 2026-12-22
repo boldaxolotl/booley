@@ -2088,8 +2088,8 @@ def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch)
 
     passes = finding_messages(result, Severity.PASS)
     assert [passes.count(name) for name in _SANDBOX_PAYLOAD] == [1] * len(_SANDBOX_PAYLOAD)
-    assert _fixes(result, "bwave CLI on PATH is the wrapper") == [
-        "rebuild the sandbox image — its ~/.cargo/bin/bwave shadows the wrapper on PATH"
+    assert _fixes(result, "`bwave gui` runs from PATH") == [
+        "rebuild the sandbox image — its bwave on PATH has no `gui` command"
     ]
     assert _fixes(result, "yosys (timeout/error)") == ["rebuild sandbox image"]
     assert ["verilator", "--version"] in calls
