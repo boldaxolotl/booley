@@ -11,6 +11,7 @@ import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from typing import Any
 
 import pytest
 from test_profiles import native_test_binary
@@ -691,8 +692,13 @@ def test_grep_lists_matching_signals(wide_store, args, code, stdout, stderr, res
             ["{trace}", "wave", "-t", "1:5", "-s", "*ack*"],
             "ack",
         ),
+        (
+            {"_last": "/nonexistent/path.fst"},
+            ["{trace}", "value", "-t", "5", "-s", "*ack*"],
+            "ack",
+        ),
     ],
-    ids=["default", "alias", "explicit"],
+    ids=["default", "alias", "explicit", "explicit-value-t"],
 )
 @pytest.mark.parametrize("resolver", RESOLVERS)
 def test_query_resolves_named_and_explicit_traces(stored, args, signal, resolver):
@@ -1398,16 +1404,26 @@ def test_query_injects_marker_labels_into_wave(tmp_path, fake_native):
     ],
     ids=["wave-range", "value-at-spaced-alias"],
 )
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_query_keeps_typed_time_over_a_conflicting_marker(
-    tmp_path, capsys, fake_native, alias, argv, flag, typed, name, target
+    tmp_path, capsys, fake_native, alias, argv, flag, typed, name, target, resolver
 ):
-    _registered(tmp_path, {"5c": 10, "10ns": 3}, alias)
-
-    native = _forwarded(fake_native, *argv)
-
-    assert len(fake_native.calls()) == 1
-    assert native[native.index(flag) + 1] == typed
-    warnings = [x for x in capsys.readouterr().err.splitlines() if x.startswith("WARNING: marker")]
+    if resolver == "native":
+        _ensure_bwave_fixture()
+        write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers={"5c": 10, "10ns": 3})})
+        # `-s *req*` makes a wrong substitution change the rows the query prints.
+        argv = ["*req*" if part == "top.dut.state" else part for part in argv]
+        native, wrapper = _native(*argv), _query(*argv)
+        assert (native.returncode, native.stdout) == (wrapper.returncode, wrapper.stdout)
+        assert native.returncode == 0, native.stderr
+        warnings = [x for x in native.stderr.splitlines() if x.startswith("WARNING: marker")]
+    else:
+        _registered(tmp_path, {"5c": 10, "10ns": 3}, alias)
+        forwarded = _forwarded(fake_native, *argv)
+        assert len(fake_native.calls()) == 1
+        assert forwarded[forwarded.index(flag) + 1] == typed
+        err = capsys.readouterr().err
+        warnings = [x for x in err.splitlines() if x.startswith("WARNING: marker")]
     assert len(warnings) == 1
     assert f"marker '{name}' on @{alias} does not apply" in warnings[0]
     assert f"bwave markers {quote_arg(target)} delete {quote_arg(name)}" in warnings[0]
@@ -1436,21 +1452,28 @@ _UNKNOWN_MARKER_CASES: list[tuple[list[str], str, str]] = [
 
 
 @pytest.mark.parametrize(("argv", "token", "alias"), _UNKNOWN_MARKER_CASES)
+@pytest.mark.parametrize("resolver", RESOLVERS)
 def test_query_unknown_or_deleted_marker_exits_usage(
-    tmp_path, capsys, fake_native, argv, token, alias
+    tmp_path, capsys, fake_native, argv, token, alias, resolver
 ):
-    _registered(tmp_path, {"start": 10, "done": 20, "5c": 30}, alias)
-    fake_native.answer()
+    markers = {"start": 10, "done": 20, "5c": 30}
+    if resolver == "native":
+        _ensure_bwave_fixture()
+        write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers=markers)})
+        run = _native(*argv)
+        code, err = run.returncode, run.stderr
+    else:
+        _registered(tmp_path, markers, alias)
+        fake_native.answer()
+        with pytest.raises(SystemExit) as exc:
+            cli.cmd_query(argparse.Namespace(extra=list(argv)))
+        code, err = exc.value.code, capsys.readouterr().err
+        assert fake_native.calls() == []
 
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=list(argv)))
-
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
+    assert code == 2
     assert f"unknown marker '{token}' on @{alias}" in err
     assert "Available markers: done, start" in err
     assert "5c" not in err
-    assert fake_native.calls() == []
 
 
 def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
@@ -1611,18 +1634,41 @@ _MARKER_CYCLE_PAIRS = [
     ("value --at=hs -s *req*", "value --at=25 -s *req*", 0),
     ("diff -s *data* hs he", "diff -s *data* 25 35", 0),
     ("find *req* 1 --before hs --async --count", "find *req* 1 --before 265 --async --count", 0),
+    ("signal -s *req* -t hs:he", "signal -s *req* -t 25:35", 0),
+    ("diff hs he -s *data*", "diff 25 35 -s *data*", 0),
+    ("diff -s *data* -- hs he", "diff -s *data* -- 25 35", 0),
+    ("value -t hs -s *req*", "value --at 25 -s *req*", 0),
+    ("value -t 25 -s *req*", "value --at 25 -s *req*", 0),
+    ("wave -s *req* -t 20:40", "wave -s *req* -t 20:40 --marker hs 25c --marker he 35c", 0),
+    ("find *req* 1 --after late --async --count", "find *req* 1 --after 536 --async --count", 0),
+    ("find *req* 1 --before late --async --count", "find *req* 1 --before 536 --async --count", 0),
 ]
 
 
+def _marker_pair_params() -> list[Any]:
+    """Each row for the wrapper and the native binary; the wrapper appends its own
+    `--limit` after a `--` and so refuses any row that has one."""
+    return [
+        pytest.param(resolver, *row, id=f"{resolver}-{row[0]}-{row[1]}-{row[2]}")
+        for row in _MARKER_CYCLE_PAIRS
+        for resolver in ("wrapper", "native")
+        if resolver == "native" or "--" not in row[0].split()
+    ]
+
+
 @pytest.mark.native_bwave
-@pytest.mark.parametrize(("marker_form", "cycle_form", "returncode"), _MARKER_CYCLE_PAIRS)
-def test_marker_matches_its_cycle_form(marker_form, cycle_form, returncode):
+@pytest.mark.parametrize(
+    ("resolver", "marker_form", "cycle_form", "returncode"), _marker_pair_params()
+)
+def test_marker_matches_its_cycle_form(resolver, marker_form, cycle_form, returncode):
     """A Marker behaves like its cycle typed in its place: same output, refusal, exit code."""
     _ensure_bwave_fixture()
-    write_sessions({"dut": _make_entry(str(BWAVE.resolve()), markers={"hs": 25, "he": 35})})
+    markers = {"hs": 25, "he": 35, "late": 1000}
+    write_sessions({"dut": _make_entry(str(BWAVE.resolve()), markers=markers)})
+    run = _native if resolver == "native" else _query
 
-    by_marker = _query("@dut", *marker_form.split())
-    by_cycle = _query("@dut", *cycle_form.split())
+    by_marker = run("@dut", *marker_form.split())
+    by_cycle = run("@dut", *cycle_form.split())
 
     assert by_marker.returncode == returncode, by_marker.stderr
     assert (by_marker.returncode, by_marker.stdout, by_marker.stderr) == (
@@ -1633,8 +1679,9 @@ def test_marker_matches_its_cycle_form(marker_form, cycle_form, returncode):
 
 
 @pytest.mark.native_bwave
-def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path):
-    """The async probe lets the native cycle resolver refuse a trace with no clock."""
+@pytest.mark.parametrize("resolver", RESOLVERS)
+def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path, resolver):
+    """The native cycle resolver refuses a Marker bound on a trace with no clock."""
     native = _native_bwave_binary()
     store = tmp_path / "no_clock.fst"
     built = run_bounded_child(
@@ -1644,10 +1691,28 @@ def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path):
     assert built.returncode == 0, built.stderr
     write_sessions({"nc": _make_entry(str(store.resolve()), markers={"m": 2})})
 
-    result = _query("@nc", "find", "*enable*", "1", "--before", "m", "--async")
+    run = _native if resolver == "native" else _query
+    result = run("@nc", "find", "*enable*", "1", "--before", "m", "--async")
 
     assert result.returncode == 2
     assert "no clock detected" in result.stderr
+    if resolver == "native":
+        assert "--before 2c:" in result.stderr
+
+
+@pytest.mark.native_bwave
+def test_native_wave_labels_precede_the_delimiter():
+    """Stored Marker labels go before `--`, where `wave` still takes options."""
+    _ensure_bwave_fixture()
+    write_sessions({"dut": _make_entry(str(BWAVE.resolve()), markers={"hs": 25, "he": 35})})
+
+    result = _native("@dut", "wave", "-s", "*req*", "-t", "20:40", "--")
+
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    header = next(i for i, line in enumerate(lines) if line.startswith("cycle"))
+    assert "hs" in lines[header - 1]
+    assert "he" in lines[header - 1]
 
 
 @pytest.mark.parametrize(

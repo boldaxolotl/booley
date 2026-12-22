@@ -78,12 +78,20 @@ pub struct ExtractConfig {
     /// The query window flag as typed (`-t 5:9`, `--after 100`); `None` when
     /// the query has no window.
     pub window_flag: Option<String>,
+    /// Whether the `--before`/`--after` bound is a stored Marker's cycle,
+    /// which an async query maps to that cycle's tick.
+    pub marker_bound: bool,
     /// Raw `--at` argument; e.g. `"100"` (sync), `"500ns"` (async). Parsed in
     /// `resolve_time_tokens()` to populate `at_time`.
     pub at_str: Option<String>,
     /// Raw `diff T1 T2`; e.g. `("100", "200")` or `("5us", "10us")`. Parsed
     /// in `resolve_time_tokens()` to populate `diff_points`.
     pub diff_strs: Option<(String, String)>,
+}
+
+/// The tick one past the trace's last, saturating at `i64::MAX`.
+fn tick_past_end(sim_end_tick: u64) -> i64 {
+    i64::try_from(sim_end_tick).map_or(i64::MAX, |end| end.saturating_add(1))
 }
 
 impl Default for ExtractConfig {
@@ -128,6 +136,7 @@ impl Default for ExtractConfig {
             json_format: false,
             time_str: None,
             window_flag: None,
+            marker_bound: false,
             at_str: None,
             diff_strs: None,
         }
@@ -193,6 +202,24 @@ impl ExtractConfig {
             }
         }
 
+        if self.marker_bound && self.async_mode {
+            // A cycle past the end maps to one tick past it: `--before` then
+            // keeps every match and `--after` none.
+            let (option, cycle) = match self.time_max {
+                Some(cycle) => ("--before", cycle),
+                None => ("--after", self.time_min),
+            };
+            let past_end = tick_past_end(cache.sim_end_tick);
+            let tick = resolve(&TimeToken::Cycle(cycle))
+                .map_err(|error| format!("{option} {cycle}c: {error}"))?
+                .min(past_end);
+            match self.time_max {
+                Some(_) => self.time_max = Some(tick),
+                None => self.time_min = tick,
+            }
+            self.window_flag = Some(format!("{option} {tick}"));
+        }
+
         if let Some(s) = self.at_str.clone() {
             let tok = TimeToken::parse(&s, self.async_mode)?;
             // Resolve once to a cycle in sync mode or a raw tick in async;
@@ -221,5 +248,17 @@ impl ExtractConfig {
         } else {
             Some(edge)
         }
+    }
+}
+
+#[cfg(test)]
+mod tick_past_end_tests {
+    use super::tick_past_end;
+
+    #[test]
+    fn saturates_instead_of_overflowing() {
+        assert_eq!(tick_past_end(535), 536);
+        assert_eq!(tick_past_end(i64::MAX as u64), i64::MAX);
+        assert_eq!(tick_past_end(u64::MAX), i64::MAX);
     }
 }

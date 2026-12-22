@@ -396,7 +396,19 @@ const snap = () => ({
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
+  keyPrevented: lastKeyPrevented,
+  help: els['wave-help-popover'] ? {
+    hidden: els['wave-help-popover'].hidden,
+    expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
+    rows: els['wave-help-popover'].children.map((row) => {
+      const [how, does] = row.children;
+      return { keys: how.children.map((k) => k.dataset.key), how: how.children.length ? '' : how.textContent, does: does.textContent };
+    }),
+  } : null,
 });
+
+let lastKeyPrevented = false;
+const liveShortcuts = (code) => vm.runInContext(code, context);
 
 const rowName = (index) => byId('wave-names').children.filter((c) => c.className === 'wave-label')[index].children[0];
 
@@ -404,6 +416,8 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
   vm.runInNewContext(source, context);
   await settle();
   const views = [snap()];
+  // The page's own SHORTCUTS list, read live (a top-level const of the page script).
+  const shortcuts = JSON.parse(JSON.stringify(liveShortcuts("typeof SHORTCUTS === 'undefined' ? null : SHORTCUTS")));
   for (const s of scenario.steps || []) {
     if (s.resize !== undefined) {
       plot.clientWidth = s.resize;
@@ -451,10 +465,18 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
         emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.clickIn !== undefined) {
+      const inside = byId(s.clickIn)?.children[0];
+      if (inside) emitDoc('click', { target: inside });
+    } else if (s.rebind !== undefined) {
+      liveShortcuts(`(() => { const e = SHORTCUTS.find((x) => x.keys && x.keys.includes(${JSON.stringify(s.rebind.from)})); e.keys = e.keys.map((k) => (k === ${JSON.stringify(s.rebind.from)} ? ${JSON.stringify(s.rebind.to)} : k)); })()`);
+    } else if (s.unbindAll) {
+      liveShortcuts('SHORTCUTS.forEach((e) => { if (e.keys) e.keys = []; })');
     } else if (s.key !== undefined) {
+      lastKeyPrevented = false;
       emitWin('keydown', {
         key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
-        target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() {},
+        target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() { lastKeyPrevented = true; },
       });
     } else if (s.clickScope !== undefined) {
       const btn = treeBtns('wave-picker-scope').find((b) => b.dataset.scope === s.clickScope);
@@ -481,5 +503,5 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     await settle();
     views.push(snap());
   }
-  dump({ fetches, views, ...views[views.length - 1], ops });
+  dump({ fetches, views, shortcuts, ...views[views.length - 1], ops });
 })();

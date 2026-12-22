@@ -44,7 +44,21 @@
 .wave-header { display: flex; flex-wrap: nowrap; align-items: center; gap: 0.4rem; padding: 0.3rem 0.5rem; margin-bottom: 0.4rem; }
 .wave-trace { flex: 0 1 auto; min-width: 0; max-width: 32ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 600; }
 .wave-header[hidden], .wave-view[hidden], .wave-notice[hidden] { display: none; }
-.wave-controls { display: inline-flex; flex-shrink: 0; gap: 0.25rem; margin-left: auto; }
+.wave-controls { position: relative; display: inline-flex; flex-shrink: 0; gap: 0.25rem; margin-left: auto; }
+.wave-help {
+  position: absolute; top: calc(100% + 0.35rem); right: 0; z-index: 10;
+  display: grid; grid-template-columns: max-content minmax(0, max-content); gap: 0.25rem 0.75rem;
+  width: max-content; max-width: calc(100vw - 1.5rem); padding: 0.5rem 0.65rem;
+  border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--card); color: var(--foreground); font-size: 0.78rem;
+}
+.wave-help[hidden] { display: none; }
+.wave-help-row { display: contents; }
+.wave-help-how { display: inline-flex; gap: 0.2rem; color: var(--muted-foreground); }
+.wave-help kbd {
+  padding: 0 0.3rem; border: 1px solid var(--border); border-radius: 0.25rem;
+  background: var(--code-background); color: var(--foreground); font: 11px/1.4 var(--font-mono);
+}
 .wave-copy, .wave-link-bar button { flex-shrink: 0; }
 .wave-header button {
   padding: 0.2rem 0.4rem;

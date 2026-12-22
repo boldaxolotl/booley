@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -27,6 +28,7 @@ from booley.mcp.call_context import CallContext
 from booley.mcp.job_lifecycle import JobActivity, JobLifecycle, JobPoll, JobResult, OwnedPoll
 from booley.mcp.job_notice import requested_targets
 from booley.mcp.job_ownership import Caller
+from booley.mcp.wait_chain import WaitChains
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import pid
@@ -409,6 +411,24 @@ def _running_poll_content(
     )
 
 
+def chain_budget_seconds() -> float:
+    """The wait that calls made back to back share: the inline wait.
+
+    With the inline wait disabled (every submit detaches at once) it is the poll
+    wait, so polls keep waiting.
+    """
+    return job_inline_wait_seconds() or job_poll_wait_seconds()
+
+
+def _bounded_wait(
+    jobs: JobManager, caller: Caller | None, requested: float
+) -> AbstractContextManager[float]:
+    """Cut *requested* to what the caller's chain has left; an ownerless call keeps it."""
+    if caller is None or not caller.owner:
+        return nullcontext(requested)
+    return jobs.wait_chains.bounded(caller.owner, requested, chain_budget_seconds())
+
+
 class JobManager(JobLifecycle):
     """MCP composition adapter; all lifecycle decisions belong to JobLifecycle."""
 
@@ -417,6 +437,7 @@ class JobManager(JobLifecycle):
     def __init__(self, lifetime: JobActivity | None = None) -> None:
         super().__init__(lifetime)
         self._endpoint_is_flow: dict[str, bool] = {}
+        self.wait_chains = WaitChains()
 
     def seed_endpoint_kinds(self, mcp_tool_index: Mapping[str, Mapping[str, Any]]) -> None:
         for name, defn in mcp_tool_index.items():
@@ -566,12 +587,14 @@ async def _dispatch_poll_impl(
     """Validate wire inputs and compose the lifecycle's bounded poll outcome."""
     raw = arguments.get("run_id")
     run_id = raw.strip() if isinstance(raw, str) else ""
-    wait_seconds = requested_poll_wait_seconds(arguments)
+    requested = requested_poll_wait_seconds(arguments)
     if not run_id:
         caller = caller or Caller("", None)
-        outcome = await jobs.poll_owned(wait_seconds, caller)
+        with _bounded_wait(jobs, caller, requested) as wait_seconds:
+            outcome = await jobs.poll_owned(wait_seconds, caller)
         return _render_owned_poll(outcome, jobs, caller)
-    state = await jobs.poll_status(run_id, wait_seconds)
+    with _bounded_wait(jobs, caller, requested) as wait_seconds:
+        state = await jobs.poll_status(run_id, wait_seconds)
     return _render_job_poll(state, jobs, caller)
 
 
@@ -654,17 +677,19 @@ async def dispatch_async_job(
     *attach* False never joins identical live work. *legacy_cmd* is a second
     command form that counts as identical; it is never run.
     """
+    requested = job_inline_wait_seconds() if inline_wait is None else inline_wait
     try:
-        submission = await jobs.submit_and_wait(
-            name,
-            cmd,
-            mcp_tool_timeout,
-            context=context,
-            wait_seconds=job_inline_wait_seconds() if inline_wait is None else inline_wait,
-            caller=caller,
-            attach=attach,
-            legacy_cmd=legacy_cmd,
-        )
+        with _bounded_wait(jobs, caller, requested) as wait_seconds:
+            submission = await jobs.submit_and_wait(
+                name,
+                cmd,
+                mcp_tool_timeout,
+                context=context,
+                wait_seconds=wait_seconds,
+                caller=caller,
+                attach=attach,
+                legacy_cmd=legacy_cmd,
+            )
         state = submission.poll
         if state.status != "running" or (submission.attached and not state.tracked):
             return _render_job_poll(state, jobs, caller)

@@ -1000,6 +1000,9 @@ impl VcdIdLookup {
 /// Bounds memory on huge streams (replaces CacheBuilder temp-file spilling);
 /// small traces stay single-section, which keeps windowed reads cheap.
 const FST_FLUSH_THRESHOLD: usize = 256 << 20;
+/// Header version suffix of stores whose later sections list only ticks after
+/// their start, which upstream `fst-reader` needs to read their frames.
+const UPSTREAM_SECTIONS_MARKER: &str = "upstream-sections";
 const SERIAL_VCD_CHUNK_TARGET: usize = 4 << 20;
 pub const PARALLEL_VCD_CHUNK_TARGET: usize = 4 << 20;
 pub const PARALLEL_FST_SECTION_TARGET: usize = 128 << 20;
@@ -2192,7 +2195,10 @@ impl FstBuildHandler {
             timescale_exponent: header
                 .timescale_exponent
                 .unwrap_or_else(|| crate::parser::timescale_to_exponent(&header.timescale_str)),
-            version: format!("bwave {}", env!("CARGO_PKG_VERSION")),
+            version: format!(
+                "bwave {} {UPSTREAM_SECTIONS_MARKER}",
+                env!("CARGO_PKG_VERSION")
+            ),
             date: String::new(),
             file_type: fst_writer::FstFileType::Verilog,
         };
@@ -2921,6 +2927,28 @@ impl FstBuildHandler {
                         let cpu_started = thread_cpu_seconds();
                         next_sequence += ir.chunk_count;
                         total_bytes += ir.input_bytes as u64;
+                        // A section may start only at a timestamp that advances the current tick,
+                        // so its time table starts after its start time and one tick never
+                        // spans two sections.
+                        if active_fst_stream_bytes >= section_target
+                            && ir
+                                .timestamps
+                                .first()
+                                .is_some_and(|first| first.tick > self.state.current_tick)
+                        {
+                            let sequence = active_sequence.take().expect("active section exists");
+                            let queue_metrics = Self::send_encode_message(
+                                &encode_senders[active_worker],
+                                EncodeMessage::Finish,
+                            )?;
+                            #[cfg(feature = "profile")]
+                            profile.record_queue(queue_metrics);
+                            #[cfg(not(feature = "profile"))]
+                            let _ = queue_metrics;
+                            submitted.push_back(sequence);
+                            active_fst_stream_bytes = 0;
+                            active_worker = (active_worker + 1) % encode_senders.len();
+                        }
                         if active_sequence.is_none() {
                             let start = self.encode_section_start(ir.sequence);
                             let queue_metrics = Self::send_encode_message(
@@ -2943,20 +2971,6 @@ impl FstBuildHandler {
                         profile.record_queue(queue_metrics);
                         #[cfg(not(feature = "profile"))]
                         let _ = queue_metrics;
-                        if active_fst_stream_bytes >= section_target {
-                            let sequence = active_sequence.take().expect("active section exists");
-                            let queue_metrics = Self::send_encode_message(
-                                &encode_senders[active_worker],
-                                EncodeMessage::Finish,
-                            )?;
-                            #[cfg(feature = "profile")]
-                            profile.record_queue(queue_metrics);
-                            #[cfg(not(feature = "profile"))]
-                            let _ = queue_metrics;
-                            submitted.push_back(sequence);
-                            active_fst_stream_bytes = 0;
-                            active_worker = (active_worker + 1) % encode_senders.len();
-                        }
                         #[cfg(feature = "profile")]
                         {
                             profile.reconcile_seconds += stage_started.elapsed().as_secs_f64();
