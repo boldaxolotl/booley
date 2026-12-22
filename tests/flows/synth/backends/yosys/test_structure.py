@@ -359,3 +359,34 @@ def test_each_net_counts_once_and_unnamed_latches_count():
             ("multi_driven", "dut", "b"),
         ]
     )
+
+
+def test_dotted_instance_names_are_not_nested_instances():
+    # Instances escaped as `\u.a` and `\u.b` under the top module share the
+    # `u.` prefix of an unrelated instance `u`: flatten marks real nesting with
+    # `.\`, so their ring belongs to the top module, not to `u`'s module.
+    listing = "BOOLEY_LATCH_CELLS\nBOOLEY_LATCH_SIGNALS\nBOOLEY_TRISTATE_PORTS\n\n"
+    check = "9. Executing CHECK pass.\nChecking module dut...\nFound and reported 0 problems.\n"
+    scopes = 'BOOLEY_SCOPES\nu\n  (* module="wrapper" *)\nu.a\n  (* module="inv" *)\n'
+    scopes += 'u.b\n  (* module="inv" *)\n\nBOOLEY_LOOPS\n'
+    loop = (
+        "9. Executing CHECK pass.\nChecking module dut...\n"
+        "Warning: found logic loop in module dut:\n"
+        "    cell $flatten\\u.a.$not$1 ($not) source: x.v:1.1-1.2\n"
+        "      A[0] --> Y[0]\n"
+        "    cell $flatten\\u.b.$not$2 ($not) source: x.v:2.1-2.2\n"
+        "      A[0] --> Y[0]\n"
+        "Found and reported 1 problems.\n"
+    )
+
+    findings = _parse("sv2v", flatten=True, text=listing + check + scopes + loop)
+
+    assert findings is not None
+    assert _loops(findings) == Counter([("dut", "", (("u.a", "inv"), ("u.b", "inv")))])
+
+    nested = loop.replace("\\u.a.", "\\u.\\a.").replace("\\u.b.", "\\u.\\b.")
+
+    findings = _parse("sv2v", flatten=True, text=listing + check + scopes + nested)
+
+    assert findings is not None
+    assert _loops(findings) == Counter([("wrapper", "u", (("u.a", "inv"), ("u.b", "inv")))])
