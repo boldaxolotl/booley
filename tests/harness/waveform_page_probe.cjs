@@ -164,7 +164,7 @@ function makeEl(tag, hidden, id = '') {
 
 const staticIds = new Set([
   'wave-header', 'wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor',
-  'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
+  'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status', 'wave-marker-times',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
   'wave-names-splitter', 'wave-values-splitter',
@@ -186,7 +186,7 @@ controlsEl.className = 'wave-controls';
 for (const id of ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view']) mainEl.appendChild(byId(id));
 for (const id of ['wave-zoom-in', 'wave-zoom-out', 'wave-fit']) controlsEl.appendChild(byId(id));
 for (const id of ['wave-trace', 'wave-trace-copy']) byId('wave-header').appendChild(byId(id));
-for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(byId(id));
+for (const id of ['wave-range', 'wave-cursor', 'wave-marker-times']) byId('wave-view').appendChild(byId(id));
 byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
@@ -384,6 +384,8 @@ const snap = () => ({
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
   cursorTitle: byId('wave-cursor').title,
+  markerTimes: byId('wave-marker-times').children.map((c) => ({ text: c.textContent, title: c.title })),
+  markerMenu: els['wave-marker-menu'] ? { hidden: els['wave-marker-menu'].hidden, items: els['wave-marker-menu'].children.map((c) => c.textContent) } : null,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,
@@ -483,6 +485,11 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       emitDoc('click', { target: rowName(index), ...keys });
     } else if (s.contextRow !== undefined) {
       emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
+    } else if (s.contextCanvas !== undefined) {
+      emitDoc('contextmenu', { target: canvas, clientX: s.contextCanvas.x, clientY: s.contextCanvas.y });
+    } else if (s.clickMenuItem !== undefined) {
+      const item = (els['wave-marker-menu']?.children || []).find((b) => b.textContent === s.clickMenuItem);
+      if (item) { item._emit('click', { preventDefault() {} }); emitDoc('click', { target: item }); }
     } else if (s.clickEmpty) {
       emitDoc('click', { target: mainEl });
     } else if (s.hover !== undefined) {
@@ -495,7 +502,7 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       emitWin('pointerup', { button: 0, pointerId: 1, ...at });
       emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
-      const d = s.drag, keys = { clientY: d.y, shiftKey: Boolean(d.shiftKey) };
+      const d = s.drag, keys = { clientY: d.y ?? d.fromY, shiftKey: Boolean(d.shiftKey) };
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, ...keys, preventDefault() {} });
       for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x, ...keys });
       if (d.loseCapture) {

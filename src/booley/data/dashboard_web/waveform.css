@@ -106,10 +106,10 @@
 .wave-name { overflow: hidden; text-overflow: ellipsis; }
 .wave-label { cursor: pointer; user-select: none; }
 .wave-label[data-selected="true"] { background: var(--info-surface); color: var(--info-foreground); }
-.wave-row-menu { position: fixed; z-index: 10; padding: 0.2rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
-.wave-row-menu[hidden] { display: none; }
-.wave-row-menu button { padding: 0.25rem 0.8rem; border: 0; background: transparent; color: var(--foreground); font: 12px/1.2 var(--font-mono); cursor: pointer; }
-.wave-row-menu button:hover { background: var(--accent-surface); }
+.wave-row-menu, .wave-marker-menu { position: fixed; z-index: 10; padding: 0.2rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
+.wave-row-menu[hidden], .wave-marker-menu[hidden] { display: none; }
+.wave-row-menu button, .wave-marker-menu button { display: block; width: 100%; text-align: left; padding: 0.25rem 0.8rem; border: 0; background: transparent; color: var(--foreground); font: 12px/1.2 var(--font-mono); cursor: pointer; }
+.wave-row-menu button:hover, .wave-marker-menu button:hover { background: var(--accent-surface); }
 .wave-value { height: 32px; line-height: 31px; color: var(--foreground); box-sizing: border-box; }
 .wave-value[data-state="x"] { color: var(--wave-x-text); }
 .wave-value[data-state="z"] { color: var(--wave-z); }
@@ -118,6 +118,8 @@
 .wave-tip[hidden] { display: none; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
+#wave-canvas[data-flag="true"] { cursor: ew-resize; }
+.wave-marker-times { display: inline-flex; flex-wrap: wrap; gap: 0.1rem 0.75rem; color: var(--wave-marker); }
 #wave-canvas[data-dragging="zoom"] { cursor: col-resize; }
 .wave-zoom-band { position: absolute; top: 0; pointer-events: none; background: color-mix(in srgb, var(--wave-cursor) 18%, transparent); }
 .wave-zoom-band[hidden], .wave-zoom-readout[hidden] { display: none; }
