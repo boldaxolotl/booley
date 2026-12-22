@@ -1068,6 +1068,17 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         (0, 100),
         (900, 1000),
         (0, 1000),
+        # The keys no other step sends: aliases, Shift-pan, and every fit key.
+        (250, 750),
+        (350, 850),
+        (100, 600),
+        (0, 1000),
+        (250, 750),
+        (0, 1000),
+        (250, 750),
+        (0, 1000),
+        (250, 750),
+        (0, 1000),
     ]
     steps = [
         {"wheel": {"x": 100, "deltaY": 0}},
@@ -1080,6 +1091,16 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"key": "Home"},
         {"key": "End"},
         {"clickButton": "wave-fit"},
+        {"key": "="},
+        {"key": "ArrowRight"},
+        {"key": "ArrowLeft", "shiftKey": True},
+        {"key": "_"},
+        {"key": "="},
+        {"key": "F"},
+        {"key": "+"},
+        {"key": "0"},
+        {"key": "="},
+        {"key": "f"},
     ]
     out = _run_probe(
         assets,
@@ -1818,6 +1839,96 @@ def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp
     assert out["views"][-2]["rowMenuHidden"] is False and out["rowMenuHidden"] is True
     # Selecting fetches nothing.
     assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
+
+
+def test_help_popover_opens_and_closes_by_key_button_escape_and_outside_click(world, tmp_path):
+    table: list[tuple[dict[str, Any], bool, str | None]] = [
+        ({"clickButton": "wave-help"}, True, None),
+        ({"clickIn": "wave-help-popover"}, True, None),
+        ({"clickButton": "wave-help"}, False, None),
+        ({"key": "?"}, True, None),
+        ({"key": "?"}, False, None),
+        ({"clickRow": {"index": 0}}, False, "10000"),
+        ({"key": "?"}, True, "10000"),
+        ({"key": "Escape"}, False, "10000"),
+        ({"key": "Escape"}, False, "00000"),
+        ({"key": "?"}, True, None),
+        ({"clickEmpty": True}, False, None),
+        ({"key": "?", "targetTag": "INPUT"}, False, None),
+        ({"advance": 1000}, False, None),
+    ]
+    with wf._client(world) as client:
+        scenario = {**_row_scenario(world), "steps": [step for step, _, _ in table]}
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "help")
+    views = out["views"]
+    assert views[0]["help"] is not None, "the page builds no help popover"
+    assert views[0]["help"]["hidden"] is True
+    for view, (step, is_open, picked) in zip(views[1:], table, strict=True):
+        assert view["help"]["hidden"] is (not is_open), step
+        assert view["help"]["expanded"] == str(is_open).lower(), step
+        if picked is not None:
+            assert _picked(view) == picked, step
+    # Opening and closing the help changes no view, so no updated link is offered.
+    assert all(v["linkBarHidden"] is True and v["linkStatus"] == "" for v in views)
+    assert out["url"] == scenario["url"]
+    assert not [f for f in out["fetches"] if "/api/waveform/link" in f["url"]]
+    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
+
+
+def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+        shown = _run_probe(
+            assets, {**_row_scenario(world), "steps": [{"key": "?"}]}, tmp_path / "a"
+        )
+        shortcuts = shown["shortcuts"]
+        assert shortcuts is not None, "the page has no SHORTCUTS list"
+        assert [(r["keys"] or r["how"], r["does"]) for r in shown["views"][1]["help"]["rows"]] == [
+            (e.get("keys") or e["gesture"], e["does"]) for e in shortcuts
+        ]
+        all_keys = [k for e in shortcuts for k in e.get("keys", [])]
+        # The keys the viewer acted on before the list existed, plus "?".
+        assert set(all_keys) == {
+            "ArrowLeft", "ArrowRight", "Home", "End", "+", "=", "-", "_", "0", "f", "F",
+            "Delete", "Backspace", "Escape", "?",
+        }  # fmt: skip
+        assert [e["gesture"] for e in shortcuts if "gesture" in e] == [
+            "Scroll wheel",
+            "Drag the waveform",
+            "Click the waveform",
+            "Click a row name",
+            "Shift-click a row name",
+            "Ctrl-click or Cmd-click a row name",
+            "Right-click a row name",
+        ]
+
+        names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
+        echo = _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
+        scenario = _row_scenario(world, windows=[echo])
+        scenario["steps"] = [
+            {"clickRow": {"index": 0}},
+            {"rebind": {"from": "+", "to": "y"}},
+            {"key": "y"},
+            {"unbindAll": True},
+            *[{"key": k} for k in [*all_keys, "y"]],
+        ]
+        out = _run_probe(assets, scenario, tmp_path / "b")
+
+    ticks = [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if "/api/waveform/window?" in f["url"]
+    ]
+    views = out["views"]
+    assert _picked(views[1]) == "10000" and _picked(views[2]) == "10000"
+    # The live list entry, not the key name, picks the action: "y" now zooms in.
+    fetched = views[1]["fetchCount"]
+    assert views[3]["keyPrevented"] is True and views[3]["fetchCount"] == fetched + 1
+    assert ticks == ["0:100", "25:75"]  # and nothing after "y" was unbound
+    # With every key unbound, no original key does anything.
+    for view in views[5:]:
+        assert view["keyPrevented"] is False and view["fetchCount"] == fetched + 1
+        assert view["help"]["hidden"] is True and _picked(view) == "10000"
 
 
 def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):
