@@ -323,7 +323,6 @@ class SimulateFlow(
         ),
         example="booley flow sim --target sim_soc --test reset",
     )
-    code_modifying: bool = False
 
     # Simulation is memory-admitted as a Sandbox job.
     def _resolve_job_class(self) -> str:

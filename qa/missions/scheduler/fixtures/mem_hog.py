@@ -38,7 +38,6 @@ print("mem_hog: done", flush=True)
 class MemHogFlow(BooleyFlow):
     name = "mem_hog"
     description = "QA fixture: hold N MiB of memory for a while, then exit 0"
-    code_modifying = False
 
     def _add_args(self, parser):
         parser.add_argument("--mb", type=int, default=256, help="MiB to allocate and touch")

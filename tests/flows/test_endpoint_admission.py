@@ -384,7 +384,6 @@ class _StubEndpoint:
     """The least an admitted endpoint needs; admission runs the real memory claim."""
 
     endpoint_kind = "flow"
-    _pre_run_head: str | None = None
 
     def __init__(self, name: str, job_class: str | None) -> None:
         self.name = name
@@ -399,9 +398,6 @@ class _StubEndpoint:
 
     def _memory_admission_plan(self, project: Path | None, requests: Any) -> Any:
         return EndpointState._memory_admission_plan(self, project, requests)  # type: ignore[arg-type]
-
-    def _get_head_sha(self) -> str | None:
-        return None
 
 
 @pytest.mark.usefixtures("memory_runtime")
