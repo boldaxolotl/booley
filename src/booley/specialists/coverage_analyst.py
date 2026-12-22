@@ -93,7 +93,6 @@ class CoverageAnalystSpecialist(Specialist):
             "--record reports/sim/12/targets/sim_soc/coverage.json"
         ),
     )
-    code_modifying: bool = False
     accepts_target: bool = False
     agent_capabilities: ClassVar[list[str]] = []
     default_timeout: int = 1200
