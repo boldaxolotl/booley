@@ -19,6 +19,8 @@ from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import scaled
 
 SCANNER = Path(__file__).parents[2] / ".github/scripts/confidential_content_guard.py"
+# Guard children run through this wrapper so a retry's backoff never waits for real.
+_CHILD_SLEEP_FAKE = Path(__file__).with_name("child_sleep_fake.py")
 SAFE_IDENT = "Safe User <safe@example.test>"
 SENTINEL = "quokka-sentinel-987"
 
@@ -127,7 +129,7 @@ def _guard(
     """Run the guard CLI in `repo`; its key directory is isolated unless `env` names another."""
     # subprocess.run rather than run_bounded_child: the guard reads its input on stdin.
     return subprocess.run(
-        [sys.executable, str(SCANNER), "--repo", str(repo), *args],
+        [sys.executable, str(_CHILD_SLEEP_FAKE), str(SCANNER), "--repo", str(repo), *args],
         input=stdin,
         capture_output=True,
         check=False,
@@ -1472,6 +1474,7 @@ POSIX_ONLY = pytest.mark.skipif(
     shutil.which("jq") is None, reason="the fake gh runs the real jq selector"
 )
 MERGIFY_USER = {"id": 37929162, "type": "Bot"}
+_GH_BODY = "gh-response-body-text"
 _FAKE_GH_SCRIPT = """\
 import json, os, subprocess, sys
 
@@ -1482,6 +1485,24 @@ arguments = sys.argv[1:]
 def record(**entry):
     with open(os.path.join(state, "calls.jsonl"), "a", encoding="utf-8") as stream:
         stream.write(json.dumps(entry) + "\\n")
+
+
+def fail_read(endpoint):
+    # Fail a GET like a transient API error when the failure table names it.
+    path = os.path.join(state, "read-failures.json")
+    if not os.path.exists(path):
+        return
+    with open(path, encoding="utf-8") as stream:
+        table = json.load(stream)
+    for part, remaining in table.items():
+        if part in endpoint and remaining != 0:
+            if remaining is not None:
+                table[part] = remaining - 1
+                with open(path, "w", encoding="utf-8") as stream:
+                    json.dump(table, stream)
+            sys.stdout.write("gh-response-body-text\\n")
+            sys.stderr.write('{"message": "gh-response-body-text"}\\ngh: Server Error (HTTP 502)\\n')
+            sys.exit(1)
 
 
 # The code under test must run gh non-interactively and without an ambient repository.
@@ -1512,9 +1533,8 @@ if "--paginate" in arguments:
     selector = arguments[arguments.index("--jq") + 1]
     endpoint = arguments[arguments.index("--paginate") + 1]
     record(method="GET", endpoint=endpoint, jq=selector)
+    fail_read(endpoint)
     if "/pulls?" in endpoint:
-        if os.path.exists(os.path.join(state, "fail-pulls-lookup")):
-            sys.exit(1)
         if "state=open" not in endpoint:
             sys.exit(2)  # only open pull requests share a head commit with live work
         name = "open-pulls.json"
@@ -1533,6 +1553,7 @@ if "--paginate" in arguments:
     sys.exit(0)
 endpoint = arguments[0]
 record(method="GET", endpoint=endpoint)
+fail_read(endpoint)
 path = os.path.join(state, "pulls", endpoint.rsplit("/", 1)[1] + ".json")
 if not os.path.exists(path):
     sys.exit(1)
@@ -1552,7 +1573,11 @@ class _FakeGh:
         script.write_text(_FAKE_GH_SCRIPT, encoding="utf-8", newline="\n")
         for name, target in (("gh", script), ("python", None)):
             shim = bin_dir / name
-            command = f'"{sys.executable}" "{target}"' if target else f'"{sys.executable}"'
+            command = (
+                f'"{sys.executable}" "{target}"'
+                if target
+                else f'"{sys.executable}" "{_CHILD_SLEEP_FAKE}"'
+            )
             shim.write_text(f'#!/bin/sh\nexec {command} "$@"\n', encoding="utf-8", newline="\n")
             shim.chmod(0o755)
         self.env = os.environ | {
@@ -1573,12 +1598,15 @@ class _FakeGh:
 
     def serve_open_pulls(self, *pulls: dict | None) -> None:
         """Serve the open pull requests the list returns; `None` makes the lookup fail."""
-        failure = self.state / "fail-pulls-lookup"
-        failure.unlink(missing_ok=True)
-        if None in pulls:
-            failure.write_text("", encoding="utf-8")
+        self.fail_reads("/pulls?", None if None in pulls else 0)
         page = json.dumps([pull for pull in pulls if pull is not None])
         (self.state / "open-pulls.json").write_text(page, encoding="utf-8", newline="\n")
+
+    def fail_reads(self, endpoint_part: str, times: int | None) -> None:
+        """Fail the next `times` GETs of endpoints holding `endpoint_part` (`None`: every one)."""
+        (self.state / "read-failures.json").write_text(
+            json.dumps({endpoint_part: times}), encoding="utf-8", newline="\n"
+        )
 
     def serve_raw_comments(self, text: str) -> None:
         (self.state / "comments.raw").write_text(text, encoding="utf-8", newline="\n")
@@ -1670,7 +1698,7 @@ def _run_pr_scan_step(
     )
     scripts = repo / ".github/scripts"
     scripts.mkdir(parents=True, exist_ok=True)
-    for name in ("confidential_content_guard.py", "confidential_vocabulary.py"):
+    for name in ("confidential_content_guard.py", "confidential_vocabulary.py", "gh_api_read.py"):
         shutil.copy(SCANNER.parent / name, scripts / name)
     event_path = _write_event(repo, event)
     runner_temp = repo.parent / "runner-temp"
@@ -2229,6 +2257,7 @@ def _assert_candidate_outcome(
     _expect_exit(result, 1)
     if case in {
         "outside-and-maintainer-term",
+        "lookup-fails-once",
         "maintainer-then-outside-term",
         "outside-stacked-on-maintainer",
     }:
@@ -2263,6 +2292,7 @@ def _assert_candidate_outcome(
         "outside-stacked-on-maintainer",
         "outside-head-mismatch",
         "lookup-fails",
+        "lookup-fails-once",
         "member-fork-pr",
         "pushed-commit-on-candidate",
         "unlisted-merge-commit",
@@ -2274,6 +2304,8 @@ def test_candidate_enforces_only_maintainer_commits(tmp_path: Path, case: str) -
 
     for command in ("pre-push", "verify-candidate"):
         gh.reset()
+        if case == "lookup-fails-once":
+            gh.fail_reads("/pulls/11", 1)
         result = _scan_with_event(repo, command, event, base=base, env=gh.env)
         _assert_candidate_outcome(case, result, repo, gh)
 
@@ -2443,6 +2475,53 @@ def _post_advisory(
     return _guard(
         repo, "post-advisory", "--event", str(event_path), "--report", str(report), env=gh.env
     )
+
+
+_READ_NOTE = "NOTE: GitHub {lookup} lookup attempt {n} of 3 failed (HTTP 502)"
+
+
+@POSIX_ONLY
+@pytest.mark.parametrize(
+    ("lookup", "failures"),
+    [("head-commit", 1), ("head-commit", None), ("advisory", 1), ("advisory", None)],
+    ids=["head-commit-1", "head-commit-None", "advisory-1", "advisory-None"],
+)
+def test_read_lookups_retry_a_transient_failure(
+    tmp_path: Path, lookup: str, failures: int | None
+) -> None:
+    repo, _base = _repository(tmp_path)
+    gh = _FakeGh(tmp_path)
+    event = _pr_event(head="a" * 40, base="b" * 40, head_repo_id=1)
+    own = _open_pull(head="a" * 40, head_repo_id=1, association="NONE")
+    gh.serve_open_pulls(own | {"number": 7, "body": "", "title": "public"})
+    if lookup == "head-commit":
+        gh.fail_reads("/pulls?", failures)
+        event_path = _write_event(repo, event)
+        result = _guard(repo, "head-status", "--event", str(event_path), env=gh.env)
+        endpoint = "/pulls?"
+    else:
+        gh.fail_reads("/comments", failures)
+        row = [{"kind": "confidential term", "location": "x", "term_id": "t"}]
+        result = _post_advisory(repo, row, gh, event)
+        endpoint = "/comments"
+    reads = [
+        call for call in gh.calls() if call["method"] == "GET" and endpoint in call["endpoint"]
+    ]
+
+    if failures == 1:
+        _expect_exit(result, 0)
+        assert len(reads) == 2
+        if lookup == "advisory":
+            assert len(gh.posts("/labels")) == len(gh.posts("/comments")) == 1
+    else:
+        _expect_exit(result, 1)
+        assert len(reads) == 3
+        assert f"the GitHub {lookup} lookup failed" in result.stderr
+        assert _READ_NOTE.format(lookup=lookup, n=3) in result.stderr.splitlines()
+        assert gh.posts("/labels") == gh.posts("/comments") == []
+    first = _READ_NOTE.format(lookup=lookup, n=1) + "; retrying in 2 s"
+    assert first in result.stderr.splitlines()
+    assert _GH_BODY not in result.stdout + result.stderr
 
 
 @POSIX_ONLY
