@@ -29,7 +29,6 @@ PUBLIC_COMMANDS: list[str] = [
     "help",
     "init",
     "resources",
-    "setup",
     "targets",
     "auth",
     "bootstrap",
@@ -41,8 +40,8 @@ PUBLIC_COMMANDS: list[str] = [
 
 GROUPS = {
     "Sandbox": PUBLIC_COMMANDS[:6],
-    "Host or Sandbox": PUBLIC_COMMANDS[6:13],
-    "Host": PUBLIC_COMMANDS[13:],
+    "Host or Sandbox": PUBLIC_COMMANDS[6:12],
+    "Host": PUBLIC_COMMANDS[12:],
 }
 
 
@@ -150,7 +149,7 @@ def test_cli_reference_has_the_same_public_inventory() -> None:
 # Where each command may run: the Sandbox or the host.
 COMMAND_LOCATION_TABLE = {
     "Sandbox": "dashboard doctor flow specialist measure review worktree",
-    "either": "cheat coverage help cleanup upgrade resources targets init setup",
+    "either": "cheat coverage help cleanup upgrade resources targets init",
     "host": "auth bootstrap eda host projects session",
 }
 
