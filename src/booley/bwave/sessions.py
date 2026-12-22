@@ -36,13 +36,16 @@ recorded as an absolute path.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
 import re
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from typing import NoReturn
 
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
@@ -230,13 +233,23 @@ def register_trace(
     current checkout's.
     """
     store = store or current_session_store()
-    session_file = store.path
-    make_directories(session_file.parent)
-    lock_path = session_file.with_name(f"{session_file.name}.lock")
+    make_directories(store.path.parent)
+    with _store_lock(store):
+        return _register_trace_locked(trace, alias, store)
+
+
+@contextlib.contextmanager
+def _store_lock(store: SessionStore) -> Iterator[None]:
+    """Hold the exclusive lock on *store*'s sidecar file, the one every writer takes.
+
+    The folder of the store exists. Raises ``OSError`` when the lock file cannot
+    be opened or stays busy for ``_LOCK_TIMEOUT_S``.
+    """
+    lock_path = store.path.with_name(f"{store.path.name}.lock")
     with lock_path.open("a+") as lock:
         wait_for_file_lock(lock, timeout_s=_LOCK_TIMEOUT_S)
         try:
-            return _register_trace_locked(trace, alias, store)
+            yield
         finally:
             release_file_lock(lock)
 
@@ -639,31 +652,47 @@ def _marker_delete(sessions: dict, alias: str, extra: list[str], store: SessionS
 
 
 def cmd_markers(args: argparse.Namespace) -> None:
-    """Manage named markers for a trace alias."""
-    store = current_session_store()
-    sessions = _load_sessions(store)
+    """Manage named markers for a trace alias.
 
+    A write reloads the sessions under the registration lock, so it cannot
+    overwrite an alias a registration is adding.
+    """
+    store = current_session_store()
     alias = _DEFAULT_ALIAS
     extra = list(args.extra)
     if extra and extra[0].startswith("@"):
         alias = extra.pop(0)[1:]
-    if alias not in sessions:
-        # `--as` (not `-as`) is the flag; show it correctly so copy/paste works.
-        sys.exit(
-            f"ERROR: No registered alias '@{alias}'.\n"
-            f"Register a trace first: bwave register SIM_DIR --as {alias}\n"
-            f"Or list known aliases by reading: {store.path}"
-        )
+    action = extra[0].lower() if extra else None
+    writes = action in ("set", "delete")
+    if writes and not store.path.parent.is_dir():
+        _exit_unregistered(alias, store)
+    try:
+        with _store_lock(store) if writes else contextlib.nullcontext():
+            _run_markers(store, alias, action, extra)
+    except OSError as exc:
+        sys.exit(f"ERROR: {exc}")
 
-    if not extra:
+
+def _exit_unregistered(alias: str, store: SessionStore) -> NoReturn:
+    # `--as` (not `-as`) is the flag; show it correctly so copy/paste works.
+    sys.exit(
+        f"ERROR: No registered alias '@{alias}'.\n"
+        f"Register a trace first: bwave register SIM_DIR --as {alias}\n"
+        f"Or list known aliases by reading: {store.path}"
+    )
+
+
+def _run_markers(store: SessionStore, alias: str, action: str | None, extra: list[str]) -> None:
+    sessions = _load_sessions(store)
+    if alias not in sessions:
+        _exit_unregistered(alias, store)
+    if action is None:
         sys.exit(
             "ERROR: markers requires an action: set, list, or delete\n"
             "  bwave markers [@alias] set NAME CYCLE\n"
             "  bwave markers [@alias] list\n"
             "  bwave markers [@alias] delete NAME"
         )
-
-    action = extra[0].lower()
     dispatch = {
         "set": lambda: _marker_set(sessions, alias, extra, store),
         "list": lambda: _marker_list(sessions, alias),
