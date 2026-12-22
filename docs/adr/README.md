@@ -97,6 +97,7 @@ word one.
 | [ADR 0071](0071-follow-date-named-riscv-isa-manual-releases.md) | Follow date-named RISC-V ISA manual releases |
 | [ADR 0099](0099-run-fusesoc-through-booleys-launcher.md) | Run FuseSoC through Booley's launcher |
 | [ADR 0109](0109-waive-latches-and-loops-per-module.md) | Waive latches and loops per module definition |
+| [ADR 0114](0114-select-one-pdk-per-project-for-synthesis.md) | Select one PDK per Project for synthesis |
 
 ### Metric-Driven Development and reviews
 

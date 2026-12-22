@@ -249,6 +249,17 @@ or combinational loops ([ADR
 Simulation Coverage [Waiver Set](../src/booley/flows/sim/GLOSSARY.md).
 _Avoid_: expected count, allowance, structural waiver
 
+**PDK**:
+The process design kit a Project's `synth` Flow maps Targets onto: a
+standard-cell library with its timing and physical views, selected by id
+([ADR 0114](adr/0114-select-one-pdk-per-project-for-synthesis.md)).
+_Avoid_: technology, cell library (for the selected kit)
+
+**Gate Equivalent**:
+The area of the selected **PDK**'s reference NAND2 cell; synthesis area in kGE
+is meaningful only together with its PDK id.
+_Avoid_: NAND2 equivalent
+
 ### Simulation evidence
 
 **Test**:
