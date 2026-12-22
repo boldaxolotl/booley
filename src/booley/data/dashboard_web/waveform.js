@@ -998,7 +998,6 @@ function boot() {
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
   }
-  // Places the cursor and, as a canvas click does, offers a fresh link when the shown view changed.
   function placeJumpCursor(tick) {
     const before = shownViewKey();
     placeCursor(tick);
@@ -1022,8 +1021,10 @@ function boot() {
         if (!data.change) {
           rowNotice = `No ${direction} change of "${row.name}" ${direction === 'next' ? 'after' : 'before'} tick ${from}.`;
           redraw();
-        } else if (data.change.tick >= viewStart && data.change.tick <= viewEnd) placeJumpCursor(data.change.tick);
-        else {
+        } else if (data.change.tick >= viewStart && data.change.tick <= viewEnd) {
+          // A window still answering (an earlier jump's pan) may fail and roll back: land after it answers.
+          if (windowBusy) jumpLanding = { tick: data.change.tick }; else placeJumpCursor(data.change.tick);
+        } else {
           const tick = data.change.tick, span = viewEnd - viewStart;
           navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, tick - span / 2n - viewStart));
           jumpLanding = { tick };
@@ -1189,6 +1190,9 @@ function boot() {
     if (!wasDrag && isReady()) {
       const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
+      // A click is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
+      if (jumpController) jumpController.abort();
+      jumpSeq += 1; jumpLanding = null;
       placeJumpCursor(raw < 0n ? 0n : (raw > maxTick ? maxTick : raw));
     }
   });

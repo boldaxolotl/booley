@@ -2545,3 +2545,45 @@ def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, 
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
     # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
     assert _window_columns(out)[2:] == ["672", "572"]
+
+
+def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world, tmp_path):
+    held = {"held": True, "ignoreAbort": True}
+    clicked = _jump_view(
+        world,
+        [_jump_answer(50, **held)],
+        [
+            {"clickRow": {"index": 1}},
+            {"key": "."},  # 2: held
+            {"clickCanvas": {"x": 100}},  # 3: the newer placement, tick 45
+            {"release": _JUMP_PATH},
+            {"advance": 1000},
+        ],
+    )
+    panned = _jump_view(
+        world,
+        [_jump_answer(900), _jump_answer(905)],
+        [
+            {"clickRow": {"index": 1}},
+            {"failNext": "/api/waveform/window"},
+            {"holdNext": "/api/waveform/window"},
+            {"key": "."},  # 4: 900 is off screen: its pan is held, then fails
+            {"key": "."},  # 5: 905 is inside the pending window: it waits for that pan
+            {"advance": 1000},
+            {"release": "/api/waveform/window"},
+            {"advance": 1000},
+        ],
+    )
+    with wf._client(world) as client:
+        asset = _waveform_assets(client)
+        out_click = _run_probe(asset, clicked, tmp_path / "click")
+        out_pan = _run_probe(asset, panned, tmp_path / "pan")
+
+    assert [q["tick"] for q in _requests(out_click, "/api/waveform/point")] == [["45"]]
+    assert out_click["views"][-1]["cursorTitle"].startswith("Tick 45 ")
+    assert not {"900", "905"} & {
+        t for q in _requests(out_pan, "/api/waveform/point") for t in q["tick"]
+    }
+    last = out_pan["views"][-1]
+    assert last["errorHidden"] is False and last["range"] == out_pan["views"][1]["range"]
+    assert last["cursorText"] == ""

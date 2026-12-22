@@ -287,7 +287,7 @@ Inside the Waveform Viewer:
   values at that time.
 - **Jump to a change:** select one row, then press `.` for its next change or
   `,` for its previous one, or right-click and choose **Next edge** or
-  **Previous edge**. The cursor moves from where it is (or from the window's
+  **Previous edge**. The Cursor moves from where it is (or from the window's
   edge when none is placed), and the view pans when the change is off screen.
 - **Resize columns:** drag the borders between the signal names, the Value
   column, and the waveform. The viewer remembers the widths in this browser.
