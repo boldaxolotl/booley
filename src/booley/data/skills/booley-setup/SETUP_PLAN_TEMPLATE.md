@@ -1,5 +1,6 @@
 <!-- Template for .booley/common/SETUP-PLAN.md — written by the booley-setup
-     skill's Step 0 (plan phase). Copy, fill, and delete these comments.
+     skill's Step 0 (plan phase). Copy, fill, and delete these comments;
+     uncomment a triggered block only when its trigger holds.
      Statuses: draft → approved | auto-approved → executing → complete. -->
 
 # Booley Setup Plan — <project name>
@@ -39,38 +40,47 @@
 | 4 | Are your testbenches SystemVerilog, cocotb (Python), or both? | Choose how tests run and how their results are read; this controls the build and test layout. | Testbench flavor (sv/cocotb/mixed) |  |  |  |  |  |
 | 5 | Which log lines mean pass, fail, timeout, or bad input? | Recognize test outcomes without false passes; failure wins ties, and cocotb uses its result file. | Pass/fail/timeout/input-error sentinels (fail wins ties) |  |  |  |  |  |
 | 6 | Which tests exist, and which quick one proves the setup works? | Register the test list and a provisional smoke test, then measure the fastest useful check. | Test list + smoke test (provisional until timed) |  |  |  |  |  |
-| 6a | Enable metrics now or later? | Now adds one simulation metrics table per Target with Tests so the default bound (no failing Test) applies; later leaves `metrics.toml` with only the defaults `booley init` wrote. | Target Metrics: `now` or `later` (recommended) |  |  |  |  |  |
 | 7 | Which container image holds your EDA tools? | Select the Sandbox image containing the EDA tools and dependencies needed to build and run the design. | Sandbox image |  |  |  |  |  |
-| 8 | Which data files or prebuilt artifacts do tests need? | Make vectors and firmware available reproducibly so missing inputs cannot masquerade as a design failure. | Data files / built artifacts |  |  |  |  |  |
-| 9 | Which third-party code should Booley leave untouched? | Use vendored-core quarantine to keep upstream cores read-only while integrating your own design. | Vendored-core quarantine |  |  |  |  |  |
+| 19 | Which account pays for the AI agents? | Preserve a recorded billing policy; ask only when it is missing. | Agent backend: preserve a recorded `[agent] auth`; ask only for a missing value |  |  |  |  |  |
+
+### Defaults accepted
+
+- **6a · Enable metrics now or later?** (Target Metrics: `now` or `later`
+  (recommended)): <value> · <resolution> · <confidence> · <evidence>
+- **9 · Which third-party code should Booley leave untouched?** (Vendored-core
+  quarantine): <value> · <resolution> · <confidence> · <evidence>
+- **11 · Which lint checks should run?** (Lint Targets: Verilator `-Wall` +
+  Verible style (default both; record each declined Target)): <value> ·
+  <resolution> · <confidence> · <evidence>
+- **12 · Should a quick build-without-running check (Elaboration Check) run?**
+  (Elaboration Check / standalone need): <value> · <resolution> · <confidence> ·
+  <evidence>
+- **13 · How long can jobs run, and how much memory does the heaviest synthesis
+  need?** (Timeouts, heaviest synth calibration Target, & sandbox memory):
+  <value> · <resolution> · <confidence> · <evidence>
+- **15 · Do you want an `AGENTS.md` guide for Developer Agents working on this
+  repo?** (AGENTS.md (wanted? merge fate; gotchas)): <value> · <resolution> ·
+  <confidence> · <evidence>
+- **17 · Turn off any Specialist (AI reviewer, coverage analyst) from the
+  start?** (Specialists explicitly disabled from the start (reviewer, …)):
+  <value> · <resolution> · <confidence> · <evidence>
+- **18 · Cross-check Booley's results against your existing scripts (parity
+  check)?** (Parity check (optional): native EDA-tool match per phase → tier,
+  else `none`): <value> · <resolution> · <confidence> · <evidence>
+
+<!-- Triggered by: synthesis (row 1 enables `synth` or `fpga`). Add these
+     rows to the table above; they also carry row 13's synthesis calibration.
+
 | 10 | Where do your timing constraints (SDC/XDC) come from? | Reuse an upstream or user-supplied constraint file; a missing file blocks the affected build. | Constraints (SDC/XDC): upstream path or user-supplied file; never authored by a Developer Agent (a missing file blocks the Target) |  |  |  |  |  |
 | 10a | How should memories be handled in synthesis? | Classify every reachable memory and its implementation, replacement seam, timing behavior, and evidence before synthesis. | Memory implementation: every synthesis-reachable candidate, evidence, disposition, replacement seam, timing shape, and confidence |  |  |  |  |  |
-| 11 | Which lint checks should run? | Verilator with all warnings (`-Wall`) finds unused, undriven, and width bugs; Verible checks coding style. Both run by default; decline either. | Lint Targets: Verilator `-Wall` + Verible style (default both; record each declined Target) |  |  |  |  |  |
-| 12 | Should a quick build-without-running check (Elaboration Check) run? | Choose whether to sweep standalone modules as well as compiling the normal simulation build. | Elaboration Check / standalone need |  |  |  |  |  |
-| 13 | How long can jobs run, and how much memory does the heaviest synthesis need? | Set time limits and plan measurements over the synthesis matrix so large jobs have enough memory. | Timeouts, heaviest synth calibration Target, & sandbox memory |  |  |  |  |  |
-| 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
-| 15 | Do you want an `AGENTS.md` guide for Developer Agents working on this repo? | Decide whether to create or merge agent guidance and which documented project gotchas it should retain. | AGENTS.md (wanted? merge fate; gotchas) |  |  |  |  |  |
-| 17 | Turn off any Specialist (AI reviewer, coverage analyst) from the start? | Keep optional AI helpers available by default, or record the ones you deliberately disable. | Specialists explicitly disabled from the start (reviewer, …) |  |  |  |  |  |
-| 18 | Cross-check Booley's results against your existing scripts (parity check)? | Compare results after setup only when both paths use the same EDA tool; propose sim for an identical runnable script, otherwise none. | Parity check (optional): native EDA-tool match per phase → tier, else `none` |  |  |  |  |  |
-| 19 | Which account pays for the AI agents? | Preserve a recorded billing policy; ask only when it is missing. | Agent backend: preserve a recorded `[agent] auth`; ask only for a missing value |  |  |  |  |  |
-| 23 | Swap generic cells for your foundry library's cells (Tech Cell Replacement)? | Record one shared mapping and evidence for all synthesis builds; not applicable when synthesis is disabled. | Tech Cell Replacement: one Project-wide mapping shared by enabled synthesis Targets; `evidence-forced: not applicable` when synthesis is disabled |  |  |  |  |  |
+| 23 | Swap generic cells for your foundry library's cells (Tech Cell Replacement)? | Record one shared mapping and evidence for all synthesis builds. | Tech Cell Replacement: one Project-wide mapping shared by enabled synthesis Targets |  |  |  |  |  |
 
-<!-- Repo-specific rows: continue numbering from 24 (git submodules, generator
-     steps, env-var-parameterized TBs, scope exclusions such as a VHDL twin, …).
-     The standard list is the floor, not the ceiling. Each added row also needs
-     a plain label, an explanation, and an internal key.
-     Resolution and Confidence columns, the three-sub-table split of §2, and
-     per-item resolution: `steps/0-plan.md`, "How a row resolves" and Part D.
-     Rows 17/19 are never evidence-forced. Rows 17 and 18 are
-     defaults-block rows, not grill rows. -->
+     Then add the Tech Cell Replacement subsection below. A cell-name list
+     alone is not a decision or validation record. Fill it per `refs/synth.md`;
+     keep one authoritative mapping here, and let Targets reference its
+     sources and record only their covered subset.
 
 ### Tech Cell Replacement
-
-<!-- Synthesis-disabled Projects resolve row 23 as evidence-forced: not
-     applicable and omit this subsection. Otherwise, a cell-name list alone is
-     not a decision or validation record. Fill it per `refs/synth.md`; keep one
-     authoritative mapping here, and let Targets reference its sources and
-     record only their covered subset. -->
 
 #### Flow/library and authoritative location
 
@@ -118,6 +128,32 @@
       from the Flow-supplied LEF/Liberty inputs>
 - [ ] CDC/synchronizer (when applicable): <stage count, reset, preservation or
       `dont_touch`, timing exceptions, and characterized metastability support>
+-->
+
+<!-- Triggered by: commercial EDA (the scan's `eda_tools` names `vivado`,
+     `synth_design` or `synth_ip`, a `.core` Target's `tool` is `vivado`, Part A
+     finds another commercial-EDA flow by hand, or the user asks for `fpga`).
+     Add this row to the table above.
+
+| 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
+-->
+
+<!-- Triggered by: built inputs (the scan's `firmware` is non-empty, or a test
+     input is built from source or staged data). Add this row to the table
+     above.
+
+| 8 | Which data files or prebuilt artifacts do tests need? | Make vectors and firmware available reproducibly so missing inputs cannot masquerade as a design failure. | Data files / built artifacts |  |  |  |  |  |
+-->
+
+<!-- Repo-specific rows: continue numbering from 24 (git submodules, generator
+     steps, env-var-parameterized TBs, scope exclusions such as a VHDL twin, …).
+     The standard list is the floor, not the ceiling. Each added row also needs
+     a plain label, an explanation, and an internal key.
+     Resolution and Confidence columns, the three-group split of §2, and
+     per-item resolution: `steps/0-plan.md`, "How a row resolves" and Part D.
+     Rows 17/19 are never evidence-forced. Rows 6a, 9, 11, 12, 13, 15, 17 and
+     18 are defaults-block rows listed under "Defaults accepted", not grill
+     rows. -->
 
 ### Execution-time checks
 

@@ -184,14 +184,15 @@ An optional cross-check (Step 5) follows, and with `--report` a report (Step
 6). The skill cleans up its scratch files itself, and stops for your approval
 only once, after Step 0.
 
-- **0 · Plan · host.** The agent reads your repository and checks, for each
-  Flow (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it:
-  green (works as is), yellow (possible, but something is missing, such as a
-  timing constraints file), or red (not supported, such as a VHDL-only design).
-  It then settles every choice the later steps need. It asks you only a few
-  questions and proposes defaults for the rest, which you can accept in one
-  go. When your repository has no synthesis flow of its own, ASIC synthesis
-  and FPGA stay off unless you ask for them. It writes the result to
+- **0 · Plan · host.** The agent runs `booley setup scan`, reads your repository
+  where the scan leaves questions open, and checks, for each Flow (simulation,
+  lint, ASIC synthesis, FPGA), whether Booley can run it: green (works as is),
+  yellow (possible, but something is missing, such as a timing constraints
+  file), or red (not supported, such as a VHDL-only design). It then settles
+  every choice the later steps need. It asks you only a few questions and
+  proposes defaults for the rest, which you can accept in one go. When your
+  repository has no synthesis flow of its own, ASIC synthesis and FPGA stay off
+  unless you ask for them. It writes the result to
   `.booley/common/SETUP-PLAN.md` and stops for your approval.
 - **1 · Environment · host.** Applies the plan's sandbox-image decision if it
   made one (`booley init` re-run), then hands you into the Sandbox:
@@ -239,8 +240,8 @@ Each candidate names the file and line it came from. The scan reports what the
 files say and does not pick among candidates. It reads only the files Git
 tracks or does not ignore, and writes nothing.
 
-The `booley-setup` skill does not run the scan: Step 0 reads your repository
-itself.
+Step 0 of the `booley-setup` skill runs this scan first and starts from its
+candidates.
 
 ### A new IP: greenfield mode
 

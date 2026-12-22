@@ -73,11 +73,11 @@ enables `synth` or `fpga`. It extends `steps/0-plan.md` (determinants, rows 10,
 
 10. **Constraints** — physical ASIC synth needs an SDC per synth Target that
     creates at least one clock (hard error without one); FPGA needs an XDC
-    fileset. Timing constraints encode design intent that only the design
-    owner knows: clock periods, which clocks are asynchronous, which clocks
-    leave the design, and I/O budgets. **Never author, generate, or guess
-    one.** With `synth` and `fpga` disabled, this row is not applicable (row 1,
-    "No native synthesis flow"). Otherwise resolve it from exactly one source:
+    fileset. Timing constraints encode design intent that only the design owner
+    knows: clock periods, which clocks are asynchronous, which clocks leave the
+    design, and I/O budgets. **Never author, generate, or guess one.** With
+    `synth` and `fpga` disabled, leave this row out of the plan (row 1, "No
+    native synthesis flow"). Otherwise resolve it from exactly one source:
 
     - **The repo ships it.** Record its path and reference it in place from the
       Target's constraints fileset. Use it as-is. Do not edit, relax, or add
@@ -100,7 +100,7 @@ enables `synth` or `fpga`. It extends `steps/0-plan.md` (determinants, rows 10,
     scan its reachable RTL and native synthesis scripts for instantiated
     SRAM/RAM/register-file modules, large unpacked arrays,
     implementation-selection defines/wrappers, and exported memory ports. With
-    synthesis disabled, this row is `evidence-forced: not applicable`.
+    synthesis disabled, leave this row out of the plan.
     Record each candidate's source evidence, logical size, interface and clock
     domains, synchronous/asynchronous read kind, visible latency, replacement
     seam, one disposition (`exported_boundary`, `timing_surrogate`, or
@@ -139,8 +139,8 @@ enables `synth` or `fpga`. It extends `steps/0-plan.md` (determinants, rows 10,
     inventory, the per-Target coverage matrix, each semantic decision and
     frontend definition, approved Project-owned inputs, incomplete or Yellow
     Targets, open questions, and execution-time checks for every validation
-    layer. When synthesis is disabled, resolve this row as
-    `evidence-forced: not applicable` and omit the replacement subsection.
+    layer. When synthesis is disabled, leave out this row
+    and the replacement subsection.
     Never satisfy this row with a list of cell names alone.
 
 Immediately after the decision sheet, write the row-23 subsection in the plan
