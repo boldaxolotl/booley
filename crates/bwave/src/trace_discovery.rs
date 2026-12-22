@@ -5,7 +5,6 @@
 use std::fs::{self, File, OpenOptions};
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
-use std::process;
 
 use sha2::{Digest, Sha256};
 
@@ -272,21 +271,18 @@ pub(crate) fn convert(vcd: &Path, store: &Path) -> Result<(), ConversionFailure>
     })
 }
 
-/// Copy the cached `store` to `published` through a temporary file, or say it failed.
+/// Copy the cached `store` over `published`, or say it failed (`_publish_discovered_store`).
+/// Like the wrapper, it writes the destination in place: no predictable temporary
+/// name is created in a directory other writers may share.
 fn publish(store: &Path, published: &Path) -> bool {
     if fs::canonicalize(published).ok() == fs::canonicalize(store).ok() {
         return true;
     }
-    let pending =
-        published.with_file_name(format!("{}.{}.tmp", file_name(published), process::id()));
-    let copied = fs::copy(store, &pending).and_then(|_| {
-        copy_mtime(store, &pending);
-        fs::rename(&pending, published)
-    });
-    if copied.is_err() {
-        let _ = fs::remove_file(&pending);
+    if fs::copy(store, published).is_err() {
+        return false;
     }
-    copied.is_ok()
+    copy_mtime(store, published);
+    true
 }
 
 /// The viable store of `dir`, else its dump converted. Exits 1 on an ambiguous

@@ -815,6 +815,7 @@ fn build_bwave_from_reader(
         let _ = std::fs::remove_file(&heartbeat);
         return Err(BuildFailure::new(1, format!("ERROR: {error}")));
     }
+    let _ = std::fs::remove_file(&heartbeat);
     Ok(())
 }
 
