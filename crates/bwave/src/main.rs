@@ -21,6 +21,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 mod markers;
 mod registered_trace;
+mod trace_discovery;
 mod trace_registration;
 
 use bwave::cache::{
@@ -95,7 +96,7 @@ enum Command {
     /// Find signals stuck at a constant value
     #[command(long_about = include_str!("../docs/public/commands/stuck.md"))]
     Stuck(StuckArgs),
-    /// Register a trace file under an alias as a session
+    /// Register a trace file or sim directory under an alias as a session
     Register(RegisterArgs),
     /// Set, list, or delete named cycles on a session
     #[command(after_help = MARKERS_EXAMPLES)]
@@ -130,6 +131,13 @@ enum DocsAction {
     },
 }
 
+/// `list` shows a few hundred names: they fit a caller's output window.
+const LIST_LIMIT_DEFAULT: usize = 400;
+/// Default `--limit` of every other query.
+const QUERY_LIMIT_DEFAULT: usize = 2000;
+/// Largest `--limit` a query on a session (`@ALIAS` or the default entry) keeps.
+const REGISTERED_LIMIT_CAP: usize = 10_000;
+
 // -- Shared option groups -------------------------------------------
 
 /// Global query options — flattened into every query subcommand's args.
@@ -161,8 +169,8 @@ struct GlobalOpts {
     format: String,
 
     /// Max output records/columns (default: 2000)
-    #[arg(long, default_value_t = 2000, value_parser = positive_limit)]
-    limit: usize,
+    #[arg(long, value_parser = positive_limit)]
+    limit: Option<usize>,
 
     #[arg(long, hide = true, allow_hyphen_values = true)]
     wrapper_warning: Vec<String>,
@@ -176,8 +184,19 @@ fn positive_count(value: &str, flag: &str) -> Result<usize, String> {
         .ok_or_else(|| format!("{flag} must be a positive integer"))
 }
 
+/// A plain integer too large for `usize` counts as the largest limit, so a
+/// session query caps it like any other stated limit above the cap.
 fn positive_limit(value: &str) -> Result<usize, String> {
-    positive_count(value, "--limit")
+    let digits = value.strip_prefix('+').unwrap_or(value);
+    match value.parse::<usize>() {
+        Err(error)
+            if *error.kind() == std::num::IntErrorKind::PosOverflow
+                && digits.bytes().all(|byte| byte.is_ascii_digit()) =>
+        {
+            Ok(usize::MAX)
+        }
+        _ => positive_count(value, "--limit"),
+    }
 }
 
 fn positive_columns(value: &str) -> Result<usize, String> {
@@ -200,7 +219,7 @@ impl Default for GlobalOpts {
             reset: None,
             with_reset: false,
             format: "text".to_string(),
-            limit: 2000,
+            limit: None,
             wrapper_warning: Vec::new(),
         }
     }
@@ -280,8 +299,8 @@ struct BuildArgs {
 
 #[derive(Args, Debug)]
 struct RegisterArgs {
-    /// Trace file: a built .fst store, or a .vcd with --build
-    #[arg(value_name = "FILE")]
+    /// A built .fst store, a .vcd with --build, or a sim directory
+    #[arg(value_name = "PATH")]
     file: String,
 
     /// Alias for @ALIAS in queries
@@ -786,21 +805,17 @@ fn build_bwave_from_reader(
     chunk_bytes: Option<usize>,
     section_bytes: Option<usize>,
     fifo_descriptor: Option<i32>,
-) {
+) -> Result<(), BuildFailure> {
     let out = Path::new(output_path);
     let header = match try_parse_header(reader) {
         Ok(header) => header,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            process::exit(1);
-        }
+        Err(error) => return Err(BuildFailure::new(1, format!("ERROR: {error}"))),
     };
     if engine == BuildEngine::Parallel {
         if let Some(descriptor) = fifo_descriptor {
-            make_descriptor_nonblocking(descriptor).unwrap_or_else(|e| {
-                eprintln!("ERROR: cannot configure FIFO input: {e}");
-                process::exit(1);
-            });
+            make_descriptor_nonblocking(descriptor).map_err(|e| {
+                BuildFailure::new(1, format!("ERROR: cannot configure FIFO input: {e}"))
+            })?;
         }
     }
     // Refuse to build an unqueryable store. A VCD that declares no signals
@@ -809,25 +824,27 @@ fn build_bwave_from_reader(
     // for a --scope that filters everything out. Exit 2: caller-input
     // class, matching the query-side empty-store gate.
     if header.signals.is_empty() {
-        eprintln!(
+        return Err(BuildFailure::new(
+            2,
             "ERROR: input VCD declares no signals — refusing to build a \
              header-only (unqueryable) store. The classic producer is a \
              Verilator sim traced via the auto-generated --main, which opens \
              the dump and writes only the header; trace via a custom C++ \
-             --exe main instead."
-        );
-        process::exit(2);
+             --exe main instead.",
+        ));
     }
     if let Some(s) = scope {
         if bwave::signal::signals_in_scope(&header.signals, s).is_empty() {
-            eprintln!(
-                "ERROR: --scope '{}' matches none of the {} signal(s) in the \
-                 input VCD — refusing to build an empty store. Drop --scope, \
-                 or check the hierarchy with `bwave build` + `bwave list`.",
-                s,
-                header.signals.len()
-            );
-            process::exit(2);
+            return Err(BuildFailure::new(
+                2,
+                format!(
+                    "ERROR: --scope '{}' matches none of the {} signal(s) in the \
+                     input VCD — refusing to build an empty store. Drop --scope, \
+                     or check the hierarchy with `bwave build` + `bwave list`.",
+                    s,
+                    header.signals.len()
+                ),
+            ));
         }
     }
     // Heartbeat sidecar so external stall monitors (Booley FIFO watchdog)
@@ -842,10 +859,7 @@ fn build_bwave_from_reader(
     let _ = std::fs::remove_file(&heartbeat);
     let mut handler = match bwave::fst::FstBuildHandler::new(&header, scope, out) {
         Ok(h) => h,
-        Err(e) => {
-            eprintln!("ERROR: {}", e);
-            process::exit(1);
-        }
+        Err(e) => return Err(BuildFailure::new(1, format!("ERROR: {}", e))),
     };
     let parse_result = match engine {
         BuildEngine::Serial => handler.parse_bytes(reader, Some(&heartbeat)),
@@ -854,10 +868,7 @@ fn build_bwave_from_reader(
             let (parse_jobs, encode_jobs, pack_jobs) =
                 match parallel_worker_counts(total_jobs, parse_jobs, encode_jobs, pack_jobs) {
                     Ok(counts) => counts,
-                    Err(error) => {
-                        eprintln!("ERROR: {error}");
-                        process::exit(2);
-                    }
+                    Err(error) => return Err(BuildFailure::new(2, format!("ERROR: {error}"))),
                 };
             handler.parse_bytes_parallel(
                 reader,
@@ -875,16 +886,44 @@ fn build_bwave_from_reader(
         drop(handler);
         let _ = std::fs::remove_file(out);
         let _ = std::fs::remove_file(&heartbeat);
-        eprintln!("ERROR: {error}");
-        process::exit(1);
+        return Err(BuildFailure::new(1, format!("ERROR: {error}")));
     }
     if let Err(error) = handler.finalize_and_write() {
         let _ = std::fs::remove_file(out);
         let _ = std::fs::remove_file(&heartbeat);
-        eprintln!("ERROR: {error}");
-        process::exit(1);
+        return Err(BuildFailure::new(1, format!("ERROR: {error}")));
     }
     let _ = std::fs::remove_file(&heartbeat);
+    Ok(())
+}
+
+/// A failed build: the message to print on stderr and the exit code.
+pub(crate) struct BuildFailure {
+    code: i32,
+    message: String,
+}
+
+impl BuildFailure {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The text a caller prints for this failure.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The exit code `bwave build` ends with for this failure.
+    pub(crate) fn code(&self) -> i32 {
+        self.code
+    }
+}
+
+/// Print the clock verdict of the store a build just wrote, or why there is none.
+fn report_clock_verdict(out: &Path) {
     match ColumnCache::load_from_file(out) {
         Ok(cache) => {
             let cfg = bwave::cache::clock_query_config(
@@ -903,6 +942,33 @@ fn build_bwave_from_reader(
             eprintln!("# clock summary unavailable ({error}); store conversion succeeded");
         }
     }
+}
+
+/// Build `out` from the VCD at `vcd` with the defaults of `bwave build -o OUT < VCD`.
+pub(crate) fn build_store(vcd: &Path, out: &Path) -> Result<(), BuildFailure> {
+    let file = File::open(vcd).map_err(|e| {
+        BuildFailure::new(1, format!("ERROR: cannot open '{}': {}", vcd.display(), e))
+    })?;
+    let descriptor = fifo_descriptor(&file).map_err(|e| {
+        BuildFailure::new(
+            1,
+            format!("ERROR: cannot inspect input '{}': {}", vcd.display(), e),
+        )
+    })?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    build_bwave_from_reader(
+        &out.to_string_lossy(),
+        &mut reader,
+        None,
+        BuildEngine::Parallel,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        descriptor,
+    )
 }
 
 fn default_build_jobs() -> usize {
@@ -998,17 +1064,24 @@ fn make_descriptor_nonblocking(_descriptor: i32) -> io::Result<()> {
 
 fn run_build(args: BuildArgs) {
     reject_legacy_bwave(&args.output);
+    match build_from_args(&args) {
+        Ok(()) => report_clock_verdict(Path::new(&args.output)),
+        Err(failure) => {
+            eprintln!("{}", failure.message());
+            process::exit(failure.code());
+        }
+    }
+}
+
+fn build_from_args(args: &BuildArgs) -> Result<(), BuildFailure> {
     // Three input modes: --input <path>, positional <vcd>, or stdin.
     let input_path = args.input.as_deref().or(args.vcd_file.as_deref());
     if let Some(path) = input_path {
-        let file = File::open(path).unwrap_or_else(|e| {
-            eprintln!("ERROR: cannot open '{}': {}", path, e);
-            process::exit(1);
-        });
-        let fifo_descriptor = fifo_descriptor(&file).unwrap_or_else(|e| {
-            eprintln!("ERROR: cannot inspect input '{}': {}", path, e);
-            process::exit(1);
-        });
+        let file = File::open(path)
+            .map_err(|e| BuildFailure::new(1, format!("ERROR: cannot open '{}': {}", path, e)))?;
+        let fifo_descriptor = fifo_descriptor(&file).map_err(|e| {
+            BuildFailure::new(1, format!("ERROR: cannot inspect input '{}': {}", path, e))
+        })?;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         build_bwave_from_reader(
             &args.output,
@@ -1022,7 +1095,7 @@ fn run_build(args: BuildArgs) {
             args.chunk_bytes,
             args.section_bytes,
             fifo_descriptor,
-        );
+        )
     } else {
         let stdin = io::stdin();
         let input_descriptor = stdin_descriptor(&stdin);
@@ -1039,7 +1112,7 @@ fn run_build(args: BuildArgs) {
             args.chunk_bytes,
             args.section_bytes,
             input_descriptor,
-        );
+        )
     }
 }
 
@@ -1258,7 +1331,7 @@ fn run_list(args: ListArgs) {
         &patterns,
         args.tree,
         json_format,
-        g.limit,
+        g.limit.unwrap_or(LIST_LIMIT_DEFAULT),
         &g.wrapper_warning,
     );
 }
@@ -1279,7 +1352,7 @@ fn run_signal(args: SignalArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1393,7 +1466,7 @@ fn run_wave(args: WaveArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         marker_tokens,
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
@@ -1421,7 +1494,7 @@ fn run_value(args: ValueArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1531,7 +1604,7 @@ fn run_find(args: FindArgs) {
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
         time_str: modifiers.time_str,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1573,7 +1646,7 @@ fn run_sample(args: SampleArgs) {
         time_max: modifiers.time_max,
         window_flag: modifiers.window_flag,
         time_str: modifiers.time_str,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1599,7 +1672,7 @@ fn run_diff(args: DiffArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1643,7 +1716,7 @@ fn run_distance(args: DistanceArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         virtual_defs: args.virtuals.virtual_defs,
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
@@ -1669,7 +1742,7 @@ fn run_stats(args: StatsArgs) {
         with_reset: g.with_reset,
         window_flag: time_flag(&args.time),
         time_str: args.time,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1706,7 +1779,7 @@ fn run_stuck(args: StuckArgs) {
         clock_pattern: g.clock,
         reset_pattern: g.reset,
         with_reset: g.with_reset,
-        max_lines: g.limit,
+        max_lines: g.limit.unwrap_or(QUERY_LIMIT_DEFAULT),
         json_format: g.format == "json",
         warnings: g.wrapper_warning,
         ..Default::default()
@@ -1792,41 +1865,110 @@ fn has_explicit_store(subcommand: &clap::Command, rest: &[OsString], alias: bool
         if !token.starts_with('-') || token == "-" {
             return names_a_store(&token, alias);
         }
-        index += 1;
-        let option = match token.strip_prefix("--") {
-            Some(long) if !long.contains('=') => subcommand
-                .get_arguments()
-                .find(|arg| arg.get_long() == Some(long)),
-            Some(_) => None,
-            None if token.chars().count() == 2 => token.chars().nth(1).and_then(|short| {
-                subcommand
-                    .get_arguments()
-                    .find(|arg| arg.get_short() == Some(short))
-            }),
-            None => None,
-        };
-        if let Some(arg) = option.filter(|arg| arg.get_action().takes_values()) {
-            index += arg.get_num_args().map_or(1, |range| range.min_values());
-        }
+        index += 1 + option_value_count(subcommand, &token);
     }
     false
+}
+
+/// How many values the option `token` takes in `subcommand` (0 for a flag, an
+/// `--opt=value` form, or an unknown option).
+fn option_value_count(subcommand: &clap::Command, token: &str) -> usize {
+    let option = match token.strip_prefix("--") {
+        Some(long) if !long.contains('=') => subcommand
+            .get_arguments()
+            .find(|arg| arg.get_long() == Some(long)),
+        Some(_) => None,
+        None if token.chars().count() == 2 => token.chars().nth(1).and_then(|short| {
+            subcommand
+                .get_arguments()
+                .find(|arg| arg.get_short() == Some(short))
+        }),
+        None => None,
+    };
+    option
+        .filter(|arg| arg.get_action().takes_values())
+        .map_or(0, |arg| {
+            arg.get_num_args().map_or(1, |range| range.min_values())
+        })
+}
+
+/// Rewrite `[@ALIAS | STORE] --grep PATTERN [options]` to
+/// `[@ALIAS] list [STORE] --signals PATTERN [options]`, as the wrapper does.
+/// Only a first token that starts with `-` (after an existing store path, when
+/// no alias is given) is looked at; anything else is left to clap. A pattern that
+/// starts with `-` is rejected by clap, as in the wrapper.
+fn expand_grep(
+    args: &mut Vec<OsString>,
+    at: usize,
+    alias: Option<&str>,
+    command: &mut clap::Command,
+) {
+    let text = |args: &[OsString], index: usize| -> Option<String> {
+        args.get(index)?.to_str().map(str::to_string)
+    };
+    let store = alias.is_none()
+        && text(args, at).is_some_and(|first| {
+            !first.starts_with('-') && !first.is_empty() && Path::new(&first).exists()
+        });
+    let options = at + usize::from(store);
+    if !text(args, options).is_some_and(|first| first.starts_with('-') && first != "--") {
+        return;
+    }
+    command.build();
+    let Some(list) = command.find_subcommand("list") else {
+        return;
+    };
+    let mut index = options;
+    while let Some(token) = text(args, index) {
+        if token == "--" {
+            return;
+        }
+        if token == "--grep" {
+            break;
+        }
+        index += 1 + option_value_count(list, &token);
+    }
+    if text(args, index).is_none() {
+        return;
+    }
+    let Some(pattern) = args.get(index + 1).cloned() else {
+        if !store {
+            // The wrapper resolves the trace first, so a bad alias exits 1.
+            registered_trace::resolve(alias).unwrap_or_else(|message| {
+                eprintln!("{message}");
+                process::exit(1);
+            });
+        }
+        eprintln!("ERROR: --grep requires a pattern argument");
+        process::exit(2);
+    };
+    args.drain(index..index + 2);
+    args.splice(options..options, [OsString::from("--signals"), pattern]);
+    args.insert(at, OsString::from("list"));
 }
 
 /// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
 /// trace, and `bwave STORE <subcommand>` take its store first, as the wrapper
 /// does: the store lands right after the subcommand, where clap expects it.
-fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -> Vec<OsString> {
+///
+/// The flag is true when the trace came from `@ALIAS` or the default session:
+/// only then does `main` cap the query's `--limit`.
+fn with_registered_trace(
+    mut args: Vec<OsString>,
+    command: &mut clap::Command,
+) -> (Vec<OsString>, bool) {
     let token = |args: &[OsString], index: usize| -> Option<String> {
         args.get(index)?.to_str().map(str::to_string)
     };
     let alias = token(&args, 1).and_then(|first| first.strip_prefix('@').map(str::to_string));
     let at = if alias.is_some() { 2 } else { 1 };
+    expand_grep(&mut args, at, alias.as_deref(), command);
     let Some(subcommand) = token(&args, at) else {
-        return args;
+        return (args, false);
     };
     if alias.is_some() && META_SUBCOMMANDS.contains(&subcommand.as_str()) {
         args.remove(1);
-        return args;
+        return (args, false);
     }
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
         let first_is_store = names_a_store(&subcommand, false)
@@ -1837,10 +1979,10 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         {
             args.swap(1, 2);
         }
-        return args;
+        return (args, false);
     }
     if !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
-        return args;
+        return (args, false);
     }
     let help = args[at + 1..]
         .iter()
@@ -1871,10 +2013,52 @@ fn with_registered_trace(mut args: Vec<OsString>, command: &mut clap::Command) -
         args.remove(1);
     }
     match trace {
-        Some(trace) if !explicit => args.insert(2, trace.into_os_string()),
-        _ => {}
+        Some(trace) if !explicit => {
+            args.insert(2, trace.into_os_string());
+            (args, true)
+        }
+        _ => (args, false),
     }
-    args
+}
+
+impl Command {
+    /// The options shared by the query subcommands; none for the others.
+    fn global_mut(&mut self) -> Option<&mut GlobalOpts> {
+        match self {
+            Self::List(a) => Some(&mut a.global),
+            Self::Signal(a) => Some(&mut a.global),
+            Self::Wave(a) => Some(&mut a.global),
+            Self::Value(a) => Some(&mut a.global),
+            Self::Find(a) => Some(&mut a.global),
+            Self::Sample(a) => Some(&mut a.global),
+            Self::Diff(a) => Some(&mut a.global),
+            Self::Distance(a) => Some(&mut a.global),
+            Self::Stats(a) => Some(&mut a.global),
+            Self::Overview(a) => Some(&mut a.global),
+            Self::Stuck(a) => Some(&mut a.global),
+            Self::Build(_)
+            | Self::Register(_)
+            | Self::Markers(_)
+            | Self::Window(_)
+            | Self::Schema
+            | Self::Docs(_)
+            | Self::Skill => None,
+        }
+    }
+}
+
+/// Cap a stated limit on a session query, and say so on stderr and in the
+/// JSON `warnings`, as the wrapper does.
+fn cap_registered_limit(global: &mut GlobalOpts) {
+    if global
+        .limit
+        .is_some_and(|limit| limit > REGISTERED_LIMIT_CAP)
+    {
+        let warning = format!("--limit capped at {REGISTERED_LIMIT_CAP}");
+        eprintln!("{warning}");
+        global.limit = Some(REGISTERED_LIMIT_CAP);
+        global.wrapper_warning.push(warning);
+    }
 }
 
 fn main() {
@@ -1889,9 +2073,17 @@ fn main() {
             })
         });
     }
-    let args = with_registered_trace(std::env::args_os().collect(), &mut command);
-    let cli =
+    command = command.mut_subcommand("list", |sub| {
+        sub.mut_arg("limit", |arg| arg.help("Max names listed (default: 400)"))
+    });
+    let (args, registered) = with_registered_trace(std::env::args_os().collect(), &mut command);
+    let mut cli =
         Cli::from_arg_matches(&command.get_matches_from(args)).unwrap_or_else(|error| error.exit());
+    if registered {
+        if let Some(global) = cli.command.global_mut() {
+            cap_registered_limit(global);
+        }
+    }
     match cli.command {
         Command::Build(a) => run_build(a),
         Command::List(a) => run_list(a),

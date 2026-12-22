@@ -9,10 +9,9 @@ user interface.
 
 ## Context
 
-A Developer Agent runs `bwave gui` to show an engineer what it found: chosen
-signals, groups, radix, colors, a time range and markers. That needs a
-Waveform Viewer where the engineer works. T3 Code's preview panel already
-shows the Booley Dashboard, a page served in the Sandbox
+A Developer Agent runs `bwave gui` to show an engineer what it found, which
+needs a Waveform Viewer where the engineer works. T3 Code's preview panel
+already shows the Booley Dashboard, a page served in the Sandbox
 ([ADR 0093](0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md)).
 A [Trace Artifact](../GLOSSARY.md) can be gigabytes, too large to load into
 a browser.
@@ -24,27 +23,33 @@ a browser.
   so none needs patching, pinning or license redistribution.
 - **One data source.** The page draws only what B-Wave returns: the signal
   changes in one time window, thinned to the drawing width. The browser
-  never parses a trace, so a large trace draws without loading it, and the
-  page shows the same values as the Developer Agent's text queries.
+  never parses a trace, so a large trace draws without loading it and shows
+  the same values as the Developer Agent's text queries.
 - **URL-addressed views.** The URL carries the trace and the whole selection,
   so a link reopens the same view and nothing has to find an open window.
-  Only when that URL would be too long does it name a stored view record
-  instead. The record lives as long as its trace, so a link keeps working
-  while the trace exists.
+  A URL that would be too long names a stored view record instead, kept as
+  long as its trace, so a link works while the trace exists.
 - **The Developer Agent opens the view.** `bwave gui` prints the view's
-  URL. The agent opens it with T3 Code's `preview_open` when its client
-  offers that tool, and otherwise gives the engineer the link: `bwave`
-  cannot reach the preview panel, and the agent can.
+  URL. The agent opens it with T3 Code's `preview_open` when offered, and
+  otherwise gives the engineer the link: `bwave` cannot reach the preview
+  panel, and the agent can.
 - **One call, one view.** `bwave gui` takes no `--append`: each call
   yields one complete view, so its URL alone says what the page shows.
 - **Result cards may link a view**, so an engineer can reopen a run's
-  waveform from its result while the trace exists. The link is one of those
-  a Booley Flow declares for its card (ADR 0093).
+  waveform from its result while the trace exists, through a link its Booley
+  Flow declares for the card (ADR 0093).
 - **Scoped views, edited in the page.** The viewer opens the view the
-  Developer Agent chose (scoped signals, groups, zoom, pan, fit, and a
-  cursor). The engineer adds or removes a signal from the trace's hierarchy in
-  the page, and the page offers a new link for the changed view, so a URL
-  still says alone what a view shows.
+  Developer Agent chose: its signals, groups, radix, colors, time window,
+  Markers, Bracket and Cursor. In the page the engineer can add, remove and
+  reorder signal rows; change a row's radix and color; move the time window
+  (zoom, pan, fit, zoom to a chosen interval, jump to an edge or a value);
+  place the Cursor; and place, move and remove Markers, including ones the
+  agent placed. Every such edit changes the selection the URL carries, and
+  the page offers an updated link for the edited view. The agent's original
+  link is unchanged, so a URL alone still says what a view shows. The page has
+  no edit for groups or the Bracket; removing a grouped row takes it out of
+  its group. Page preferences that do not change what the view shows, such as
+  the theme or column widths, stay out of the URL.
 
 ## Considered options
 
@@ -52,8 +57,7 @@ a browser.
   narrow and scrolls away with the thread. An MCP tool's result may still
   carry one, as ADR 0093's optional extra.
 - **A T3 Code script button**: its command is fixed text, so it cannot carry
-  the selection the Developer Agent chose, and the engineer has to press
-  it.
+  the agent's selection, and the engineer has to press it.
 - **Keeping `--append` as caller history**, adding to the last view this
   caller made: the same command would show different views, from hidden
   state.

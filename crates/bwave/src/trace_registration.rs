@@ -1,4 +1,4 @@
-//! `bwave register FILE --as ALIAS [--build]`: record a trace in the session
+//! `bwave register PATH --as ALIAS [--build]`: record a trace in the session
 //! store `registered_trace::resolve` reads, as the Booley `bwave` wrapper does.
 //!
 //! The store is rewritten without re-encoding the entries Python wrote: each
@@ -17,7 +17,7 @@ use serde_json::value::RawValue;
 use bwave::cache::ColumnCache;
 
 use crate::registered_trace::{session_store, Entries, DEFAULT_ALIAS};
-use crate::{run_build, BuildArgs, BuildEngine};
+use crate::trace_discovery::{convert, discover, Discovered};
 
 const LOCK_TIMEOUT: Duration = Duration::from_secs(5);
 const LOCK_POLL: Duration = Duration::from_millis(100);
@@ -36,7 +36,7 @@ pub(crate) fn exit_with(code: i32, message: &str) -> ! {
 }
 
 /// `shlex.quote`.
-fn shell_quote(text: &str) -> String {
+pub(crate) fn shell_quote(text: &str) -> String {
     let safe = |c: char| c.is_ascii_alphanumeric() || "_@%+=:,./-".contains(c);
     if !text.is_empty() && text.chars().all(safe) {
         return text.to_string();
@@ -46,7 +46,7 @@ fn shell_quote(text: &str) -> String {
 
 /// Whether `path` is a store with a header block and a value-change block
 /// soon after it (`_inspect_structure`).
-fn structurally_usable(path: &Path) -> bool {
+pub(crate) fn structurally_usable(path: &Path) -> bool {
     let scan = || -> std::io::Result<bool> {
         let size = fs::metadata(path)?.len();
         if !fs::metadata(path)?.is_file() || size < FST_MIN_SIZE {
@@ -83,7 +83,7 @@ fn structurally_usable(path: &Path) -> bool {
 }
 
 /// The tail of `trace_status.json` or `trace_incident.txt` in `folder`, or "".
-fn trace_diagnostics(folder: &Path) -> String {
+pub(crate) fn trace_diagnostics(folder: &Path) -> String {
     for name in ["trace_status.json", "trace_incident.txt"] {
         let Ok(bytes) = fs::read(folder.join(name)) else {
             continue;
@@ -99,40 +99,14 @@ fn trace_diagnostics(folder: &Path) -> String {
     String::new()
 }
 
-/// The file to register: a built `.fst`, or the `.fst` built from a `.vcd`.
-fn trace_to_register(file: &str, build: bool) -> PathBuf {
-    let target = Path::new(file);
-    let suffix = target.extension().and_then(|ext| ext.to_str());
-    if target.is_dir() {
-        exit_with(
-            2,
-            &format!(
-                "ERROR: {file} is a directory; this bwave registers a trace file \
-                 (.fst or .vcd). The Booley bwave wrapper registers a sim directory."
-            ),
-        );
-    }
-    if !target.is_file() || !matches!(suffix, Some("fst" | "vcd")) {
-        exit_with(1, &format!("ERROR: Not a trace file: {file}"));
-    }
-    if suffix == Some("fst") {
-        if !structurally_usable(target) {
-            let folder = target.parent().unwrap_or(Path::new(""));
-            exit_with(
-                2,
-                &format!(
-                    "ERROR: {file} is not a queryable waveform store: the FST header is \
-                     missing or it contains no signal data.\nA header-only trace.fst is what \
-                     a Verilator sim traced via the auto-generated --main writes \u{2014} \
-                     re-run the sim with a custom C++ --exe main that drives tracing.{}",
-                    trace_diagnostics(folder)
-                ),
-            );
-        }
-        return target.to_path_buf();
-    }
-    let out = target.with_extension("fst");
-    let (vcd_arg, out_arg) = (shell_quote(file), shell_quote(&out.to_string_lossy()));
+/// The store a `.vcd` registers as: the one `--build` writes beside it, or a refusal.
+/// `diagnostics` is appended to the refusal, as a sim directory's conversion failure explains it.
+fn raw_vcd_store(vcd: &Path, build: bool, diagnostics: &str) -> PathBuf {
+    let out = vcd.with_extension("fst");
+    let (vcd_arg, out_arg) = (
+        shell_quote(&vcd.to_string_lossy()),
+        shell_quote(&out.to_string_lossy()),
+    );
     if !build {
         exit_with(
             2,
@@ -141,8 +115,8 @@ fn trace_to_register(file: &str, build: bool) -> PathBuf {
                  registering it would bind an unqueryable alias.\nBuild one first, then \
                  register it:\n  bwave build {vcd_arg} -o {out_arg}\n  bwave register \
                  {out_arg} --as ALIAS\nOr let register do both: bwave register {vcd_arg} \
-                 --as ALIAS --build",
-                name = file_name(target)
+                 --as ALIAS --build{diagnostics}",
+                name = file_name(vcd)
             ),
         );
     }
@@ -161,32 +135,57 @@ fn trace_to_register(file: &str, build: bool) -> PathBuf {
     eprintln!(
         "[bwave] building {} from {} (--build) ...",
         file_name(&out),
-        file_name(target)
+        file_name(vcd)
     );
-    run_build(BuildArgs {
-        vcd_file: Some(file.to_string()),
-        output: out.to_string_lossy().into_owned(),
-        input: None,
-        scope: None,
-        engine: BuildEngine::Parallel,
-        jobs: None,
-        parse_jobs: None,
-        encode_jobs: None,
-        pack_jobs: None,
-        chunk_bytes: None,
-        section_bytes: None,
-    });
-    let size = fs::metadata(&out).map_or(0, |meta| meta.len());
-    println!("[bwave] post-processing VCD -> .fst");
-    println!(
-        "[bwave] wrote {} ({:.1} MB)",
-        file_name(&out),
-        size as f64 / (1024.0 * 1024.0)
-    );
+    if let Err(failure) = convert(vcd, &out) {
+        let log = vcd.with_file_name("trace.fst.stderr");
+        // The log is a convenience for the message below, which stands without it.
+        let _ = fs::write(log, format!("{}\n", failure.detail));
+        exit_with(
+            1,
+            &format!(
+                "ERROR: could not build a queryable store from {}.\nRun `bwave build {vcd_arg} \
+                 -o {out_arg}` directly to see the failure.{diagnostics}",
+                vcd.display()
+            ),
+        );
+    }
     out
 }
 
-fn file_name(path: &Path) -> String {
+/// The file to register: a built `.fst`, the `.fst` built from a `.vcd`, or what a sim directory holds.
+fn trace_to_register(file: &str, build: bool) -> PathBuf {
+    let target = Path::new(file);
+    let suffix = target.extension().and_then(|ext| ext.to_str());
+    if target.is_dir() {
+        return match discover(target) {
+            Discovered::Store(store) => store,
+            Discovered::RawVcd { vcd, diagnostics } => raw_vcd_store(&vcd, build, &diagnostics),
+        };
+    }
+    if !target.is_file() || !matches!(suffix, Some("fst" | "vcd")) {
+        exit_with(1, &format!("ERROR: Not a trace file or directory: {file}"));
+    }
+    if suffix == Some("vcd") {
+        return raw_vcd_store(target, build, "");
+    }
+    if !structurally_usable(target) {
+        let folder = target.parent().unwrap_or(Path::new(""));
+        exit_with(
+            2,
+            &format!(
+                "ERROR: {file} is not a queryable waveform store: the FST header is \
+                 missing or it contains no signal data.\nA header-only trace.fst is what \
+                 a Verilator sim traced via the auto-generated --main writes \u{2014} \
+                 re-run the sim with a custom C++ --exe main that drives tracing.{}",
+                trace_diagnostics(folder)
+            ),
+        );
+    }
+    target.to_path_buf()
+}
+
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .map_or_else(String::new, |name| name.to_string_lossy().into_owned())
 }

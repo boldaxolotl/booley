@@ -88,7 +88,7 @@ def test_header_dialect_features() -> None:
 
 def test_list_preserves_every_var(bwave_cache: Path) -> None:
     """One signal per $var: params, integers, and bit-blasted bits all kept."""
-    result = bwave(["list", str(bwave_cache), "-s", "*"])
+    result = bwave(["list", str(bwave_cache), "-s", "*", "--limit", str(VAR_COUNT)])
     signals = parse_list_signals_output(result.stdout)
     assert len(signals) == VAR_COUNT
     assert "cnt_arr[0]" in signals  # $var integer element

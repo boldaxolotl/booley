@@ -21,6 +21,7 @@ from .model import (
     BundleBuildResult,
     FrozenJson,
     SimulationRecordDocument,
+    SimulationRecordIntegrityError,
     SimulatorBundle,
 )
 
@@ -33,10 +34,6 @@ MAX_COMMAND_BYTES = 16 * 1024
 MAX_DETAIL_BYTES = 2 * 1024
 
 _WINDOWS_DRIVE_RE = re.compile(r"[A-Za-z]:")
-
-
-class SimulationRecordIntegrityError(ValueError):
-    """An authoritative record value violates its exact contract."""
 
 
 class OlderBooleyRecordError(ValueError):

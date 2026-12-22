@@ -29,15 +29,10 @@ from .coordinator import (
     SimulationRecordPolicy,
     SimulationRecordRecoveryStatus,
 )
-from .manifest_view import ManifestTarget, SimulationRecordManifestView
 from .model import SimulationRecordManifest, SimulationRecordPlan
 from .outcome_view import OutcomeObservation, SimulationRecordOutcomeView
 from .pre_sim_evidence import collect_pre_sim_firings
-from .projection import (
-    SIMULATION_PROJECTION_SCHEMA,
-    SimulationProjection,
-    decode_simulation_projection,
-)
+from .projection import SIMULATION_PROJECTION_SCHEMA, decode_simulation_projection
 from .resume import ValidatedResumeManifest, validate_resume_manifest
 from .run_directory_sweep import mark_resumed, remove_dead_invocation, simulation_run_kept
 
@@ -49,19 +44,16 @@ __all__ = [
     "ArtifactReferenceError",
     "CheckpointRecovery",
     "CheckpointWorkItemRecovery",
-    "ManifestTarget",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",
     "OutcomeObservation",
     "SimulationCheckpointWriter",
-    "SimulationProjection",
     "SimulationRecord",
     "SimulationRecordBatchError",
     "SimulationRecordCancellationError",
     "SimulationRecordIntegrityError",
     "SimulationRecordManifest",
-    "SimulationRecordManifestView",
     "SimulationRecordOutcome",
     "SimulationRecordOutcomeView",
     "SimulationRecordPlan",
