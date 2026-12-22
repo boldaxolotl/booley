@@ -482,6 +482,8 @@ def test_detached_job_is_polled_to_its_result(
 ):
     """A memory-admitted call hands back its run_id; a poll waits as long as it is asked to."""
     monkeypatch.setenv("BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", str(poll_default))
+    # The wait that calls made back to back share; the submit below detaches at once.
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     release = asyncio.Event()
 
     async def child(_cmd, **_kwargs):
@@ -494,7 +496,7 @@ def test_detached_job_is_polled_to_its_result(
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
 
     async def scenario():
-        handoff = _text(await app("synth", {"target": "lite"}, None, None))
+        handoff = _text(await app("synth", {"target": "lite", "wait_seconds": 0}, None, None))
         run_id = _run_id_from(handoff)
         asyncio.get_running_loop().call_later(scaled(0.2), release.set)
         polled = await app("booley_poll", {"run_id": run_id, **wait}, None, None)
