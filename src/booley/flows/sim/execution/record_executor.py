@@ -21,7 +21,6 @@ from booley.flows.sim.record.bundle import (
 from booley.flows.sim.record.checkpoint import CheckpointRecovery
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import WorkExecutionRequest, publish_pre_sim_firing
-from booley.flows.sim.record.manifest_view import SimulationRecordManifestView
 from booley.flows.sim.record.model import (
     BundleBuildAttempt,
     BundleBuildResult,
@@ -272,7 +271,7 @@ class SimulationRecordExecutor(RecordWorkExecutor):
         return execution.pinned_build_root(handle, generation)
 
     def _group_inputs(self, request: WorkExecutionRequest) -> _GroupInputs:
-        target = SimulationRecordManifestView(request.manifest).target
+        target = request.manifest.target
         handle = request.target_handle or TargetCatalog.build(request.project_root).select(
             target.selector, for_flow="sim"
         )
@@ -464,7 +463,7 @@ def verify_resumed_builds(
     variant the record never built passes: the resume builds it once. *pinned_root* finds the
     build root of a recorded generation.
     """
-    variants = SimulationRecordManifestView(manifest).build_variant_ids
+    variants = manifest.build_variant_ids
     unfinished: dict[str, None] = {}
     ran: dict[str, list[Mapping[str, object]]] = {}
     for item in recovery.items:

@@ -455,6 +455,7 @@ fn register_refuses_what_the_wrapper_refuses() {
     fs::write(dir.join("empty.fst"), [0u8; 40]).unwrap();
     fs::write(dir.join("trace_status.json"), "boom").unwrap();
     fs::write(dir.join("notes.txt"), "x").unwrap();
+    fs::create_dir(dir.join("empty-dir")).unwrap();
 
     for (args, code, want) in [
         (
@@ -473,14 +474,14 @@ fn register_refuses_what_the_wrapper_refuses() {
             "bwave register raw.fst --as ALIAS",
         ),
         (
-            vec!["register", ".", "--as", "a"],
-            2,
-            "registers a sim directory",
+            vec!["register", "empty-dir", "--as", "a"],
+            1,
+            "No trace file found in empty-dir",
         ),
         (
             vec!["register", "notes.txt", "--as", "a"],
             1,
-            "Not a trace file: notes.txt",
+            "Not a trace file or directory: notes.txt",
         ),
         (
             vec!["register", "gone.fst", "--as", "a"],
@@ -574,6 +575,28 @@ fn register_replaces_a_linked_gitignore() {
         .file_type()
         .is_symlink());
     assert_eq!(fs::read_to_string(&ignore).unwrap(), "*\n");
+}
+
+#[test]
+fn register_converts_a_sim_directory_once() {
+    let world = World::new();
+    let sim = world.cwd.path().join("sim");
+    fs::create_dir(&sim).unwrap();
+    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    fs::copy(fixtures.join("small_clocked.vcd"), sim.join("trace.vcd")).unwrap();
+
+    let (out, err, code) = world.run(&["register", "sim", "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("[bwave] post-processing VCD -> .fst"), "{out}");
+    assert!(out.contains("@dut -> sim/trace.fst"), "{out}");
+    let listed = world.run(&["@dut", "list"]);
+    assert_eq!(listed.2, 0, "{}", listed.1);
+    assert!(listed.0.contains("clk"), "{}", listed.0);
+
+    let (out, err, code) = world.run(&["register", "sim", "--as", "dut"]);
+    assert_eq!(code, 0, "{err}");
+    assert!(!out.contains("post-processing"), "{out}");
+    assert!(out.contains("@dut -> sim/trace.fst"), "{out}");
 }
 
 #[test]

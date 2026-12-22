@@ -17,7 +17,6 @@ from booley.flows.sim.record import (
     CheckpointRecovery,
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
-    SimulationRecordManifestView,
     recover_simulation_checkpoint,
     resolve_artifact_reference,
 )
@@ -110,12 +109,11 @@ def authenticate_coverage_record_owner(
     result = matched[0].result
     nested_evidence = _extract_nested_evidence(result)
     try:
-        view = SimulationRecordManifestView(manifest)
         disagrees = (
-            view.simulation_record_id != document["simulation_record_id"]
+            manifest.simulation_record_id != document["simulation_record_id"]
             or recovery.manifest_sha256 != document["simulation_manifest_sha256"]
-            or view.target.selector != cast(Mapping[str, str], document["target"])["selector"]
-            or view.target.identity != cast(Mapping[str, str], document["target"])["identity"]
+            or manifest.target.selector != cast(Mapping[str, str], document["target"])["selector"]
+            or manifest.target.identity != cast(Mapping[str, str], document["target"])["identity"]
             or result.get("attempt_id") != document["simulation_attempt_id"]
             or result.get("producer_invocation_id") != document["producer_invocation_id"]
             or nested_evidence

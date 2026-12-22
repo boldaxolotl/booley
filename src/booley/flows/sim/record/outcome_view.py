@@ -20,12 +20,12 @@ from booley.flows.test_runs import TestRun
 from booley.targets.domain import immutable_mapping
 
 from .codec import SimulationRecordIntegrityError
-from .manifest_view import ManifestTarget
 from .model import (
     AssertionObservation,
     ExecutionObservation,
     FailureClass,
     FunctionalObservation,
+    SimulationRecordTarget,
     simulation_status_from_observations,
 )
 from .test_run_report import test_run_grade
@@ -184,8 +184,8 @@ class SimulationRecordOutcomeView:
     outcome: SimulationRecordOutcome
 
     @property
-    def target(self) -> ManifestTarget:
-        return ManifestTarget.from_document(self.outcome.target)
+    def target(self) -> SimulationRecordTarget:
+        return SimulationRecordTarget.from_document(self.outcome.target)
 
     @property
     def observations(self) -> tuple[OutcomeObservation, ...]:
