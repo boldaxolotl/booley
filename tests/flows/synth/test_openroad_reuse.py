@@ -900,3 +900,79 @@ def test_synth_record_outcome_follows_the_failing_stage(
 
     records = resource_history.load_records(tmp_path)
     assert [r["outcome"] for r in records if r["key"]["phase"] == "synth"] == outcomes
+
+
+def test_slot_and_identity_serve_another_tool(bench: Bench, tmp_path: Path) -> None:
+    # echo prints its argument, so the identity shows which version flag was probed.
+    # The copy keeps its name: a multicall coreutils binary dispatches on it.
+    tool = tmp_path / "tools" / "echo"
+    tool.parent.mkdir()
+    shutil.copyfile(Path(shutil.which("echo") or "/bin/echo").resolve(), tool)
+    tool.chmod(0o755)
+
+    identity = openroad_reuse.sandbox_identity(str(tool), "-V")
+
+    assert identity is not None
+    assert [role for role, _ in identity] == [
+        "echo_identity",
+        "image_identity",
+        "booley_version",
+        "cpu_identity",
+    ]
+    assert identity[0][1].startswith(f"{tool.resolve()}\n-V\n")
+
+    build = tmp_path / "other-build"
+    for name, text in {
+        "yosys.log": "log",
+        "synth_dut.v": "netlist",
+        "reports/stat.txt": "stat",
+        "openroad.log": "not listed",
+    }.items():
+        (build / name).parent.mkdir(parents=True, exist_ok=True)
+        (build / name).write_text(text)
+    key = openroad_reuse.openroad_reuse_key(
+        openroad_reuse.OpenRoadInputs(files=(), texts=identity)
+    )
+    assert key is not None
+    slot = openroad_reuse.ReuseSlot(tmp_path / "slot")
+    producer = openroad_reuse.Producer(run_id="r1", started_at="2026-01-01T00:00:00Z")
+    names = ["yosys.log", "synth_dut.v", "reports/stat.txt"]
+
+    slot.store(key, build, names, producer)
+
+    entry = slot.lookup(key)
+    assert entry is not None
+    restored = tmp_path / "restored"
+    assert slot.restore(entry, restored)
+    assert {
+        p.relative_to(restored).as_posix(): p.read_text()
+        for p in restored.rglob("*")
+        if p.is_file()
+    } == {"yosys.log": "log", "synth_dut.v": "netlist", "reports/stat.txt": "stat"}
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("absent", "Reuse declined: absent is not on PATH"),
+        ("script", "is not an ELF binary"),
+        ("false", "Reuse declined: cannot identify false:"),
+    ],
+)
+def test_identity_declines_a_tool_it_cannot_identify(
+    bench: Bench, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    # bench supplies the Sandbox image environment, so only the tool can decline.
+    (tmp_path / "bin" / "script").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / "bin" / "script").chmod(0o755)
+    # An ELF whose version probe exits non-zero.
+    shutil.copyfile(
+        Path(shutil.which("false") or "/bin/false").resolve(), tmp_path / "bin" / "false"
+    )
+    (tmp_path / "bin" / "false").chmod(0o755)
+
+    with caplog.at_level("INFO", logger=openroad_reuse.logger.name):
+        identity = openroad_reuse.sandbox_identity(name, "-V")
+
+    assert identity is None
+    assert reason in caplog.text
