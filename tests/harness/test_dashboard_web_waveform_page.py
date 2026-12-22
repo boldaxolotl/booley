@@ -1079,7 +1079,9 @@ def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world
         pointer("move", 100),  # 11
         pointer("up", 100),  # 12
         {"clickCanvas": {"x": 50, "y": 44, "shiftKey": True}},  # 13
-        {"clickCanvas": {"x": 200, "y": 30}},  # 14: the Shift-click above placed a Marker, so the ruler is lower
+        {
+            "clickCanvas": {"x": 200, "y": 30}
+        },  # 14: the Shift-click above placed a Marker, so the ruler is lower
         {"holdNext": win},  # 15
         {"key": "0"},  # 16
         pointer("down", 0, 30),  # 17
