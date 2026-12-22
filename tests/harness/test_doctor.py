@@ -45,6 +45,7 @@ from booley.harness import (
     doctor_shared,
     host_doctor,
     host_doctor_cmd,
+    layout_preconditions,
     web_isolation,
     worktree_cmd,
 )
@@ -4482,8 +4483,10 @@ def _follow_layout_steps(fix: str, root: Path) -> None:
     for claim in re.findall(r"Then delete ((?:`[^`]+`(?:, )?)+),", fix):
         for path in re.findall(r"`([^`]+)`", claim):
             Path(path).unlink()
-    for command in re.findall(r"`git (worktree (?:unlock|remove|repair) [^`]+)`", fix):
-        run_bounded_child(["git", *shlex.split(command)], cwd=root, check=True)
+    for command in re.findall(
+        r"`((?:chmod -R u\+w|git worktree (?:unlock|remove|repair)) [^`]+)`", fix
+    ):
+        run_bounded_child(shlex.split(command), cwd=root, check=True)
     for path in _LAYOUT_STEP.findall(fix):
         shutil.rmtree(path)
     for folder in _CREATE_STEP.findall(fix):
@@ -4900,7 +4903,9 @@ def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeyp
         and "`docker stop <container>`" in fix
     )
     assert "sim-1 (sim, top)" in fix
-    assert "could not list the Git worktrees" in fix and "`git worktree remove <path>`" in fix
+    chmod = layout_preconditions.writable_first("<path>")
+    assert "could not list the Git worktrees" in fix
+    assert f"with {chmod}`git worktree remove <path>` before that step" in fix
     assert "if tracked, or move it without overwriting existing files if untracked" in fix
 
 
