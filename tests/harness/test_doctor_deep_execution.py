@@ -20,7 +20,7 @@ from booley.core.models import AgentResult
 from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
 from booley.harness.doctor_check_reports import DoctorReportFolders
-from booley.runtime import auth_token, health
+from booley.runtime import auth_token, health, sandbox_resources
 from booley.runtime.agents import UsageLimitError
 from booley.runtime.agents._policy import model_unavailable_error
 from booley.runtime.runtime_context import RuntimeLocation
@@ -648,10 +648,11 @@ def _qualification_project(tmp_path, monkeypatch, policy, missing, health_failur
             reporter.fail_("unrelated project health failed", "repair project")
 
     monkeypatch.setattr(doctor, "_run_flow_and_core_phase", health)
+    # boundary: the Sandbox resource owner reads the test host's cgroup limit and meminfo.
+    monkeypatch.setattr(
+        sandbox_resources, "inspect_sandbox_resources", lambda _request: DiagnosticReport(())
+    )
     for name in (
-        "_check_runtime_location",
-        "_check_sandbox_memory",
-        "_check_sandbox_swap",
         "_run_container_checks",
         "_run_mcp_checks",
         "_run_t3_code_checks",

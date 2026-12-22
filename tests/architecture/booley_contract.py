@@ -311,6 +311,7 @@ DIRECTION_RULES = (
             exact("booley.mcp.server_inspection"),
             exact("booley.flows.runtime_reality"),
             exact("booley.flows.fpga.vivado_startup"),
+            exact("booley.runtime.sandbox_resources"),
         ),
         (
             exact("booley.harness.doctor"),
@@ -503,7 +504,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.presentation": InterfaceCeiling(32, 6),
     "booley.projects": InterfaceCeiling(9, 3),
     "booley.review": InterfaceCeiling(35, 4),
-    "booley.runtime": InterfaceCeiling(308, 65),
+    "booley.runtime": InterfaceCeiling(308, 66),
     "booley.runtime.agents": InterfaceCeiling(16, 1),
     "booley.runtime.images": InterfaceCeiling(34, 1),
     "booley.runtime.job_observation": InterfaceCeiling(2, 1),

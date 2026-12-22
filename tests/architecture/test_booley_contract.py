@@ -150,6 +150,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D26", "booley.mcp.server_inspection", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.flows.runtime_reality", "booley.harness.init_cmd", "seed.py"),
         ("D26", "booley.flows.fpga.vivado_startup", "booley.harness.booley", "seed.py"),
+        ("D26", "booley.runtime.sandbox_resources", "booley.harness.doctor", "seed.py"),
         ("D43", "booley.runtime.images.image_lifecycle", "booley.runtime.session", "seed.py"),
         (
             "D43",
