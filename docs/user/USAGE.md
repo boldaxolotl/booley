@@ -302,6 +302,9 @@ Inside the Waveform Viewer:
   `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
   `Backspace`, or right-click and choose **Remove**. `Escape` clears the
   selection. The view keeps at least one row.
+- **Move rows:** select rows as above, then press `Alt`+Up or `Alt`+Down, or
+  right-click and choose **Move up** or **Move down**. A row at a group's edge
+  moves into or out of that group; a group left with no rows disappears.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.
