@@ -1048,6 +1048,108 @@ def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(
     assert windows == ["0:100", "25:125"]
 
 
+def _window_ticks(out: dict[str, Any]) -> list[str]:
+    return [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+
+
+def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    win, pt = "/api/waveform/window", "/api/waveform/point"
+
+    def pointer(kind: str, x: int, y: int | None = None) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": y}}
+
+    steps: list[dict[str, Any]] = [
+        pointer("down", 100, 10),  # 1
+        pointer("move", 150),  # 2
+        pointer("up", 150),  # 3
+        {"drag": {"fromX": 0, "toX": 200, "y": 44, "shiftKey": True}},  # 4
+        {"drag": {"fromX": 200, "toX": 0, "y": 44}},  # 5
+        pointer("down", 100, 10),  # 6
+        pointer("move", 300),  # 7
+        {"key": "Escape"},  # 8
+        pointer("up", 300),  # 9
+        pointer("down", 96, 10),  # 10
+        pointer("move", 100),  # 11
+        pointer("up", 100),  # 12
+        {"clickCanvas": {"x": 50, "y": 44, "shiftKey": True}},  # 13
+        {"clickCanvas": {"x": 200, "y": 30}},  # 14: the Shift-click above placed a Marker, so the ruler is lower
+        {"holdNext": win},  # 15
+        {"key": "0"},  # 16
+        pointer("down", 0, 30),  # 17
+        pointer("move", 400),  # 18
+        {"release": win},  # 19
+        pointer("up", 400),  # 20
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:400",
+            "width": 400,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                win: [_ok(_win_range(0, 1), echoTicks=True)],
+                pt: [_ok(_picker_point([("tb.clk", 1, "1")], tick=119))],
+            },
+        },
+        tmp_path / "zoom",
+    )
+    views = out["views"]
+
+    def band(i: int) -> tuple[dict[str, Any], str]:
+        return views[i]["zoomBand"], (views[i]["zoomReadout"] or {}).get("text", "")
+
+    # AC3: the band and readout follow the drag, in the ruler's unit.
+    assert band(2) == (
+        {"hidden": False, "left": "100px", "width": "50px"},
+        "100 ns \u2013 150 ns (length 50 ns)",
+    )
+    assert views[2]["fetchCount"] == views[1]["fetchCount"] and views[2]["dragging"] == "zoom"
+    assert views[3]["zoomBand"]["hidden"] and views[3]["zoomReadout"]["hidden"]  # AC1
+    assert views[3]["range"].startswith("100 ns")
+    assert views[4]["range"].startswith("100 ns") and views[4]["range"].endswith("125 ns")  # AC2
+    assert views[5]["range"].startswith("112 ns")  # AC5: a plain drag pans
+    # AC4: Escape hides the band and the release then changes nothing.
+    assert views[7]["zoomBand"]["hidden"] is False and views[8]["zoomBand"]["hidden"] is True
+    assert (
+        views[9]["fetchCount"] == views[8]["fetchCount"] and views[9]["range"] == views[5]["range"]
+    )
+    # A sub-tick interval still zooms to one tick.
+    assert views[11]["zoomReadout"]["text"] == "118 ns \u2013 119 ns (length 1 ns)"
+    # AC5: Shift-click changes neither the window nor the cursor (it places a Marker); a ruler click places the cursor.
+    assert views[13]["fetchCount"] == views[12]["fetchCount"] and views[13]["cursorText"] == ""
+    ticks = [f["url"] for f in out["fetches"] if urlsplit(f["url"]).path == pt]
+    assert [parse_qs(urlsplit(u).query)["tick"] for u in ticks] == [["119"]]
+    # The selection is held in ticks: a window that lands mid-drag moves the band and unit.
+    assert band(18) == (
+        {"hidden": False, "left": "0px", "width": "400px"},
+        "118 ns \u2013 119 ns (length 1 ns)",
+    )
+    assert views[19]["zoomBand"] == {"hidden": False, "left": "47.19921875px", "width": "1px"}
+    assert (
+        views[19]["zoomReadout"]["text"]
+        == "0.118 \u00b5s \u2013 0.119 \u00b5s (length 0.001 \u00b5s)"
+    )
+    assert _window_ticks(out) == [
+        "0:400",
+        "100:150",
+        "100:125",
+        "112:137",
+        "118:119",
+        "0:1000",
+        "118:119",
+    ]
+    assert out["dragging"] == ""
+
+
 def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -1059,6 +1161,9 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"fn": "fitWindow", "args": [_big(0)]},
         {"fn": "fitWindow", "args": [_big(big_end)]},
         {"fn": "xToTick", "args": [200, _big(mid), _big(big_end), 400]},
+        {"fn": "intervalWindow", "args": [_big(150), _big(100), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(1000), _big(1000), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(900), _big(1200), _big(1000)]},
     ]
     nav = _run_probe(assets, {"mode": "nav", "calls": calls}, tmp_path / "nav")["results"]
     assert all(r["ok"] for r in nav), nav
@@ -1070,6 +1175,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"start": "0", "end": big_end},
     ]
     assert int(nav[5]["value"]) == (1 << 63) + ((1 << 63) // 2)
+    assert [r["value"] for r in nav[6:]] == [
+        {"start": "100", "end": "150"},  # dragged right to left
+        {"start": "999", "end": "1000"},  # sub-tick at the trace end
+        {"start": "900", "end": "1000"},  # clamped to the trace
+    ]
 
     url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=200:400"
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1250,7 +1360,10 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
                 "routes": {
                     "/api/waveform/info": [_ok(info)],
                     "/api/waveform/window": [
-                        _ok({**point_window, "start": 0, "end": 100, "columns": 400})
+                        _ok(
+                            {**point_window, "start": 0, "end": 100, "columns": 400},
+                            echoTicks=True,
+                        )
                     ],
                     "/api/waveform/point": [{**_ok(pt_resp.json()), "held": True}],
                 },
@@ -1269,6 +1382,8 @@ def test_click_places_cursor_and_displays_exact_point_values(world, tmp_path, mo
     assert [v["text"] for v in out["values"]] == ["0A", "10"]
     assert [lbl["parts"] for lbl in out["labels"]] == expected_labels
     assert out["canvas"]["styleWidth"] == "320px"
+    # The values narrowed the plot after the first fetch: the page asks again at the width it draws.
+    assert _window_columns(out) == ["400", "320"] and out["errorHidden"] is True
     assert any(o["op"] == "lineTo" and o["stroke"] == "oklch(80% 0.18 75)" for o in out["ops"])
 
 
@@ -1442,6 +1557,16 @@ def _link_view(
     return {"mode": "page", "url": url, "width": 400, "routes": routes, "steps": steps}
 
 
+def _window_columns(out: dict[str, Any], view: int | None = None) -> list[str]:
+    """The `columns` of each window request made up to a view snapshot (default: all)."""
+    count = len(out["fetches"]) if view is None else out["views"][view]["fetchCount"]
+    return [
+        parse_qs(urlsplit(f["url"]).query)["columns"][0]
+        for f in out["fetches"][:count]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+
+
 def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
     counts = [v["fetchCount"] for v in out["views"]]
     return [
@@ -1458,6 +1583,9 @@ def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
         pytest.param({"clickButton": "wave-zoom-in"}, "250:350", None, id="zoom-in"),
         pytest.param({"key": "-"}, "100:500", None, id="zoom-out-key"),
         pytest.param({"drag": {"fromX": 200, "toX": 0}}, "300:500", None, id="drag-pan"),
+        pytest.param(
+            {"drag": {"fromX": 100, "toX": 300, "y": 10}}, "250:350", None, id="ruler-drag-zoom"
+        ),
         pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
         pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
         pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),
@@ -2014,7 +2142,7 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
         "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 -40 ns"
     ]  # fmt: skip
     assert views[6]["fetchCount"] == views[5]["fetchCount"] and _count(out, point) == 1
-    # Shift on a flag neither places a Marker nor moves it: a click does nothing, a drag pans.
+    # Shift on a flag neither places a Marker nor moves it: a click does nothing, a drag zooms to the interval.
     assert (
         _marker_times(views[8]) == _marker_times(views[7])
         and views[8]["range"] == views[7]["range"]
@@ -2481,3 +2609,95 @@ def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, 
         assert _ruler(assets, tmp_path, tuple(map(int, window)), unit) == want, spec
         if "300000000" in spec:
             assert all(len(label) <= 8 for label in want[0])
+
+
+def _splitter(col: str, *moves: int, release: bool = True) -> dict[str, Any]:
+    return {"splitter": {"id": f"wave-{col}-splitter", "moves": list(moves), "release": release}}
+
+
+def test_column_splitters_resize_redraw_then_refetch_once_and_persist(world, tmp_path):
+    steps = [
+        {"key": "+"},
+        {"advance": 300},
+        _splitter("values", 40, 200, release=False),
+        {"splitterUp": "wave-values-splitter"},
+        _splitter("values", 400),
+        _splitter("names", -500),
+        _splitter("names", 900),
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["layout"] = {"view": 1000, "names": 160}
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    views = out["views"]
+    link = views[2]["linkHref"]
+    assert link.endswith("&x=A") and views[2]["linkCopyDisabled"] is False
+    assert len(_link_posts(out)) == 1
+    # Dragging redraws the waves at the plot's new width without asking for a window.
+    assert views[3]["columns"] == {"names": "", "values": "328px"}
+    assert (
+        _window_columns(out, 3) == ["712", "712"] and views[3]["canvas"]["styleWidth"] == "512px"
+    )
+    assert _window_columns(out, 4) == ["712", "712", "512"] and views[4]["storage"] == {
+        "values": 328
+    }
+    # A value column can grow until the plot keeps its minimum; names never collapse.
+    assert views[5]["columns"]["values"] == "680px" and views[5]["canvas"]["styleWidth"] == "160px"
+    assert views[6]["columns"]["names"] == "80px"
+    assert views[7]["columns"] == {"names": "160px", "values": "680px"}
+    assert _window_columns(out)[2:] == ["512", "160", "240", "160"]
+    assert out["storage"] == {"names": 160, "values": 680}
+    # The widths are not part of the view: same link, no new link request, same page URL.
+    assert (
+        len(_link_posts(out)) == 1 and out["linkHref"] == link and out["linkCopyDisabled"] is False
+    )
+    assert out["url"] == scenario["url"] and out["errorHidden"] is True
+
+
+@pytest.mark.parametrize(
+    ("case", "storage", "view", "columns", "first"),
+    [
+        pytest.param(
+            "restored",
+            {"names": 200, "values": 300},
+            1000,
+            ("200px", "300px"),
+            "500",
+            id="restored",
+        ),
+        pytest.param("clamped", {"values": 900}, 700, ("", "380px"), "160", id="clamped"),
+        pytest.param("throws", "throws", 1000, ("", "228px"), "712", id="throws"),
+    ],
+)
+def test_column_widths_restore_clamp_and_fall_back(
+    world, tmp_path, case, storage, view, columns, first
+):
+    steps = [_splitter("values", 100)] if case == "throws" else []
+    scenario = _link_view(world, [], steps)
+    scenario["layout"] = {"view": view, "names": 160}
+    scenario["storage"] = storage
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert (out["columns"]["names"], out["columns"]["values"]) == columns
+    assert out["viewState"] == "ready" and out["errorHidden"] is True
+    assert _window_columns(out) == ([first, "612"] if case == "throws" else [first])
+    assert out["storage"] == (None if case == "throws" else storage)
+
+
+def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, tmp_path):
+    path = "/api/waveform/window"
+    steps = [
+        {"key": "+"},
+        {"advance": 300},
+        {"failNext": path},
+        {"holdNext": path},
+        _splitter("values", 40),
+        _splitter("values", 100),
+        {"release": path},
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["layout"] = {"view": 1000, "names": 160}
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
+    assert _window_columns(out)[2:] == ["672", "572"]

@@ -107,6 +107,7 @@ OS_SPECIFIC_TESTS: tuple[str, ...] = (
     "tests/harness/test_doctor_host.py",
     "tests/harness/test_doctor_project_data_branch_host.py",
     "tests/harness/test_doctor_recursive_symlinks.py",
+    "tests/harness/test_doctor_worktree_removal_host.py",
     "tests/harness/test_git_utils.py",
     "tests/harness/test_host_diagnostics_host.py",
     "tests/harness/test_host_docker.py",

@@ -17,7 +17,7 @@ import pytest
 from test_profiles import native_test_binary
 
 import booley
-from booley.bwave import cli, sessions
+from booley.bwave import cli, native_query, sessions
 from booley.bwave.waveform_store import waveform_cache_dir
 from booley.core.host_shell import quote_arg
 from tests.bwave.native_binary import fake_native_binary
@@ -548,7 +548,7 @@ def test_query_warns_on_stale_trace_data(
 def test_stale_check_falls_back_to_the_registration_time(capsys, trace, registered_at, warns):
     # Private: a query stats the trace right after `exists()` succeeds, so the registration
     # fallback and its bad-input guards run only when the file vanishes in between.
-    cli._warn_if_trace_stale(trace, registered_at)
+    sessions._warn_if_trace_stale(trace, registered_at)
 
     assert ("older than 24h" in capsys.readouterr().err) is warns
 
@@ -1580,7 +1580,7 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     wrapper_only = {"register", "markers", "gui"}
     # Private: a generator-sync check. The accepted-command tables and the parser's
     # declared help have no public reader.
-    subcommands = cli._V02_SUBCOMMANDS
+    subcommands = native_query.NATIVE_SUBCOMMANDS
 
     # (a) argparse epilog (the parser's declared help): wrapper + query commands.
     epilog = cli._build_parser().format_help()
@@ -1602,13 +1602,13 @@ def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys)
     # (c) `bwave query --help` text.
     query_help = _help_entry_names(_help_section_lines(query_text, ("Subcommands",)))
     # Private: same tables, split into the two kinds the query help lists.
-    assert query_help == cli._V02_CONSUMER_SUBCOMMANDS | cli._V02_META_SUBCOMMANDS
+    assert query_help == native_query.CONSUMER_SUBCOMMANDS | native_query.META_SUBCOMMANDS
 
     # (d) Public `commands/overview.md` tables, file-input list, and command sections.
     overview = (BOOLEY_ROOT / "crates/bwave/docs/public/commands/overview.md").read_text("utf-8")
     assert set(re.findall(r"^\| `([a-z]+)` \|", overview, re.M)) == subcommands | wrapper_only
     rule = re.split(r"\.(?:\s|$)", overview.split("## File-input rule", 1)[1], maxsplit=1)[0]
-    assert set(re.findall(r"`([a-z]+)`", rule)) == cli._V02_CONSUMER_SUBCOMMANDS
+    assert set(re.findall(r"`([a-z]+)`", rule)) == native_query.CONSUMER_SUBCOMMANDS
     assert set(re.findall(r"^## The `([a-z]+)` command$", overview, re.M)) <= subcommands
 
 

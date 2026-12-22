@@ -818,7 +818,6 @@ class ReviewerSpecialist(Specialist):
         ),
         example="booley specialist reviewer --category rtl --focus bugs --scope rtl/fifo.sv",
     )
-    code_modifying: bool = False
     accepts_target: bool = False
     non_persisting_dry_run: bool = True
     announce_success_report: bool = True

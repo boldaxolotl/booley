@@ -1377,7 +1377,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         ),
         example="booley flow synth --target synth_soc --baseline main",
     )
-    code_modifying: bool = False
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
     # ``[[synth_waivers]]``, latched by ``_run_policy_error``.
@@ -1894,7 +1893,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """
         key = identity = None
         if getattr(self, "_execution_role", "candidate") == "candidate":
-            identity = openroad_reuse.sandbox_identity()
+            identity = openroad_reuse.sandbox_identity("openroad", "-version")
             key = openroad_reuse.openroad_reuse_key(
                 openroad_reuse.collect_openroad_inputs(plan, identity)
             )
@@ -1939,7 +1938,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
         try:
             self._openroad_slot(target).store(
-                run.key, plan.build_dir, plan.spec.design_name, producer
+                run.key,
+                plan.build_dir,
+                openroad_reuse.openroad_outputs(plan.build_dir, plan.spec.design_name),
+                producer,
             )
         except OSError:
             logger.warning("Synth %s: could not store the OpenROAD result", target, exc_info=True)

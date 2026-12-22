@@ -54,8 +54,6 @@ from booley.flows.sim.record.codec import (
     encode_simulation_record_document,
 )
 from booley.flows.sim.record.coordinator import (
-    ACCEPTANCE_FACTS_SCHEMA,
-    AcceptanceFacts,
     NewSimulationRecordRunRequest,
     SimulationRecord,
     SimulationRecordOutcome,
@@ -68,8 +66,10 @@ from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import (
     SimulationAttempt,
     SimulationRecordManifest,
+    SimulationRecordTarget,
     SimulationResult,
     create_simulation_record_plan,
+    simulation_status_from_observations,
 )
 from booley.flows.sim.record.planning import PLAN_FIELDS, finalize_manifest, manifest_digest
 from booley.flows.sim.record.scheduler import ScheduledAttempt
@@ -156,10 +156,10 @@ def announced_attempts(monkeypatch: pytest.MonkeyPatch) -> list[Mapping[str, Any
     return announced
 
 
-def _recovery_status(tmp_path: Path) -> SimulationRecordRecoveryStatus:
-    return SimulationRecordRecoveryStatus(
-        tmp_path / "manifest.json", "sha256:" + "1" * 64, (), (), ()
-    )
+def _recovery_status(
+    tmp_path: Path, manifest_sha256: str = "sha256:" + "1" * 64
+) -> SimulationRecordRecoveryStatus:
+    return SimulationRecordRecoveryStatus(tmp_path / "manifest.json", manifest_sha256, (), (), ())
 
 
 @dataclass(frozen=True)
@@ -171,7 +171,7 @@ class _RecordedSimulationRecord:
 
     @property
     def digest(self) -> str:
-        """The digest acceptance facts name the recorded manifest by."""
+        """The digest the outcome's recovery names the recorded manifest by."""
         return manifest_digest(self.manifest)
 
     def fact(
@@ -224,42 +224,58 @@ def _recorded_simulation_record(
     return _RecordedSimulationRecord(manifest_path, manifest)
 
 
-def _acceptance_facts(manifest_sha256: str) -> dict[str, object]:
-    return {
-        "$schema": ACCEPTANCE_FACTS_SCHEMA,
-        "campaign_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
-        "manifest_sha256": manifest_sha256,
-        "origin": {"execution_id": "", "invocation_id": 1},
-        "target": {
-            "vlnv": "acme:lib:dut:1",
-            "name": "sim",
-            "selector": "sim",
-            "project_identity": "project",
-            "revision": "abc",
-            "role": "candidate",
-            "display_name": "sim",
-        },
-        "required_suite": {
-            "names": ["smoke"],
-            "default_invocation": False,
-            "source_sha256": "sha256:" + "2" * 64,
-        },
-        "prerequisites": [],
-        "consumed_results": [],
-        "observations": [],
-        "coverage_reference": None,
-    }
+_TARGET: dict[str, object] = {
+    "vlnv": "acme:lib:dut:1",
+    "name": "sim",
+    "selector": "sim",
+    "project_identity": "project",
+    "revision": "abc",
+    "role": "candidate",
+    "display_name": "sim",
+}
+
+#: The members an observation fact of a hand-built outcome takes when its caller names none.
+_STUB_OBSERVATION: dict[str, object] = {
+    "execution": "completed",
+    "functional": "pass",
+    "assertions": "clean",
+    "failure_class": None,
+    "assertion_count": 0,
+}
+
+
+def _typed_observation(fact: Mapping[str, object]) -> Any:
+    from booley.flows.sim.record.observation import SimulationRecordObservation
+
+    return SimulationRecordObservation.from_fact({**_STUB_OBSERVATION, **fact})
 
 
 def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
-    """An outcome the presentation reads through its typed view, for hand-built cases."""
-    facts = _acceptance_facts("")
-    target = {**cast(dict[str, object], facts["target"]), "selector": selector}
+    """An outcome the presentation reads, for hand-built cases.
+
+    ``observations`` takes fact mappings, which become typed observations. It has no
+    ``manifest``, so the presentation skips the Test Run rows it joins from one.
+    """
+    target = SimulationRecordTarget.from_document({**_TARGET, "selector": selector})
+    observations = tuple(
+        _typed_observation(fact)
+        for fact in cast(Sequence[Mapping[str, object]], fields.pop("observations", ()))
+    )
+    target_root = cast(Path, fields.pop("target_root", Path("/stub-target-root")))
     return SimpleNamespace(
         **{
             "target": target,
-            "target_root": None,
-            "acceptance_facts": SimpleNamespace(document=facts),
+            "simulation_record_id": "f47ac10b-58cc-4372-a567-0e02b2c3d479",
+            "origin_invocation_id": 1,
+            "manifest_sha256": "",
+            "target_root": target_root,
+            "simulation_report_path": target_root / "simulation.json",
+            "coverage_report_path": target_root / "coverage.json",
+            "observations": observations,
+            "simulation_status": simulation_status_from_observations(
+                tuple(item.document for item in observations)
+            ),
+            "consumed_results": (),
             "coverage_reference": None,
             "diagnostics": (),
             **fields,
@@ -272,7 +288,7 @@ def _observation(test: str | None) -> dict[str, object]:
         "work_item_id": "item:0000:0123456789abcdef",
         "role": "candidate",
         "revision": "abc",
-        "target": _acceptance_facts("")["target"],
+        "target": _TARGET,
         "result_sha256": "sha256:" + "3" * 64,
         "test": test,
         "execution": "completed",
@@ -291,7 +307,6 @@ def _simulation_outcome(
     *,
     required: tuple[str, ...] = ("half", "full"),
     complete: bool = True,
-    role: str = "candidate",
     seeds: Mapping[str, int] | None = None,
 ) -> SimulationRecordOutcome:
     """A Simulation Record outcome of *observations*; *seeds* names the seed of a test's Test Run."""
@@ -301,24 +316,13 @@ def _simulation_outcome(
         seed = None if test is None or seeds is None else seeds.get(test)
         runs.setdefault(test, build_test_run(test, seed=seed))
     recorded = _recorded_simulation_record(tmp_path, tuple(runs.values()), required)
-    document = _acceptance_facts(recorded.digest)
-    target = dict(document["target"])  # type: ignore[arg-type]
-    target["role"] = role
-    document["target"] = target
-    document["required_suite"] = {
-        "names": list(required),
-        "default_invocation": not required,
-        "source_sha256": "sha256:" + "2" * 64,
-    }
-    normalized = []
-    for observation in observations:
-        run = runs[cast("str | None", observation["test"])]
-        normalized.append(
-            recorded.fact(run, **cast("dict[str, Any]", observation))
-            | {"target": target, "role": role}
+    normalized = [
+        recorded.fact(
+            runs[cast("str | None", observation["test"])], **cast("dict[str, Any]", observation)
         )
-    document["observations"] = normalized
-    facts = AcceptanceFacts(document)
+        | {"target": _TARGET, "role": "candidate"}
+        for observation in observations
+    ]
     passing = all(
         item["execution"] == "completed"
         and item["functional"] == "pass"
@@ -335,15 +339,16 @@ def _simulation_outcome(
             else set(required).issubset(selected)
         )
     )
+    from booley.flows.sim.record.observation import SimulationRecordObservation
+
     return SimulationRecordOutcome(
-        facts.document["target"],  # type: ignore[arg-type]
-        tuple(facts.document["observations"]),  # type: ignore[arg-type]
+        tuple(SimulationRecordObservation.from_fact(item) for item in normalized),
         "pass" if passing else "fail",
         complete,
         None,
-        facts,
+        (),
         acceptance_ready,
-        _recovery_status(tmp_path),
+        _recovery_status(tmp_path, recorded.digest),
         manifest=recorded.manifest,
         target_root=recorded.manifest_path.parent,
     )

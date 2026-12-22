@@ -22,6 +22,7 @@ from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import OOM_KILL_NOTE, EndpointOutcome
 from tests.adapter_call_support import adapter_call
 from tests.flows.report_headline import assert_paired_headline
+from tests.git_command_fake import GitCommandFake
 
 
 class ConcreteMcpTool(McpTool):
@@ -29,10 +30,6 @@ class ConcreteMcpTool(McpTool):
 
     name = "test_endpoint"
     description = "A test endpoint"
-
-    def __init__(self, *, code_modifying: bool = False):
-        self.code_modifying = code_modifying
-        super().__init__()
 
     def _add_args(self, parser: argparse.ArgumentParser) -> None:
         parser.add_argument("--extra", default="")
@@ -343,7 +340,9 @@ def _git(repo: Path, *args: str) -> str:
     ).stdout
 
 
-def test_code_modifying_tool_resets_nothing_and_keeps_change_statistics(tmp_path: Path) -> None:
+def test_project_endpoint_declaring_code_modifying_runs_without_counting_lines(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
     _git(repo, "init", "-q")
@@ -353,20 +352,22 @@ def test_code_modifying_tool_resets_nothing_and_keeps_change_statistics(tmp_path
     _git(repo, "commit", "-q", "-m", "base")
 
     class CommittingTool(ConcreteMcpTool):
+        code_modifying = True  # a Project class may still declare it; it is ignored
+
         def _run(self) -> McpToolResult:
             (repo / "rtl/top.v").write_bytes(b"module top;\nwire a;\nwire b;\nendmodule\n")
             _git(repo, "commit", "-q", "-a", "-m", "change")
             return McpToolResult(exit_code=EXIT_SUCCESS)
 
-    env = os.environ.copy()
-    env["BOOLEY_LOGS_DIR"] = str(tmp_path / "logs")
-    env["BOOLEY_RUNTIME_DIR"] = str(tmp_path / "runtime")
-    endpoint = adapter_call(CommittingTool(code_modifying=True))
-    with mock.patch.dict(os.environ, env):
-        result = endpoint.execute_cli(["--work-dir", str(repo)])
+    monkeypatch.setenv("BOOLEY_LOGS_DIR", str(tmp_path / "logs"))
+    monkeypatch.setenv("BOOLEY_RUNTIME_DIR", str(tmp_path / "runtime"))
+    git = GitCommandFake.install(monkeypatch)
+    result = adapter_call(CommittingTool()).execute_cli(["--work-dir", str(repo)])
 
     assert result.exit_code == EXIT_SUCCESS
-    assert (result.outcome.lines_added, result.outcome.lines_removed) == (2, 0)
+    # The endpoint's own commit is the only command the run starts.
+    assert [command for command in git.commands if "commit" not in command] == []
+    assert {"lines_added", "lines_removed"}.isdisjoint(vars(result.outcome))
 
 
 def test_failure_reaches_stderr_once_and_the_report(

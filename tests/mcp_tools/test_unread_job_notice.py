@@ -23,6 +23,7 @@ from booley.mcp import _bootstrap, _job_dispatch, server
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
+from tests import mcp_runner_fake
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"
@@ -286,6 +287,37 @@ async def test_argument_free_poll_lists_others_once():
     assert "Result of job first-job" in text
     assert "Also finished, not yet read" not in text
     assert [line.split(" · ")[0] for line in _notice_lines(result)] == [f"{NOTICE} second-job"]
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "markers"),
+    [
+        pytest.param("booley_poll", {"run_id": "done-job"}, ["EXIT_CODE: 0"], id="poll-run-id"),
+        pytest.param(
+            "booley_poll",
+            {},
+            ["EXIT_CODE: 0", "Result of job done-job:", "Still running:", "live-job"],
+            id="poll-no-run-id",
+        ),
+        pytest.param("booley_report", {"endpoint": "sim"}, ["flow: sim"], id="report"),
+    ],
+)
+@pytest.mark.asyncio
+async def test_structured_view_carries_every_text_block(monkeypatch, tool, arguments, markers):
+    """A client that shows only ``structuredContent`` still sees the card and the notice."""
+    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
+    _write("done-job")
+    _report("done-job", {"flow": "sim", "passed": True})
+    _write("later-job", endpoint="lint", ended_at="2026-01-01T00:05:00Z")
+    _write("live-job", status=jobrec.STATUS_RUNNING, ended_at=None, exit_code=None, pid=4_194_305)
+
+    result = await _call(_application(), tool, arguments)
+
+    assert result.structured_content is not None
+    assert result.structured_content["text"] == _texts(result)
+    view = mcp_runner_fake.model_view(result)
+    for marker in [*markers, f"{NOTICE} later-job"]:
+        assert marker in view
 
 
 @pytest.mark.asyncio

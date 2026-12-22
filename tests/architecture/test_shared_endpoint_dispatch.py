@@ -25,7 +25,6 @@ DECLARED_NAMES = frozenset(
         "terminal_progress",
         "_automatic_target_notice",  # no public alias: looked up by name
         "_automatic_target_notice_published",  # no public alias: looked up by name
-        "_pre_run_head",  # no public alias: looked up by name
         "_eda_tools",  # no public alias: looked up by name
         "prepare_target_endpoint",
         "_skip_report_detail_refresh",  # no public alias: looked up by name
