@@ -1,6 +1,6 @@
 """Per-Test-Run rows of one Simulation Record, for reports (ADR 0072).
 
-A record's observations name the Test Run of every observation, and its
+Each of a record's observations names its Test Run, and its
 manifest records what each Test Run is: Test Variant, seed, declared
 arguments and environment. This module joins the two into one row per Test
 Run and renders the report lines, including the command that reruns a failed
