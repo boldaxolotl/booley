@@ -12,7 +12,7 @@ const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
 const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
-// Column minimums in px; the plot's minimum also bounds the content-sized names column.
+// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css.
 const NAMES_MIN = 80, VALUES_MIN = 48, PLOT_MIN = 160, NAMES_AUTO_MIN = 160, VALUES_DEFAULT = 128;
 const COLUMNS_KEY = 'booley-waveform-columns';
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
@@ -896,6 +896,8 @@ function boot() {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
+          // A width released while this request ran was deferred: fetch it now (never the failed width again).
+          if (currentWidth() !== requestedWidth && !colDrag) fetchWindow(currentWidth());
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });

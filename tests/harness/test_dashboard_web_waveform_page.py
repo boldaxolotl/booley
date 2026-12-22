@@ -2288,3 +2288,22 @@ def test_column_widths_restore_clamp_and_fall_back(
     assert out["viewState"] == "ready" and out["errorHidden"] is True
     assert _window_columns(out) == ([first, "612"] if case == "throws" else [first])
     assert out["storage"] == (None if case == "throws" else storage)
+
+
+def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, tmp_path):
+    path = "/api/waveform/window"
+    steps = [
+        {"key": "+"},
+        {"advance": 300},
+        {"failNext": path},
+        {"holdNext": path},
+        _splitter("values", 40),
+        _splitter("values", 100),
+        {"release": path},
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["layout"] = {"view": 1000, "names": 160}
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
+    assert _window_columns(out)[2:] == ["672", "572"]
