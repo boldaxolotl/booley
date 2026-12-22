@@ -31,6 +31,14 @@ def attempt(name):
     first = not marker.exists()
     marker.touch()
     return first, worker
+
+
+def crash(request):
+    # pytest-rerunfailures sends a test's rerun budget to the controller without an
+    # acknowledgement; a read on the same connection returns only after it is stored.
+    # A crash before that loses the budget, and xdist then does not rerun the test.
+    request.config.failures_db.get_test_reruns(request.node.nodeid)
+    os._exit(1)
 """
 _FLAKY = """
 class TestGroup:
@@ -38,9 +46,9 @@ class TestGroup:
         assert not attempt("test_flaky")[0], "flaked"
 
 
-def test_crash():
+def test_crash(request):
     if attempt("test_crash")[0]:
-        os._exit(1)
+        crash(request)
 
 
 def test_steady():
@@ -61,9 +69,9 @@ def test_skips_on_rerun():
 """
 _CRASHES = """
 
-def test_always_crash():
+def test_always_crash(request):
     attempt("test_always_crash")
-    os._exit(1)
+    crash(request)
 
 
 def test_steady():
@@ -199,7 +207,7 @@ def test_rerun_absorbs_a_flake_and_reports_a_repeated_failure(
 def test_a_crashed_coverage_worker_fails_the_job(tmp_path: Path, when: str) -> None:
     during = when == "during-a-test"
     source = (
-        "def test_crash():\n    if attempt('crash')[0]:\n        os._exit(1)\n"
+        "def test_crash(request):\n    if attempt('crash')[0]:\n        crash(request)\n"
         if during
         else "def test_steady():\n    attempt('steady')\n"
     )
