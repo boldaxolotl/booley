@@ -74,11 +74,9 @@ coverage specifically:
   merge while preserving the recorded verdict and exit code.
 - **What reruns:** unfinished Test Runs, and any interrupted merge (redone from
   the kept data without rerunning tests).
-- **When resume is refused:** besides the shared refusals, when the pinned
-  build was deleted or replaced, its files changed since the build, the record
-  comes from a Booley version that did not pin builds, or approved waivers
-  change. Booley then prints the command for a fresh run. `--dry-run` refuses
-  the same way.
+- **When resume is refused:** besides the shared refusals, including those
+  about the pinned build, when approved waivers change. Booley then prints the
+  command for a fresh run. `--dry-run` refuses the same way.
 
 ## Reading results
 
