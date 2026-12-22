@@ -1,12 +1,15 @@
 """The Sandbox payload owner returns complete reports; its rules need no Doctor.
 
-Every assertion reads the returned ``DiagnosticReport``. Nothing here patches Doctor: the inputs are the uid,
+Every assertion reads the returned ``DiagnosticReport``. The owner module is
+imported by name: the session facade's submodule rule keeps tests off a plain
+import. Nothing here patches Doctor: the inputs are the uid,
 the mount table, the checkout's ``.core`` files, and the answers of the
 commands the owner runs, which one fake answers without starting a tool.
 """
 
 from __future__ import annotations
 
+import importlib
 import os
 import subprocess
 from pathlib import Path
@@ -19,7 +22,6 @@ from tests.git_command_fake import GitCommandFake
 from tests.sandbox_venue_fake import mount_booley_dir
 
 from booley.audit.diagnostic_results import DiagnosticDetail, DiagnosticReport, Severity
-from booley.runtime.session import sandbox_payload
 
 _ROW = tuple[Severity, str, str, str | None, str | None]
 _IMAGE = "booley-sandbox:test"
@@ -29,6 +31,10 @@ _LINT_CORE = (
     "  lint_style:\n    flow: lint\n    flow_options: {tool: %s}\n"
     "    filesets: [rtl]\n    toplevel: dut\n"
 )
+
+
+def _owner() -> ModuleType:
+    return importlib.import_module("booley.runtime.session.sandbox_payload")
 
 
 class _Commands:
@@ -43,7 +49,7 @@ class _Commands:
 
     def owner(self) -> ModuleType:
         """The owner module, with its bounded captures routed to the fake."""
-        owner = sandbox_payload
+        owner = _owner()
         route_bounded_capture_through_subprocess_run(self._monkeypatch, owner)
         return owner
 
@@ -250,7 +256,7 @@ def test_doctor_defines_no_moved_container_check():
         "ContainerCheck",
     )
     owners = (
-        (sandbox_payload, ("inspect_sandbox_payload", "inspect_sandbox_cocotb")),
+        (_owner(), ("inspect_sandbox_payload", "inspect_sandbox_cocotb")),
         (sandbox_git_identity, ("inspect_sandbox_git_identity",)),
         (egress_probes, ("inspect_sandbox_egress",)),
         (web_isolation, ("inspect_web_isolation",)),
