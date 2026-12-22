@@ -2,25 +2,19 @@
 
 from __future__ import annotations
 
-import argparse
 import json
 import os
 import re
 import subprocess
-import sys
 import tempfile
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
 
 import pytest
-from test_profiles import native_test_binary
 
-import booley
-from booley.bwave import cli, native_query, sessions
+from booley.bwave import sessions
 from booley.bwave.waveform_store import waveform_cache_dir
 from booley.core.host_shell import quote_arg
-from tests.bwave.native_binary import fake_native_binary
 from tests.bwave.native_binary import require_native_binary as _native_bwave_binary
 from tests.bwave.session_store_support import (
     isolate_temporary_store,
@@ -28,7 +22,6 @@ from tests.bwave.session_store_support import (
     write_sessions,
 )
 from tests.conftest import FST_HEADER_BYTES, MINIMAL_FST_BYTES
-from tests.path_tool_fake import PathToolFake
 from tests.sharing_error_support import hold_replaces, hold_writes
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -44,8 +37,8 @@ COUNTER_FST = FIXTURE_DIR / "native_verilator_counter.fst"
 def _inside_session_runtime(monkeypatch):
     """bwave is container-only; simulate the Sandbox.
 
-    Covers both in-process cli.main() calls and the _query() subprocess
-    (which inherits os.environ), so the venue guard passes on a host machine.
+    The native binary subprocess inherits os.environ, so the venue guard passes
+    on a host machine.
     """
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
 
@@ -54,11 +47,6 @@ def _inside_session_runtime(monkeypatch):
 def session_file(monkeypatch, tmp_path) -> Path:
     """An empty temporary-directory session store of the test's own."""
     return isolate_temporary_store(monkeypatch, tmp_path)
-
-
-@pytest.fixture
-def fake_native(monkeypatch, tmp_path) -> PathToolFake:
-    return fake_native_binary(tmp_path / "native", monkeypatch)
 
 
 def _ensure_bwave_fixture() -> None:
@@ -90,155 +78,21 @@ def _registered(tmp_path: Path, markers: dict | None = None, alias: str = "dut")
     return trace
 
 
-def _forwarded(fake_native: PathToolFake, *extra: str) -> list[str]:
-    """Run ``bwave`` query arguments; return the arguments the native binary got last."""
-    fake_native.answer()
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=list(extra)))
-    assert exc.value.code == 0
-    return fake_native.calls()[-1].args
-
-
-def _list_answer(*, roots: list[str], signals: int) -> str:
-    """The ``bwave list --format json`` envelope registration reads identity from."""
-    data = {"scope_prefix": "", "root_scopes": roots, "signal_count": signals, "total_ticks": 5}
-    return json.dumps({"data": data})
-
-
-def _main(monkeypatch, capsys, *argv: str) -> str:
-    """Run ``bwave`` *argv*, expect exit 0 and return stdout."""
-    monkeypatch.setattr(sys, "argv", ["bwave", *argv])
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-    assert exc.value.code == 0
-    return capsys.readouterr().out
-
-
-# Who resolves the session: the wrapper, or the native binary in one process.
-RESOLVERS = ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
-
-
 def _native(*args: str) -> subprocess.CompletedProcess[str]:
     """Run the native binary itself; it reads the same temporary-directory store."""
     return run_bounded_child([str(_native_bwave_binary()), *args])
 
 
-def _register_file(capsys, registrar: str, path: Path, *flags: str) -> tuple[int, str, str]:
-    """``bwave register PATH --as dut`` by *registrar*: exit code, stdout, stderr."""
-    if registrar == "native":
-        child = _native("register", str(path), "--as", "dut", *flags)
-        return child.returncode, child.stdout, child.stderr
-    args = argparse.Namespace(sim_dir=str(path), alias="dut", build="--build" in flags)
-    try:
-        cli.cmd_register(args)
-        code = 0
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-        print(exc.code if isinstance(exc.code, str) else "", file=sys.stderr)
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
+def _register_file(path: Path, *flags: str) -> tuple[int, str, str]:
+    """``bwave register PATH --as dut``: exit code, stdout, stderr."""
+    child = _native("register", str(path), "--as", "dut", *flags)
+    return child.returncode, child.stdout, child.stderr
 
 
-def _markers(capsys, writer: str, *extra: str) -> tuple[int, str, str]:
-    """``bwave markers *extra`` by *writer*: exit code, stdout, stderr."""
-    if writer == "native":
-        child = _native("markers", *extra)
-        return child.returncode, child.stdout, child.stderr
-    try:
-        cli.cmd_markers(argparse.Namespace(extra=list(extra)))
-        code = 0
-    except SystemExit as exc:
-        code = exc.code if isinstance(exc.code, int) else 1
-        print(exc.code if isinstance(exc.code, str) else "", file=sys.stderr)
-    captured = capsys.readouterr()
-    return code, captured.out, captured.err
-
-
-def _query(*extra_args: str) -> subprocess.CompletedProcess[str]:
-    # bwave is container-only; mark the venue so the subprocess exercises the
-    # query surface rather than dying on the host guard.
-    env = {
-        **os.environ,
-        "BOOLEY_CONTAINER": "1",
-        "PYTHONPATH": os.pathsep.join(
-            [str(BOOLEY_ROOT), str(BOOLEY_ROOT / "src"), os.environ.get("PYTHONPATH", "")]
-        ),
-    }
-    return run_bounded_child(
-        [
-            sys.executable,
-            "-m",
-            "tests.bwave.native_binary",
-            str(native_test_binary(BOOLEY_ROOT)),
-            "query",
-            *extra_args,
-        ],
-        env=env,
-    )
-
-
-@pytest.mark.parametrize(
-    ("argv", "present", "absent"),
-    [
-        (
-            ["--help"],
-            [
-                "RTL debug helper for simulation traces.",
-                # QA-8: a directly passed .vcd must be built before querying.
-                "auto-builds an .fst store",
-                "bwave build",
-                "bwave [@ALIAS | TRACE_PATH] COMMAND [ARGS...] [OPTIONS...]",
-                "Trace commands:",
-                "Common options:",
-                "value --at T",
-                "bwave <subcommand> --help",
-                "bwave --version",
-            ],
-            [
-                "bwave markers [@ALIAS]",
-                "bwave query [@ALIAS | TRACE_PATH]",
-                "Query subcommands:",
-                "Common query options:",
-                "{register,markers,query}",
-            ],
-        ),
-        (
-            ["query", "--help"],
-            ["usage: bwave [@ALIAS | TRACE_PATH] <subcommand>", "bwave <subcommand> --help"],
-            ["usage: bwave query", "bwave --help` (Rust binary)"],
-        ),
-        (["register", "--help"], ['bwave @dut wave -s "*state*" -t 0:100'], ["--wave"]),
-        (
-            ["markers", "--help"],
-            ["diff A B", "In wave mode", 'bwave @dut wave -s "*err*" -t error_start:dma_done'],
-            ["--diff", "--wave"],
-        ),
-    ],
-    ids=["top", "query", "register", "markers"],
-)
-def test_help_surfaces(monkeypatch, capsys, argv, present, absent):
-    out = _main(monkeypatch, capsys, *argv)
-
-    assert [text for text in present if text not in out] == []
-    assert [text for text in absent if text in out] == []
-
-
-@pytest.mark.parametrize("flag", ["--version", "-V"])
-def test_version_flags_answer(monkeypatch, capsys, flag):
-    """The version flags used to fall through to the query translator (F-29c)."""
-    out = _main(monkeypatch, capsys, flag)
-
-    assert booley.__version__ in out
-    assert "bwave (booley " in out
-    assert "usage" not in out.lower()
-
-
-def test_direct_subcommand_help_forwards_to_native_bwave(monkeypatch, capsys, fake_native):
-    fake_native.answer()
-
-    _main(monkeypatch, capsys, "value", "--help")
-
-    assert [call.args for call in fake_native.calls()] == [["value", "--help"]]
+def _markers(*extra: str) -> tuple[int, str, str]:
+    """``bwave markers *extra``: exit code, stdout, stderr."""
+    child = _native("markers", *extra)
+    return child.returncode, child.stdout, child.stderr
 
 
 def test_register_keeps_an_unreadable_store_aside(capsys, session_file):
@@ -281,171 +135,6 @@ def test_register_does_not_replace_a_store_it_cannot_read(session_file):
 # ── query via session ────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize(
-    ("extra", "forwarded"),
-    [
-        (["build", "input.vcd", "-o", "out.fst"], ["build", "input.vcd", "-o", "out.fst"]),
-        (["@missing", "schema"], ["schema"]),
-        # `list` has a smaller default: its tree must fit the caller's output window.
-        (["list", "{trace}"], ["list", "{trace}", "--limit", "400"]),
-        (["signal", "{trace}", "-s", "*"], ["signal", "{trace}", "-s", "*", "--limit", "2000"]),
-    ],
-    ids=["build", "meta", "list", "signal"],
-)
-def test_query_forwards_to_the_native_binary(tmp_path, fake_native, extra, forwarded):
-    trace = tmp_path / "trace.fst"
-    trace.write_bytes(MINIMAL_FST_BYTES)
-
-    def filled(args: list[str]) -> list[str]:
-        return [str(trace) if arg == "{trace}" else arg for arg in args]
-
-    assert _forwarded(fake_native, *filled(extra)) == filled(forwarded)
-
-
-_RETIRED_V01_CASES: list[tuple[list[str], str, bool, bool]] = [
-    (["@dut", "--list"], "list", True, False),
-    (["@dut", "--wave"], "wave", True, False),
-    (["@dut", "--find", "sig", "1"], "find", True, False),
-    (["@dut", "--sample", "sig", "1"], "sample", True, False),
-    (["@dut", "--stats"], "stats", True, False),
-    (["@dut", "--stuck", "0"], "stuck", True, False),
-    (["@dut", "--diff", "1", "2"], "diff", True, False),
-    (["@dut", "--distance", "sig", "1"], "distance", True, False),
-    (["@dut", "--at", "10"], "value --at", True, False),
-    (["@dut", "--at-time", "10"], "value --at", True, False),
-    (["@dut", "--at-cycle", "10"], "value --at", True, False),
-    (["@dut", "--log"], "signal", True, False),
-    (["@dut", "--tree"], "list --tree", True, False),
-    (["@dut", "--at=10"], "value --at", True, False),
-    (["@dut", "--at-time=10"], "value --at", True, False),
-    (["@dut", "--at-cycle=10"], "value --at", True, False),
-    (["--wave"], "wave", False, False),
-    (["@dut", "-s", "*clk*", "--wave"], "wave", True, False),
-    (["@dut", "-s", "--wave", "--find", "sig", "1"], "find", True, False),
-    (["{trace}", "--wave"], "wave", True, False),
-    (["--wave", "--grep", "*"], "wave", False, False),
-    (["@dut", "--wave", "--grep", "*"], "wave", True, False),
-    (["@dut", "--grep", "*", "--wave"], "wave", True, False),
-    (["query", "--wave", "--help"], "wave", False, True),
-]
-
-
-def test_v01_mode_flags_exit_usage_naming_subcommand(monkeypatch, tmp_path, capsys, fake_native):
-    fake_native.answer()
-    for idx, (argv, expected, with_session, via_main) in enumerate(_RETIRED_V01_CASES):
-        case_dir = tmp_path / f"case_{idx}"
-        case_dir.mkdir()
-        isolate_temporary_store(monkeypatch, case_dir)
-        trace = _registered(case_dir) if with_session else case_dir / "unused.fst"
-        resolved = [str(trace) if token == "{trace}" else token for token in argv]
-        with pytest.raises(SystemExit) as exc:
-            if via_main:
-                monkeypatch.setattr(sys, "argv", ["bwave", *resolved])
-                cli.main()
-            else:
-                cli.cmd_query(argparse.Namespace(extra=resolved))
-        err = capsys.readouterr().err
-        assert exc.value.code == 2, f"{argv}: rc={exc.value.code!r} err={err!r}"
-        assert f"use 'bwave [@ALIAS] {expected} ...'" in err, f"{argv}: {err!r}"
-        assert fake_native.calls() == [], f"{argv}: unexpectedly called native binary"
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [[], ["@dut"], ["@dut", "bogus"], ["@dut", "-s", "*clk*"]],
-    ids=["empty", "alias-only", "unknown-subcommand", "option-without-subcommand"],
-)
-def test_missing_or_unknown_query_subcommand_exits_usage(tmp_path, capsys, fake_native, extra):
-    _registered(tmp_path)
-    fake_native.answer()
-
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=list(extra)))
-
-    err = capsys.readouterr().err
-    assert exc.value.code == 2
-    assert "wave" in err and "find" in err
-    assert fake_native.calls() == []
-
-
-def test_window_is_refused_without_invoking_native(monkeypatch, tmp_path, capsys, fake_native):
-    trace = str(_registered(tmp_path))
-    fake_native.answer()
-    for argv in (
-        ["window", trace, "-s", "clk", "-t", "0t:9t", "--columns", "4"],
-        [trace, "window", "-s", "clk"],
-        ["@dut", "window", "-s", "clk"],
-        ["window", "--help"],
-        ["@dut", "window", "--grep", "*"],
-    ):
-        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
-        with pytest.raises(SystemExit) as exc:
-            cli.main()
-        assert exc.value.code == 2 and "window" not in capsys.readouterr().err
-    assert fake_native.calls() == []
-
-
-def test_grep_accepts_retired_flag_name_as_pattern(tmp_path, fake_native):
-    trace = _registered(tmp_path)
-
-    forwarded = _forwarded(fake_native, "@dut", "--grep", "--wave")
-
-    assert forwarded[:4] == ["list", str(trace), "-s", "--wave"]
-
-
-def test_v02_subcommand_with_grep_operand_not_hijacked(tmp_path, fake_native):
-    trace = _registered(tmp_path)
-
-    forwarded = _forwarded(fake_native, "@dut", "list", "-s", "--grep")
-
-    assert forwarded[:4] == ["list", str(trace), "-s", "--grep"]
-
-
-@pytest.mark.parametrize(
-    ("extra", "with_session"),
-    [(["@dut", "-s", "--grep", "foo"], True), (["-s", "--grep"], False)],
-    ids=["with-session", "without-session"],
-)
-def test_grep_option_operand_does_not_bypass_subcommand_validation(
-    tmp_path, capsys, fake_native, extra, with_session
-):
-    if with_session:
-        _registered(tmp_path)
-    fake_native.answer()
-
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=list(extra)))
-
-    err = capsys.readouterr().err
-    assert exc.value.code == 2
-    assert "No query subcommand specified" in err
-    assert fake_native.calls() == []
-
-
-@pytest.mark.parametrize(
-    "subcommand_args",
-    [
-        ["list", "--tree", "--help"],
-        ["value", "--at", "10", "--help"],
-        ["distance", "a", "1", "--stats", "--help"],
-    ],
-    ids=["list-tree", "value-at", "distance-stats"],
-)
-def test_query_trace_prefixed_v02_help_not_rejected_as_retired(
-    monkeypatch, tmp_path, fake_native, subcommand_args
-):
-    trace = tmp_path / "sim.fst"
-    trace.write_bytes(b"")
-    fake_native.answer()
-    monkeypatch.setattr(sys, "argv", ["bwave", "query", str(trace), *subcommand_args])
-
-    with pytest.raises(SystemExit) as exc:
-        cli.main()
-
-    assert exc.value.code == 0
-    assert [call.args for call in fake_native.calls()] == [subcommand_args]
-
-
 _NO_SESSION_HELP = [
     "No trace path given and no registered session",
     "bwave register SIM_DIR --as ALIAS",
@@ -455,6 +144,7 @@ _NO_SESSION_HELP = [
 ]
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     ("store", "extra", "messages"),
     [
@@ -480,30 +170,20 @@ _NO_SESSION_HELP = [
         "empty-alias",
     ],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_refuses_a_session_it_cannot_resolve(
-    session_file, fake_native, store, extra, messages, resolver
-):
+def test_query_refuses_a_session_it_cannot_resolve(session_file, store, extra, messages):
     if isinstance(store, str):
         session_file.parent.mkdir(parents=True, exist_ok=True)
         session_file.write_text(store, encoding="utf-8")
     elif store is not None:
         write_sessions(store)
-    fake_native.answer()
 
-    if resolver == "native":
-        child = _native(*extra)
-        assert child.returncode == 1, child.stderr
-        message = child.stderr
-    else:
-        with pytest.raises(SystemExit) as exc:
-            cli.cmd_query(argparse.Namespace(extra=list(extra)))
-        message = str(exc.value)
+    child = _native(*extra)
 
-    assert [text for text in messages if text not in message] == []
-    assert fake_native.calls() == []
+    assert child.returncode == 1, child.stderr
+    assert [text for text in messages if text not in child.stderr] == []
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     ("age_days", "registered_at", "warns"),
     [
@@ -515,10 +195,7 @@ def test_query_refuses_a_session_it_cannot_resolve(
     ],
     ids=["old-data", "old-registration", "bad-timestamp"],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_warns_on_stale_trace_data(
-    tmp_path, capsys, fake_native, age_days, registered_at, warns, resolver
-):
+def test_query_warns_on_stale_trace_data(tmp_path, age_days, registered_at, warns):
     trace = tmp_path / "trace.fst"
     trace.write_bytes(MINIMAL_FST_BYTES)
     written = (datetime.now(UTC) - timedelta(days=age_days)).timestamp()
@@ -526,13 +203,19 @@ def test_query_warns_on_stale_trace_data(
     overrides = {} if registered_at is None else {"registered_at": registered_at}
     write_sessions({"dut": _make_entry(str(trace), **overrides)})
 
-    if resolver == "native":
-        err = _native("@dut", "list").stderr
-    else:
-        assert _forwarded(fake_native, "@dut", "list")[:2] == ["list", str(trace)]
-        err = capsys.readouterr().err
+    err = _native("@dut", "list").stderr
 
     assert ("older than 24h" in err) is warns
+
+
+@pytest.mark.native_bwave
+def test_subcommand_help_needs_no_session():
+    """Help names no trace: an unknown alias or no session at all still prints it."""
+    for argv in (["@nope", "value", "--help"], ["value", "--help"]):
+        child = _native(*argv)
+
+        assert child.returncode == 0, child.stderr
+        assert "--at <T>" in child.stdout
 
 
 @pytest.mark.parametrize(
@@ -592,14 +275,10 @@ def _listing(child: subprocess.CompletedProcess[str]) -> tuple[int, list[str]]:
     ],
     ids=["list-default", "alias-cap", "default-cap", "huge-cap"],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_applies_the_list_default_and_the_registered_cap(
-    wide_store, args, shown, capped, resolver
-):
+def test_query_applies_the_list_default_and_the_registered_cap(wide_store, args, shown, capped):
     write_sessions({"dut": _make_entry(str(wide_store)), "_last": _make_entry(str(wide_store))})
 
-    run = _native if resolver == "native" else _query
-    child = run(*args, "--format", "json")
+    child = _native(*args, "--format", "json")
 
     count, warnings = _listing(child)
     assert count == shown
@@ -661,16 +340,14 @@ def test_a_limit_with_an_overflowing_prefix_stays_invalid(wide_store):
         "unknown-alias",
     ],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_grep_lists_matching_signals(wide_store, args, code, stdout, stderr, resolver):
+def test_grep_lists_matching_signals(wide_store, args, code, stdout, stderr):
     # An explicit store needs no session store, so only the session cases register one.
     if "{store}" not in args:
         write_sessions(
             {"dut": _make_entry(str(wide_store)), "_last": _make_entry(str(wide_store))}
         )
 
-    run = _native if resolver == "native" else _query
-    child = run(*(str(wide_store) if arg == "{store}" else arg for arg in args))
+    child = _native(*(str(wide_store) if arg == "{store}" else arg for arg in args))
 
     assert child.returncode == code, child.stderr
     assert stdout in child.stdout
@@ -700,26 +377,24 @@ def test_grep_lists_matching_signals(wide_store, args, code, stdout, stderr, res
     ],
     ids=["default", "alias", "explicit", "explicit-value-t"],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_resolves_named_and_explicit_traces(stored, args, signal, resolver):
+def test_query_resolves_named_and_explicit_traces(stored, args, signal):
     _ensure_bwave_fixture()
     trace = str(BWAVE.resolve())
     write_sessions(
         {alias: _make_entry(path.replace("{trace}", trace)) for alias, path in stored.items()}
     )
 
-    run = _native if resolver == "native" else _query
-    r = run(*(arg.replace("{trace}", trace) for arg in args))
+    r = _native(*(arg.replace("{trace}", trace) for arg in args))
 
     assert r.returncode == 0, r.stderr
     assert signal in r.stdout
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_dir_names_stray_vcd_dump(tmp_path, capsys, registrar):
+@pytest.mark.native_bwave
+def test_register_dir_names_stray_vcd_dump(tmp_path):
     dump = tmp_path / "sim.vcd"
     dump.write_bytes(b"")
-    code, _out, msg = _register_file(capsys, registrar, tmp_path)
+    code, _out, msg = _register_file(tmp_path)
     assert code == 1
     assert msg == (
         f"ERROR: No trace file found in {tmp_path}\n"
@@ -730,18 +405,18 @@ def test_register_dir_names_stray_vcd_dump(tmp_path, capsys, registrar):
     )
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_lists_five_stray_vcds_and_counts_the_rest(tmp_path, capsys, registrar):
+@pytest.mark.native_bwave
+def test_register_lists_five_stray_vcds_and_counts_the_rest(tmp_path):
     for name in "gfedcba":
         (tmp_path / f"{name}.vcd").write_bytes(b"")
-    code, _out, msg = _register_file(capsys, registrar, tmp_path)
+    code, _out, msg = _register_file(tmp_path)
     assert code == 1
     assert "a.vcd, b.vcd, c.vcd, d.vcd, e.vcd and 2 more" in msg
     assert "f.vcd" not in msg
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_missing_trace_includes_incident(tmp_path, capsys, registrar):
+@pytest.mark.native_bwave
+def test_register_missing_trace_includes_incident(tmp_path):
     (tmp_path / "trace_status.json").write_text(
         '{"current_status": "failed", "failure_reason": "no artifact"}\n', encoding="utf-8"
     )
@@ -749,15 +424,15 @@ def test_register_missing_trace_includes_incident(tmp_path, capsys, registrar):
         "reason: trace requested but no queryable .fst store or .vcd was produced\n",
         encoding="utf-8",
     )
-    code, _out, msg = _register_file(capsys, registrar, tmp_path)
+    code, _out, msg = _register_file(tmp_path)
     assert code == 1
     assert "No trace file found" in msg
     assert "trace_status.json" in msg
     assert "failure_reason" in msg
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, session_file, registrar):
+@pytest.mark.native_bwave
+def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, session_file):
     """A raw .vcd is refused non-zero — never bound as an unqueryable alias.
 
     The query engine needs a built store, so a VCD alias can only ever answer
@@ -767,7 +442,7 @@ def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, sessio
     vcd = tmp_path / "it's waveform.vcd"
     vcd.write_text("$enddefinitions $end\n", encoding="utf-8")
 
-    code, _out, msg = _register_file(capsys, registrar, vcd)
+    code, _out, msg = _register_file(vcd)
     assert code == 2, "caller-input refusal must use the usage exit code"
     assert "raw VCD" in msg
     assert "bwave build" in msg
@@ -776,57 +451,39 @@ def test_register_raw_vcd_refuses_and_registers_nothing(tmp_path, capsys, sessio
     assert not session_file.exists(), "a refused registration must not write a session"
 
 
-@pytest.mark.parametrize(
-    "outcome",
-    [
-        "built",
-        "failed",
-        pytest.param("native-built", marks=pytest.mark.native_bwave),
-        pytest.param("native-failed", marks=pytest.mark.native_bwave),
-    ],
-)
-def test_register_raw_vcd_build(tmp_path, capsys, session_file, fake_native, outcome):
+@pytest.mark.native_bwave
+@pytest.mark.parametrize("outcome", ["built", "failed"])
+def test_register_raw_vcd_build(tmp_path, session_file, outcome):
     """`--build` converts the VCD and registers the store, or registers nothing."""
     name = "it's waveform.vcd" if outcome == "failed" else "waveform.vcd"
     vcd = tmp_path / name
-    vcd.write_text("$enddefinitions $end\n", encoding="utf-8", newline="\n")
     store = vcd.with_suffix(".fst")
-    if outcome.endswith("built"):
-        if outcome == "native-built":
-            vcd.write_bytes((FIXTURE_DIR / "test_distance.vcd").read_bytes())
-        else:
-            fake_native.answer("build", output=MINIMAL_FST_BYTES)
-            fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
+    if outcome == "built":
+        vcd.write_bytes((FIXTURE_DIR / "test_distance.vcd").read_bytes())
 
-        registrar = "native" if outcome == "native-built" else "wrapper"
-        code, out, err = _register_file(capsys, registrar, vcd, "--build")
+        code, out, err = _register_file(vcd, "--build")
 
         assert code == 0, err
         assert stored_sessions()["dut"]["trace"] == str(store.resolve())
         assert "wrote waveform.fst" in out
-        if registrar == "native":
-            listed = _native("@dut", "list")
-            assert listed.returncode == 0, listed.stderr
-            assert "req" in listed.stdout and "ack" in listed.stdout
+        listed = _native("@dut", "list")
+        assert listed.returncode == 0, listed.stderr
+        assert "req" in listed.stdout and "ack" in listed.stdout
         return
-    registrar = "native" if outcome == "native-failed" else "wrapper"
-    fake_native.answer("build", returncode=1, stderr="bad conversion")
+    vcd.write_text("$enddefinitions $end\n", encoding="utf-8", newline="\n")
 
-    code, _out, msg = _register_file(capsys, registrar, vcd, "--build")
+    code, _out, msg = _register_file(vcd, "--build")
 
     assert code == 1
     assert "could not build a queryable store" in msg
     assert f"`bwave build {quote_arg(str(vcd))} -o {quote_arg(str(store))}`" in msg
     log = tmp_path / "trace.fst.stderr"
-    expected = "declares no signals" if registrar == "native" else "bad conversion"
-    assert expected in log.read_text(encoding="utf-8")
+    assert "declares no signals" in log.read_text(encoding="utf-8")
     assert not session_file.exists()
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_build_refuses_to_clobber_an_existing_store(
-    tmp_path, capsys, session_file, fake_native, registrar
-):
+@pytest.mark.native_bwave
+def test_register_build_refuses_to_clobber_an_existing_store(tmp_path, session_file):
     """`--build` writes <name>.fst unscoped; an existing one may be scoped.
 
     Nothing on disk distinguishes a store someone built with `bwave build
@@ -838,24 +495,21 @@ def test_register_build_refuses_to_clobber_an_existing_store(
     existing = vcd.with_suffix(".fst")
     existing.write_bytes(b"precious-scoped-store")
 
-    fake_native.answer()
-
-    code, _out, msg = _register_file(capsys, registrar, vcd, "--build")
+    code, _out, msg = _register_file(vcd, "--build")
 
     assert code == 2, "caller-input refusal must use the usage exit code"
     assert "refusing to overwrite" in msg
     assert "--scope" in msg
     assert f"bwave register {quote_arg(str(existing))}" in msg  # the register-it-as-is way out
     assert f"bwave build {quote_arg(str(vcd))} -o {quote_arg(str(existing))}" in msg
-    assert fake_native.calls() == [], "build ran despite the refusal"
     assert existing.read_bytes() == b"precious-scoped-store"
     assert not session_file.exists()
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
+@pytest.mark.native_bwave
 @pytest.mark.parametrize("dump", ["vcd", "fifo"])
 def test_register_sim_dir_falling_back_to_vcd_shows_why_conversion_failed(
-    tmp_path, capsys, session_file, fake_native, registrar, dump
+    tmp_path, session_file, dump
 ):
     """A sim dir only resolves to a raw VCD when its own VCD→FST already failed.
 
@@ -871,9 +525,8 @@ def test_register_sim_dir_falling_back_to_vcd_shows_why_conversion_failed(
     (tmp_path / "trace_status.json").write_text(
         '{"failure_reason": "bwave binary not found"}', encoding="utf-8"
     )
-    fake_native.answer("build", returncode=1, stderr="bad conversion")
 
-    code, out, msg = _register_file(capsys, registrar, tmp_path)
+    code, out, msg = _register_file(tmp_path)
 
     assert code == 2, "caller-input refusal must use the usage exit code"
     assert "raw VCD" in msg
@@ -883,30 +536,16 @@ def test_register_sim_dir_falling_back_to_vcd_shows_why_conversion_failed(
     assert not session_file.exists()
 
 
-def _sim_dir_fakes(fake_native: PathToolFake) -> None:
-    """Answer the wrapper's conversion and identity probe; the native binary needs neither."""
-    fake_native.answer("build", output=MINIMAL_FST_BYTES)
-    fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
-
-
-def _assert_lists_req(registrar: str) -> None:
-    if registrar == "native":
-        listed = _native("@dut", "list")
-        assert listed.returncode == 0, listed.stderr
-        assert "req" in listed.stdout
-
-
-@pytest.mark.parametrize("registrar", RESOLVERS)
+@pytest.mark.native_bwave
 @pytest.mark.parametrize("layout", ["vcd", "fifo", "read-only"])
-def test_register_sim_dir_converts_its_dump(tmp_path, capsys, fake_native, registrar, layout):
-    """A sim directory's dump is built into the store the wrapper would register.
+def test_register_sim_dir_converts_its_dump(tmp_path, layout):
+    """A sim directory's dump is built into the store `register` records.
 
     The store lands in the sim directory, or in the cache bucket of the
     temporary directory when the sim directory refuses it.
     """
     if layout == "read-only" and (os.name == "nt" or os.geteuid() == 0):
         pytest.skip("a read-only directory only stops an unprivileged POSIX user")
-    _sim_dir_fakes(fake_native)
     sim = tmp_path / "sim"
     sim.mkdir()
     dump = sim / ("trace.fifo" if layout == "fifo" else "trace.vcd")
@@ -916,7 +555,7 @@ def test_register_sim_dir_converts_its_dump(tmp_path, capsys, fake_native, regis
     if layout == "read-only":
         sim.chmod(0o555)
     try:
-        code, out, err = _register_file(capsys, registrar, sim)
+        code, out, err = _register_file(sim)
     finally:
         sim.chmod(0o755)
 
@@ -927,7 +566,9 @@ def test_register_sim_dir_converts_its_dump(tmp_path, capsys, fake_native, regis
     assert expected.is_file()
     assert published.exists() == (layout != "read-only")
     assert (sim / "trace.vcd").exists()  # the fifo layout materialized it
-    _assert_lists_req(registrar)
+    listed = _native("@dut", "list")
+    assert listed.returncode == 0, listed.stderr
+    assert "req" in listed.stdout
 
 
 def _lay_out_stores(layout: str, sim: Path, cache: Path) -> tuple[Path | None, Path | None]:
@@ -955,15 +596,12 @@ def _lay_out_stores(layout: str, sim: Path, cache: Path) -> tuple[Path | None, P
     return None, cache
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     "layout", ["published", "cached", "both", "locked-tmpdir", "ambiguous", "ambiguous-cache"]
 )
-def test_register_sim_dir_selects_the_store(
-    tmp_path, capsys, monkeypatch, fake_native, session_file, registrar, layout
-):
+def test_register_sim_dir_selects_the_store(tmp_path, monkeypatch, session_file, layout):
     """The sim directory's store wins over the cache's; two viable stores in one are refused."""
-    _sim_dir_fakes(fake_native)
     sim = tmp_path / "sim"
     sim.mkdir()
     locked = tmp_path / "locked-tmp"
@@ -980,7 +618,7 @@ def test_register_sim_dir_selects_the_store(
         monkeypatch.setattr(tempfile, "tempdir", None)
     expected, ambiguous = _lay_out_stores(layout, sim, waveform_cache_dir(sim))
     try:
-        code, out, err = _register_file(capsys, registrar, sim)
+        code, out, err = _register_file(sim)
     finally:
         if locked.exists():
             locked.chmod(0o755)
@@ -996,8 +634,8 @@ def test_register_sim_dir_selects_the_store(
     assert not (sim / "trace.fst").exists()
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_rejects_header_only_fst(tmp_path, capsys, session_file, registrar):
+@pytest.mark.native_bwave
+def test_register_rejects_header_only_fst(tmp_path, session_file):
     """Direct-file register must refuse a header-only (zero-signal) store.
 
     The suffix check alone let a Verilator auto---main artifact — valid FST
@@ -1008,7 +646,7 @@ def test_register_rejects_header_only_fst(tmp_path, capsys, session_file, regist
     trace = tmp_path / "trace.fst"
     trace.write_bytes(FST_HEADER_BYTES)
 
-    code, _out, msg = _register_file(capsys, registrar, trace)
+    code, _out, msg = _register_file(trace)
     assert code == 2, "caller-input refusal must use the usage exit code"
     assert "trace.fst" in msg, msg
     assert "no signal data" in msg, msg
@@ -1017,8 +655,8 @@ def test_register_rejects_header_only_fst(tmp_path, capsys, session_file, regist
     assert not session_file.exists()
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_dir_with_header_only_store_names_the_real_problem(tmp_path, capsys, registrar):
+@pytest.mark.native_bwave
+def test_register_dir_with_header_only_store_names_the_real_problem(tmp_path):
     """A sim dir whose only .fst is header-only must not just say "no trace".
 
     find_trace filters stores through structural inspection, so the header-only file
@@ -1028,98 +666,23 @@ def test_register_dir_with_header_only_store_names_the_real_problem(tmp_path, ca
     """
     (tmp_path / "trace.fst").write_bytes(FST_HEADER_BYTES)
 
-    code, _out, msg = _register_file(capsys, registrar, tmp_path)
+    code, _out, msg = _register_file(tmp_path)
     assert code == 1
     assert "No trace file found" in msg, msg
     assert "trace.fst" in msg, msg
     assert "header-only" in msg, msg
 
 
-_STORE_LOAD_CAUSE = (
-    "ERROR: cannot load waveform store 'cut.fst': store is truncated; "
-    "re-run the simulation or rebuild it with `bwave build <trace.vcd> -o cut.fst`"
-)
-_UNREADABLE = ["could not read a top scope", "header-only"]
-
-
-@pytest.mark.parametrize(
-    ("answer", "present", "absent"),
-    [
-        # A multi-root Cocotb trace is not header-only.
-        (
-            {"stdout": _list_answer(roots=["$rootio", "uart16550"], signals=148)},
-            ["top scopes: $rootio, uart16550"],
-            # A directly registered store needs no build step, so no build hint either.
-            ["header-only", "bwave build"],
-        ),
-        # #3648: bwave's cause line is printed, not only the guess.
-        (
-            {"returncode": 1, "stderr": f"noise\n{_STORE_LOAD_CAUSE}\n"},
-            [f"[bwave] WARNING: {_STORE_LOAD_CAUSE}", *_UNREADABLE],
-            ["top scope:"],
-        ),
-        (
-            {"stdout": _list_answer(roots=[], signals=0)},
-            _UNREADABLE,
-            ["top scope:", "bwave build"],
-        ),
-    ],
-    ids=["two-roots", "cause", "zero-signals"],
-)
-def test_register_reports_what_the_store_holds(
-    tmp_path, capsys, fake_native, answer, present, absent
-):
-    trace = tmp_path / "trace.fst"
-    trace.write_bytes(MINIMAL_FST_BYTES)
-    written = (datetime.now(UTC) - timedelta(days=2)).timestamp()
-    os.utime(trace, (written, written))
-    fake_native.answer("list", **answer)
-
-    cli.cmd_register(argparse.Namespace(sim_dir=str(trace), alias="dut"))
-
-    err = capsys.readouterr().err
-    assert [text for text in [*present, "(written 2d ago)"] if text not in err] == []
-    assert [text for text in absent if text in err] == []
-
-
-def test_register_omits_the_age_of_a_trace_that_vanished(
-    tmp_path, monkeypatch, capsys, fake_native
-):
-    trace = tmp_path / "trace.fst"
-    trace.write_bytes(MINIMAL_FST_BYTES)
-    fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
-
-    def remove_trace(path, alias):
-        path.unlink()
-        return alias
-
-    # The trace must vanish between registration and the age stat; no real process
-    # can be timed into that window.
-    monkeypatch.setattr(sessions, "register_trace", remove_trace)
-    cli.cmd_register(argparse.Namespace(sim_dir=str(trace), alias="dut"))
-
-    err = capsys.readouterr().err
-    assert "top scope: tb" in err
-    assert "written" not in err
-
-
 def test_register_trace_raises_when_the_store_cannot_be_written(
-    tmp_path, monkeypatch, capsys, session_file, fake_native
+    tmp_path, monkeypatch, session_file
 ):
     trace = tmp_path / "trace.fst"
     trace.write_bytes(MINIMAL_FST_BYTES)
-    fake_native.answer("list", stdout=_list_answer(roots=["tb"], signals=1))
     hold_replaces(monkeypatch, {session_file: 6})  # three attempts per registration
 
     with pytest.raises(OSError, match="could not write session file"):
         sessions.register_trace(trace, alias="dut")
 
-    # `bwave register` keeps its old behavior: warn, still report the trace.
-    capsys.readouterr()
-    cli.cmd_register(argparse.Namespace(sim_dir=str(trace), alias="dut"))
-    captured = capsys.readouterr()
-    assert f"@dut -> {trace}" in captured.out
-    assert "could not write session file" in captured.err
     assert not session_file.exists()
 
 
@@ -1140,8 +703,8 @@ def test_save_sessions_retries_transient_staging_write_error(
     assert stored_sessions()["dut"]["trace"] == str(trace.resolve())
 
 
-@pytest.mark.parametrize("registrar", RESOLVERS)
-def test_register_trace_updates_last_and_keeps_markers(tmp_path, registrar):
+@pytest.mark.native_bwave
+def test_register_trace_updates_last_and_keeps_markers(tmp_path):
     a, b, c = (tmp_path / f"{name}.fst" for name in "abc")
     for trace in (a, b, c):
         trace.write_bytes(COUNTER_FST.read_bytes())
@@ -1150,15 +713,12 @@ def test_register_trace_updates_last_and_keeps_markers(tmp_path, registrar):
     stored = stored_sessions()
     assert stored["a"]["trace"] == str(a.resolve())
     assert stored["b"]["trace"] == stored["_last"]["trace"] == str(b.resolve())
-    cli.cmd_markers(argparse.Namespace(extra=["@a", "set", "start", str(2**64 + 1)]))
-    cli.cmd_markers(argparse.Namespace(extra=["set", "last_only", "99"]))
+    assert _markers("@a", "set", "start", str(2**64 + 1))[0] == 0
+    assert _markers("set", "last_only", "99")[0] == 0
 
-    if registrar == "native":
-        child = _native("register", str(c), "--as", "a")
-        assert (child.returncode, child.stdout) == (0, f"@a -> {c}\n"), child.stderr
-        assert "top scope: counter_4bit_tb (written " in child.stderr
-    else:
-        sessions.register_trace(c, alias="a")
+    child = _native("register", str(c), "--as", "a")
+    assert (child.returncode, child.stdout) == (0, f"@a -> {c}\n"), child.stderr
+    assert "top scope: counter_4bit_tb (written " in child.stderr
 
     stored = stored_sessions()
     assert stored["a"]["trace"] == stored["_last"]["trace"] == str(c.resolve())
@@ -1169,7 +729,7 @@ def test_register_trace_updates_last_and_keeps_markers(tmp_path, registrar):
 
 
 @pytest.mark.native_bwave
-def test_register_reports_trace_identity_and_age(capsys):
+def test_register_reports_trace_identity_and_age():
     """`register` must say which design it just bound, and how old it is.
 
     A shared-container cache collision once bound an AXI-bridge query to an
@@ -1179,13 +739,13 @@ def test_register_reports_trace_identity_and_age(capsys):
     """
     _ensure_bwave_fixture()
 
-    cli.cmd_register(argparse.Namespace(sim_dir=str(BWAVE), alias="dut"))
-    err = capsys.readouterr().err
+    _code, _out, err = _register_file(BWAVE)
     assert "top scope:" in err, err
     assert "written" in err, err
     assert "confirm this is the design under test" in err, err
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
     ("name", "hint"),
     [
@@ -1204,11 +764,10 @@ def test_register_reports_trace_identity_and_age(capsys):
         ("wave", None),
     ],
 )
-@pytest.mark.parametrize("writer", RESOLVERS)
-def test_markers_set_refuses_names_typed_arguments_claim(tmp_path, capsys, writer, name, hint):
+def test_markers_set_refuses_names_typed_arguments_claim(tmp_path, name, hint):
     _registered(tmp_path)
 
-    code, out, err = _markers(capsys, writer, "@dut", "set", name, "10")
+    code, out, err = _markers("@dut", "set", name, "10")
 
     assert (code, out) == (1, "")
     assert "invalid marker name" in err
@@ -1217,31 +776,31 @@ def test_markers_set_refuses_names_typed_arguments_claim(tmp_path, capsys, write
     assert "markers" not in stored_sessions()["dut"]
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize("name", ["t12", "irq_start", "cyc_5", "5C"])
-@pytest.mark.parametrize("writer", RESOLVERS)
-def test_markers_set_accepts_names_with_a_label(tmp_path, capsys, writer, name):
+def test_markers_set_accepts_names_with_a_label(tmp_path, name):
     _registered(tmp_path)
 
-    code, out, err = _markers(capsys, writer, "@dut", "set", name, "10")
+    code, out, err = _markers("@dut", "set", name, "10")
 
     assert (code, out) == (0, f"@dut: {name} = 10\n"), err
     assert stored_sessions()["dut"]["markers"] == {name: 10}
 
 
-@pytest.mark.parametrize("writer", RESOLVERS)
-def test_markers_set_list_delete(tmp_path, capsys, writer):
+@pytest.mark.native_bwave
+def test_markers_set_list_delete(tmp_path):
     # A session written before `set` refused time-token names holds one (#4735),
     # and Python writes integers of any size.
     _registered(tmp_path, {"5c": 30, "big": 2**64 + 1})
 
-    code, out, err = _markers(capsys, writer, "@dut", "set", "done", "2_0")
+    code, out, err = _markers("@dut", "set", "done", "2_0")
     assert (code, out) == (0, "@dut: done = 20\n"), err
-    assert _markers(capsys, writer, "@dut", "set", "start", "10")[:2] == (0, "@dut: start = 10\n")
-    code, out, err = _markers(capsys, writer, "@dut", "set", "late", "10000000001")
+    assert _markers("@dut", "set", "start", "10")[:2] == (0, "@dut: start = 10\n")
+    code, out, err = _markers("@dut", "set", "late", "10000000001")
     assert (code, out) == (0, "@dut: late = 10000000001\n")
     assert "implausibly large (>1e+10)" in err
 
-    code, out, err = _markers(capsys, writer, "@dut", "list")
+    code, out, err = _markers("@dut", "list")
     assert (code, err) == (0, "")
     assert out == (
         "@dut markers:\n"
@@ -1253,9 +812,9 @@ def test_markers_set_list_delete(tmp_path, capsys, writer):
     )
 
     for name in ("start", "5c"):
-        code, out, err = _markers(capsys, writer, "@dut", "delete", name)
+        code, out, err = _markers("@dut", "delete", name)
         assert (code, out) == (0, f"@dut: deleted marker '{name}'\n"), err
-    # The wrapper's and the Dashboard Waveform Viewer's reader.
+    # The Dashboard Waveform Viewer's reader.
     assert sessions.alias_markers("dut") == {"done": 20, "late": 10000000001, "big": 2**64 + 1}
 
 
@@ -1278,14 +837,14 @@ _REFUSALS = [
 ]
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(("extra", "fragments"), _REFUSALS)
-@pytest.mark.parametrize("writer", RESOLVERS)
-def test_markers_refusals_exit_nonzero(tmp_path, capsys, writer, extra, fragments):
+def test_markers_refusals_exit_nonzero(tmp_path, extra, fragments):
     _registered(tmp_path, {"m": 1})
     store = sessions.current_session_store().path
     before = store.read_bytes()
 
-    code, out, err = _markers(capsys, writer, *extra)
+    code, out, err = _markers(*extra)
 
     assert (code, out) == (1, "")
     for fragment in fragments:
@@ -1293,137 +852,23 @@ def test_markers_refusals_exit_nonzero(tmp_path, capsys, writer, extra, fragment
     assert store.read_bytes() == before
 
 
-# (subcommand, typed arguments, forwarded arguments, name warned about)
-_MARKER_ROWS: list[tuple[list[str], list[str], list[str], str | None]] = [
-    (["find", "sig", "1"], ["-t", "start:done"], ["-t", "10c:20c"], None),
-    (["find", "sig", "1"], ["--before", "done"], ["--before", "20"], None),
-    (["find", "sig", "1"], ["--after", "start"], ["--after", "10"], None),
-    (["find", "sig", "1"], ["--before", "done", "--count"], ["--before", "20", "--count"], None),
-    (["find", "sig", "1"], ["--before=done"], ["--before=20"], None),
-    (["find", "sig", "1"], ["--time=start:done"], ["--time=10c:20c"], None),
-    (["find", "sig", "1"], ["-tstart:done"], ["-t10c:20c"], None),
-    (["find", "sig", "1"], ["-t=start:"], ["-t=10c:"], None),
-    (["value"], ["--at=start"], ["--at=10c"], None),
-    (
-        ["find", "sig", "1"],
-        ["--before", "start", "--before", "done"],
-        ["--before", "10", "--before", "20"],
-        None,
-    ),
-    (["find", "sig", "1"], ["--before"], ["--before"], None),
-    (["diff"], ["start", "done"], ["10c", "20c"], None),
-    (["diff"], ["-s", "start", "start", "done"], ["-s", "start", "10c", "20c"], None),
-    (["diff"], ["--async", "start", "done"], ["--async", "10c", "20c"], None),
-    (["value"], ["--at", "start"], ["--at", "10c"], None),
-    (["value"], ["--at", "100"], ["--at", "100"], None),
-    (["value"], ["--at", "100t"], ["--at", "100t"], None),
-    (["value"], ["--at", "-5c"], ["--at", "-5c"], None),
-    (["value"], ["--at", " 10c "], ["--at", " 10c "], None),
-    (["value"], ["--format=json", "--at", "start"], ["--format=json", "--at", "10c"], None),
-    (["signal"], ["-t", ":200us"], ["-t", ":200us"], None),
-    (["diff"], ["100", "200t"], ["100", "200t"], None),
-    (["value"], ["--at", "--async"], ["--at", "--async"], None),
-    (["signal"], ["-t", "15c:20c:30c"], ["-t", "15c:20c:30c"], None),
-    (["find", "sig", "1"], ["-s", "-t", "-t", "start:done"], ["-s", "-t", "-t", "10c:20c"], None),
-    (
-        ["distance", "a", "1"],
-        ["--to", "-t", "1", "-t", "start:done"],
-        ["--to", "-t", "1", "-t", "10c:20c"],
-        None,
-    ),
-    (["find", "sig", "1"], ["--", "-t", "typo"], ["--", "-t", "typo"], None),
-    (["find", "sig", "1"], ["-t", "start:10ns"], ["-t", "10c:10ns"], "10ns"),
-    (["diff"], ["5c", "done"], ["5c", "20c"], "5c"),
-    (["find", "sig", "1"], ["--before", "5c"], ["--before", "5c"], "5c"),
-    (["find", "sig", "1"], ["--after=10ns"], ["--after=10ns"], "10ns"),
-    (["find", "sig", "1"], ["--before", "5c", "--async"], ["--before", "5c", "--async"], "5c"),
-    (["find", "sig", "1"], ["--at", "5c"], ["--at", "5c"], "5c"),
-]
-
-
-@pytest.mark.parametrize(("command", "typed", "resolved", "warned"), _MARKER_ROWS)
-def test_query_resolves_markers(tmp_path, capsys, fake_native, command, typed, resolved, warned):
-    markers = {"start": 10, "done": 20, "5c": 30, "10ns": 40, "10c": 50}
-    trace = str(_registered(tmp_path, markers))
-
-    forwarded = _forwarded(fake_native, "@dut", *command, *typed)
-
-    subcommand, *positionals = command
-    expected = [subcommand, trace, *positionals, *resolved]
-    assert forwarded[: len(expected)] == expected
-    assert "--marker" not in forwarded
-    err = capsys.readouterr().err
-    if warned is None:
-        assert err == ""
-    else:
-        assert f"marker '{warned}' on @dut does not apply" in err
-
-
-def test_query_injects_marker_labels_into_wave(tmp_path, fake_native):
-    trace = _registered(tmp_path, {"start": 10, "done": 20})
-
-    forwarded = _forwarded(fake_native, "@dut", "wave", "-s", "top.dut.state", "-t", "start:done")
-
-    assert forwarded == [
-        "wave",
-        str(trace),
-        "-s",
-        "top.dut.state",
-        "-t",
-        "10c:20c",
-        "--marker",
-        "start",
-        "10c",
-        "--marker",
-        "done",
-        "20c",
-        "--limit",
-        "2000",
-    ]
-
-
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(
-    ("alias", "argv", "flag", "typed", "name", "target"),
+    ("alias", "argv", "name", "target"),
     [
-        (
-            "dut",
-            ["@dut", "wave", "-s", "top.dut.state", "-t", "5c:12c"],
-            "-t",
-            "5c:12c",
-            "5c",
-            "@dut",
-        ),
-        (
-            "my dut",
-            ["@my dut", "value", "--at", "10ns", "-s", "top.dut.state"],
-            "--at",
-            "10ns",
-            "10ns",
-            "@my dut",
-        ),
+        ("dut", ["@dut", "wave", "-s", "top.dut.state", "-t", "5c:12c"], "5c", "@dut"),
+        ("my dut", ["@my dut", "value", "--at", "10ns", "-s", "top.dut.state"], "10ns", "@my dut"),
     ],
     ids=["wave-range", "value-at-spaced-alias"],
 )
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_keeps_typed_time_over_a_conflicting_marker(
-    tmp_path, capsys, fake_native, alias, argv, flag, typed, name, target, resolver
-):
-    if resolver == "native":
-        _ensure_bwave_fixture()
-        write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers={"5c": 10, "10ns": 3})})
-        # `-s *req*` makes a wrong substitution change the rows the query prints.
-        argv = ["*req*" if part == "top.dut.state" else part for part in argv]
-        native, wrapper = _native(*argv), _query(*argv)
-        assert (native.returncode, native.stdout) == (wrapper.returncode, wrapper.stdout)
-        assert native.returncode == 0, native.stderr
-        warnings = [x for x in native.stderr.splitlines() if x.startswith("WARNING: marker")]
-    else:
-        _registered(tmp_path, {"5c": 10, "10ns": 3}, alias)
-        forwarded = _forwarded(fake_native, *argv)
-        assert len(fake_native.calls()) == 1
-        assert forwarded[forwarded.index(flag) + 1] == typed
-        err = capsys.readouterr().err
-        warnings = [x for x in err.splitlines() if x.startswith("WARNING: marker")]
+def test_query_keeps_typed_time_over_a_conflicting_marker(alias, argv, name, target):
+    _ensure_bwave_fixture()
+    write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers={"5c": 10, "10ns": 3})})
+    # `-s *req*` makes a wrong substitution change the rows the query prints.
+    argv = ["*req*" if part == "top.dut.state" else part for part in argv]
+    native = _native(*argv)
+    assert native.returncode == 0, native.stderr
+    warnings = [x for x in native.stderr.splitlines() if x.startswith("WARNING: marker")]
     assert len(warnings) == 1
     assert f"marker '{name}' on @{alias} does not apply" in warnings[0]
     assert f"bwave markers {quote_arg(target)} delete {quote_arg(name)}" in warnings[0]
@@ -1451,165 +896,19 @@ _UNKNOWN_MARKER_CASES: list[tuple[list[str], str, str]] = [
 ]
 
 
+@pytest.mark.native_bwave
 @pytest.mark.parametrize(("argv", "token", "alias"), _UNKNOWN_MARKER_CASES)
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_query_unknown_or_deleted_marker_exits_usage(
-    tmp_path, capsys, fake_native, argv, token, alias, resolver
-):
+def test_query_unknown_or_deleted_marker_exits_usage(argv, token, alias):
     markers = {"start": 10, "done": 20, "5c": 30}
-    if resolver == "native":
-        _ensure_bwave_fixture()
-        write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers=markers)})
-        run = _native(*argv)
-        code, err = run.returncode, run.stderr
-    else:
-        _registered(tmp_path, markers, alias)
-        fake_native.answer()
-        with pytest.raises(SystemExit) as exc:
-            cli.cmd_query(argparse.Namespace(extra=list(argv)))
-        code, err = exc.value.code, capsys.readouterr().err
-        assert fake_native.calls() == []
+    _ensure_bwave_fixture()
+    write_sessions({alias: _make_entry(str(BWAVE.resolve()), markers=markers)})
 
-    assert code == 2
-    assert f"unknown marker '{token}' on @{alias}" in err
-    assert "Available markers: done, start" in err
-    assert "5c" not in err
+    run = _native(*argv)
 
-
-def test_query_deleted_marker_exits_usage(tmp_path, capsys, fake_native):
-    _registered(tmp_path)
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", "start", "10"]))
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "set", "done", "20"]))
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "delete", "done"]))
-    capsys.readouterr()
-    fake_native.answer()
-
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "done"]))
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
-    assert "unknown marker 'done' on @dut" in err
-    assert "Available markers: start" in err
-
-    cli.cmd_markers(argparse.Namespace(extra=["@dut", "delete", "start"]))
-    capsys.readouterr()
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "start"]))
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
-    assert "unknown marker 'start' on @dut" in err
-    assert "No markers are set on @dut." in err
-    assert fake_native.calls() == []
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
-        (["{t}", "value", "--at", "start"], ["value", "{t}", "--at", "start"]),
-        (["value", "{t}", "--at", "start"], ["value", "{t}", "--at", "start"]),
-        (
-            ["{t}", "wave", "-s", "*", "-t", "start:20c"],
-            ["wave", "{t}", "-s", "*", "-t", "start:20c"],
-        ),
-        (["value", "missing.fst", "--at", "start"], ["value", "missing.fst", "--at", "start"]),
-    ],
-    ids=[
-        "leading-trace-value",
-        "subcommand-trace-value",
-        "leading-trace-wave",
-        "subcommand-missing-fst",
-    ],
-)
-def test_explicit_trace_path_skips_session_markers(tmp_path, fake_native, argv, expected):
-    trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
-    forwarded = _forwarded(fake_native, *(part.format(t=trace) for part in argv))
-    want = [part.format(t=trace) for part in expected]
-    assert forwarded[: len(want)] == want
-    assert "--marker" not in forwarded
-
-
-def test_explicit_trace_path_preserves_unknown_token(tmp_path, fake_native):
-    trace = str(_registered(tmp_path, {"start": 10}, alias="_last"))
-    forwarded = _forwarded(fake_native, trace, "value", "--at", "unknown")
-    assert forwarded[:4] == ["value", trace, "--at", "unknown"]
-
-
-def test_query_null_markers_in_session(tmp_path, capsys, fake_native):
-    trace = tmp_path / "trace.fst"
-    trace.write_bytes(MINIMAL_FST_BYTES)
-    write_sessions({"dut": _make_entry(str(trace), markers=None)})
-
-    forwarded = _forwarded(fake_native, "@dut", "value", "--at", "10c")
-    assert forwarded[:4] == ["value", str(trace), "--at", "10c"]
-
-    with pytest.raises(SystemExit) as exc:
-        cli.cmd_query(argparse.Namespace(extra=["@dut", "value", "--at", "typo"]))
-    assert exc.value.code == 2
-    err = capsys.readouterr().err
-    assert "unknown marker 'typo' on @dut" in err
-    assert "No markers are set on @dut." in err
-
-
-def _help_section_lines(text: str, headings: tuple[str, ...]) -> list[str]:
-    """Indented lines under each heading line, up to the next blank line."""
-    lines = text.splitlines()
-    collected: list[str] = []
-    for index, line in enumerate(lines):
-        if not any(line.startswith(heading) for heading in headings):
-            continue
-        for body in lines[index + 1 :]:
-            if not body.strip():
-                break
-            collected.append(body)
-    return collected
-
-
-def _help_entry_names(entries: list[str]) -> set[str]:
-    """First token of each `name  description` entry; `a / b` names both."""
-    names: set[str] = set()
-    for entry in entries:
-        head = entry.strip().split("  ")[0]
-        names.update(part.split()[0] for part in head.split(" / "))
-    return names
-
-
-def test_wrapper_help_command_lists_match_accepted_commands(monkeypatch, capsys):
-    """Every wrapper help surface names exactly the commands it accepts (#3648)."""
-    top_help = _main(monkeypatch, capsys, "--help")
-    query_text = _main(monkeypatch, capsys, "query", "--help")
-    wrapper_only = {"register", "markers", "gui"}
-    # Private: a generator-sync check. The accepted-command tables and the parser's
-    # declared help have no public reader.
-    subcommands = native_query.NATIVE_SUBCOMMANDS
-
-    # (a) argparse epilog (the parser's declared help): wrapper + query commands.
-    epilog = cli._build_parser().format_help()
-    wrapper_names = _help_entry_names(_help_section_lines(epilog, ("Wrapper commands:",)))
-    query_lines = _help_section_lines(epilog, ("Query subcommands",))
-    query_names: set[str] = set()
-    for line in query_lines:
-        # Drop the "Trace-consuming:" / "Meta (no trace):" label, keep the names.
-        body = line.split(":", 1)[1] if ":" in line else line
-        query_names.update(body.split())
-    assert wrapper_names | query_names == subcommands | wrapper_only | {"query"}
-
-    # (b) `bwave --help` text.
-    top_lines = _help_section_lines(
-        top_help, ("Setup:", "Viewing", "Trace commands:", "Meta/direct subcommands:")
-    )
-    assert _help_entry_names(top_lines) == subcommands | wrapper_only
-
-    # (c) `bwave query --help` text.
-    query_help = _help_entry_names(_help_section_lines(query_text, ("Subcommands",)))
-    # Private: same tables, split into the two kinds the query help lists.
-    assert query_help == native_query.CONSUMER_SUBCOMMANDS | native_query.META_SUBCOMMANDS
-
-    # (d) Public `commands/overview.md` tables, file-input list, and command sections.
-    overview = (BOOLEY_ROOT / "crates/bwave/docs/public/commands/overview.md").read_text("utf-8")
-    assert set(re.findall(r"^\| `([a-z]+)` \|", overview, re.M)) == subcommands | wrapper_only
-    rule = re.split(r"\.(?:\s|$)", overview.split("## File-input rule", 1)[1], maxsplit=1)[0]
-    assert set(re.findall(r"`([a-z]+)`", rule)) == native_query.CONSUMER_SUBCOMMANDS
-    assert set(re.findall(r"^## The `([a-z]+)` command$", overview, re.M)) <= subcommands
+    assert run.returncode == 2
+    assert f"unknown marker '{token}' on @{alias}" in run.stderr
+    assert "Available markers: done, start" in run.stderr
+    assert "5c" not in run.stderr
 
 
 _MARKER_CYCLE_PAIRS = [
@@ -1645,30 +944,19 @@ _MARKER_CYCLE_PAIRS = [
 ]
 
 
-def _marker_pair_params() -> list[Any]:
-    """Each row for the wrapper and the native binary; the wrapper appends its own
-    `--limit` after a `--` and so refuses any row that has one."""
-    return [
-        pytest.param(resolver, *row, id=f"{resolver}-{row[0]}-{row[1]}-{row[2]}")
-        for row in _MARKER_CYCLE_PAIRS
-        for resolver in ("wrapper", "native")
-        if resolver == "native" or "--" not in row[0].split()
-    ]
-
-
 @pytest.mark.native_bwave
 @pytest.mark.parametrize(
-    ("resolver", "marker_form", "cycle_form", "returncode"), _marker_pair_params()
+    ("marker_form", "cycle_form", "returncode"),
+    [pytest.param(*row, id="-".join(map(str, row))) for row in _MARKER_CYCLE_PAIRS],
 )
-def test_marker_matches_its_cycle_form(resolver, marker_form, cycle_form, returncode):
+def test_marker_matches_its_cycle_form(marker_form, cycle_form, returncode):
     """A Marker behaves like its cycle typed in its place: same output, refusal, exit code."""
     _ensure_bwave_fixture()
     markers = {"hs": 25, "he": 35, "late": 1000}
     write_sessions({"dut": _make_entry(str(BWAVE.resolve()), markers=markers)})
-    run = _native if resolver == "native" else _query
 
-    by_marker = run("@dut", *marker_form.split())
-    by_cycle = run("@dut", *cycle_form.split())
+    by_marker = _native("@dut", *marker_form.split())
+    by_cycle = _native("@dut", *cycle_form.split())
 
     assert by_marker.returncode == returncode, by_marker.stderr
     assert (by_marker.returncode, by_marker.stdout, by_marker.stderr) == (
@@ -1679,8 +967,7 @@ def test_marker_matches_its_cycle_form(resolver, marker_form, cycle_form, return
 
 
 @pytest.mark.native_bwave
-@pytest.mark.parametrize("resolver", RESOLVERS)
-def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path, resolver):
+def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path):
     """The native cycle resolver refuses a Marker bound on a trace with no clock."""
     native = _native_bwave_binary()
     store = tmp_path / "no_clock.fst"
@@ -1691,13 +978,11 @@ def test_async_marker_bound_on_a_clockless_trace_is_refused(tmp_path, resolver):
     assert built.returncode == 0, built.stderr
     write_sessions({"nc": _make_entry(str(store.resolve()), markers={"m": 2})})
 
-    run = _native if resolver == "native" else _query
-    result = run("@nc", "find", "*enable*", "1", "--before", "m", "--async")
+    result = _native("@nc", "find", "*enable*", "1", "--before", "m", "--async")
 
     assert result.returncode == 2
     assert "no clock detected" in result.stderr
-    if resolver == "native":
-        assert "--before 2c:" in result.stderr
+    assert "--before 2c:" in result.stderr
 
 
 @pytest.mark.native_bwave
@@ -1713,22 +998,3 @@ def test_native_wave_labels_precede_the_delimiter():
     header = next(i for i, line in enumerate(lines) if line.startswith("cycle"))
     assert "hs" in lines[header - 1]
     assert "he" in lines[header - 1]
-
-
-@pytest.mark.parametrize(
-    "grid",
-    [["--clock", "clk", "--reset", "rst"], ["--clock=--clk", "--reset=--rst", "--with-reset"], []],
-    ids=["spaced", "attached", "none"],
-)
-def test_async_marker_probe_keeps_cycle_grid_options(tmp_path, fake_native, grid):
-    """The async probe gets the options that map a cycle to a tick, spelled as typed."""
-    trace = str(_registered(tmp_path, {"m": 2}))
-    fake_native.answer("value", "--async", stdout=json.dumps({"data": {"target_tick": 25}}))
-
-    forwarded = _forwarded(
-        fake_native, "@dut", "find", "s", "1", "--before", "m", "--async", *grid
-    )
-
-    probe = ["value", trace, "--async", *grid, "--at", "2c", "--format", "json", "--limit", "1"]
-    assert fake_native.calls()[0].args == probe
-    assert forwarded[: forwarded.index("--async")] == ["find", trace, "s", "1", "--before", "25"]

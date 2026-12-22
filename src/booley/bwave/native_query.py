@@ -1,10 +1,8 @@
 """Calls into the native bwave binary: resolution, internal queries, and command tables.
 
-Shared by the CLI wrapper (`booley.bwave.cli`), the session store
-(`booley.bwave.sessions`), and the Waveform Viewer helper (`booley.bwave.gui_view`),
-so none of them reaches into another's private names. Resolution lives in
-`booley.runtime.paths`; never resolve the binary by bare name, because on PATH
-`bwave` may be the wrapper.
+Shared by the session store (`booley.bwave.sessions`) and the Waveform Viewer helpers
+(`booley.bwave.gui_view`, `booley.bwave.gui_selection`), so none of them reaches into
+another's private names. Resolution lives in `booley.runtime.paths`.
 """
 
 from __future__ import annotations
@@ -31,8 +29,7 @@ def bwave_cmd() -> list[str]:
     """Return the command prefix for the native bwave binary.
 
     Resolution lives in booley.runtime.paths so its callers and the FIFO streamer
-    find the same binary. Never resolve it by bare name: on PATH, `bwave` may be
-    the Booley wrapper.
+    find the same binary.
     """
     found = native_bwave_binary()
     if found:
@@ -55,31 +52,7 @@ def bwave_cmd() -> list[str]:
     sys.exit(f"ERROR: bwave build failed (rc={result.returncode})\n{result.stderr[-500:]}")
 
 
-# v0.2 subcommand names — passed verbatim if user already uses them.
-# Split into "consumer" subcommands (need a BWAVE_FILE positional arg, the
-# wrapper auto-injects the registered trace) and "meta" subcommands (don't
-# touch traces, just inspect bwave itself — forwarded as-is).
-CONSUMER_SUBCOMMANDS = frozenset(
-    {
-        "list",
-        "signal",
-        "wave",
-        "value",
-        "find",
-        "sample",
-        "diff",
-        "distance",
-        "stats",
-        "overview",
-        "stuck",
-    }
-)
-META_SUBCOMMANDS = frozenset({"schema", "docs", "skill"})
-DIRECT_SUBCOMMANDS = frozenset({"build"}) | META_SUBCOMMANDS
-NATIVE_SUBCOMMANDS = CONSUMER_SUBCOMMANDS | DIRECT_SUBCOMMANDS
-
-
-# Cap on how much of the inner binary's output rides along in a wrapper error.
+# Cap on how much of the inner binary's output rides along in an error.
 # Its diagnostics are a handful of lines; anything longer is a dump we tail.
 _INNER_OUTPUT_TAIL_CHARS = 4000
 
@@ -103,10 +76,9 @@ def _exit_with_inner_error(
 
     The Rust binary writes genuinely useful diagnostics — e.g. an ERROR line
     plus a did-you-mean HINT — and some failures exit with no JSON on stdout,
-    some even with status 0. The
-    wrapper used to answer that with "bwave returned non-JSON output for: value
-    <argv>", which hides the hint the user needed and leaks internal plumbing.
-    So: the inner text is the error; *plumbing* (which internal query broke, and
+    some even with status 0. A
+    generic "non-JSON output" message would hide the hint the user needed and leak
+    internal plumbing. So: the inner text is the error; *plumbing* (which internal query broke, and
     how) goes to the debug channel only.
     """
     logger.debug("%s: %s", plumbing, " ".join(cmd_args))

@@ -4,12 +4,9 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
-import itertools
 import json
-import os
 import re
 import subprocess
-import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +14,7 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.runtime.runtime_context import RuntimeLocation
-from tests.bwave.native_binary import fake_native_binary, require_native_binary
+from tests.bwave.native_binary import require_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES
 from tests.sandbox_venue_fake import place
@@ -291,7 +288,6 @@ def _fake_signal_matches(name: str, pattern: str) -> bool:
 @pytest.fixture()
 def fake_rust(monkeypatch):
     """Fake the Rust bwave binary; returns the recorded query argv list."""
-    from booley.bwave import cli as bwave
     from booley.bwave import native_query
 
     monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave-rust"])
@@ -370,7 +366,7 @@ def fake_rust(monkeypatch):
         envelope = {"command": sub, "data": data, "warnings": state.get("warnings", [])}
         return subprocess.CompletedProcess(cmd, 0, stdout=json.dumps(envelope), stderr="")
 
-    monkeypatch.setattr(bwave.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     calls_and_state = state
     calls_and_state["calls"] = calls
     return calls_and_state
@@ -551,21 +547,17 @@ def test_physical_time_range_is_not_shifted_by_sync_origin(tmp_path, fake_rust):
     assert all("--async" in call for call in fake_rust["calls"] if call[1] == "value")
 
 
-@pytest.mark.parametrize(
-    "writer", ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
-)
-def test_marker_names_resolve_in_time_range(tmp_path, fake_rust, capsys, writer):
-    from booley.bwave import cli, gui_view
+@pytest.mark.native_bwave
+def test_marker_names_resolve_in_time_range(tmp_path, fake_rust, capsys):
+    from booley.bwave import gui_view
 
     trace = _make_trace(tmp_path)
     # `set` refuses the time-token name `1400c`; a session written before it did holds one.
     _write_sessions({"dut": _make_entry(str(trace), markers={"1400c": 7})})
-    extra = ["@dut", "set", "overflow", "1200"]
-    if writer == "native":
-        child = run_bounded_child([str(require_native_binary()), "markers", *extra])
-        assert child.returncode == 0, child.stderr
-    else:
-        cli.cmd_markers(argparse.Namespace(extra=extra))
+    child = run_bounded_child(
+        [str(require_native_binary()), "markers", "@dut", "set", "overflow", "1200"]
+    )
+    assert child.returncode == 0, child.stderr
     capsys.readouterr()
 
     sel = gui_view.build_view_selection(
@@ -738,7 +730,6 @@ _OUT_OF_RANGE_STDERR = (
 @pytest.fixture()
 def failing_rust(monkeypatch):
     """Fake the Rust binary as a failure; the test picks rc/stdout/stderr."""
-    from booley.bwave import cli as bwave
     from booley.bwave import native_query
 
     monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave-rust"])
@@ -749,7 +740,7 @@ def failing_rust(monkeypatch):
             cmd, outcome["rc"], stdout=outcome["stdout"], stderr=outcome["stderr"]
         )
 
-    monkeypatch.setattr(bwave.subprocess, "run", fake_run)
+    monkeypatch.setattr(subprocess, "run", fake_run)
     return outcome
 
 
@@ -834,322 +825,23 @@ def test_long_inner_output_is_tail_capped(tmp_path, failing_rust):
 # ── the `open` → `gui` rename ───────────────────────────────────────────────
 
 
-def test_open_is_gone_and_says_so(monkeypatch, capsys):
-    """`open` must not fall through to the query translator and die about globs."""
-    from booley.bwave import cli as bwave
-
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    monkeypatch.setattr(sys, "argv", ["bwave", "open", "@dut", "-s", "tb.dut.fifo.*"])
-
-    with pytest.raises(SystemExit) as exc:
-        bwave.main()
-
-    msg = str(exc.value)
-    assert "`bwave open` is now `bwave gui`" in msg
-    # …and hands back the exact command to rerun.
-    retry_args = " ".join(quote_arg(arg) for arg in ["@dut", "-s", "tb.dut.fifo.*"])
-    assert f"bwave gui {retry_args}" in msg
-
-
 # ── venue guard ─────────────────────────────────────────────────────────────
 
 
 def test_gui_is_container_only(monkeypatch, capsys):
-    """Shared guard, but `open` is the most human-facing verb — pin it."""
-    from booley.bwave import cli as bwave
+    """`gui` runs only in the Sandbox: on the host it refuses before any selection."""
+    from booley.bwave import gui_view
 
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(sys, "argv", ["bwave", "gui"])
 
     with pytest.raises(SystemExit) as exc:
-        bwave.main()
+        gui_view.main([])
 
     assert exc.value.code == 2
     assert "Sandbox" in capsys.readouterr().err
 
 
 # ── tier 2: subprocess smoke ────────────────────────────────────────────────
-
-
-def test_gui_subprocess_smoke(tmp_path, monkeypatch):
-    """`python -m booley.bwave.cli gui @dut` end-to-end: routed and prints a viewer URL.
-
-    Covers the argv-routing seam (_KNOWN_COMMANDS, dispatch) that in-process
-    Namespace tests bypass. A stub `code` on PATH proves no editor is started.
-    """
-    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
-    fake.answer(
-        "list",
-        stdout=json.dumps(
-            {
-                "data": {
-                    "scope_prefix": "tb",
-                    "clock": "tb.clk",
-                    "total_ticks": 200,
-                    "signal_count": 1,
-                    "signals": [{"name": "clk", "width": 1}],
-                }
-            }
-        ),
-    )
-    _write_sessions({"dut": _make_entry(str(_make_trace(tmp_path)))})
-    stub_dir = tmp_path / "bin"
-    stub_dir.mkdir()
-    argv_log = tmp_path / "code_argv.txt"
-    stub = stub_dir / ("code.cmd" if sys.platform == "win32" else "code")
-    if sys.platform == "win32":
-        stub.write_bytes(f'@echo off\r\necho %* > "{argv_log}"\r\n'.encode())
-    else:
-        stub.write_bytes(f'#!/bin/sh\necho "$@" > "{argv_log}"\n'.encode())
-        stub.chmod(0o755)
-
-    env = os.environ.copy()
-    env["PATH"] = str(stub_dir) + os.pathsep + env["PATH"]
-    env["PYTHONPATH"] = str(BOOLEY_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
-    env["BOOLEY_CONTAINER"] = "1"
-    env["HOME"] = str(tmp_path / "home")
-
-    r = run_bounded_child(
-        [sys.executable, "-m", "booley.bwave.cli", "gui", "@dut"], env=env, cwd=Path.cwd()
-    )
-
-    assert r.returncode == 0, r.stderr
-    assert r.stdout.strip().startswith("http://127.0.0.1:8090/waveform?")
-    assert not argv_log.exists(), "gui started the stub `code` CLI"
-
-    helper = run_bounded_child(
-        [sys.executable, "-X", "importtime", "-m", "booley.bwave.gui_view", "@dut"],
-        env=env,
-        cwd=Path.cwd(),
-    )
-
-    assert helper.returncode == 0, helper.stderr
-    assert helper.stdout == r.stdout
-    assert "booley.bwave.cli" not in helper.stderr, "the helper imported the CLI wrapper"
-
-
-@pytest.mark.native_bwave
-@pytest.mark.skipif(sys.platform == "win32", reason="the python3 shim is a POSIX shell script")
-@pytest.mark.parametrize(
-    ("args", "returncode"),
-    [
-        (["--help"], 0),
-        (["@dut"], 0),
-        (["@dut", "-s", "tb.dut.*", "-t", "start:6c", "--cursor", "3c"], 0),
-        (["@nope"], 1),
-        (["@dut", "-s", "tb.nothing*"], 2),
-        (["@dut", "--bogus"], 2),
-    ],
-)
-def test_native_gui_matches_the_wrapper(tmp_path, monkeypatch, args, returncode):
-    """The native binary hands `gui` to the helper the wrapper uses: same output, same exit."""
-    binary = require_native_binary()
-    store = tmp_path / "dut.fst"
-    vcd = BOOLEY_ROOT / "crates" / "bwave" / "tests" / "fixtures" / "small_clocked.vcd"
-    run_bounded_child([str(binary), "build", str(vcd), "-o", str(store)], check=True)
-    _write_sessions({"dut": _make_entry(str(store), {"start": 2})})
-    shim_dir = tmp_path / "shim"
-    shim_dir.mkdir()
-    shim = shim_dir / "python3"
-    shim.write_bytes(f'#!/bin/sh\nexec "{sys.executable}" "$@"\n'.encode())
-    shim.chmod(0o755)
-    env = os.environ.copy()
-    env["PATH"] = str(shim_dir) + os.pathsep + env["PATH"]
-    env["PYTHONPATH"] = str(BOOLEY_ROOT / "src") + os.pathsep + env.get("PYTHONPATH", "")
-    env["BOOLEY_CONTAINER"] = "1"
-    env["BOOLEY_BWAVE_BIN"] = str(binary)
-    env["HOME"] = str(tmp_path / "home")
-
-    wrapper = run_bounded_child(
-        [sys.executable, "-m", "booley.bwave.cli", "gui", *args], env=env, cwd=Path.cwd()
-    )
-    native = run_bounded_child([str(binary), "gui", *args], env=env, cwd=Path.cwd())
-
-    assert wrapper.returncode == returncode, wrapper.stderr
-    assert (native.returncode, native.stdout, native.stderr) == (
-        wrapper.returncode,
-        wrapper.stdout,
-        wrapper.stderr,
-    )
-    if args == ["@dut"]:
-        assert native.stdout.startswith("http://127.0.0.1:8090/waveform?")
-
-
-@pytest.mark.parametrize("command", ["find", "sample", "distance"])
-@pytest.mark.parametrize(
-    "trigger", ["change", "ChAnGe", "RISING", "FaLlInG", "'h10", "'d16", "'b10000"]
-)
-def test_trigger_arguments_forward_unchanged(command, trigger):
-    from booley.bwave import cli as bwave
-
-    args = [command, "scalar", trigger]
-    if command == "sample":
-        args += ["-s", "bus"]
-    if command == "distance":
-        args += ["--to", "bus", trigger]
-    assert bwave._passthrough_subcommand(args, "trace.fst") == [command, "trace.fst", *args[1:]]
-
-
-@pytest.mark.parametrize(
-    ("extra", "expected_limit", "capped"),
-    [
-        (["value", "--at", "0"], "2000", False),
-        (["list"], "400", False),
-        (["value", "--at", "0", "--limit=10000"], "10000", False),
-        (["value", "--at", "0", "--limit", "10001"], "10000", True),
-        (["value", "--at", "0", "--limit=2000000"], "10000", True),
-    ],
-)
-def test_issue_1108_query_limit_dispatch(monkeypatch, capsys, extra, expected_limit, capped):
-    from booley.bwave import cli as bwave
-    from booley.bwave import native_query
-
-    captured = []
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
-    monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 0)
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra))
-    assert exc.value.code == 0
-    limits = [captured[i + 1] for i, arg in enumerate(captured[:-1]) if arg == "--limit"]
-    limits += [arg.partition("=")[2] for arg in captured if arg.startswith("--limit=")]
-    assert limits == [expected_limit]
-    assert ("--limit capped at 10000" in capsys.readouterr().err) == capped
-
-
-@pytest.mark.parametrize(
-    ("extra", "subcommand", "remaining"),
-    [
-        (["--grep", "*", "--format", "json", "--limit=10001"], "list", "--format"),
-        (["--grep", "*", "--async", "--unsupported"], "list", "--unsupported"),
-    ],
-)
-def test_issue_1108_grep_dispatch(monkeypatch, extra, subcommand, remaining):
-    from booley.bwave import cli as bwave
-    from booley.bwave import native_query
-
-    captured = []
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
-    monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 0)
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra))
-    assert exc.value.code == 0
-    assert captured[1] == subcommand
-    if remaining:
-        assert remaining in captured
-
-
-@pytest.mark.native_bwave
-@pytest.mark.parametrize("limit", [["--limit", "10001"], ["--limit=2000000"]])
-def test_issue_1108_real_json_cap_preserves_native_warnings(monkeypatch, tmp_path, capfd, limit):
-    from test_profiles import native_test_binary
-
-    from booley.bwave import cli as bwave
-    from booley.bwave import native_query
-
-    binary = native_test_binary(BOOLEY_ROOT)
-    assert binary.is_file(), "build the native bwave binary before this integration test"
-    vcd = tmp_path / "input.vcd"
-    fst = tmp_path / "input.fst"
-    vcd.write_text(
-        "$timescale 1ps $end\n$scope module tb $end\n"
-        "$var wire 1 ! a $end\n$var wire 1 ! alias $end\n"
-        "$upscope $end\n$enddefinitions $end\n#0\n0!\n#1000\n1!\n#2000\n"
-    )
-    run_bounded_child([str(binary), "build", str(vcd), "-o", str(fst)], check=True)
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: str(fst))
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(native_query, "bwave_cmd", lambda: [str(binary)])
-    extra = ["value", "--at", "1000t", "--async", "-s", "tb.*", "--format", "json", *limit]
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra))
-    assert exc.value.code == 0
-    output = capfd.readouterr()
-    envelope = json.loads(output.out)
-    assert envelope["warnings"].count("--limit capped at 10000") == 1
-    assert any("shown once" in warning for warning in envelope["warnings"])
-    assert output.err.count("--limit capped at 10000") == 1
-
-
-@pytest.mark.native_bwave
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["value", "--at", "0", "--limit", "0"],
-        ["value", "--at", "0", "--limit=bad"],
-        ["value", "--at", "0", "--limit=1_000_000"],
-        ["value", "--at", "0", "--limit= 10001"],
-        ["value", "--at", "0", "--limit", "2", "--limit=3"],
-        ["value", "--at", "0", "--limit", "-1"],
-        ["distance", "a", "change", "-s", "a"],
-        ["--grep", "*", "--unsupported"],
-    ],
-)
-def test_issue_1108_wrapper_preserves_native_input_errors(monkeypatch, extra):
-    from test_profiles import native_test_binary
-
-    from booley.bwave import cli as bwave
-    from booley.bwave import native_query
-
-    binary = native_test_binary(BOOLEY_ROOT)
-    assert binary.is_file()
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/nonexistent/trace.fst")
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(native_query, "bwave_cmd", lambda: [str(binary)])
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra))
-    assert exc.value.code == 2
-
-
-@pytest.mark.parametrize(
-    "extra",
-    [
-        ["value", "--at", "0", "--limit", "2", "--limit=3"],
-        ["value", "--at", "0", "--limit"],
-        ["value", "--at", "0", "--limit=bad"],
-    ],
-)
-def test_issue_1108_invalid_limits_reach_native_dispatch(monkeypatch, capsys, extra):
-    from booley.bwave import cli as bwave
-    from booley.bwave import native_query
-
-    captured = []
-    monkeypatch.setattr(bwave, "_resolve_trace", lambda args: "/tmp/trace.fst")
-    monkeypatch.setattr(bwave, "_resolve_markers_in_args", lambda *args: None)
-    monkeypatch.setattr(bwave, "_inject_marker_flags", lambda *args: None)
-    monkeypatch.setattr(native_query, "bwave_cmd", lambda: ["bwave"])
-    monkeypatch.setattr(bwave, "_run", lambda args: captured.extend(args) or 2)
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=extra.copy()))
-    assert exc.value.code == 2
-    assert captured == ["bwave", "value", "/tmp/trace.fst", *extra[1:]]
-    assert "--wrapper-warning" not in captured
-    assert capsys.readouterr().err == ""
-
-
-@pytest.mark.parametrize(
-    "args",
-    [
-        ["overview", "--format", "json", "--clock", "clk"],
-        ["value", "--at", "2", "--sample-mode", "pre-edge"],
-        ["find", "valid", "'h1", "--include-stopped"],
-        ["sample", "valid", "'h1", "--include-stopped", "--sample-mode", "pre-edge"],
-        ["signal", "--format", "json"],
-        ["wave", "--format", "json"],
-        ["distance", "valid", "change", "--format", "json"],
-    ],
-)
-def test_clock_grid_options_forward_to_registered_store(args):
-    from booley.bwave import cli as bwave
-
-    assert bwave._passthrough_subcommand(args, "trace.fst") == [args[0], "trace.fst", *args[1:]]
 
 
 def test_list_envelope_refuses_native_usage_error(monkeypatch, capsys):
@@ -1164,26 +856,6 @@ def test_list_envelope_refuses_native_usage_error(monkeypatch, capsys):
 
     assert raised.value.code == 2
     assert "exceeds width 8" in capsys.readouterr().err
-
-
-@pytest.mark.parametrize(("cycle", "bound"), [(25, "250"), (200_000, "1000001")])
-def test_async_marker_bound_is_its_cycles_tick(fake_rust, tmp_path, cycle, bound):
-    """Async `--before` takes a tick: a Marker is passed as the tick of its cycle."""
-    from booley.bwave import cli as bwave
-
-    _write_sessions({"dut": _make_entry(str(_make_trace(tmp_path)), {"m": cycle})})
-
-    argv = ["@dut", "find", "sig", "1", "--before", "m", "--async", "--with-reset"]
-    with pytest.raises(SystemExit) as exc:
-        bwave.cmd_query(argparse.Namespace(extra=argv))
-
-    assert exc.value.code == 0
-    *probes, final = fake_rust["calls"]
-    assert final[1] == "find"
-    assert ("--before", bound) in itertools.pairwise(final)
-    value_probe = next(call for call in probes if call[1] == "value")
-    assert "--async" in value_probe
-    assert "--with-reset" in value_probe
 
 
 # ── Waveform Viewer URL building, default selection, row cap, refusals ──────
@@ -1211,18 +883,14 @@ def _register_in_project(
 
 
 def test_gui_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsys):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
     trace = _make_trace(proj)
     _register_in_project(proj, trace, "dut", markers={"start_m": 10, "end_m": 20})
 
-    monkeypatch.setattr(
-        sys,
-        "argv",
+    gui_view.main(
         [
-            "bwave",
-            "gui",
             "@dut",
             "-s",
             "tb.dut.fifo.full%b@green",
@@ -1232,9 +900,8 @@ def test_gui_view_builds_urls_from_flags(tmp_path, monkeypatch, fake_rust, capsy
             "start_m:end_m",
             "--cursor",
             "150c",
-        ],
+        ]
     )
-    bwave.main()
     out, err = capsys.readouterr()
     assert err == ""
     url = out.strip()
@@ -1350,15 +1017,14 @@ def test_gui_view_default_selection_with_and_without_clock(
 def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
     tmp_path, monkeypatch, fake_rust, capsys
 ):
-    from booley.bwave import cli as bwave
+    from booley.bwave import gui_view
 
-    monkeypatch.setattr(sys, "argv", ["bwave", "gui", "@dut", "--append"])
     with pytest.raises(SystemExit) as append_exc:
-        bwave.main()
+        gui_view.main(["@dut", "--append"])
     assert append_exc.value.code == 2
     append_err = capsys.readouterr().err
     assert "unrecognized arguments: --append" in append_err
-    assert bwave._build_parser().format_usage().replace("usage: ", "", 1) in append_err
+    assert gui_view.build_parser().format_usage().replace("usage: ", "", 1) in append_err
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
     trace = _make_trace(proj)
@@ -1392,17 +1058,6 @@ def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
     assert "Booley Project" in str(unowned_exc.value)
 
 
-def _install_guidance_fake(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    fake = fake_native_binary(tmp_path / "bin", monkeypatch)
-    fake.answer("skill", "--bogus", stderr="error: unexpected argument '--bogus'\n", returncode=2)
-    fake.answer("skill", stdout="native-skill-body\n")
-    fake.answer("docs", "show", "commands/gui.md", stdout="# gui\nnative-gui-doc\n")
-    fake.answer("docs", "show", "commands/gui", stdout="# gui\nnative-gui-doc\n")
-    fake.answer("docs", "show", "commands/overview.md", stdout="native-overview-doc\n")
-    fake.answer("docs", "show", "commands/overview", stdout="native-overview-doc\n")
-    fake.answer("docs", "show", "missing", stderr="unknown topic: missing\n", returncode=1)
-
-
 def _assert_preview_guidance(text: str) -> None:
     low = text.lower()
     assert "no waveform viewer" not in low
@@ -1418,55 +1073,29 @@ def _assert_preview_guidance(text: str) -> None:
         assert phrase in low, f"missing {phrase!r} in:\n{text}"
 
 
+@pytest.mark.native_bwave
 def test_gui_guidance_describes_preview_panel(tmp_path, monkeypatch, capfd):
-    from booley.bwave import cli
+    from booley.bwave import gui_view
     from tests.docs.test_current_version_docs import history_failures
 
-    _install_guidance_fake(tmp_path, monkeypatch)
-
-    def _run_cli(*argv: str) -> tuple[int, str, str]:
-        monkeypatch.setattr(sys, "argv", ["bwave", *argv])
-        with pytest.raises(SystemExit) as exc:
-            cli.main()
-        out, err = capfd.readouterr()
-        return (exc.value.code if isinstance(exc.value.code, int) else 1), out, err
-
     _setup_gui_project(tmp_path / "proj", monkeypatch)
-    rc, top_help, _ = _run_cli("--help")
-    assert rc == 0 and "no viewer" not in top_help.lower() and "preview panel" in top_help.lower()
+    top = run_bounded_child([str(require_native_binary()), "--help"])
+    assert top.returncode == 0, top.stderr
+    assert "no viewer" not in top.stdout.lower() and "preview panel" in top.stdout.lower()
 
-    rc, gui_help, _ = _run_cli("gui", "--help")
-    assert rc == 0 and "--append" not in gui_help
+    with pytest.raises(SystemExit) as exc:
+        gui_view.main(["--help"])
+    gui_help = capfd.readouterr().out
+    assert exc.value.code == 0 and "--append" not in gui_help
     _assert_preview_guidance(gui_help)
 
-    for argv, expected in (
-        (("skill",), "native-skill-body"),
-        (("skill", "--"), "native-skill-body"),
-        (("@dut", "skill"), "native-skill-body"),
-        (("docs", "show", "commands/gui"), "native-gui-doc"),
-        (("docs", "show", "commands/gui.md"), "native-gui-doc"),
-        (("docs", "show", "--", "commands/gui"), "native-gui-doc"),
-        (("docs", "show", "commands/overview"), "native-overview-doc"),
-        (("docs", "show", "commands/overview.md"), "native-overview-doc"),
-        (("docs", "show", "--", "commands/overview"), "native-overview-doc"),
-    ):
-        rc, out, _ = _run_cli(*argv)
-        assert rc == 0 and expected in out
-
-    for argv, expected_rc, expected_err in (
-        (("docs", "show", "missing"), 1, "unknown topic"),
-        (("skill", "--bogus"), 2, "--bogus"),
-    ):
-        rc, _, err = _run_cli(*argv)
-        assert rc == expected_rc and expected_err in err
-
-    assert history_failures({"bwave --help": top_help, "bwave gui --help": gui_help}) == []
+    assert history_failures({"bwave --help": top.stdout, "bwave gui --help": gui_help}) == []
 
 
 def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, capsys):
     import shlex
 
-    from booley.bwave import cli
+    from booley.bwave import gui_view
     from booley.bwave import view_url as vu
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
@@ -1479,8 +1108,7 @@ def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, ca
     )
     examples = [line for line in skill_md.splitlines() if line.startswith("bwave gui ")]
     assert examples, "expected a `bwave gui ...` example in crates/bwave/docs/skills/bwave.md"
-    monkeypatch.setattr(sys, "argv", shlex.split(examples[0]))
-    cli.main()
+    gui_view.main(shlex.split(examples[0])[2:])
     url = capsys.readouterr().out.strip()
     grouped: list[tuple[str, list[str]]] = []
     for k, v in waveform_query(url):

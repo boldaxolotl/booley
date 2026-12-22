@@ -983,6 +983,9 @@ def test_tool_calls_route_to_their_command(monkeypatch, tmp_path):
     """`bwave` runs the B-Wave CLI and a Flow runs its module: neither reaches the other."""
     assert not hasattr(server, "_run_subprocess")
     assert not hasattr(server, "run_subprocess")
+    native = tmp_path / "bwave-native"
+    native.write_bytes(b"")
+    monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(native))
     calls = fake.install(monkeypatch)
     app = fake.dispatcher(monkeypatch, tmp_path)
 
@@ -991,7 +994,7 @@ def test_tool_calls_route_to_their_command(monkeypatch, tmp_path):
 
     assert "EXIT_CODE: 0" in wave.content[0].text
     assert [call.cmd for call in calls] == [
-        [sys.executable, "-m", "booley.bwave.cli", "register", "sim/work", "--as", "dut"],
+        [str(native), "register", "sim/work", "--as", "dut"],
         ["python", "-m", "booley.mcp.builtin_call", "sim", "--mcp-input", '{"target":"smoke"}'],
     ]
 

@@ -1,5 +1,5 @@
-//! Rewrite a query's time arguments as the Booley `bwave` wrapper does, so one
-//! native process resolves a session's Markers.
+//! Rewrite a query's time arguments so one native process resolves a session's
+//! Markers.
 //!
 //! A Marker stands for its cycle: a typed time argument that names a stored
 //! Marker becomes that cycle before clap parses the command line.
@@ -237,7 +237,7 @@ fn resolve_markers(
     marker_bound
 }
 
-/// Read `value -t T` as `value --at T`, as the wrapper does for a time point.
+/// Read `value -t T` as `value --at T` for a time point.
 fn value_at_shorthand(args: &mut [OsString]) {
     let Some(index) = (2..args.len().saturating_sub(1))
         .find(|&index| args[index] == "-t" && !args[index + 1].to_string_lossy().contains(':'))
@@ -276,7 +276,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_tokens_follow_the_wrapper_grammar() {
+    fn time_tokens_follow_the_session_grammar() {
         for token in [
             "5", "+5", "-5", "5c", "5t", "5ns", "5us", "5ms", "5ps", "007",
         ] {

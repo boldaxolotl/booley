@@ -70,7 +70,7 @@ def find_bwave() -> str | None:
         )
         if cand.exists():
             return str(cand)
-    installed = Path("/usr/local/libexec/booley/bwave")
+    installed = Path("/usr/local/bin/bwave")
     if installed.is_file():
         return str(installed)
     return None

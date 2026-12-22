@@ -1546,13 +1546,9 @@ def _run_container_tool_checks(
             "rebuild the sandbox image — it predates Verible support",
         )
     _container_check("ripgrep", ["rg", "--version"], "rebuild sandbox image")
-    # Two distinct things, and an image can have one without the other:
-    #   - the native binary, off PATH, which every query/FIFO caller runs;
-    #   - the `bwave` on PATH, wrapper or native binary, which must answer `gui`.
-    #     Images built before the binary gained `gui` have a `bwave` on PATH
-    #     without it, so `bwave gui` fails for a human at a shell while the MCP
-    #     tool (which calls the wrapper directly) keeps working: exactly the
-    #     asymmetry this check makes visible.
+    # Two checks: the lookup callers use finds the native binary, and the `bwave` on
+    # PATH, which a human types, answers `gui`. An image built before the binary
+    # gained `gui` fails the second while the first passes.
     _check_container_runtime_payload(_container_check, web_policy)
 
     # Conditional: only a project with a Cocotb Target needs

@@ -39,11 +39,11 @@ RUN --mount=type=bind,source=dist,target=/tmp/booley-dist,readonly \
 # breaks the link outright depending on the image store.
 RUN --mount=type=bind,from=bwave-builder,source=/build/target/release,target=/tmp/bwave,readonly \
     BWAVE_BIN_DIR="$(python3 -c 'from booley.runtime.paths import package_data_dir; print(package_data_dir())')/bin" \
-    && mkdir -p /usr/local/libexec/booley "$BWAVE_BIN_DIR" \
-    && install -m 0755 /tmp/bwave/bwave /usr/local/libexec/booley/bwave \
-    && ln /usr/local/libexec/booley/bwave "$BWAVE_BIN_DIR/bwave" \
-    && /usr/local/libexec/booley/bwave --version
-ENV BOOLEY_BWAVE_BIN=/usr/local/libexec/booley/bwave
+    && mkdir -p "$BWAVE_BIN_DIR" \
+    && install -m 0755 /tmp/bwave/bwave /usr/local/bin/bwave \
+    && ln /usr/local/bin/bwave "$BWAVE_BIN_DIR/bwave" \
+    && /usr/local/bin/bwave --version
+ENV BOOLEY_BWAVE_BIN=/usr/local/bin/bwave
 
 ARG BOOLEY_VERSION=unknown
 ARG BOOLEY_SOURCE_REVISION=unknown
@@ -64,7 +64,7 @@ LABEL org.opencontainers.image.version=${BOOLEY_VERSION} \
 
 RUN test -x "$(command -v claude)" \
     && python3 -c 'import booley, cocotb, edalize.tools.verible, edalize.tools.veriblelint, fusesoc; print(booley.__file__)' \
-    && /usr/local/libexec/booley/bwave --version
+    && bwave --version
 
 USER root
 RUN DOCS_DIR="$(python3 -I -c 'from booley.runtime.paths import user_docs_dir; print(user_docs_dir())')" \

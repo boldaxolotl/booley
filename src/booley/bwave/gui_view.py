@@ -1,7 +1,7 @@
 """`bwave gui`: the Waveform Viewer helper.
 
-Run as `python3 -m booley.bwave.gui_view ARGS`. The CLI wrapper and the native
-binary both hand their `gui` arguments to it. It imports nothing from the wrapper.
+Run as `python3 -m booley.bwave.gui_view ARGS`. The native binary hands its `gui`
+arguments to it.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from booley.bwave import gui_selection, native_query, view_records, view_url, wa
 from booley.bwave.contract import exit_usage
 from booley.bwave.sessions import (
     DEFAULT_ALIAS,
-    WRAPPER_COMMANDS,
     alias_markers,
     find_trace,
     is_time_token,
@@ -352,11 +351,6 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-# The wrapper's top-level usage, kept while the wrapper exists (#7860 removes it): a `gui`
-# argument the `gui` parser does not recognize is reported the way the wrapper's parser did.
-_WRAPPER_USAGE = f"%(prog)s [-h] [--version] {{{','.join((*WRAPPER_COMMANDS, 'query'))}}} ..."
-
-
 def cmd_gui(args: argparse.Namespace) -> None:
     """Print a Dashboard Waveform Viewer URL for T3 Code's preview panel."""
     worktree = resolve_gui_worktree()
@@ -367,17 +361,12 @@ def cmd_gui(args: argparse.Namespace) -> None:
 
 def main(argv: Sequence[str] | None = None) -> None:
     """Run `bwave gui` with *argv* (default: the process arguments)."""
-    # Runtime-location guard: the same one the CLI wrapper applies before any command.
+    # Runtime-location guard: `bwave gui` runs only inside the Sandbox.
     location_error = runtime_context.container_only_error("bwave")
     if location_error is not None:
         print(location_error, file=sys.stderr)
         raise SystemExit(2)
-    args, extra = build_parser().parse_known_args(argv)
-    if extra:
-        argparse.ArgumentParser(prog="bwave", usage=_WRAPPER_USAGE, add_help=False).error(
-            f"unrecognized arguments: {' '.join(extra)}"
-        )
-    cmd_gui(args)
+    cmd_gui(build_parser().parse_args(argv))
 
 
 if __name__ == "__main__":

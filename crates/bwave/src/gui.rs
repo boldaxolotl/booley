@@ -1,7 +1,7 @@
 //! `bwave gui`: hand the arguments to Booley's Waveform Viewer helper.
 //!
-//! The helper is `python3 -m booley.bwave.gui_view`, the module the Booley wrapper's `gui`
-//! also runs, so both print the same URL, messages, and exit status.
+//! The helper is `python3 -m booley.bwave.gui_view`; its URL, messages, and exit status
+//! are the command's own.
 
 use std::ffi::OsString;
 use std::process::{self, Command};
