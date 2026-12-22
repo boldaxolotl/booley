@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use bwave::cache::ColumnCache;
 use bwave::fst::FstBuildHandler;
 use bwave::parser::parse_header;
-use upstream_fst_reader::{FstFilter, FstReader, FstSignalValue};
+use fst_reader::{FstFilter, FstReader, FstSignalValue};
 
 static TEST_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
@@ -121,7 +121,7 @@ fn sections(path: &Path) -> Vec<(u64, u64, Option<u64>)> {
 
 type Window = (BTreeMap<usize, Vec<u8>>, Vec<(u64, usize, Vec<u8>)>);
 
-/// Values in effect at `at` and later changes, read with unpatched `fst-reader`.
+/// Values in effect at `at` and later changes, read with `fst-reader`.
 fn upstream_read(path: &Path, from: u64, at: u64) -> Window {
     let mut reader = FstReader::open(BufReader::new(fs::File::open(path).unwrap())).unwrap();
     let (mut current, mut later) = (BTreeMap::new(), Vec::new());

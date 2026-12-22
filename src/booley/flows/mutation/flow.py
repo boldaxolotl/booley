@@ -1040,7 +1040,6 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         "Deterministic mutation testing: seeded Mutants from fixed Mutation "
         "Operators, each built and tested in isolation"
     )
-    code_modifying: bool = False
 
     target_required: bool = True
     target_selection_flow: ClassVar[str | None] = "sim"

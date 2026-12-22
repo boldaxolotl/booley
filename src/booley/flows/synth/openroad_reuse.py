@@ -1,8 +1,9 @@
 """Reuse the OpenROAD stage of physical synthesis when none of its inputs changed.
 
-Yosys always runs. Then the **OpenROAD reuse key** (SHA-256 over every input
-that can change OpenROAD's result) is compared with the Target's **reuse slot**,
-the last run whose OpenROAD stage completed; on a match its outputs are reused.
+Yosys runs, or is reused (see ``yosys_reuse``). Then the **OpenROAD reuse key**
+(SHA-256 over every input that can change OpenROAD's result) is compared with
+the Target's **reuse slot**, the last run whose OpenROAD stage completed; on a
+match its outputs are reused.
 
 Input closure. An input not proven irrelevant is keyed; one that cannot be
 keyed soundly declines reuse (``collect_openroad_inputs`` returns ``None``).
@@ -33,8 +34,9 @@ Keyed, in order:
     OpenMP read. ``PYTHON*`` is keyed although the shipped build is
     ``-Python``. A set ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
-Records 6-9 are computed once per run (:func:`sandbox_identity`); 1-5 and 10
-are re-read after OpenROAD so a change during the run stores nothing.
+Records 6-9 identify the stage's tool and are computed once per run
+(:func:`sandbox_identity`); 1-5 and 10 are re-read after OpenROAD so a change
+during the run stores nothing.
 
 Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
 the Flow inserts it into the command it runs, so neither the keyed invocation
@@ -54,6 +56,7 @@ import os
 import shutil
 import subprocess
 import uuid
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -98,7 +101,7 @@ class OpenRoadInputs:
 
 @dataclass(frozen=True)
 class Producer:
-    """The run whose OpenROAD outputs a slot holds."""
+    """The run whose stage outputs a slot holds."""
 
     run_id: str
     started_at: str  # UTC RFC 3339 with Z
@@ -152,7 +155,7 @@ def collect_openroad_inputs(
         ("liberty", spec.liberty),
     )
     sdc_files = tuple((f"sdc[{i}]", path) for i, path in enumerate(spec.timing.sdc))
-    environment = _environment_record()
+    environment = environment_record(_ENV_EXACT, _ENV_PREFIXES)
     # Only an SDC configure copied (grammar-accepted then) is read from a private copy.
     staged = plan.build_dir / "sdc"
     reason = _decline_reason(pdk_files, sdc_files) or next(
@@ -188,19 +191,23 @@ def _decline_reason(
     wire_rc = next(path for role, path in pdk_files if role == "wire_rc")
     liberty = next(path for role, path in pdk_files if role == "liberty")
     return _tcl_files_decline_reason((("wire_rc", wire_rc), *sdc_files)) or (
-        _liberty_decline_reason(liberty)
+        liberty_decline_reason(liberty)
     )
 
 
-def sandbox_identity() -> tuple[tuple[str, str], ...] | None:
-    """Records 6-9: OpenROAD build, Sandbox image, Booley build, CPU; ``None`` declines."""
+def sandbox_identity(tool: str, version_flag: str) -> tuple[tuple[str, str], ...] | None:
+    """Records 6-9: *tool*'s build, Sandbox image, Booley build, CPU; ``None`` declines.
+
+    *tool* is a binary name on ``PATH`` or a path; *version_flag* makes it print
+    its version. The first record's role is ``<tool name>_identity``.
+    """
     image = _image_identity()
-    openroad = _openroad_identity() if image is not None else None
-    if image is None or openroad is None:
+    identity = tool_identity(tool, version_flag) if image is not None else None
+    if image is None or identity is None:
         return None
     build = current_build_metadata()
     return (
-        ("openroad_identity", openroad),
+        (f"{Path(tool).name}_identity", identity),
         ("image_identity", image),
         ("booley_version", f"{build.version}\n{build.revision}\n{build.payload_fingerprint}"),
         ("cpu_identity", _cpu_identity()),
@@ -218,7 +225,7 @@ def _tcl_files_decline_reason(files: tuple[tuple[str, Path], ...]) -> str | None
     return None
 
 
-def _liberty_decline_reason(liberty: Path) -> str | None:
+def liberty_decline_reason(liberty: Path) -> str | None:
     try:
         content = liberty.read_bytes()
     except OSError as exc:
@@ -229,8 +236,10 @@ def _liberty_decline_reason(liberty: Path) -> str | None:
     return None
 
 
-def _environment_record() -> str | None:
-    """Sorted ``NAME=value`` lines of the keyed environment; ``None`` declines.
+def environment_record(exact: frozenset[str], prefixes: tuple[str, ...]) -> str | None:
+    """Sorted ``NAME=value`` lines of the environment names in *exact* or starting with *prefixes*.
+
+    ``None`` declines.
 
     Preloaded libraries name code the key would not hash.
     """
@@ -242,29 +251,27 @@ def _environment_record() -> str | None:
         not Path(entry).is_absolute() for entry in os.environ.get("PATH", "").split(os.pathsep)
     ):
         return None
-    names = sorted(
-        name for name in os.environ if name in _ENV_EXACT or name.startswith(_ENV_PREFIXES)
-    )
+    names = sorted(name for name in os.environ if name in exact or name.startswith(prefixes))
     return "\n".join(f"{name}={os.environ[name]}" for name in names)
 
 
-def _openroad_identity() -> str | None:
-    """Resolved binary, version and content digests of it and its libraries."""
-    found = shutil.which("openroad")
+def tool_identity(tool: str, *version_args: str) -> str | None:
+    """Resolved binary, the output of ``tool *version_args`` and digests of it and its libraries."""
+    found = shutil.which(tool)
     if found is None:
-        logger.info("OpenROAD reuse declined: openroad is not on PATH")
+        logger.info("Reuse declined: %s is not on PATH", tool)
         return None
     binary = Path(found).resolve()
     try:
         if binary.read_bytes()[:4] != b"\x7fELF":
-            logger.info("OpenROAD reuse declined: %s is not an ELF binary", binary)
+            logger.info("Reuse declined: %s is not an ELF binary", binary)
             return None
-        version = _run([found, "-version"])
+        version = _run([found, *version_args])
         libraries = _ldd_paths(_run(["ldd", str(binary)]))
         lines = [str(binary), version, file_sha256(binary)]
         lines += [f"{path} {file_sha256(path)}" for path in libraries]
     except (OSError, subprocess.SubprocessError) as exc:
-        logger.info("OpenROAD reuse declined: cannot identify OpenROAD: %s", exc)
+        logger.info("Reuse declined: cannot identify %s: %s", tool, exc)
         return None
     return "\n".join(lines)
 
@@ -298,7 +305,7 @@ def _image_identity() -> str | None:
         os.environ.get(name, "") for name in ("BOOLEY_PAYLOAD_FINGERPRINT", "BOOLEY_VERSION")
     )
     if os.environ.get("BOOLEY_CONTAINER") != "1" or any(v in {"", "unknown"} for v in identifying):
-        logger.info("OpenROAD reuse declined: no identifiable Sandbox image")
+        logger.info("Reuse declined: no identifiable Sandbox image")
         return None
     status = _DPKG_STATUS
     packages = file_sha256(status) if status.is_file() else "absent"
@@ -316,8 +323,18 @@ def _cpu_identity() -> str:
     return "\n".join(line for line in first.splitlines() if line.split(":", 1)[0].strip() in keep)
 
 
+def openroad_outputs(build_dir: Path, design: str) -> list[str]:
+    """The *build_dir*-relative files OpenROAD's slot stores, in stored order."""
+    reports = sorted(p for p in (build_dir / "reports").rglob("*") if p.is_file())
+    return [
+        "openroad.log",
+        f"openroad_{design}.v",
+        *(p.relative_to(build_dir).as_posix() for p in reports),
+    ]
+
+
 class ReuseSlot:
-    """One Target's stored OpenROAD outputs in one checkout.
+    """One Target's stored outputs of one stage in one checkout.
 
     Callers hold the Target's work-root lease. ``slot.json`` is published
     atomically after its generation directory is complete, so a crash leaves
@@ -354,21 +371,15 @@ class ReuseSlot:
                 shutil.copyfile(entry.generation / name, destination)
                 copied.append(destination)
         except OSError as exc:
-            logger.info("OpenROAD reuse slot %s unusable: %s", self.root, exc)
+            logger.info("Reuse slot %s unusable: %s", self.root, exc)
             for path in copied:
                 path.unlink(missing_ok=True)
             return False
         return True
 
-    def store(self, key: str, build_dir: Path, design: str, producer: Producer) -> None:
-        """Publish this run's OpenROAD outputs under *key*, replacing the slot."""
+    def store(self, key: str, build_dir: Path, names: Sequence[str], producer: Producer) -> None:
+        """Publish this run's outputs, the *build_dir*-relative *names*, under *key*."""
         generation = f"gen-{uuid.uuid4().hex}"
-        reports = sorted(p for p in (build_dir / "reports").rglob("*") if p.is_file())
-        names = [
-            "openroad.log",
-            f"openroad_{design}.v",
-            *(p.relative_to(build_dir).as_posix() for p in reports),
-        ]
         for name in names:
             destination = self.root / generation / name
             make_directories(destination.parent)
@@ -382,13 +393,13 @@ class ReuseSlot:
                 "key": key,
                 "producer": {"run_id": producer.run_id, "started_at": producer.started_at},
                 "generation": generation,
-                "files": names,
+                "files": list(names),
             },
         )
         self._remove_generations(keep=generation)
 
     def invalidate(self) -> None:
-        """Remove the slot so an unfinished OpenROAD run can never leave one that hits."""
+        """Remove the slot so an unfinished stage run can never leave one that hits."""
         (self.root / _MANIFEST).unlink(missing_ok=True)
         self._remove_generations(keep=None)
 

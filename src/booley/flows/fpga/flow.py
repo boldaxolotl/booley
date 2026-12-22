@@ -183,7 +183,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         ),
         example="booley flow fpga --target fpga_soc --baseline main",
     )
-    code_modifying: bool = False
     default_timeout: ClassVar[int] = 7200
     # F-14: a passing route otherwise prints nothing on the CLI (its verdict
     # lives in display_lines, which a bare CLI run drops). Surface the RESULT:

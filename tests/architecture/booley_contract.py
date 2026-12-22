@@ -211,7 +211,7 @@ DIRECTION_RULES = (
     ),
     DirectionRule(
         "D27",
-        (prefix("booley.targets"),),
+        (prefix("booley.targets"), exact("booley.audit.target_metadata_inspection")),
         (prefix("booley.flows"), prefix("booley.runtime")),
         "Target inspection uses shared build identity without Flow execution or Runtime",
     ),
@@ -300,8 +300,11 @@ DIRECTION_RULES = (
             exact("booley.harness.setup.readiness"),
             exact("booley.runtime.session.inspection"),
             exact("booley.flows.sim.backends.cocotb_target_checks"),
+            exact("booley.flows.sim.setup_inspection"),
+            exact("booley.flows.synth.target_arch_inspection"),
             exact("booley.flows.target_test_plan_inspection"),
             exact("booley.audit.core_tree_inspection"),
+            exact("booley.audit.target_metadata_inspection"),
             exact("booley.runtime.core_repository_hygiene"),
             exact("booley.runtime.core_resolution"),
             exact("booley.runtime.images.project_image"),
@@ -474,7 +477,7 @@ APPROVED_LEGACY_SCCS = (frozenset(("booley.fusesoc", "booley.targets")),)
 # See "Interface widths" above before changing a ceiling.
 INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.agent_workspace": InterfaceCeiling(4, 1),
-    "booley.audit": InterfaceCeiling(30, 13),
+    "booley.audit": InterfaceCeiling(31, 14),
     "booley.bwave": InterfaceCeiling(15, 5),
     "booley.config": InterfaceCeiling(143, 17),
     "booley.core": InterfaceCeiling(180, 32),
@@ -489,7 +492,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),
-    "booley.flows.sim": InterfaceCeiling(78, 19),
+    "booley.flows.sim": InterfaceCeiling(78, 20),
     "booley.flows.synth": InterfaceCeiling(4, 3),
     "booley.fusesoc": InterfaceCeiling(17, 9),
     "booley.harness": InterfaceCeiling(7, 4),
@@ -507,7 +510,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.runtime.session": InterfaceCeiling(12, 1),
     "booley.runtime.worktrees": InterfaceCeiling(13, 1),
     "booley.specialists": InterfaceCeiling(10, 6),
-    "booley.targets": InterfaceCeiling(40, 8),
+    "booley.targets": InterfaceCeiling(40, 9),
 }
 
 BOOLEY_SOURCE_DEPENDENCY_CONTRACT = ArchitectureContract(

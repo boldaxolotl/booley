@@ -145,6 +145,20 @@ def moving_worktrees(booley_dir: Path, olds: Iterable[str]) -> tuple[WorktreeEnt
     )
 
 
+def writable_first(target: str) -> str:
+    """The `chmod` to run before removing worktree *target* on POSIX, or "" on Windows.
+
+    A build a Simulation Record kept is read-only, its folders too on POSIX
+    (``build_session._seal_generation``), so ``git worktree remove`` stops there with
+    "Permission denied". *target* is already quoted, or a placeholder.
+    """
+    if os.name == "nt":
+        return ""
+    return (
+        f"`chmod -R u+w {target}` (if it holds a read-only build a Simulation Record kept), then "
+    )
+
+
 def worktree_steps(
     entries: Iterable[WorktreeEntry], booley_dir: Path, *, moved: bool
 ) -> list[str]:
@@ -173,7 +187,7 @@ def worktree_steps(
         else:
             steps.append(
                 f"`{path}` is a Git worktree inside a path a step below moves: {unlock}remove it "
-                f"with `git worktree remove {quoted}`, or move it out of that path with "
+                f"with {writable_first(quoted)}`git worktree remove {quoted}`, or move it out of that path with "
                 f"`git worktree move {quoted} <new path>`."
             )
     return steps

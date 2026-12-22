@@ -296,7 +296,7 @@ pub(super) fn resolve_target_streams<'a>(
     bank: &'a VirtualBank,
     pattern: &str,
 ) -> Result<Vec<SignalStream<'a>>, QueryError> {
-    let matchers = compile_patterns(&[pattern.to_string()], cache.scope_prefix())
+    let matchers = compile_patterns(&[pattern.to_string()], cache.pattern_scope())
         .map_err(QueryError::BadPattern)?;
     let mut seen = std::collections::HashSet::new();
     let mut streams: Vec<SignalStream<'a>> = cache
@@ -437,7 +437,7 @@ pub(super) fn resolve_radix_map(
         .iter()
         .filter(|p| !explicit_glob(p))
         .flat_map(|p| {
-            compile_patterns(std::slice::from_ref(p), cache.scope_prefix()).unwrap_or_default()
+            compile_patterns(std::slice::from_ref(p), cache.pattern_scope()).unwrap_or_default()
         })
         .collect();
     let retained_exact: std::collections::HashSet<usize> = matched
@@ -446,7 +446,7 @@ pub(super) fn resolve_radix_map(
         .filter(|&idx| cache.signals[idx].matches(&exact_matchers))
         .collect();
     for (pat, radix) in &cfg.signal_radixes {
-        if let Ok(matchers) = compile_patterns(&[pat.clone()], cache.scope_prefix()) {
+        if let Ok(matchers) = compile_patterns(&[pat.clone()], cache.pattern_scope()) {
             let selected_groups: std::collections::HashSet<u64> = cache
                 .signals
                 .iter()

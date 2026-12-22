@@ -39,10 +39,10 @@ from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.request import SynthRequest
 from booley.flows.target_parameters import ParameterValue, vlogdefine_args, vlogparam_specs
 from booley.fusesoc.target_setup import ResolvedTarget
+from booley.targets.recipe_migrations import retired_option_message
 from booley.targets.target_surface import SynthTools
 
 from .ppa_config import PpaRecipe, resolve_ppa_recipe
-from .recipe_migrations import retired_option_message
 
 __all__ = [
     "BASELINE_RECIPE_FINGERPRINT_DETAIL",

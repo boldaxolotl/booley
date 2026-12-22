@@ -204,8 +204,9 @@ Deterministic end-to-end orchestration (`lint`, `sim`, `synth`, `fpga`,
 _Avoid_: B-Tool, mechanical tool, utility, command
 
 **EDA tool**:
-A concrete external program driven by a Flow, such as Verilator, Yosys, or
-Vivado. The Booley Flow, not the EDA tool, owns orchestration and evidence.
+A concrete external program driven by a Flow, such as Verilator, Yosys,
+nextpnr, or Vivado. The Booley Flow, not the EDA tool, owns orchestration
+and evidence.
 _Avoid_: bare tool, Booley Flow, backend
 
 **MCP tool**:

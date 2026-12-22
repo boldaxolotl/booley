@@ -29,7 +29,7 @@ fn alias_warnings(
         .select_signals(patterns, &[], &mut Diagnostics::default())?
         .stored;
     for pattern in patterns.iter().filter(|p| explicit_glob(p)) {
-        let matchers = compile_patterns(std::slice::from_ref(pattern), cache.scope_prefix())
+        let matchers = compile_patterns(std::slice::from_ref(pattern), cache.pattern_scope())
             .map_err(QueryError::BadPattern)?;
         let mut representative = HashMap::new();
         if event {

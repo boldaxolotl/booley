@@ -19,7 +19,8 @@ The module definition is stable.
   and FPGA Flows. Waivers are a list in `booley.toml`, approved by merging.
 - **Each Flow judges its own design.** The synth Flow judges the RTL as
   written: a structure that optimization later removes still counts. The FPGA
-  Flow judges what Vivado builds.
+  Flow judges what its EDA tools build: Vivado, or Yosys for `nextpnr`
+  ([ADR 0115](0115-run-the-fpga-flow-on-yosys-and-nextpnr.md)).
 - **The synth Flow** checks the elaborated design before optimization. It
   looks for loops on the flattened design and traces each loop's cells back to
   the module instance they came from.
@@ -27,9 +28,14 @@ The module definition is stable.
   cell and every loop alert, allowed by a constraint or not, to its module
   instance. Booley keeps the hierarchy of waived modules through synthesis.
 - **Verdict.** A latch passes when it sits in a module waived for latches. A
-  loop passes only when all its cells sit in one instance of a module waived
-  for loops. Everything else fails, including a loop through two instances
-  and a structure Booley cannot trace to a module. A run lists a waiver that
+  loop belongs to the deepest instance that holds all its cells, and passes
+  when that instance's module is waived for loops. A loop through several
+  instances of a waived wrapper belongs to the wrapper; a loop wholly inside
+  one child belongs to the child, so a waiver for the parent does not accept
+  it. A loop through sibling instances directly under the top module belongs
+  to the top module and fails unless that module is waived, and Booley prints
+  no waiver for it, only a hint to move the loop into a wrapper module. A
+  structure Booley cannot trace to a module fails. A run lists a waiver that
   matched nothing as unused in its Target; this never changes the verdict.
 - **Multi-driven nets always fail,** in both Flows, and nothing waives one. A
   legal tristate bus is not a multi-driven net, so tristate support
@@ -39,7 +45,8 @@ The module definition is stable.
   nothing else.
 - **Retirement.** The latch and loop counts under `[flows.synth]` and
   `[flows.fpga]` are refused with an error that points to Synth Waivers.
-  Each unwaived but waivable finding prints a ready-to-paste waiver.
+  Each unwaived but waivable finding prints a ready-to-paste waiver, except a
+  loop attributed to the top module through several instances in it.
 
 ## Considered Options
 
@@ -55,7 +62,12 @@ The module definition is stable.
 
 - Inside a waived module, a second accidental latch or loop passes, and so
   does one that replaces the reviewed one. The leaf wrapper keeps that module
-  small enough to review by eye.
+  small enough to review by eye. A ring whose stages must be separate
+  instances is waived through the wrapper that holds only them, not through
+  the stage modules.
+- A loop across instances directly under the top module needs a waiver for the
+  top module, which Booley does not suggest: it would accept every loop in
+  that module.
 - A structure that optimization removed fails the synth Flow where it ended
   `WARN`. Vivado can delete one silently, so the FPGA Flow never sees it.
 - The sv2v and slang frontends must agree; regression cases on both cover a

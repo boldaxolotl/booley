@@ -1778,6 +1778,29 @@ def test_interrupted_policy_copy_leaves_the_issued_spec_alone(issued, monkeypatc
     assert runtime_spec.stamp_path(project).read_bytes() == before
 
 
+def test_one_process_copies_each_images_t3_code_policy_once(issued, docker, monkeypatch):
+    project, _home = _multi_cli_host(issued, monkeypatch, _AGENT)
+
+    def hold(image_id: str, policy: bytes | None = SHIPPED_T3_POLICY) -> None:
+        docker.images = dict.fromkeys(docker.images, sandbox_image(image_id, policy))
+
+    docker.forget_calls()
+    issue_project(project, agent_app="claude")  # "sha256:image" is no immutable ID
+    runtime_spec.validate_issued(project)
+    hold(SANDBOX_IMAGE_ID, None)
+    with pytest.raises(runtime_spec.RuntimeSpecError, match="has no T3 Code policy"):
+        issue_project(project, agent_app="claude")
+    hold(SANDBOX_IMAGE_ID)  # the failed read is tried again
+    issue_project(project, agent_app="claude")
+    runtime_spec.validate_issued(project)
+    runtime_spec._IMAGE_T3_POLICIES.clear()  # private: as the autouse fixture does
+    runtime_spec.validate_issued(project)
+    for image_id in ("sha256:" + "b" * 64, SANDBOX_IMAGE_ID):  # A is kept beside B
+        hold(image_id)
+        issue_project(project, agent_app="claude")
+    assert [c[:2] for c in docker.calls].count(["container", "cp"]) == 3 + 4  # 3, A x3, B
+
+
 @pytest.mark.parametrize(
     ("image_policy", "message"),
     [(None, "has no T3 Code policy"), (b"not json", "limits.providers.allowedDrivers")],

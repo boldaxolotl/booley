@@ -52,8 +52,6 @@ class EndpointState(ABC):
     description: str = ""
     # Human `--help` wording; ``description`` stays the agent-facing tool text.
     cli_help: ClassVar[CliHelp | None] = None
-    # Does this endpoint modify code? If True, the report carries the run's change statistics.
-    code_modifying: bool = False
     # Target-aware deterministic Flows override this so both argparse and the
     # generated MCP schema require an explicit selection.
     target_required: bool = False
@@ -91,7 +89,6 @@ class EndpointState(ABC):
     def __init__(self) -> None:
         self._args: Any = None
         self._start_time: float = 0.0
-        self._pre_run_head: str | None = None
         self._raw_argv: list[str] | None = None
         invocation_id = (
             os.environ.get("BOOLEY_RUN_ID")
@@ -261,10 +258,8 @@ class EndpointState(ABC):
         """Execute the endpoint's core logic. Implemented by subclasses."""
 
     def _finalize_result(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting.finalize_result(self, result)
-
-    def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None:
-        return endpoint_reporting.stamp_git_diff_stats(self, result)
+        """Hook for subclasses to enrich the outcome before reporting; the base adds nothing."""
+        del result
 
     def _pre_state_gate(self) -> EndpointOutcome | None:
         """Reject before the Target is prepared and the run admitted; subclasses may override."""

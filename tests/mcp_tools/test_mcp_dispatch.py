@@ -27,6 +27,7 @@ from booley.mcp import (
     catalog_worker,
     endpoint_process,
     job_lifecycle,
+    job_ownership,
     job_results,
 )
 from booley.mcp.base import McpTool
@@ -34,6 +35,7 @@ from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
 from booley.mcp.registry import discover_mcp_tools
 from booley.mcp.report_encoding import ReportEncoder
+from booley.mcp.wait_chain import CHAIN_GAP_SECONDS
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
@@ -257,7 +259,10 @@ def test_report_tool_fetches_the_latest_report(
     payload = mcp_runner_fake.call(app, "booley_report", arguments)
 
     assert payload.content[0].text == card
-    assert payload.structured_content == structured
+    if structured is None:
+        assert payload.structured_content is None
+    else:
+        assert payload.structured_content == {"text": [card], **structured}
 
 
 def test_report_tool_is_hidden_outside_the_allowlist(monkeypatch):
@@ -296,6 +301,53 @@ def test_job_result_attaches_only_its_own_report(
     assert "CHILD OUT" in payload.content[0].text
     structured = payload.structured_content
     assert (structured is not None and structured["passed"]) is fresh
+
+
+@pytest.mark.parametrize(
+    ("tool", "report_fields"),
+    [
+        pytest.param("sim", {}, id="inline-finished-submit"),
+        pytest.param("probe", {}, id="inline-endpoint"),
+        pytest.param("probe", {"detail": {"blob": _BIG}}, id="oversized-report"),
+    ],
+)
+def test_structured_view_carries_card_and_unread_notice(
+    monkeypatch, tmp_path, tool, report_fields
+):
+    """A client that shows only ``structuredContent`` still sees the card and the notice."""
+
+    async def child(cmd, *, env, **_kwargs):
+        stamp = env.get("BOOLEY_RUN_ID", "inline-run")
+        _seed_report(tmp_path / "runtime", tool, {"flow": tool, "run_id": stamp, **report_fields})
+        return (0, "CHILD OUT", "", False)
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID if tool == "sim" else None)
+    app = mcp_runner_fake.dispatcher(
+        monkeypatch, tmp_path, definitions=None if tool == "sim" else [_INLINE_TOOL]
+    )
+    owner = job_ownership.caller_for(job_ownership.server_identity(), None).owner
+    _write_job(
+        "earlier-job",
+        endpoint="lint",
+        status=jobrec.STATUS_DONE,
+        exit_code=0,
+        ended_at=_utc_stamp(-5),
+        owner=owner,
+    )
+
+    payload = mcp_runner_fake.call(app, tool, {})
+
+    structured = payload.structured_content
+    assert structured is not None
+    assert structured["text"] == [block.text for block in payload.content]
+    view = mcp_runner_fake.model_view(payload)
+    for marker in ("EXIT_CODE: 0", "CHILD OUT", "UNREAD JOB RESULT: earlier-job"):
+        assert marker in view
+    if report_fields:
+        assert structured["truncated"] is True
+        assert structured["run_id"] == "inline-run"
 
 
 _COVERAGE_HEADLINE = (
@@ -338,7 +390,7 @@ def test_stderr_cap_override_bounds_the_captured_child_output(monkeypatch, _repo
     assert (exit_code, stderr) == (0, "z" * 100)
 
 
-_VERDICT = {"flow": "sim", "target": "default", "passed": False, "exit_code": 1}
+_VERDICT = {"flow": "sim", "target": "default", "passed": False, "exit_code": 1, "run_id": "run-1"}
 _LOG = {"log": "a/run.log"}
 
 
@@ -412,11 +464,16 @@ def test_artifact_omission_metadata_is_itself_bounded():
 
 def test_final_budget_guard_keeps_only_the_verdict():
     # A field the fallback always copies (flow) stays over budget after every reduction.
-    report = {"flow": "f" * (70 * 1_024), "passed": False, "artifacts": {"log": "run.log"}}
+    report = {
+        "flow": "f" * (70 * 1_024),
+        "run_id": "run-1",
+        "passed": False,
+        "artifacts": {"log": "run.log"},
+    }
 
     payload = ReportEncoder().structured_report(report)
 
-    assert payload == {"reports": [], "truncated": True, "passed": False}
+    assert payload == {"reports": [], "truncated": True, "run_id": "run-1", "passed": False}
 
 
 class _FakeLifetime:
@@ -482,6 +539,8 @@ def test_detached_job_is_polled_to_its_result(
 ):
     """A memory-admitted call hands back its run_id; a poll waits as long as it is asked to."""
     monkeypatch.setenv("BOOLEY_MCP_JOB_POLL_WAIT_SECONDS", str(poll_default))
+    # The wait that calls made back to back share; the submit below detaches at once.
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
     release = asyncio.Event()
 
     async def child(_cmd, **_kwargs):
@@ -494,7 +553,7 @@ def test_detached_job_is_polled_to_its_result(
     mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
 
     async def scenario():
-        handoff = _text(await app("synth", {"target": "lite"}, None, None))
+        handoff = _text(await app("synth", {"target": "lite", "wait_seconds": 0}, None, None))
         run_id = _run_id_from(handoff)
         asyncio.get_running_loop().call_later(scaled(0.2), release.set)
         polled = await app("booley_poll", {"run_id": run_id, **wait}, None, None)
@@ -1020,12 +1079,13 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
     async def scenario():
         # Inline dispatch would block on the gate, so bound the call.
         call = app(name, {"target": "a"}, None, None)
-        handoff = _text(await asyncio.wait_for(call, hang_guard_s()))
-        run_id = _run_id_from(handoff)
+        run_id = _run_id_from(handoff := _text(await asyncio.wait_for(call, hang_guard_s())))
         first = _text(await _poll(app, run_id))
         assert store.refresh(waiter).state == job_slots.HOLDING
         second = _text(await _poll(app, run_id))
         release.set()
+        await asyncio.sleep(CHAIN_GAP_SECONDS + 0.2)  # a pause ends the chain
+        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
         return run_id, handoff, first, second, _text(await _poll(app, run_id, hang_guard_s()))
 
     run_id, handoff, first, second, done = asyncio.run(scenario())

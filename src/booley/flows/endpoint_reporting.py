@@ -68,10 +68,8 @@ class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpo
     def _selected_target(self) -> str: ...
 
     name: str
-    code_modifying: bool
     announce_success_report: bool
     terminal_progress: TerminalProgress | None
-    _pre_run_head: str | None
     _raw_argv: list[str] | None
     _reserved_invocation_dir: Path | None
     _skip_report_detail_refresh: bool
@@ -85,7 +83,6 @@ class ReportingEndpoint(ReportRootEndpoint, ElapsedClockEndpoint, ReportRunEndpo
     def _next_invocation_dir(self, report_dir: Path) -> Path: ...
     def write_report(self, result: EndpointOutcome) -> Path | None: ...
     def _warn_no_report_artifact(self) -> None: ...
-    def _stamp_git_diff_stats(self, result: EndpointOutcome) -> None: ...
     def _publish_console_report(self, result: EndpointOutcome) -> None: ...
 
 
@@ -339,45 +336,6 @@ def get_head_sha(endpoint: ReportingEndpoint) -> str | None:
     except (subprocess.TimeoutExpired, FileNotFoundError):
         pass
     return None
-
-
-def finalize_result(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
-    """Hook for subclasses to enrich an EndpointOutcome before reporting.
-
-    Called after _run() completes. Base implementation stamps git diff
-    stats for code-modifying endpoints. Specialist overrides this to also
-    stamp accumulated token/cost data from sub-agent calls.
-    """
-    if endpoint.code_modifying:
-        endpoint._stamp_git_diff_stats(result)
-
-
-def stamp_git_diff_stats(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
-    """Compute lines_added/lines_removed from git diff --numstat."""
-    ref = endpoint._pre_run_head
-    if not ref:
-        return
-    try:
-        proc = subprocess.run(
-            ["git", "diff", "--numstat", ref, "HEAD"],
-            cwd=endpoint.args.work_dir,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-        if proc.returncode != 0:
-            return
-        for line in proc.stdout.splitlines():
-            parts = line.split("\t")
-            if len(parts) >= 3:
-                try:
-                    result.lines_added += int(parts[0])
-                    result.lines_removed += int(parts[1])
-                except ValueError:
-                    pass
-    except (subprocess.TimeoutExpired, FileNotFoundError):
-        pass
 
 
 def _publish_report(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:

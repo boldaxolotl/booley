@@ -816,9 +816,13 @@ _UNATTRIBUTED_LATCH = "BOOLEY_STRUCTURAL\tlatch\tu_x/q_reg\tu_x\t"
 
 
 def _recorded_trace(*picks: tuple[str, str]) -> str:
-    """The recorded trace's lines for each ``(kind, latch cell or violation number)``."""
+    """The recorded trace's lines for each ``(kind, latch cell or violation number)``, and its scopes."""
     lines = _RECORDED_TRACE.read_bytes().decode("utf-8").splitlines()
-    return "".join(f"{line}\n" for line in lines if tuple(line.split("\t")[1:3]) in picks)
+    return "".join(
+        f"{line}\n"
+        for line in lines
+        if line.split("\t")[1] == "scope" or tuple(line.split("\t")[1:3]) in picks
+    )
 
 
 def _judge_with(project: Path, *waivers: tuple[str, str, str]) -> None:
@@ -895,9 +899,31 @@ _RO_LOOP = ("ro_wrap", "comb_loop", "ring oscillator")
             _recorded_trace(("loop", "9")),
             [_RO_LOOP],
             False,
-            ["CRITICAL -- comb_loop in unattributed"],
-            (),
+            [
+                "CRITICAL -- comb_loop in top (top): top (top), u_ro2 (ro_wrap)",
+                "Vivado may have flattened",
+            ],
+            ('module = "top"',),
             id="loop-across-instances",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "11")),
+            [("ring_ro", "comb_loop", "ring of stages")],
+            True,
+            ["WAIVED -- comb_loop in ring_ro (u_ring): ring of stages"],
+            ("is unused",),
+            id="waived-ring-of-instances",
+        ),
+        pytest.param(
+            _recorded_trace(("loop", "10")),
+            [("ro_inv", "comb_loop", "stage")],
+            False,
+            [
+                "CRITICAL -- comb_loop in top (top): u_t0 (ro_inv), u_t1 (ro_inv)",
+                "Vivado may have flattened",
+            ],
+            ('module = "top"',),
+            id="siblings-under-top",
         ),
         pytest.param(
             f"{_UNATTRIBUTED_LATCH}\n",

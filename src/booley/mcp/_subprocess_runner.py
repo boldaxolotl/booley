@@ -84,7 +84,9 @@ def with_structured_report(
 ) -> CallToolResult:
     """Attach *report* as structuredContent when possible, keeping the text blocks intact.
 
-    Structured output is additive, never a substitute for the card the agent already parses.
+    A client may show the model only ``structuredContent``, so structured output must carry
+    the text too: ``mirror_text`` copies every text block into its leading ``text`` field
+    once the response is final (``_bootstrap.call_registered_tool``).
     """
     return CallToolResult(
         content=list(content), structured_content=structured_from_report(report), is_error=is_error
@@ -102,3 +104,13 @@ def frame_content(result: CallToolResult, head: str, tail: str) -> CallToolResul
     if tail:
         blocks.append(TextContent(type="text", text=tail))
     return result.model_copy(update={"content": blocks})
+
+
+def mirror_text(result: CallToolResult) -> CallToolResult:
+    """Copy every text block of a result with structured content into that content."""
+    if result.structured_content is None:
+        return result
+    texts = [block.text for block in result.content if isinstance(block, TextContent)]
+    return result.model_copy(
+        update={"structured_content": REPORT_ENCODER.mirror_text(texts, result.structured_content)}
+    )

@@ -188,8 +188,8 @@ def test_pre_outcome_coverage_failure_keeps_prepared_console_scope(
 
 
 COMPLETION_LABEL_CASES = (
-    (({"test": "half"}, {"test": ""}), "2 targets · tests"),
-    (({"test": "half"},), "2 targets · test half"),
+    (("half", ""), "2 targets · tests"),
+    (("half",), "2 targets · test half"),
 )
 
 
@@ -199,7 +199,8 @@ def test_simulation_record_completion_label_requires_complete_test_identity(
     flow = adapter_call(SimulateFlow())
     flow.parse_args(["--work-dir", str(tmp_path), "--target", "sim_0,sim_1", "--coverage"])
 
-    for observations, expected in COMPLETION_LABEL_CASES:
+    for tests, expected in COMPLETION_LABEL_CASES:
+        observations = tuple(SimpleNamespace(test=test) for test in tests)
         # No Flow run records an observation with an empty Test name; only a direct call reaches that label.
         label = flow._simulation_record_completed_display_label(
             [SimpleNamespace(observations=observations)]  # type: ignore[list-item]
@@ -808,7 +809,9 @@ def test_unmatched_coverage_failure_lists_completed_simulation_records(tmp_path,
     monkeypatch.setattr(
         sim_flow, "simulation_record_detail", lambda *_args, **_kwargs: {}
     )  # boundary: no Flow input reaches the unmatched card
-    finished = SimpleNamespace(target_root=tmp_path / "targets/sim_0", coverage_reference={})
+    finished = SimpleNamespace(
+        coverage_report_path=tmp_path / "targets/sim_0/coverage.json", coverage_reference={}
+    )
 
     # `SimulateFlow` reaches the unmatched-failure card only for a failed request that matches no prepared plan; no Flow input does.
     result = sim_flow._unmatched_coverage_failure([finished], {}, RuntimeError("no such Target"))

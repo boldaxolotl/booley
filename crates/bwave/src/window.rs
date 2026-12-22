@@ -2,8 +2,11 @@
 //! the public surface): every change of exact signals inside a tick window,
 //! thinned to a number of columns.
 
+use std::ops::ControlFlow;
+
 use serde::Serialize;
 
+use crate::cache::CachedSignal;
 use crate::cache::ColumnCache;
 use crate::format::{format_value_with_radix, value_bits, Radix, TimeToken};
 
@@ -58,6 +61,14 @@ fn parse_window_bound(side: &str, cache: &ColumnCache) -> Result<i128, String> {
         .map(i128::from)
 }
 
+/// Parse the reference tick of `seek`: one window bound, which cannot be
+/// negative.
+pub fn parse_tick(text: &str, cache: &ColumnCache) -> Result<u64, String> {
+    let tick =
+        parse_window_bound(text, cache).map_err(|error| format!("--from '{text}': {error}"))?;
+    u64::try_from(tick).map_err(|_| format!("--from '{text}': a reference tick cannot be negative"))
+}
+
 /// Resolve `-t START:END` to ticks without a clock. An open start is 0 and an
 /// open end the trace end (or the start, when that lies past it); a negative
 /// side is 0.
@@ -107,20 +118,14 @@ pub fn window_rows(
         .collect();
     cache.read_window(&indices, start, end, |row, tick, value| {
         thinners[row].push(tick, value);
+        ControlFlow::Continue(())
     });
     let rows = rows
         .iter()
         .zip(thinners)
         .map(|(&(index, radix), thinner)| {
             let signal = &cache.signals[index];
-            let show = |stored: &str| WindowValue {
-                bits: if signal.is_real() {
-                    None
-                } else {
-                    value_bits(stored, signal.width)
-                },
-                value: format_value_with_radix(stored, signal.width, radix),
-            };
+            let show = |stored: &str| shown(signal, stored, radix);
             let (initial, changes) = thinner.finish();
             WindowRow {
                 name: signal.name.clone(),
@@ -145,6 +150,46 @@ pub fn window_rows(
     }
 }
 
+/// A stored value of `signal` as `bits` and as printed in `radix`.
+pub(crate) fn shown(signal: &CachedSignal, stored: &str, radix: Radix) -> WindowValue {
+    WindowValue {
+        bits: if signal.is_real() {
+            None
+        } else {
+            value_bits(stored, signal.width)
+        },
+        value: format_value_with_radix(stored, signal.width, radix),
+    }
+}
+
+/// Tells the changes of one row from its writes, in tick order: writes at or
+/// before `start` set the value in effect (the last wins; before any write it
+/// is `x`), and a later write is a change only when it differs from the value
+/// before it.
+pub(crate) struct Changes {
+    start: u64,
+    current: String,
+}
+
+impl Changes {
+    pub(crate) fn new(start: u64) -> Self {
+        Changes {
+            start,
+            current: "x".to_string(),
+        }
+    }
+
+    /// Take the next write; true when it is a change.
+    pub(crate) fn push(&mut self, tick: u64, value: &str) -> bool {
+        let changed = tick > self.start && value != self.current;
+        if changed || tick <= self.start {
+            self.current.clear();
+            self.current.push_str(value);
+        }
+        changed
+    }
+}
+
 /// Thins one row's writes as they arrive. It yields the value in effect at
 /// `start` and, per column of `(start, end]` that holds a change,
 /// `(last change tick, changes, value at the column end)`. A write equal to
@@ -154,7 +199,7 @@ struct Thinner {
     end: u64,
     columns: u64,
     initial: String,
-    current: String,
+    changes: Changes,
     /// `(column, last tick, changes, value)`, columns ascending.
     thinned: Vec<(u64, u64, u64, String)>,
 }
@@ -166,7 +211,7 @@ impl Thinner {
             end,
             columns,
             initial: "x".to_string(),
-            current: "x".to_string(),
+            changes: Changes::new(start),
             thinned: Vec::new(),
         }
     }
@@ -176,13 +221,10 @@ impl Thinner {
     fn push(&mut self, tick: u64, value: &str) {
         if tick <= self.start {
             self.initial = value.to_string();
-            self.current.clone_from(&self.initial);
+        }
+        if !self.changes.push(tick, value) {
             return;
         }
-        if value == self.current {
-            return;
-        }
-        self.current = value.to_string();
         let span = u128::from(self.end - self.start);
         // Below `columns`, because `start < tick <= end`.
         let column = (u128::from(tick - self.start - 1) * u128::from(self.columns) / span) as u64;
@@ -190,9 +232,9 @@ impl Thinner {
             Some(last) if last.0 == column => {
                 last.1 = tick;
                 last.2 += 1;
-                last.3.clone_from(&self.current);
+                last.3 = value.to_string();
             }
-            _ => self.thinned.push((column, tick, 1, self.current.clone())),
+            _ => self.thinned.push((column, tick, 1, value.to_string())),
         }
     }
 

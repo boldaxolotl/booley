@@ -367,7 +367,7 @@ def _native_source_test_binary(
 
         # Wrapper first, so its first import binds the real resolver (#5931).
         monkeypatch.setattr(
-            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+            "booley.bwave.native_query.native_bwave_binary", lambda: require_exact_binary(binary)
         )
         monkeypatch.setattr(
             "booley.runtime.paths.native_bwave_binary",
@@ -773,6 +773,13 @@ def _fresh_target_catalogs(monkeypatch: pytest.MonkeyPatch) -> None:
         return
     # private: autouse isolation of the process-wide Target catalog cache.
     monkeypatch.setattr(TargetCatalog, "_cache", {})
+
+
+@pytest.fixture(autouse=True)
+def _fresh_image_t3_policies() -> None:
+    issuance = sys.modules.get("booley.runtime.session.session_issuance")
+    if issuance is not None:  # private: no production entry point forgets the memo
+        getattr(issuance, "_IMAGE_T3_POLICIES", {}).clear()
 
 
 @pytest.fixture(autouse=True)

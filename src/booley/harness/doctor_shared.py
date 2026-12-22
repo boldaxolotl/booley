@@ -856,7 +856,8 @@ def _worktree_steps(errors: list[OldBooleyLayoutError]) -> list[str]:
             steps.append(
                 f"Doctor could not list the Git worktrees of {error.booley_dir} ({exc}): remove "
                 "each one inside a path a step below moves or merges with "
-                "`git worktree remove <path>` before that step."
+                f"{layout_preconditions.writable_first('<path>')}`git worktree remove <path>` "
+                "before that step."
             )
             continue
         steps.extend(layout_preconditions.worktree_steps(entries, error.booley_dir, moved=False))
