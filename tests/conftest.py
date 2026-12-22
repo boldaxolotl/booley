@@ -367,7 +367,7 @@ def _native_source_test_binary(
 
         # Wrapper first, so its first import binds the real resolver (#5931).
         monkeypatch.setattr(
-            "booley.bwave.cli.native_bwave_binary", lambda: require_exact_binary(binary)
+            "booley.bwave.native_query.native_bwave_binary", lambda: require_exact_binary(binary)
         )
         monkeypatch.setattr(
             "booley.runtime.paths.native_bwave_binary",

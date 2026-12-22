@@ -19,6 +19,7 @@ use std::os::unix::fs::FileTypeExt;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+mod gui;
 mod markers;
 mod registered_trace;
 mod time_args;
@@ -102,6 +103,9 @@ enum Command {
     /// Set, list, or delete named cycles on a session
     #[command(after_help = MARKERS_EXAMPLES)]
     Markers(MarkersArgs),
+    /// Build a scoped Waveform Viewer URL with Booley's Waveform Viewer helper
+    #[command(disable_help_flag = true)]
+    Gui(GuiArgs),
     /// Print the JSON Schema describing `--format json` envelopes
     Schema,
     /// Browse embedded narrative documentation
@@ -330,6 +334,17 @@ struct MarkersArgs {
         allow_hyphen_values = true
     )]
     extra: Vec<String>,
+}
+
+#[derive(Args, Debug)]
+struct GuiArgs {
+    /// Arguments for the helper: `bwave gui --help` lists them
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    args: Vec<OsString>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
@@ -2044,6 +2059,7 @@ impl Command {
             Self::Build(_)
             | Self::Register(_)
             | Self::Markers(_)
+            | Self::Gui(_)
             | Self::Window(_)
             | Self::Seek(_)
             | Self::Schema
@@ -2068,6 +2084,12 @@ fn cap_registered_limit(global: &mut GlobalOpts) {
 }
 
 fn main() {
+    // `gui` belongs to Booley's Waveform Viewer helper: hand it every argument unchanged,
+    // before any alias, `--grep`, or Marker rewriting can touch them.
+    let all_args: Vec<OsString> = std::env::args_os().collect();
+    if all_args.get(1).is_some_and(|first| first == "gui") {
+        gui::run(&all_args[2..]);
+    }
     let mut command = Cli::command();
     // Exactly the commands that call `text_format_only`; every other
     // command with `--format` keeps the default help (json is supported).
@@ -2109,6 +2131,8 @@ fn main() {
         Command::Stuck(a) => run_stuck(a),
         Command::Register(a) => trace_registration::run(&a.file, &a.alias, a.build),
         Command::Markers(a) => markers::run(&a.extra),
+        // `main` hands `gui` to the helper before clap parses it.
+        Command::Gui(_) => unreachable!("`gui` is handed to the helper before parsing"),
         Command::Schema => run_schema(),
         Command::Docs(a) => run_docs(a),
         Command::Skill => run_skill(),

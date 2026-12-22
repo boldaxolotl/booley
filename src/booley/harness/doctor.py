@@ -1449,9 +1449,9 @@ def _check_container_runtime_payload(
         "rebuild sandbox image",
     )
     check(
-        "bwave CLI on PATH is the wrapper (`bwave gui`)",
+        "`bwave gui` runs from PATH",
         ["bwave", "gui", "--help"],
-        "rebuild the sandbox image — its ~/.cargo/bin/bwave shadows the wrapper on PATH",
+        "rebuild the sandbox image — its bwave on PATH has no `gui` command",
     )
     check(
         "booley package in container", ["python3", "-c", "import booley"], "rebuild sandbox image"
@@ -1548,11 +1548,11 @@ def _run_container_tool_checks(
     _container_check("ripgrep", ["rg", "--version"], "rebuild sandbox image")
     # Two distinct things, and an image can have one without the other:
     #   - the native binary, off PATH, which every query/FIFO caller runs;
-    #   - the Python wrapper, the only `bwave` on PATH, which owns the `gui`
-    #     verb. Images built before the binary moved out of ~/.cargo/bin have
-    #     it shadowing the wrapper on PATH, so `bwave gui` fails for a human
-    #     at a shell while the MCP tool (which calls the wrapper directly)
-    #     keeps working — exactly the asymmetry this check makes visible.
+    #   - the `bwave` on PATH, wrapper or native binary, which must answer `gui`.
+    #     Images built before the binary gained `gui` have a `bwave` on PATH
+    #     without it, so `bwave gui` fails for a human at a shell while the MCP
+    #     tool (which calls the wrapper directly) keeps working: exactly the
+    #     asymmetry this check makes visible.
     _check_container_runtime_payload(_container_check, web_policy)
 
     # Conditional: only a project with a Cocotb Target needs
