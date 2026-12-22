@@ -27,3 +27,14 @@ _Avoid_: bookmark, event, signal
 **Waveform Viewer**:
 The human-facing GUI for visually exploring a Trace Artifact, distinct from B-Wave's agent-facing query surface.
 _Avoid_: waveform renderer, waveform GUI, wave window, B-Wave display
+
+**Cursor**:
+The one time in a Waveform Viewer view whose signal values the Value column
+shows, carried with the view. Distinct from a **Marker**, which names a time.
+_Avoid_: primary cursor, time cursor, playhead
+
+**Bracket**:
+The highlighted tick interval a Developer Agent sets on a Waveform Viewer view
+to point the engineer at a span of time. Distinct from the view's time window,
+the span the viewer draws.
+_Avoid_: highlight, region, selection
