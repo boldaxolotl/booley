@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 
-from booley.mcp import _job_dispatch, catalog
+from booley.mcp import _job_dispatch, catalog, schema_extractor
 
 
 def _plain(text: str) -> str:
@@ -34,3 +34,8 @@ def test_poll_surfaces_teach_argument_free_wait(monkeypatch):
     assert "run_id=sim-1" in surfaces["hand-off"]
     assert "run_id=sim-1" in _job_dispatch.format_job_attached("sim", "sim-1")
     assert poll["schema"]["required"] == []
+    # #7701: calls made back to back share one wait.
+    assert "back to back" in description and "without a run_id" in description
+    wait_property = _plain(schema_extractor.JOB_WAIT_SECONDS_PROPERTY["description"])
+    for phrase in ("back to back", "what is left of it", "without a run_id"):
+        assert phrase in wait_property

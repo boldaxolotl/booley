@@ -545,6 +545,47 @@ function errorMessage(err) {
 function copyText(text) {
   return Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => 'Copied').catch(() => 'Copy failed');
 }
+// The one shortcut list: the keydown handler in boot acts only on the `keys` of these entries, and the
+// help popover lists every entry. An entry without `keys` is a mouse gesture, listed for help only.
+const SHORTCUTS = [
+  { keys: ['ArrowLeft', 'ArrowRight'], does: 'Pan left or right; hold Shift for a larger step', run: (act, e) => act.pan(e.key === 'ArrowLeft' ? -1n : 1n, e.shiftKey) },
+  { keys: ['Home', 'End'], does: 'Pan to the start or the end', run: (act, e) => act.panToEnd(e.key === 'End') },
+  { keys: ['+', '='], does: 'Zoom in', run: (act) => act.zoom(0.5) },
+  { keys: ['-', '_'], does: 'Zoom out', run: (act) => act.zoom(2) },
+  { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
+  { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
+  { gesture: 'Drag the waveform', does: 'Pan' },
+  { gesture: 'Click the waveform', does: 'Place the cursor' },
+  { gesture: 'Click a row name', does: 'Select the row' },
+  { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
+  { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
+  { gesture: 'Right-click a row name', does: 'Open the Remove menu' },
+  { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
+  { keys: ['Escape'], does: 'Close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
+  { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
+];
+const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→' };
+function createShortcutHelp(controlsEl) {
+  const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
+  const label = 'Keyboard and mouse shortcuts';
+  const btn = mk('button', { id: 'wave-help', type: 'button', textContent: '?', title: `${label} (?)` });
+  btn.setAttribute('aria-label', label); btn.setAttribute('aria-controls', 'wave-help-popover'); btn.setAttribute('aria-expanded', 'false');
+  const pop = mk('div', { id: 'wave-help-popover', className: 'wave-help', hidden: true });
+  pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', label);
+  pop.replaceChildren(...SHORTCUTS.map((entry) => {
+    const how = mk('span', { className: 'wave-help-how' });
+    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: KEY_LABELS[k] || k }); kbd.dataset.key = k; return kbd; }));
+    else how.textContent = entry.gesture;
+    const row = mk('div', { className: 'wave-help-row' });
+    row.replaceChildren(how, mk('span', { className: 'wave-help-does', textContent: entry.does }));
+    return row;
+  }));
+  const setOpen = (open) => { pop.hidden = !open; btn.setAttribute('aria-expanded', String(open)); };
+  const api = { isOpen: () => !pop.hidden, close: () => setOpen(false), toggle: () => setOpen(pop.hidden) };
+  btn.addEventListener('click', api.toggle);
+  if (controlsEl) { controlsEl.appendChild(btn); controlsEl.appendChild(pop); }
+  return api;
+}
 function createHierarchyPicker(deps) {
   const { mainEl, headerEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
@@ -705,6 +746,7 @@ function boot() {
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
     onToggleVisibility: () => { applyColumns(); if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
+  const help = createShortcutHelp(document.querySelector?.('.wave-controls') || null);
   // Row indexes are valid only while the drawn rows are the pending selection's rows.
   const rowsEditable = () => Boolean(committed) && committed.seq === selSeq;
   const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
@@ -906,6 +948,16 @@ function boot() {
     if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
     viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
   };
+  const keyActions = {
+    pan: (dir, big) => navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, dir * ((viewEnd - viewStart) / (big ? 2n : 5n) || 1n))),
+    panToEnd: (toEnd) => navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, toEnd ? traceBound(latestInfo.end_tick) : -viewStart)),
+    zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
+    fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
+    removeRows: () => removePickedRows(),
+    // Escape closes the topmost layer only: the help first, then the row selection.
+    escape: () => { if (help.isOpen()) help.close(); else clearRows(); },
+    toggleHelp: () => help.toggle(),
+  };
   function placeCursor(tick) {
     if (!isReady()) return;
     const target = queryTarget();
@@ -1055,9 +1107,9 @@ function boot() {
     const w = currentWidth();
     navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasPoint(e).x / w, e.deltaY < 0 ? 0.5 : 2));
   }, { passive: false });
-  zoomInBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); });
-  zoomOutBtn.addEventListener('click', () => { if (isReady()) navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); });
-  fitBtn.addEventListener('click', () => { if (isReady()) navigateTo(fitWindow(latestInfo.end_tick)); });
+  zoomInBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(0.5); });
+  zoomOutBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(2); });
+  fitBtn.addEventListener('click', () => { if (isReady()) keyActions.fit(); });
   canvasEl.addEventListener('pointermove', showTip);
   canvasEl.addEventListener('pointerleave', hideTip);
   canvasEl.addEventListener('pointerdown', (e) => {
@@ -1116,11 +1168,12 @@ function boot() {
   window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
   canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
   document.addEventListener('click', (e) => {
+    if (!e.target.closest('#wave-help, #wave-help-popover')) help.close();
     const label = e.target.closest('.wave-label');
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
-    else if (!e.target.closest('.wave-row-menu, .wave-splitter, button, input, a, canvas')) clearRows();
+    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-splitter, button, input, a, canvas')) clearRows();
   });
   document.addEventListener('contextmenu', (e) => {
     const label = e.target.closest('.wave-label');
@@ -1132,21 +1185,17 @@ function boot() {
     menuEl.style.left = `${Math.max(0, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth))}px`;
     menuEl.style.top = `${Math.max(0, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight))}px`;
   });
+  const isTyping = (t) => {
+    const tag = t && t.tagName ? t.tagName.toUpperCase() : '';
+    return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
+  };
   window.addEventListener('keydown', (e) => {
     if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
-    if (e.key === 'Escape') clearRows(); // also from the Signals filter
-    const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : '';
-    if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || (e.target && e.target.isContentEditable)) return;
-    const span = viewEnd - viewStart;
-    const step = span / (e.shiftKey ? 2n : 5n) || 1n;
-    if (e.key === 'ArrowLeft') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, -step)); }
-    else if (e.key === 'ArrowRight') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, step)); }
-    else if (e.key === 'Home') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, -viewStart)); }
-    else if (e.key === 'End') { e.preventDefault(); navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, traceBound(latestInfo.end_tick))); }
-    else if (e.key === '+' || e.key === '=') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 0.5)); }
-    else if (e.key === '-' || e.key === '_') { e.preventDefault(); navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, 2)); }
-    else if (e.key === '0' || e.key === 'f' || e.key === 'F') { e.preventDefault(); navigateTo(fitWindow(latestInfo.end_tick)); }
-    else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); removePickedRows(); }
+    const entry = SHORTCUTS.find((x) => x.keys?.includes(e.key));
+    if (!entry || (!entry.whileTyping && isTyping(e.target))) return;
+    // A key that also works while typing keeps the browser's own handling (Escape clears a search box).
+    if (!entry.whileTyping) e.preventDefault();
+    entry.run(keyActions, e);
   });
 
   window.addEventListener('booley-theme-change', () => redraw());

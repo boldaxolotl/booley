@@ -1,0 +1,33 @@
+$comment
+  Twelve evenly spaced timestamps: an 11-byte time table that zlib also packs
+  into 11 bytes.
+$end
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$upscope $end
+$enddefinitions $end
+#0
+0!
+#10
+1!
+#20
+0!
+#30
+1!
+#40
+0!
+#50
+1!
+#60
+0!
+#70
+1!
+#80
+0!
+#90
+1!
+#100
+0!
+#110
+1!
