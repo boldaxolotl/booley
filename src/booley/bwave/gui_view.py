@@ -53,7 +53,7 @@ _DISCOVERY_ERRORS = (
 
 
 _GUI_TIME_HELP = (
-    "Time range to bracket; same time tokens as query -t "
+    "Time range to bracket; same time tokens as `bwave -t` "
     "(cycles, Nc/Nt/Nns..., markers); requires --signals or --group; "
     "either end may be omitted"
 )
@@ -80,7 +80,7 @@ signals. `--signals` / `--group` select signals by glob (`GLOB[%RADIX][@COLOR]`
 with `%b`, `%h`, or `%d` and `@red`, `@blue`, or `@green`). The detected clock is
 added automatically unless `--no-clock` is given; combined expansion is capped by
 `--max-signals` (and the 256-row ceiling). `--time START:END` and `--cursor T`
-take the same tokens as `query -t` and require `--signals` or `--group`.
+take the same tokens as `bwave -t` and require `--signals` or `--group`.
 """
 
 
