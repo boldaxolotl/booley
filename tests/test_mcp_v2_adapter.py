@@ -386,7 +386,11 @@ def test_http_and_stdio_return_identical_text_and_structured_payloads(
     ok_result, err_result = http_results
     assert ok_result["isError"] is False
     assert "RESULT: PASS" in ok_result["content"][0]["text"]
-    assert ok_result["structuredContent"] == {"reports": [report], "passed": True}
+    assert ok_result["structuredContent"] == {
+        "text": [block["text"] for block in ok_result["content"]],
+        "reports": [report],
+        "passed": True,
+    }
     assert err_result["isError"] is True
     assert err_result["content"][0]["text"].startswith("Invalid tool arguments at $")
     assert "structuredContent" not in err_result
