@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from booley.audit.diagnostic_results import DiagnosticFinding, DiagnosticReport, Severity
+from booley.flows.sim import setup_inspection
 from booley.fusesoc import core_schema
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
@@ -23,9 +24,6 @@ def _handles(root: Path) -> tuple[TargetHandle, ...]:
 
 
 def _setup(root: Path, handles: tuple[TargetHandle, ...] | None = None) -> DiagnosticReport:
-    # Imported here so a missing owner fails the test body, not collection.
-    from booley.flows.sim import setup_inspection
-
     request = setup_inspection.SimTargetSetupRequest(root, handles or _handles(root))
     return setup_inspection.inspect_sim_target_setup(request)
 
@@ -269,8 +267,6 @@ def _run_cwd(root: Path, sim: str) -> list[DiagnosticFinding]:
     config.parent.mkdir(parents=True, exist_ok=True)
     config.write_text(f"[flows.sim]\n{sim}", encoding="utf-8", newline="\n")
     booley_toml = tomllib.loads(config.read_text(encoding="utf-8"))
-    from booley.flows.sim import setup_inspection
-
     report = setup_inspection.inspect_sim_run_cwd(
         setup_inspection.SimRunCwdRequest(root, booley_toml)
     )

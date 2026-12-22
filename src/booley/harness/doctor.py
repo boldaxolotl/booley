@@ -2142,10 +2142,9 @@ def _run_core_audit(
             )
         )
     )
-    catalog_and_refs = _enumerate_core_audit_targets(project.project_root, _pass, _fail)
-    if catalog_and_refs is None:
+    refs = _enumerate_core_audit_targets(project.project_root, _pass, _fail)
+    if refs is None:
         return
-    refs = catalog_and_refs
     if refs:
         targets = tuple(refs.values())
         _diagnostics(
