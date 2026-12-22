@@ -62,6 +62,8 @@ one specific Job. Jobs started by another Booley UI thread, another Codex
 conversation, or a nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not
 polled yet (up to ten, then a count of the rest; input prompts carry none).
+Calls the Developer Agent makes back to back share one inline wait, so a turn
+with several calls still answers within about four minutes.
 
 ### Resource use
 
