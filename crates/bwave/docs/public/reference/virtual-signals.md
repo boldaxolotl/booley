@@ -64,9 +64,8 @@ signal_ref := name
 ```
 
 `*signame` references a stored signal (matching by suffix
-or glob; a full name matches only that signal, see
-`reference/patterns`) or an earlier Virtual Signal definition
-(matching its exact name).
+or glob) or an earlier Virtual Signal definition (matching
+its exact name).
 
 ## Bit slicing
 
