@@ -50,13 +50,11 @@ These read the store but don't surface raw signal values.
 | `docs` | Browse this corpus. `topics`, `search`, `show`. |
 | `skill` | Print the agent skill markdown. |
 
-## Booley wrapper
-
-The `bwave` installed with Booley wraps the native binary and adds:
+## Viewing
 
 | Command | One-line |
 |---|---|
-| `gui` | Build a scoped Waveform Viewer URL for Booley UI's preview panel. See `commands/gui`. |
+| `gui` | Build a scoped Waveform Viewer URL for Booley UI's preview panel. Runs Booley's Waveform Viewer helper. See `commands/gui`. |
 
 ## Shared global options
 

@@ -39,11 +39,7 @@ class McpTool(EndpointContext):
 
     A direct subclass implements ``_add_args`` and ``_run``; prefer
     ``BooleyFlow`` for a deterministic subprocess. Declare literal ``name`` and
-    ``description`` class attributes, and ``code_modifying = True`` if the
-    endpoint edits sources: the base then sets ``lines_added`` and
-    ``lines_removed`` on the returned ``McpToolResult``, counted from the
-    commits the run made. Temporary: Booley does not yet persist or show these
-    counts (#8122).
+    ``description`` class attributes.
     ``target_required`` defaults to ``False`` here and on ``Specialist``
     (``BooleyFlow`` sets it).
 

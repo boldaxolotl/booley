@@ -2,7 +2,7 @@
 
 import pytest
 
-from booley.bwave import cli as bwave
+from booley.bwave import gui_view
 
 
 def test_dollar_in_dump_name_is_single_quoted(tmp_path):
@@ -10,7 +10,7 @@ def test_dollar_in_dump_name_is_single_quoted(tmp_path):
     dump.write_bytes(b"")
 
     with pytest.raises(SystemExit) as exc:
-        bwave.resolve_gui_target(str(tmp_path))
+        gui_view.resolve_gui_target(str(tmp_path))
 
     message = str(exc.value)
     assert f"  bwave register '{dump}' --as ALIAS --build" in message

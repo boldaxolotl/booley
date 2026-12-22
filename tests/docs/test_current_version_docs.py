@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from booley.bwave import cli as bwave_cli
+from booley.bwave import gui_view
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
 from booley.flows.endpoint_cli import human_endpoint_parser
@@ -124,6 +125,7 @@ def cli_help() -> dict[str, str]:
         )
         rendered.update(parser_help(parser, f"booley {info.kind} {info.name}"))
     rendered.update(parser_help(bwave_cli._build_parser(), "bwave"))
+    rendered.update(parser_help(gui_view.build_parser(), "bwave gui"))
     rendered["bwave top help"] = bwave_cli._TOP_HELP_TEXT
     rendered["bwave query help"] = bwave_cli._QUERY_HELP_TEXT
     return rendered

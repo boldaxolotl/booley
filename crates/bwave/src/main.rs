@@ -19,6 +19,7 @@ use std::os::unix::fs::FileTypeExt;
 
 use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
+mod gui;
 mod markers;
 mod registered_trace;
 mod time_args;
@@ -74,6 +75,10 @@ enum Command {
     /// store's structural verdict.
     #[command(hide = true)]
     Inspect(InspectArgs),
+    /// Internal Dashboard engine command (not part of the public surface): the
+    /// next or previous change of one exact signal relative to a tick.
+    #[command(hide = true)]
+    Seek(SeekArgs),
     /// Snapshot all signals at a single time point
     #[command(long_about = include_str!("../docs/public/commands/value.md"))]
     Value(ValueArgs),
@@ -102,6 +107,9 @@ enum Command {
     /// Set, list, or delete named cycles on a session
     #[command(after_help = MARKERS_EXAMPLES)]
     Markers(MarkersArgs),
+    /// Build a scoped Waveform Viewer URL with Booley's Waveform Viewer helper
+    #[command(disable_help_flag = true)]
+    Gui(GuiArgs),
     /// Print the JSON Schema describing `--format json` envelopes
     Schema,
     /// Browse embedded narrative documentation
@@ -332,6 +340,17 @@ struct MarkersArgs {
     extra: Vec<String>,
 }
 
+#[derive(Args, Debug)]
+struct GuiArgs {
+    /// Arguments for the helper: `bwave gui --help` lists them
+    #[arg(
+        value_name = "ARGS",
+        trailing_var_arg = true,
+        allow_hyphen_values = true
+    )]
+    args: Vec<OsString>,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, ValueEnum)]
 enum BuildEngine {
     Serial,
@@ -405,6 +424,39 @@ struct WindowArgs {
     /// Number of columns the window's changes are thinned to
     #[arg(long, value_parser = positive_columns)]
     columns: usize,
+}
+
+#[derive(Clone, Copy, Debug, ValueEnum)]
+enum SeekDirection {
+    Next,
+    Previous,
+}
+
+#[derive(Args, Debug)]
+struct SeekArgs {
+    #[arg(value_name = "STORE_FILE")]
+    bwave: String,
+
+    /// Exact signal name, as `list` prints it. Append %d/%b/%h for radix.
+    #[arg(
+        short = 's',
+        long = "signal",
+        required = true,
+        value_name = "NAME[%RADIX]"
+    )]
+    signal: String,
+
+    /// Reference tick (Nt ticks or physical units); the answer is strictly after
+    /// or before it
+    #[arg(long, allow_hyphen_values = true, value_name = "TICK")]
+    from: String,
+
+    #[arg(long, value_enum)]
+    direction: SeekDirection,
+
+    /// `change` (any change, X and Z included) or a Verilog literal
+    #[arg(long = "match", value_name = "change|LITERAL")]
+    matching: String,
 }
 
 #[derive(Args, Debug)]
@@ -1370,16 +1422,59 @@ fn run_window(args: WindowArgs) {
     let (start, end) =
         bwave::window::resolve_window(&args.time, &cache).unwrap_or_else(|error| fail(error));
     let window = bwave::window::window_rows(&cache, &rows, start, end, args.columns as u64);
+    write_json_line(&window, "window");
+}
+
+/// Print `value` as one JSON line; a closed pipe is not an error.
+fn write_json_line(value: &impl serde::Serialize, what: &str) {
     let mut out = io::stdout().lock();
-    let written = serde_json::to_writer(&mut out, &window)
+    let written = serde_json::to_writer(&mut out, value)
         .map_err(io::Error::from)
         .and_then(|()| writeln!(out));
     if let Err(error) = written {
         if error.kind() != io::ErrorKind::BrokenPipe {
-            eprintln!("ERROR: cannot write the window: {error}");
+            eprintln!("ERROR: cannot write the {what}: {error}");
             process::exit(1);
         }
     }
+}
+
+fn run_seek(args: SeekArgs) {
+    require_bwave(&args.bwave, "bwave seek");
+    let fail = |error: String| -> ! {
+        eprintln!("ERROR: {error}");
+        process::exit(2);
+    };
+    let (name, radix) = parse_radix_or_exit(&args.signal);
+    let target = match TriggerMode::classify(&args.matching) {
+        TriggerMode::Change => bwave::seek::Target::Change,
+        TriggerMode::Literal => bwave::seek::Target::Value(normalize_value(&args.matching).0),
+        TriggerMode::Rising | TriggerMode::Falling => fail(format!(
+            "--match takes change or a Verilog literal, not '{}'",
+            args.matching
+        )),
+    };
+    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_without_probe);
+    if cache.signals.is_empty() {
+        fail(bwave::cache::no_signals_in_store_message().to_string());
+    }
+    let index = cache
+        .exact_signal(&name, "seek")
+        .unwrap_or_else(|error| fail(error));
+    let from = bwave::window::parse_tick(&args.from, &cache).unwrap_or_else(|error| fail(error));
+    let direction = match args.direction {
+        SeekDirection::Next => bwave::seek::Direction::Next,
+        SeekDirection::Previous => bwave::seek::Direction::Previous,
+    };
+    let answer = bwave::seek::seek(
+        &cache,
+        (index, radix),
+        from,
+        direction,
+        &target,
+        &args.matching,
+    );
+    write_json_line(&answer, "answer");
 }
 
 fn run_wave(args: WaveArgs) {
@@ -1914,7 +2009,7 @@ fn with_registered_trace(
     if alias.is_none() && !QUERY_SUBCOMMANDS.contains(&subcommand.as_str()) {
         let first_is_store = names_a_store(&subcommand, false)
             && !META_SUBCOMMANDS.contains(&subcommand.as_str())
-            && !["window", "help", "markers"].contains(&subcommand.as_str());
+            && !["window", "seek", "help", "markers"].contains(&subcommand.as_str());
         if first_is_store
             && token(&args, 2).is_some_and(|next| QUERY_SUBCOMMANDS.contains(&next.as_str()))
         {
@@ -1982,8 +2077,10 @@ impl Command {
             Self::Build(_)
             | Self::Register(_)
             | Self::Markers(_)
+            | Self::Gui(_)
             | Self::Window(_)
             | Self::Inspect(_)
+            | Self::Seek(_)
             | Self::Schema
             | Self::Docs(_)
             | Self::Skill => None,
@@ -2006,6 +2103,12 @@ fn cap_registered_limit(global: &mut GlobalOpts) {
 }
 
 fn main() {
+    // `gui` belongs to Booley's Waveform Viewer helper: hand it every argument unchanged,
+    // before any alias, `--grep`, or Marker rewriting can touch them.
+    let all_args: Vec<OsString> = std::env::args_os().collect();
+    if all_args.get(1).is_some_and(|first| first == "gui") {
+        gui::run(&all_args[2..]);
+    }
     let mut command = Cli::command();
     // Exactly the commands that call `text_format_only`; every other
     // command with `--format` keeps the default help (json is supported).
@@ -2037,6 +2140,7 @@ fn main() {
         Command::Wave(a) => run_wave(a),
         Command::Window(a) => run_window(a),
         Command::Inspect(a) => run_inspect(a),
+        Command::Seek(a) => run_seek(a),
         Command::Value(a) => run_value(a),
         Command::Find(a) => run_find(a, marker_bound),
         Command::Sample(a) => run_sample(a, marker_bound),
@@ -2047,6 +2151,8 @@ fn main() {
         Command::Stuck(a) => run_stuck(a),
         Command::Register(a) => trace_registration::run(&a.file, &a.alias, a.build),
         Command::Markers(a) => markers::run(&a.extra),
+        // `main` hands `gui` to the helper before clap parses it.
+        Command::Gui(_) => unreachable!("`gui` is handed to the helper before parsing"),
         Command::Schema => run_schema(),
         Command::Docs(a) => run_docs(a),
         Command::Skill => run_skill(),

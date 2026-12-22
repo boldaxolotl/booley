@@ -9,7 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.acceptance import publish_simulation_record_projections
-from booley.flows.sim.record import AcceptanceFacts, decode_simulation_projection
+from booley.flows.sim.record import decode_simulation_projection
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
 from booley.flows.test_runs import build_test_run, test_run_document
@@ -25,6 +25,14 @@ _RESET = build_test_run("reset", seed=1)
 
 def _outcome(tmp_path: Path, *runs):
     return _run_simulation_record(tmp_path, _hdl_plan(tmp_path, tuple((run,) for run in runs)))
+
+
+def _evidence_rows(outcome, **changes) -> list[dict]:
+    """The evidence rows of *outcome*, with *changes* applied to its fields first."""
+    outcome = replace(outcome, **changes)
+    return evidence_test_run_rows(
+        outcome.manifest, outcome.observations, manifest_sha256=outcome.manifest_sha256
+    )
 
 
 def _rows(*runs, classified=True) -> list[dict]:
@@ -45,16 +53,16 @@ def _rows(*runs, classified=True) -> list[dict]:
 
 def test_evidence_rows_are_the_recorded_test_runs_of_the_simulation_record(tmp_path: Path):
     outcome = _outcome(tmp_path, _RESET, _SOAK, _FAULT)
-    assert evidence_test_run_rows(outcome) == _rows(_RESET, _SOAK, _FAULT)
+    assert _evidence_rows(outcome) == _rows(_RESET, _SOAK, _FAULT)
 
 
-def test_evidence_rows_refuse_a_manifest_the_facts_do_not_name(tmp_path: Path):
+def test_evidence_rows_refuse_a_manifest_the_outcome_does_not_name(tmp_path: Path):
     outcome = _outcome(tmp_path, _RESET)
     (tmp_path / "other").mkdir()
     other = _hdl_plan(tmp_path / "other", ((_SOAK,),))
-    assert evidence_test_run_rows(outcome) == _rows(_RESET)
-    with pytest.raises(SimulationRecordIntegrityError, match="not the one its acceptance"):
-        evidence_test_run_rows(replace(outcome, manifest=other.manifest))
+    assert _evidence_rows(outcome) == _rows(_RESET)
+    with pytest.raises(SimulationRecordIntegrityError, match="not the one its outcome names"):
+        _evidence_rows(outcome, manifest=other.manifest)
 
 
 def _v3_document(tmp_path: Path) -> dict:
@@ -84,13 +92,11 @@ def test_projection_v3_refuses_an_inexact_test_run_row(tmp_path: Path, alter, me
 
 def test_evidence_rows_refuse_an_observation_whose_fingerprint_is_not_recorded(tmp_path: Path):
     outcome = _outcome(tmp_path, _RESET)
-    document = dict(outcome.acceptance_facts.document)
-    document["observations"] = [
-        {**observation, "test_run_fingerprint": "sha256:" + "0" * 64}
-        for observation in document["observations"]
-    ]
-    forged = replace(outcome, acceptance_facts=AcceptanceFacts(document))
+    forged = tuple(
+        replace(observation, test_run_fingerprint="sha256:" + "0" * 64)
+        for observation in outcome.observations
+    )
     with pytest.raises(
         SimulationRecordIntegrityError, match="no recorded Test Run with its fingerprint"
     ):
-        evidence_test_run_rows(forged)
+        _evidence_rows(outcome, observations=forged)
