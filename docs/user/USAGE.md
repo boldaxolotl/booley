@@ -285,10 +285,15 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
+- **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
+  `M2`, and so on. Drag a marker's flag above the waves to move it, or
+  right-click the flag and choose **Remove Marker**. With the cursor placed,
+  the bar under the waves shows each marker's time from the cursor; hover
+  one for the exact tick difference.
 - **Add or remove signals:** click a signal in the **Signals** panel.
-- **Share the view:** after any zoom, pan, cursor, or signal change, **View
-  changed** in the header opens the view as it is now; the copy button beside
-  it copies its link to share.
+- **Share the view:** after any zoom, pan, cursor, marker, or signal change,
+  **View changed** in the header opens the view as it is now; the copy button
+  beside it copies its link to share.
 - **Remove rows:** click a row name to select it (`Shift`-click for a range,
   `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
   `Backspace`, or right-click and choose **Remove**. `Escape` clears the

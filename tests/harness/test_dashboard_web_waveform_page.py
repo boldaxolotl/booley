@@ -578,6 +578,22 @@ def test_drawing_data_covers_groups_colors_markers_bracket_and_cursor(world, tmp
         ("boot", "20", 100),
         ("sync", "20", 100),
     ]
+    assert d["markerTimes"] == [
+        {"name": "boot", "text": "boot -0.30 ns", "title": "-30 ticks (-300ps)"},
+        {"name": "sync", "text": "sync -0.30 ns", "title": "-30 ticks (-300ps)"},
+        {"name": "late", "text": "late +1.00 ns", "title": "+100 ticks (+1000ps)"},
+    ]
+    (flag,) = d["flags"]
+    first, second = flag["parts"]
+    assert (flag["tick"], flag["label"], flag["x"]) == ("20", "boot, sync", 100)
+    assert [first["index"], first["name"], second["index"], second["name"]] == [
+        0,
+        "boot",
+        1,
+        "sync",
+    ]
+    assert (first["x0"], first["x1"], second["x1"]) == (flag["x0"], second["x0"], flag["x1"])
+    assert flag["x0"] < 100 < flag["x1"] and flag["x1"] - flag["x0"] == 74
     assert d["bracket"] == {
         "start": "40",
         "end": "120",
@@ -1893,6 +1909,10 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
             "Delete", "Backspace", "Escape", "?",
         }  # fmt: skip
         assert any("gesture" in e for e in shortcuts)
+        gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
+        assert gestures["Shift-click the waveform"] == "Place a marker"
+        assert gestures["Drag a marker flag"] == "Move the marker"
+        assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
         echo = _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
@@ -1921,6 +1941,133 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
     for view in views[5:]:
         assert view["keyPrevented"] is False and view["fetchCount"] == fetched + 1
         assert view["help"]["hidden"] is True and _picked(view) == "10000"
+
+
+def _marker_scenario(world: Any, markers: str, steps: list[Any], **routes: Any) -> dict[str, Any]:
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    url = f"/waveform?worktree={world.wt}&trace={wf._named(world.wt)}&row=tb.clk%25b&ticks=0:100"
+    return {
+        "mode": "page",
+        "url": url + markers,
+        "width": 400,
+        "steps": steps,
+        "routes": {
+            "/api/waveform/info": [_ok(info)],
+            "/api/waveform/window": [_ok(_win_range(0, 1), echoTicks=True)],
+            **routes,
+        },
+    }
+
+
+def _marker_times(view: dict[str, Any]) -> list[str]:
+    return [t["text"] for t in view["markerTimes"]]
+
+
+def _count(out: dict[str, Any], path: str) -> int:
+    return sum(1 for f in out["fetches"] if urlsplit(f["url"]).path == path)
+
+
+def test_shift_click_places_markers_named_around_existing_ones_and_times_them_from_the_cursor(
+    world, tmp_path
+):
+    win, point = "/api/waveform/window", "/api/waveform/point"
+    shift = {"x": 100, "y": 60, "shiftKey": True}
+    steps: list[Any] = [
+        {"clickCanvas": shift},
+        {"clickCanvas": {"x": 320, "y": 60, "shiftKey": True}},
+        {"clickCanvas": {"x": 200, "y": 60}},
+        {"holdNext": win},
+        {"drag": {"fromX": 200, "fromY": 60, "toX": 0}},
+        {"clickCanvas": {"x": 40, "y": 60, "shiftKey": True}},
+        {"release": win},
+    ]
+    scenario = _marker_scenario(
+        world,
+        "&cursor=40&marker=M1:30&marker=M3:60",
+        steps,
+        **{point: [_ok(_picker_point([("tb.clk", 1, "1")], tick=50))]},
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    views = out["views"]
+    first = views[0]
+    assert _marker_times(first) == ["M1 -10 ns", "M3 +20 ns"]
+    assert [t["title"] for t in first["markerTimes"]] == ["-10 ticks (-10ns)", "+20 ticks (+20ns)"]
+    assert first["cursorText"] == "Cursor: 40 ns"
+    # Shift-click names the lowest unused M<n>, and a Marker edit asks for no data.
+    assert _marker_times(views[1]) == ["M1 -10 ns", "M3 +20 ns", "M2 -15 ns"]
+    assert _marker_times(views[2]) == ["M1 -10 ns", "M3 +20 ns", "M2 -15 ns", "M4 +40 ns"]
+    assert views[2]["fetchCount"] == first["fetchCount"] and views[2]["values"] == first["values"]
+    assert views[2]["cursorText"] == "Cursor: 40 ns" and views[2]["linkBarHidden"] is True
+    # A plain click still places the Cursor and adds no Marker.
+    assert _marker_times(views[3]) == ["M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns"]
+    assert views[3]["cursorText"] == "Cursor: 50 ns"
+    assert views[3]["fetchCount"] == views[2]["fetchCount"] + 1
+    # A plain drag still pans; a Marker placed while its window is in flight survives the answer.
+    assert views[5]["fetchCount"] == views[3]["fetchCount"] + 1
+    assert views[5]["range"] == views[3]["range"] == "0 ns \u2013 100 ns"
+    assert _marker_times(views[6])[-1] == "M5 -40 ns" and views[6]["range"] == views[5]["range"]
+    assert views[7]["range"] == "50 ns \u2013 150 ns"
+    assert _marker_times(views[7]) == [
+        "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 -40 ns"
+    ]  # fmt: skip
+    assert views[6]["fetchCount"] == views[5]["fetchCount"] and _count(out, point) == 1
+
+
+def test_marker_flags_move_and_remove_each_marker_and_the_link_reopens_them(world, tmp_path):
+    steps: list[Any] = [
+        {"clickCanvas": {"x": 160, "y": 60}},  # 1
+        {"contextCanvas": {"x": 5, "y": 10}},  # 2
+        {"clickMenuItem": "Remove Marker a"},  # 3
+        {"contextCanvas": {"x": 120, "y": 10}},  # 4
+        {"clickEmpty": True},  # 5
+        {"drag": {"fromX": 140, "fromY": 10, "toX": 200, "moves": [150, 200]}},  # 6
+        {"contextCanvas": {"x": 120, "y": 10}},  # 7
+        {"clickMenuItem": "Remove Marker boot"},  # 8
+        {"drag": {"fromX": 200, "fromY": 10, "toX": 240, "loseCapture": True}},  # 9
+        {"clickCanvas": {"x": 100, "y": 60, "shiftKey": True}},  # 10
+        {"advance": 300},  # 11
+    ]
+    scenario = _marker_scenario(
+        world,
+        "&marker=a:0&marker=b:1&marker=boot:30&marker=sync:30",
+        steps,
+        **{
+            "/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "1")], tick=40))],
+            _LINK_PATH: [_ok({"url": "/waveform?x=1", "record": None})],
+        },
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+        posts = _link_posts(out)
+        assert len(posts) == 1, "Marker edits must request one updated link"
+        body = posts[0][1]
+        served = wf._link(client, world.wt, body).json()["url"]
+    v = out["views"]
+    assert v[0]["markerTimes"] == []  # no Cursor, no times
+    assert _marker_times(v[1]) == ["a -40 ns", "b -39 ns", "boot -10 ns", "sync -10 ns"]
+    # Flags of ticks 0 and 1 overlap: the menu lists both, and removing one keeps the other.
+    assert v[2]["markerMenu"] == {"hidden": False, "items": ["Remove Marker a", "Remove Marker b"]}
+    assert v[3]["markerMenu"]["hidden"] is True
+    assert _marker_times(v[3]) == ["b -39 ns", "boot -10 ns", "sync -10 ns"]
+    # Markers sharing a tick are removable one by one.
+    assert v[4]["markerMenu"]["items"] == ["Remove Marker boot", "Remove Marker sync"]
+    assert v[4]["markerMenu"]["hidden"] is False and v[5]["markerMenu"]["hidden"] is True
+    # Dragging a name off a shared flag moves only that Marker and pans nothing.
+    assert _marker_times(v[6]) == ["b -39 ns", "boot -10 ns", "sync +10 ns"]
+    assert v[6]["fetchCount"] == v[5]["fetchCount"] and v[6]["range"] == v[5]["range"]
+    assert v[7]["markerMenu"]["items"] == ["Remove Marker boot"]
+    assert _marker_times(v[8]) == ["b -39 ns", "sync +10 ns"]
+    assert v[8]["markerMenu"]["hidden"] is True
+    assert _marker_times(v[9]) == ["b -39 ns", "sync +20 ns"]  # losing capture keeps the move
+    assert _marker_times(v[10]) == ["b -39 ns", "sync +20 ns", "M1 -15 ns"]
+    assert _count(out, "/api/waveform/window") == 1 and _count(out, "/api/waveform/point") == 1
+    marks = [(m["name"], m["tick"]) for m in body["markers"]]
+    assert marks == [("b", "1"), ("sync", "60"), ("M1", "25")] and body["cursor"] == "40"
+    assert (body["start"], body["end"]) == ("0", "100")
+    query = parse_qs(urlsplit(served).query)
+    assert query["marker"] == ["b:1", "sync:60", "M1:25"] and query["cursor"] == ["40"]
+    assert out["url"].endswith("&marker=a:0&marker=b:1&marker=boot:30&marker=sync:30")
 
 
 def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row(world, tmp_path):
