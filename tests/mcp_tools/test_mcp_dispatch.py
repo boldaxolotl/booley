@@ -34,6 +34,7 @@ from booley.mcp.flow_adapter import flow_schema
 from booley.mcp.job_lifecycle import JobPoll
 from booley.mcp.registry import discover_mcp_tools
 from booley.mcp.report_encoding import ReportEncoder
+from booley.mcp.wait_chain import CHAIN_GAP_SECONDS
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.booley_checkouts_support import isolate_git, main_project, snapshot
@@ -1028,6 +1029,7 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
         assert store.refresh(waiter).state == job_slots.HOLDING
         second = _text(await _poll(app, run_id))
         release.set()
+        await asyncio.sleep(CHAIN_GAP_SECONDS + 0.2)  # the earlier calls' shared wait is spent
         return run_id, handoff, first, second, _text(await _poll(app, run_id, hang_guard_s()))
 
     run_id, handoff, first, second, done = asyncio.run(scenario())
