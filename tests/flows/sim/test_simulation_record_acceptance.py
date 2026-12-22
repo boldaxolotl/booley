@@ -11,7 +11,6 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim.acceptance import publish_simulation_record_projections
-from booley.flows.sim.record import AcceptanceFacts
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.flows.sim.record.coordinator import (
     NewSimulationRecordRunRequest,
@@ -24,118 +23,6 @@ from tests.flows.sim.simulation_record_test_support import (
     _manifest_for,
     _NoEdaExecutor,
 )
-
-
-def _v2_facts_with_coverage_and_cycle_baseline() -> dict[str, object]:
-    """v2 facts as built by the coordinator, with Coverage and Cycle Count baseline."""
-    simulation_record_id = "12345678-1234-4234-9234-123456789abc"
-    baseline_id = "12345678-1234-4234-9234-123456789abd"
-    attempt_id = "87654321-4321-4432-a234-cba987654321"
-    work_item_id = "item:0000:0123456789abcdef"
-    target = {
-        "vlnv": "acme:demo:counter:1.0",
-        "name": "sim_counter",
-        "selector": "sim_counter",
-        "project_identity": "project",
-        "revision": "abc",
-        "role": "candidate",
-        "display_name": "sim_counter",
-    }
-
-    def evidence(path: str, kind: str, owner: str, sha: str, size: int) -> dict[str, object]:
-        return {
-            "path_base": "origin_invocation",
-            "path": path,
-            "bytes": size,
-            "sha256": "sha256:" + sha,
-            "kind": kind,
-            "owner": owner,
-        }
-
-    return {
-        "$schema": "booley.simulation-acceptance-facts/v2",
-        "campaign_id": simulation_record_id,
-        "manifest_sha256": "sha256:" + "a" * 64,
-        "origin": {"execution_id": "", "invocation_id": 12},
-        "target": target,
-        "required_suite": {
-            "names": ["reset"],
-            "default_invocation": False,
-            "source_sha256": "sha256:" + "b" * 64,
-        },
-        "prerequisites": [
-            {
-                "role": "cycle_count_baseline",
-                "manifest": evidence(
-                    "baseline/manifest.json",
-                    "simulation_campaign_manifest",
-                    baseline_id,
-                    "4" * 64,
-                    10,
-                ),
-                "campaign_id": baseline_id,
-                "target": target | {"role": "cycle_count_baseline"},
-                "work_item_id": work_item_id,
-                "result": evidence(
-                    "baseline/result.json", "simulation_result", attempt_id, "4" * 64, 10
-                ),
-                "cycle_observation": {
-                    "test": "reset",
-                    "cycle_count": 1200,
-                    "unit": "cycles",
-                    "test_run": "reset@1",
-                    "test_run_fingerprint": "sha256:" + "5" * 64,
-                },
-            }
-        ],
-        "consumed_results": [],
-        "observations": [],
-        "coverage_reference": {
-            "reference": evidence(
-                "targets/sim_counter/coverage.json",
-                "coverage_campaign_reference",
-                simulation_record_id,
-                "36bef548ff917c687c66ecc28a01417429b7631c785dfd1397a1b714a757dfa2",
-                851,
-            ),
-            "document": {
-                "$schema": "booley.coverage-record-reference/v1",
-                "coverage_record": {
-                    "bytes": 5386,
-                    "coverage_record_id": "campaign:sim_counter:2026-09-01T10:30:00Z",
-                    "path": "record/work-items/0001-0123456789abcdef/attempts/"
-                    f"0001-{attempt_id}/coverage-record/coverage.json",
-                    "path_base": "origin_target",
-                    "schema": "booley.coverage-record/v1",
-                    "sha256": "sha256:"
-                    "27bf29435ca78e6e4020cbaecd5915b9bb126c99093329f418e02a64e4745437",
-                },
-                "origin_invocation_id": 12,
-                "producer_invocation_id": 19,
-                "simulation_attempt_id": attempt_id,
-                "simulation_record_id": simulation_record_id,
-                "simulation_manifest_sha256": "sha256:" + "a" * 64,
-                "simulation_work_item_id": work_item_id,
-                "target": {
-                    "identity": "acme:demo:counter:1.0#sim_counter",
-                    "selector": "sim_counter",
-                },
-            },
-        },
-    }
-
-
-def test_acceptance_facts_hold_the_built_document_without_decoding() -> None:
-    """Facts keep the coordinator's bytes and digest: the persisted format."""
-    facts = AcceptanceFacts(_v2_facts_with_coverage_and_cycle_baseline())
-    raw = facts.canonical_bytes()
-    digest = facts.sha256
-
-    # Pinned from #2991 (base commit), re-pinned for the Record paths of #3685 and the Coverage Record names of #3688.
-    assert hashlib.sha256(raw).hexdigest() == (
-        "673e3f58cc435bafd241831f96d5056142721a0b7a26bd27d1be031868983a00"
-    )
-    assert digest == "sha256:82777c907f41c2966c91f1e426c7d5b0efff39d67b431ffd8b91ceaa813994b9"
 
 
 def _one_item_outcome(tmp_path: Path):
@@ -159,8 +46,7 @@ def test_acceptance_result_reference_hashes_exact_stored_bytes(tmp_path: Path) -
     from booley.flows.sim.record.codec import canonical_json_bytes
 
     outcome, invocation = _one_item_outcome(tmp_path)
-    consumed = outcome.acceptance_facts.document["consumed_results"]
-    entry = consumed[0]  # type: ignore[index]
+    entry = outcome.consumed_results[0]
     reference = entry["result"]  # type: ignore[index]
     assert reference["path"] == "targets/sim/simulation.json"  # type: ignore[index]
     checkpoint = recover_simulation_checkpoint(invocation / "targets/sim/simulation.json")
@@ -196,10 +82,23 @@ def test_public_simulation_record_outcome_replays_exact_projection(
     assert not (tmp_path / "logs").exists()
 
 
-def test_simulation_record_projection_error_tail_rejects_malformed_detail(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param({"detail": []}, "detail", id="detail"),
+        pytest.param({"assertion_count": True}, "assertion_count", id="assertion_count"),
+    ],
+)
+def test_simulation_record_projection_rejects_a_malformed_observation(
+    tmp_path: Path, change: dict[str, object], message: str
+) -> None:
+    from booley.flows.sim.record.observation import SimulationRecordObservation
+
     outcome, _invocation = _one_item_outcome(tmp_path)
-    malformed_observation = dict(outcome.observations[0], detail=[])
+    malformed_observation = SimulationRecordObservation.from_fact(
+        dict(outcome.observations[0].document, **change)
+    )
     malformed = replace(outcome, observations=(malformed_observation,))
 
-    with pytest.raises(SimulationRecordIntegrityError, match="detail"):
+    with pytest.raises(SimulationRecordIntegrityError, match=message):
         publish_simulation_record_projections((malformed,))

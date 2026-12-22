@@ -1,6 +1,6 @@
 """Per-Test-Run rows of one Simulation Record, for reports (ADR 0072).
 
-A record's acceptance facts name the Test Run of every observation, and its
+A record's observations name the Test Run of every observation, and its
 manifest records what each Test Run is: Test Variant, seed, declared
 arguments and environment. This module joins the two into one row per Test
 Run and renders the report lines, including the command that reruns a failed
@@ -12,8 +12,7 @@ with the command that reruns its whole batch.
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from pathlib import Path
-from typing import Protocol, cast
+from typing import cast
 
 from booley.flows.test_runs import (
     TestRun,
@@ -25,9 +24,16 @@ from booley.flows.test_runs import (
 )
 
 from .codec import SimulationRecordIntegrityError
-from .model import SimulationRecordManifest
+from .model import (
+    AssertionObservation,
+    ExecutionObservation,
+    FailureClass,
+    FunctionalObservation,
+    SimulationRecordManifest,
+)
+from .observation import SimulationRecordObservation
 from .planning import manifest_digest
-from .test_run_files import TestRunFiles, simulation_record_test_run_files
+from .test_run_files import TestRunFiles
 
 __all__ = [
     "PATH_ROW_LIMIT",
@@ -53,14 +59,6 @@ ROW_LIMIT = 32
 #: card's head out of the tail an MCP client keeps. ``simulation.json`` carries
 #: the paths of every Test Run.
 PATH_ROW_LIMIT = 8
-
-
-class _Outcome(Protocol):
-    @property
-    def manifest(self) -> SimulationRecordManifest: ...
-
-    @property
-    def observations(self) -> tuple[Mapping[str, object], ...]: ...
 
 
 #: How a Test Run ended, in report rows: the one vocabulary, with its wording.
@@ -102,19 +100,15 @@ def _is_coverage_manifest(manifest: SimulationRecordManifest) -> bool:
     return workload["coverage"] is True
 
 
-def observation_grade(observation: Mapping[str, object], *, coverage: bool = False) -> str:
+def observation_grade(observation: SimulationRecordObservation, *, coverage: bool = False) -> str:
     """Grade a record observation."""
     return test_run_grade(
-        passed=(
-            observation["execution"] == "completed"
-            and observation["functional"] == "pass"
-            and observation["assertions"] != "dirty"
-        ),
+        passed=observation.passed,
         infrastructure=(
-            observation["failure_class"] == "infrastructure"
-            or (coverage and observation["execution"] == "blocked_by_build")
+            observation.failure_class is FailureClass.INFRASTRUCTURE
+            or (coverage and observation.execution is ExecutionObservation.BLOCKED_BY_BUILD)
         ),
-        inconclusive=observation["functional"] == "inconclusive",
+        inconclusive=observation.functional is FunctionalObservation.INCONCLUSIVE,
     )
 
 
@@ -142,7 +136,7 @@ def _manifest_test_runs(manifest: SimulationRecordManifest) -> dict[tuple[object
 
 
 def _resolve_observation(
-    observation: Mapping[str, object], recorded: Mapping[tuple[object, str], TestRun]
+    observation: SimulationRecordObservation, recorded: Mapping[tuple[object, str], TestRun]
 ) -> tuple[TestRun | None, TestRun | None]:
     """The Test Run an observation names, and the batch it was discovered in.
 
@@ -151,33 +145,34 @@ def _resolve_observation(
     record); it is ``None`` for a recorded run and for the unnamed invocation's
     own result.
     """
-    name = cast(str, observation["test_run"])
-    item = observation["work_item_id"]
-    run = recorded.get((item, name))
+    item = observation.work_item_id
+    run = recorded.get((item, observation.test_run))
     if run is not None:
         return run, None
     unnamed = recorded.get((item, ""))
-    test = observation["test"]
+    test = observation.test
     if unnamed is None or not isinstance(test, str):
         return None, None
-    selector = cast(Mapping[str, object], observation["target"])["selector"]
+    selector = cast(Mapping[str, object], observation.document["target"])["selector"]
     discovered = discovered_test_run(test, unnamed, target=cast(str, selector))
     return discovered, (None if discovered is unnamed else unnamed)
 
 
 def _observed_run(
-    observation: Mapping[str, object], recorded: Mapping[tuple[object, str], TestRun]
+    observation: SimulationRecordObservation, recorded: Mapping[tuple[object, str], TestRun]
 ) -> TestRun | None:
     """The Test Run an observation names, as the manifest recorded it."""
     return _resolve_observation(observation, recorded)[0]
 
 
-def _observed_rows(outcome: _Outcome) -> list[tuple[dict[str, object], int]]:
+def _observed_rows(
+    manifest: SimulationRecordManifest, observations: Sequence[SimulationRecordObservation]
+) -> list[tuple[dict[str, object], int]]:
     """Each observed Test Run's row with the index of its observation."""
-    recorded = _recorded_test_runs(outcome.manifest)
-    coverage = _is_coverage_manifest(outcome.manifest)
+    recorded = _recorded_test_runs(manifest)
+    coverage = _is_coverage_manifest(manifest)
     rows: list[tuple[dict[str, object], int]] = []
-    for index, observation in enumerate(outcome.observations):
+    for index, observation in enumerate(observations):
         run = _observed_run(observation, recorded)
         if run is not None:
             rows.append(
@@ -186,52 +181,70 @@ def _observed_rows(outcome: _Outcome) -> list[tuple[dict[str, object], int]]:
     return rows
 
 
-def simulation_record_test_run_rows(outcome: _Outcome) -> list[dict[str, object]]:
+def simulation_record_test_run_rows(
+    manifest: SimulationRecordManifest, observations: Sequence[SimulationRecordObservation]
+) -> list[dict[str, object]]:
     """One row per observed Test Run: what it is, and how it ended.
 
     Each row holds the recorded ``name``, ``test``, ``variant``, ``seed``,
     ``args``, ``env`` and ``fingerprint`` plus ``grade``. A record whose
     manifest holds an invalid Test Run has no rows.
     """
-    return [row for row, _ in _observed_rows(outcome)]
+    return [row for row, _ in _observed_rows(manifest, observations)]
 
 
-def simulation_record_test_run_files_by_row(outcome: _EvidenceOutcome) -> tuple[TestRunFiles, ...]:
-    """The evidence files of each row of :func:`simulation_record_test_run_rows`, in its order."""
-    files = simulation_record_test_run_files(outcome)
-    return tuple(files[index] for _, index in _observed_rows(outcome))
+def simulation_record_test_run_files_by_row(
+    manifest: SimulationRecordManifest,
+    observations: Sequence[SimulationRecordObservation],
+    files: Sequence[TestRunFiles],
+) -> tuple[TestRunFiles, ...]:
+    """The files of each row of :func:`simulation_record_test_run_rows`, in its order.
+
+    *files* aligns with *observations*, as ``simulation_record_test_run_files`` returns it.
+    """
+    return tuple(files[index] for _, index in _observed_rows(manifest, observations))
 
 
 def simulation_record_test_run_lines(
-    selector: str, outcome: _EvidenceOutcome, *, default_seed: int | None
+    selector: str,
+    manifest: SimulationRecordManifest,
+    observations: Sequence[SimulationRecordObservation],
+    evidence: Sequence[TestRunFiles],
+    *,
+    default_seed: int | None,
 ) -> list[str]:
-    """The report lines of *outcome*'s Test Runs, per :func:`informative_test_run_lines`.
+    """The report lines of a record's Test Runs, per :func:`informative_test_run_lines`.
+
+    *evidence* aligns with *observations*.
 
     A failed Test that the unfiltered batch discovered is answered with the
     command that reruns the batch, since it has no registered Test to select.
     """
-    recorded = _recorded_test_runs(outcome.manifest)
-    coverage = _is_coverage_manifest(outcome.manifest)
-    evidence = simulation_record_test_run_files(outcome)
+    recorded = _recorded_test_runs(manifest)
+    coverage = _is_coverage_manifest(manifest)
     rows: list[dict[str, object]] = []
     files: list[TestRunFiles] = []
     batches: dict[str, TestRun] = {}
-    executions: list[object] = []
+    executions: list[ExecutionObservation] = []
     never_ran_indices: set[int] = set()
-    for index, observation in enumerate(outcome.observations):
+    for index, observation in enumerate(observations):
         run, batch = _resolve_observation(observation, recorded)
         if run is None:
             continue
         row_index = len(rows)
-        execution = observation["execution"]
+        execution = observation.execution
         executions.append(execution)
-        if execution in {"blocked_by_build", "not_run"}:
+        if execution in {ExecutionObservation.BLOCKED_BY_BUILD, ExecutionObservation.NOT_RUN}:
             never_ran_indices.add(row_index)
         rows.append(test_run_row(run, observation_grade(observation, coverage=coverage)))
         files.append(evidence[index])
         if batch is not None:
             batches[run.name] = batch
-    if coverage and rows and all(execution == "blocked_by_build" for execution in executions):
+    if (
+        coverage
+        and rows
+        and all(execution is ExecutionObservation.BLOCKED_BY_BUILD for execution in executions)
+    ):
         return [f"  Test Runs: {len(rows)} (not run — coverage-instrumented build failed)"]
     return _informative_test_run_lines(
         selector,
@@ -244,45 +257,34 @@ def simulation_record_test_run_lines(
     )
 
 
-class _EvidenceOutcome(_Outcome, Protocol):
-    @property
-    def target_root(self) -> Path | None: ...
-
-    @property
-    def acceptance_facts(self) -> _Facts: ...
-
-
-class _Facts(Protocol):
-    @property
-    def document(self) -> Mapping[str, object]: ...
-
-
-def evidence_test_run_rows(outcome: _EvidenceOutcome) -> list[dict[str, object]]:
+def evidence_test_run_rows(
+    manifest: SimulationRecordManifest,
+    observations: Sequence[SimulationRecordObservation],
+    *,
+    manifest_sha256: str,
+) -> list[dict[str, object]]:
     """The rows of :func:`simulation_record_test_run_rows`, authenticated for evidence.
 
     A record that later matches evidence on a Test Run's ``name`` and
     ``fingerprint`` must not take them from a manifest that is not the record's.
-    The outcome's manifest must be the one the acceptance facts name by digest,
+    The manifest must be the one the outcome names by digest (*manifest_sha256*),
     and every row must carry the fingerprint its observation recorded.
 
     Raises :class:`SimulationRecordIntegrityError` when the manifest is not the
     record's, or when an observation has no recorded Test Run with its
     fingerprint.
     """
-    facts = outcome.acceptance_facts.document
-    observations = cast(tuple[Mapping[str, object], ...], facts["observations"])
-    manifest = outcome.manifest
-    if manifest_digest(manifest) != facts["manifest_sha256"]:
+    if manifest_digest(manifest) != manifest_sha256:
         raise SimulationRecordIntegrityError(
-            "Simulation Record manifest is not the one its acceptance facts name"
+            "Simulation Record manifest is not the one its outcome names"
         )
     return observation_test_run_rows(manifest, observations)
 
 
 def observation_test_run_rows(
-    manifest: SimulationRecordManifest, observations: Sequence[Mapping[str, object]]
+    manifest: SimulationRecordManifest, observations: Sequence[SimulationRecordObservation]
 ) -> list[dict[str, object]]:
-    """One row per observation fact, from the Test Runs the authenticated *manifest* records.
+    """One row per observation, from the Test Runs the authenticated *manifest* records.
 
     Raises :class:`SimulationRecordIntegrityError` when an observation has no
     recorded Test Run with the fingerprint it bound.
@@ -292,20 +294,23 @@ def observation_test_run_rows(
     rows: list[dict[str, object]] = []
     for observation in observations:
         run = _observed_run(observation, recorded)
-        if run is None or run.fingerprint != observation["test_run_fingerprint"]:
+        if run is None or run.fingerprint != observation.test_run_fingerprint:
             raise SimulationRecordIntegrityError(
-                f"observation of Test Run {observation['test_run']!r} has no recorded "
+                f"observation of Test Run {observation.test_run!r} has no recorded "
                 "Test Run with its fingerprint in the Simulation Record manifest"
             )
         row = test_run_row(run, observation_grade(observation, coverage=coverage))
         if row["grade"] == "fail":
             row["functional_failure"] = (
-                observation["execution"] == "completed"
-                and observation["failure_class"] != "infrastructure"
-                and (observation["functional"] == "fail" or observation["assertions"] == "dirty")
+                observation.execution is ExecutionObservation.COMPLETED
+                and observation.failure_class is not FailureClass.INFRASTRUCTURE
+                and (
+                    observation.functional is FunctionalObservation.FAIL
+                    or observation.assertions is AssertionObservation.DIRTY
+                )
             )
             if not row["functional_failure"]:
-                row["failure_execution"] = observation["execution"]
+                row["failure_execution"] = observation.execution.value
         rows.append(row)
     return rows
 
