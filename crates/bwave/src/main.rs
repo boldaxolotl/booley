@@ -21,6 +21,7 @@ use clap::{Args, CommandFactory, FromArgMatches, Parser, Subcommand, ValueEnum};
 
 mod markers;
 mod registered_trace;
+mod trace_discovery;
 mod trace_registration;
 
 use bwave::cache::{
@@ -91,7 +92,7 @@ enum Command {
     /// Find signals stuck at a constant value
     #[command(long_about = include_str!("../docs/public/commands/stuck.md"))]
     Stuck(StuckArgs),
-    /// Register a trace file under an alias as a session
+    /// Register a trace file or sim directory under an alias as a session
     Register(RegisterArgs),
     /// Set, list, or delete named cycles on a session
     #[command(after_help = MARKERS_EXAMPLES)]
@@ -276,8 +277,8 @@ struct BuildArgs {
 
 #[derive(Args, Debug)]
 struct RegisterArgs {
-    /// Trace file: a built .fst store, or a .vcd with --build
-    #[arg(value_name = "FILE")]
+    /// A built .fst store, a .vcd with --build, or a sim directory
+    #[arg(value_name = "PATH")]
     file: String,
 
     /// Alias for @ALIAS in queries
@@ -749,21 +750,17 @@ fn build_bwave_from_reader(
     chunk_bytes: Option<usize>,
     section_bytes: Option<usize>,
     fifo_descriptor: Option<i32>,
-) {
+) -> Result<(), BuildFailure> {
     let out = Path::new(output_path);
     let header = match try_parse_header(reader) {
         Ok(header) => header,
-        Err(error) => {
-            eprintln!("ERROR: {error}");
-            process::exit(1);
-        }
+        Err(error) => return Err(BuildFailure::new(1, format!("ERROR: {error}"))),
     };
     if engine == BuildEngine::Parallel {
         if let Some(descriptor) = fifo_descriptor {
-            make_descriptor_nonblocking(descriptor).unwrap_or_else(|e| {
-                eprintln!("ERROR: cannot configure FIFO input: {e}");
-                process::exit(1);
-            });
+            make_descriptor_nonblocking(descriptor).map_err(|e| {
+                BuildFailure::new(1, format!("ERROR: cannot configure FIFO input: {e}"))
+            })?;
         }
     }
     // Refuse to build an unqueryable store. A VCD that declares no signals
@@ -772,25 +769,27 @@ fn build_bwave_from_reader(
     // for a --scope that filters everything out. Exit 2: caller-input
     // class, matching the query-side empty-store gate.
     if header.signals.is_empty() {
-        eprintln!(
+        return Err(BuildFailure::new(
+            2,
             "ERROR: input VCD declares no signals — refusing to build a \
              header-only (unqueryable) store. The classic producer is a \
              Verilator sim traced via the auto-generated --main, which opens \
              the dump and writes only the header; trace via a custom C++ \
-             --exe main instead."
-        );
-        process::exit(2);
+             --exe main instead.",
+        ));
     }
     if let Some(s) = scope {
         if bwave::signal::signals_in_scope(&header.signals, s).is_empty() {
-            eprintln!(
-                "ERROR: --scope '{}' matches none of the {} signal(s) in the \
-                 input VCD — refusing to build an empty store. Drop --scope, \
-                 or check the hierarchy with `bwave build` + `bwave list`.",
-                s,
-                header.signals.len()
-            );
-            process::exit(2);
+            return Err(BuildFailure::new(
+                2,
+                format!(
+                    "ERROR: --scope '{}' matches none of the {} signal(s) in the \
+                     input VCD — refusing to build an empty store. Drop --scope, \
+                     or check the hierarchy with `bwave build` + `bwave list`.",
+                    s,
+                    header.signals.len()
+                ),
+            ));
         }
     }
     // Heartbeat sidecar so external stall monitors (Booley FIFO watchdog)
@@ -805,10 +804,7 @@ fn build_bwave_from_reader(
     let _ = std::fs::remove_file(&heartbeat);
     let mut handler = match bwave::fst::FstBuildHandler::new(&header, scope, out) {
         Ok(h) => h,
-        Err(e) => {
-            eprintln!("ERROR: {}", e);
-            process::exit(1);
-        }
+        Err(e) => return Err(BuildFailure::new(1, format!("ERROR: {}", e))),
     };
     let parse_result = match engine {
         BuildEngine::Serial => handler.parse_bytes(reader, Some(&heartbeat)),
@@ -817,10 +813,7 @@ fn build_bwave_from_reader(
             let (parse_jobs, encode_jobs, pack_jobs) =
                 match parallel_worker_counts(total_jobs, parse_jobs, encode_jobs, pack_jobs) {
                     Ok(counts) => counts,
-                    Err(error) => {
-                        eprintln!("ERROR: {error}");
-                        process::exit(2);
-                    }
+                    Err(error) => return Err(BuildFailure::new(2, format!("ERROR: {error}"))),
                 };
             handler.parse_bytes_parallel(
                 reader,
@@ -838,16 +831,44 @@ fn build_bwave_from_reader(
         drop(handler);
         let _ = std::fs::remove_file(out);
         let _ = std::fs::remove_file(&heartbeat);
-        eprintln!("ERROR: {error}");
-        process::exit(1);
+        return Err(BuildFailure::new(1, format!("ERROR: {error}")));
     }
     if let Err(error) = handler.finalize_and_write() {
         let _ = std::fs::remove_file(out);
         let _ = std::fs::remove_file(&heartbeat);
-        eprintln!("ERROR: {error}");
-        process::exit(1);
+        return Err(BuildFailure::new(1, format!("ERROR: {error}")));
     }
     let _ = std::fs::remove_file(&heartbeat);
+    Ok(())
+}
+
+/// A failed build: the message to print on stderr and the exit code.
+pub(crate) struct BuildFailure {
+    code: i32,
+    message: String,
+}
+
+impl BuildFailure {
+    fn new(code: i32, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+
+    /// The text a caller prints for this failure.
+    pub(crate) fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// The exit code `bwave build` ends with for this failure.
+    pub(crate) fn code(&self) -> i32 {
+        self.code
+    }
+}
+
+/// Print the clock verdict of the store a build just wrote, or why there is none.
+fn report_clock_verdict(out: &Path) {
     match ColumnCache::load_from_file(out) {
         Ok(cache) => {
             let cfg = bwave::cache::clock_query_config(
@@ -866,6 +887,33 @@ fn build_bwave_from_reader(
             eprintln!("# clock summary unavailable ({error}); store conversion succeeded");
         }
     }
+}
+
+/// Build `out` from the VCD at `vcd` with the defaults of `bwave build -o OUT < VCD`.
+pub(crate) fn build_store(vcd: &Path, out: &Path) -> Result<(), BuildFailure> {
+    let file = File::open(vcd).map_err(|e| {
+        BuildFailure::new(1, format!("ERROR: cannot open '{}': {}", vcd.display(), e))
+    })?;
+    let descriptor = fifo_descriptor(&file).map_err(|e| {
+        BuildFailure::new(
+            1,
+            format!("ERROR: cannot inspect input '{}': {}", vcd.display(), e),
+        )
+    })?;
+    let mut reader = BufReader::with_capacity(256 * 1024, file);
+    build_bwave_from_reader(
+        &out.to_string_lossy(),
+        &mut reader,
+        None,
+        BuildEngine::Parallel,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        descriptor,
+    )
 }
 
 fn default_build_jobs() -> usize {
@@ -961,17 +1009,24 @@ fn make_descriptor_nonblocking(_descriptor: i32) -> io::Result<()> {
 
 fn run_build(args: BuildArgs) {
     reject_legacy_bwave(&args.output);
+    match build_from_args(&args) {
+        Ok(()) => report_clock_verdict(Path::new(&args.output)),
+        Err(failure) => {
+            eprintln!("{}", failure.message());
+            process::exit(failure.code());
+        }
+    }
+}
+
+fn build_from_args(args: &BuildArgs) -> Result<(), BuildFailure> {
     // Three input modes: --input <path>, positional <vcd>, or stdin.
     let input_path = args.input.as_deref().or(args.vcd_file.as_deref());
     if let Some(path) = input_path {
-        let file = File::open(path).unwrap_or_else(|e| {
-            eprintln!("ERROR: cannot open '{}': {}", path, e);
-            process::exit(1);
-        });
-        let fifo_descriptor = fifo_descriptor(&file).unwrap_or_else(|e| {
-            eprintln!("ERROR: cannot inspect input '{}': {}", path, e);
-            process::exit(1);
-        });
+        let file = File::open(path)
+            .map_err(|e| BuildFailure::new(1, format!("ERROR: cannot open '{}': {}", path, e)))?;
+        let fifo_descriptor = fifo_descriptor(&file).map_err(|e| {
+            BuildFailure::new(1, format!("ERROR: cannot inspect input '{}': {}", path, e))
+        })?;
         let mut reader = BufReader::with_capacity(256 * 1024, file);
         build_bwave_from_reader(
             &args.output,
@@ -985,7 +1040,7 @@ fn run_build(args: BuildArgs) {
             args.chunk_bytes,
             args.section_bytes,
             fifo_descriptor,
-        );
+        )
     } else {
         let stdin = io::stdin();
         let input_descriptor = stdin_descriptor(&stdin);
@@ -1002,7 +1057,7 @@ fn run_build(args: BuildArgs) {
             args.chunk_bytes,
             args.section_bytes,
             input_descriptor,
-        );
+        )
     }
 }
 
