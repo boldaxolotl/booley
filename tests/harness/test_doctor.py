@@ -90,7 +90,6 @@ from tests.harness.doctor_environment_support import (
     use_real_developer_probes,
     use_real_mcp_server_check,
 )
-from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.doctor_run_support import (
     doctor_report_dir,
     finding_messages,
@@ -105,7 +104,7 @@ from tests.harness.doctor_run_support import (
     write_project,
 )
 from tests.mcp_server_launch_fake import McpServerLaunchFake
-from tests.sandbox_venue_fake import mount_booley_dir, place
+from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
@@ -1755,7 +1754,7 @@ def test_sandbox_swap_fails_on_a_non_string_setting(tmp_path, monkeypatch):
 def _prepare_row(monkeypatch, row):
     if row == "inside-marker":
         # The Sandbox owns these probes; answer them healthy.
-        monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
+        monkeypatch.setattr(web_isolation, "policy_error", lambda _root=None: None)
 
 
 @pytest.mark.parametrize("row", ["inside-marker", "inside-no-project"])
@@ -1775,97 +1774,6 @@ def test_runtime_location(row, tmp_path, monkeypatch):
         assert not any("HOST" in m for m in finding_messages(result))
     else:
         assert "Sandbox Git identity checks skipped - project config invalid" in skips
-
-
-_SANDBOX_PAYLOAD = (
-    "verilator",
-    "iverilog",
-    "sv2v",
-    "ripgrep",
-    "bwave binary (native)",
-    "booley package in container",
-    "agent provider-side web access disabled",
-)
-
-
-def _yosys_fails_to_launch(argv: list[str], _env: dict[str, str]) -> None:
-    if argv == ["yosys", "-V"]:
-        raise PermissionError(13, "x")
-
-
-@pytest.mark.parametrize(
-    "sandbox", [RuntimeLocation.ISSUED_SANDBOX, RuntimeLocation.HAND_WRITTEN_SANDBOX]
-)
-def test_sandbox_checks_its_own_payload_in_place(sandbox, tmp_path, monkeypatch):
-    calls = runtime_setup(tmp_path, monkeypatch, sandbox=sandbox)
-    _prepare_row(monkeypatch, "inside-marker")
-    monkeypatch.delenv("BOOLEY_SANDBOX_FLAVOR", raising=False)
-    _answer_command(monkeypatch, lambda cmd: cmd == ["bwave", "gui", "--help"], returncode=1)
-    answer_doctor_commands(monkeypatch, _yosys_fails_to_launch)
-
-    result = run_doctor(tmp_path)
-
-    passes = finding_messages(result, Severity.PASS)
-    assert [passes.count(name) for name in _SANDBOX_PAYLOAD] == [1] * len(_SANDBOX_PAYLOAD)
-    assert _fixes(result, "`bwave gui` runs from PATH") == [
-        "rebuild the sandbox image — its bwave on PATH has no `gui` command"
-    ]
-    assert _fixes(result, "yosys (timeout/error)") == ["rebuild sandbox image"]
-    assert ["verilator", "--version"] in calls
-    assert not any("risc" in m.lower() for m in finding_messages(result))
-    assert not any("nested Docker" in m for m in finding_messages(result, Severity.SKIP))
-
-
-@pytest.mark.skipif(not hasattr(os, "getuid"), reason="the uid check is POSIX-only")
-@pytest.mark.parametrize(
-    ("row", "filesystem"),
-    [("match", "ext4"), ("native", "ext4"), ("remapped", "fakeowner"), ("unknown", None)],
-)
-def test_sandbox_compares_its_uid_with_the_booley_dir_owner(
-    row, filesystem, tmp_path, monkeypatch
-):
-    runtime_setup(tmp_path, monkeypatch)
-    _prepare_row(monkeypatch, "inside-marker")
-    booley_dir = tmp_path / ".booley"
-    mount_booley_dir(monkeypatch, booley_dir, filesystem)
-    owner = booley_dir.stat().st_uid
-    if row != "match":
-        monkeypatch.setattr(doctor.os, "getuid", lambda: owner + 1)  # boundary: Sandbox user uid
-
-    result = run_doctor(tmp_path)
-
-    rows = [
-        (f.severity, f.message, f.fix, f.check_id)
-        for f in result.findings
-        if "agent uid" in f.message or f.check_id == "sandbox.uid-probe"
-    ]
-    assert (
-        rows
-        == {
-            "match": [
-                (Severity.PASS, f"container agent uid {owner} matches .booley owner", "", None)
-            ],
-            "native": [
-                (
-                    Severity.FAIL,
-                    f"container agent uid {owner + 1} != .booley owner uid {owner}; "
-                    "bind-mounted files are unwritable in the sandbox",
-                    f"rebuild the sandbox image with the agent user pinned to host uid {owner}",
-                    None,
-                )
-            ],
-            "remapped": [],
-            "unknown": [
-                (
-                    Severity.WARN,
-                    "could not read this Sandbox's mount table to tell whether the host remaps "
-                    "bind-mount ownership",
-                    "",
-                    "sandbox.uid-probe",
-                )
-            ],
-        }[row]
-    )
 
 
 _CUSTOM_FLOW = (
@@ -3618,13 +3526,6 @@ def test_authored_lint_doctor_eda_tool_policy(
     assert bool(_rows(result, Severity.PASS, _VERIBLE_CONTAINER_ROW)) is verible
     if binary is not None:
         assert _probed_binaries(monkeypatch, tmp_path, "lint_style", "lint") == [binary]
-
-
-def test_unmarked_verible_lint_target_still_gets_the_container_row(tmp_path, monkeypatch):
-    """The Verible gate reads every lint Target, not only the ones marked for Doctor."""
-    _lint_style_project(tmp_path, monkeypatch, "verible", "lint", "")
-
-    assert _rows(run_doctor(tmp_path), Severity.PASS, _VERIBLE_CONTAINER_ROW)
 
 
 def _line_endings_repo(

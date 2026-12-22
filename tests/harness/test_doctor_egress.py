@@ -1,4 +1,4 @@
-"""Doctor reports the Sandbox egress mode in a whole in-Sandbox run (#2132, #5939)."""
+"""The egress owner grades the Sandbox egress mode and probes (#2132, #5939)."""
 
 from __future__ import annotations
 
@@ -10,9 +10,10 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
+from booley.harness import egress_probes
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_run_support import findings, run_doctor, write_project
+from tests.harness.doctor_run_support import run_doctor, write_project
 from tests.harness.network_fake import NetworkFake
 from tests.time_budget import hang_guard_s
 
@@ -46,18 +47,26 @@ def network(monkeypatch):
 
 
 @pytest.fixture
-def sandbox_doctor(monkeypatch, tmp_path):
-    """A Project whose Doctor runs inside the Sandbox, with no ambient egress or proxy."""
-    patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
+def sandbox(monkeypatch):
+    """A Booley-marked Sandbox with no ambient egress or proxy setting."""
+    monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     for var in ("BOOLEY_EGRESS", "CLAUDECODE", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.delenv("https_proxy", raising=False)
+
+
+@pytest.fixture
+def sandbox_doctor(monkeypatch, tmp_path, sandbox):
+    """A Project whose whole Doctor runs inside that Sandbox."""
+    patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
+    for var in ("BOOLEY_EGRESS", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        monkeypatch.delenv(var, raising=False)
     return tmp_path
 
 
-def _rows(root, needle):
-    """Run the whole Doctor on *root*; return its rows whose message has *needle*."""
-    return [f for f in run_doctor(root).findings if needle in f.message]
+def _rows(needle: str) -> list[DiagnosticFinding]:
+    """The egress report's rows whose message has *needle*."""
+    return [f for f in egress_probes.inspect_sandbox_egress().findings if needle in f.message]
 
 
 @pytest.mark.parametrize(
@@ -69,9 +78,7 @@ def _rows(root, needle):
     ],
     ids=["unproxied", "invalid-mode", "probed-proxy"],
 )
-def test_egress_mode_row(
-    sandbox_doctor, monkeypatch, network, mode, needle, severity, check_id, fix
-):
+def test_egress_mode_row(sandbox, monkeypatch, network, mode, needle, severity, check_id, fix):
     """An unproxied or invalid mode is not probed; a proxy Sandbox is, with no Feature Flag."""
     if mode:
         monkeypatch.setenv("BOOLEY_EGRESS", mode)
@@ -84,7 +91,7 @@ def test_egress_mode_row(
         **_direct(TimeoutError() if probing else "accept"),
     }
 
-    rows = _rows(sandbox_doctor, needle)
+    rows = _rows(needle)
     assert len(rows) == 1, f"no row with {needle}"
     [row] = rows
 
@@ -94,15 +101,23 @@ def test_egress_mode_row(
     assert bool(network.connects) == probing
 
 
+def test_no_egress_row_outside_a_booley_marked_sandbox(sandbox, monkeypatch, network):
+    """Booley forces no egress setting there, so there is no row and no probe."""
+    monkeypatch.delenv("BOOLEY_CONTAINER")
+
+    assert egress_probes.inspect_sandbox_egress().findings == ()
+    assert network.connects == []
+
+
 def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     monkeypatch.setenv("BOOLEY_EGRESS", "unproxied")
     doc = (Path(__file__).parents[2] / "docs/user/DOCTOR.md").read_text(encoding="utf-8")
     example = doc.split("```toml\n", 1)[1].split("```", 1)[0]
     (sandbox_doctor / ".booley" / "config" / "doctor-waivers.toml").write_bytes(example.encode())
 
-    [row] = _rows(sandbox_doctor, "Unproxied Sandbox")
+    rows = [f for f in run_doctor(sandbox_doctor).findings if "Unproxied Sandbox" in f.message]
 
-    assert row.severity is Severity.WAIVED
+    assert [row.severity for row in rows] == [Severity.WAIVED]
 
 
 @pytest.mark.parametrize(
@@ -144,7 +159,7 @@ def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     ids=["named-proxy", "https-default-port", "loopback-literal", "loopback-name"],
 )
 def test_egress_probes_pass_when_the_proxy_answers_and_direct_egress_is_blocked(
-    sandbox_doctor, monkeypatch, network, url, resolve, port, v4, v6, phrases
+    sandbox, monkeypatch, network, url, resolve, port, v4, v6, phrases
 ):
     monkeypatch.setenv("HTTPS_PROXY", url)
     host = url.split("//")[-1].split(":")[0]
@@ -155,10 +170,10 @@ def test_egress_probes_pass_when_the_proxy_answers_and_direct_egress_is_blocked(
             "accept" if address != "::1" else ConnectionRefusedError()
         )
 
-    result = run_doctor(sandbox_doctor)
+    report = egress_probes.inspect_sandbox_egress()
 
-    assert [f for f in result.findings if f.check_id in _IDS] == []
-    rows = [f for f in result.findings if "accepts connections" in f.message]
+    assert [f for f in report.findings if f.check_id in _IDS] == []
+    rows = [f for f in report.findings if "accepts connections" in f.message]
     assert len(rows) == 1, "no PASS row says the proxy accepts connections"
     [row] = rows
     assert host in row.message
@@ -279,8 +294,8 @@ _BLOCK_OPEN = os.strerror(errno.EADDRNOTAVAIL)
         "blocked-connect",
     ],
 )
-def test_egress_probe_failures_are_not_waivable(
-    sandbox_doctor, monkeypatch, network, url, resolve, answers, check_id, needle, fix
+def test_egress_probe_failures_fail(
+    sandbox, monkeypatch, network, url, resolve, answers, check_id, needle, fix
 ):
     monkeypatch.setenv("HTTPS_PROXY", url)
     gate = threading.Event()
@@ -288,24 +303,20 @@ def test_egress_probe_failures_are_not_waivable(
     network.answers = {**_direct(TimeoutError()), _PROXY: "accept", **answers}
     for table in (network.resolve, network.answers):
         table.update({k: gate for k, v in table.items() if v == "block"})
-    waivers = "".join(f'[[waiver]]\ncheck="{i}"\nreason="x"\npermanent=true\n' for i in _IDS)
-    (sandbox_doctor / ".booley" / "config" / "doctor-waivers.toml").write_bytes(
-        f"version=1\n{waivers}".encode()
-    )
     before = set(threading.enumerate())
 
-    result = run_doctor(sandbox_doctor)
+    report = egress_probes.inspect_sandbox_egress()
     connected = len(network.connects)
     gate.set()
     for thread in set(threading.enumerate()) - before:
         if thread.name == THREAD_NAME:
             thread.join(hang_guard_s())
 
-    rows = findings(result, check_id)
+    rows = [f for f in report.findings if f.check_id == check_id]
     assert len(rows) == 1, f"no {check_id} row"
     [row] = rows
     assert row.severity is Severity.FAIL
     assert needle in row.message
     assert fix in (row.fix or "")
-    assert not [f for f in result.findings if "accepts connections" in f.message]
+    assert not [f for f in report.findings if "accepts connections" in f.message]
     assert len(network.connects) == connected

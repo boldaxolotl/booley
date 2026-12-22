@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 import booley
+from booley.audit.diagnostic_results import Severity
 from booley.core import sandbox_layout
 from booley.core.models import AgentCallParams
 from booley.harness import web_isolation
@@ -111,6 +112,31 @@ def test_policy_probe_accepts_only_the_complete_shipped_policies(tmp_path: Path)
     claude_path.parent.mkdir(parents=True)
     claude_path.write_text(_shipped(CLAUDE), encoding="utf-8")
     assert web_isolation.policy_error(tmp_path) is None
+
+
+@pytest.mark.parametrize("policies", ["shipped", "missing"])
+def test_web_isolation_report(tmp_path: Path, policies: str) -> None:
+    """The owner reports one PASS row for the shipped policies, else one FAIL row with the cause."""
+    if policies == "shipped":
+        for name, target in (
+            (CODEX, web_isolation.CODEX_POLICY),
+            (CLAUDE, web_isolation.CLAUDE_POLICY),
+        ):
+            (tmp_path / target).parent.mkdir(parents=True, exist_ok=True)
+            (tmp_path / target).write_bytes(_shipped(name).encode())
+
+    [row] = web_isolation.inspect_web_isolation(tmp_path).findings
+
+    if policies == "shipped":
+        assert (row.severity, row.message, row.fix) == (
+            Severity.PASS,
+            "agent provider-side web access disabled",
+            "",
+        )
+    else:
+        assert row.severity is Severity.FAIL
+        assert row.message.startswith("agent provider-side web access is not disabled: Codex web")
+        assert row.fix == "rebuild the sandbox image, then rebuild/reopen the Sandbox"
 
 
 @pytest.mark.asyncio
