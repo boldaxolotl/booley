@@ -24,8 +24,8 @@ import pytest
 
 from booley.core import doctor_selftest
 from booley.core.build_paths import work_root_for
+from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
-from booley.flows import run_log
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
@@ -49,7 +49,6 @@ from booley.flows.sim.build import (
 )
 from booley.flows.sim.build_session import (
     SimulationBuildLeaseTimeoutError,
-    SimulationBuildSession,
     SimulationBuildSlotError,
     TargetCompileSurface,
     preview_generation_root,
@@ -1130,12 +1129,6 @@ def _run_real_icarus(
         )
 
 
-def _doctor_view_paths(state: Path) -> tuple[Path, ...]:
-    return tuple(
-        path for path in state.rglob("*") if path.name.startswith(selftest_overlay.BAD_RUN_CWD_DIR)
-    )
-
-
 def _configure_non_root_doctor_runtime(project: Path, state: Path) -> tuple[Path, Path]:
     (state / "config" / "booley.toml").write_text(
         '[flows.sim]\nrun_cwd = "runtime-assets"\n', encoding="utf-8"
@@ -1410,7 +1403,7 @@ def test_preparation_rejects_missing_or_unknown_configured_simulator(
     assert "default_tool" in str(exc.value)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Run View requires symlinks")
 def test_non_root_runtime_bad_overlay_reaches_design_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1437,27 +1430,15 @@ def test_non_root_runtime_bad_overlay_reaches_design_failure(
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
     monkeypatch.setenv("BOOLEY_DIR", str(state))
 
-    handle = TargetCatalog.build(project).select("sim", for_flow="sim")
-    previous_booley_dir = os.environ.get("BOOLEY_DIR")
-    try:
-        for outcome in _run_real_icarus(project, handle, runs=2):
-            assert outcome.verdict == "fail"
-            assert outcome.infrastructure_failure is None
-            assert any(test.verdict == "fail" for test in outcome.tests), outcome.tests
-            assert runtime_file.read_text(encoding="utf-8") == "good\n"
-            assert sibling.read_text(encoding="utf-8") == "unchanged\n"
-            assert not _doctor_view_paths(state)
-        result = _run_sim_cli(project)
-        assert result.returncode == 1, result.stdout + result.stderr
-        assert not _doctor_view_paths(state)
-    finally:
-        if previous_booley_dir is None:
-            monkeypatch.delenv("BOOLEY_DIR", raising=False)
-        else:
-            monkeypatch.setenv("BOOLEY_DIR", previous_booley_dir)
+    result = _run_sim_cli(project)
+
+    assert result.returncode == 1, result.stdout + result.stderr
+    assert "[SIM_RESULT] FAILED" in result.stdout + result.stderr
+    assert runtime_file.read_text(encoding="utf-8") == "good\n"
+    assert sibling.read_text(encoding="utf-8") == "unchanged\n"
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="Doctor runtime shadow requires symlinks")
+@pytest.mark.skipif(sys.platform == "win32", reason="the Run View requires symlinks")
 def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1509,7 +1490,6 @@ def test_build_tree_rtl_bad_overlay_reaches_design_failure_with_top_level_src(
     )
     assert result.returncode == 1, summary
     assert rtl.read_text(encoding="utf-8") == "good RTL\n"
-    assert not _doctor_view_paths(state)
 
 
 @dataclass
@@ -2023,6 +2003,49 @@ def test_hook_editing_authored_core_cannot_launch_image(stale_icarus: _StaleIcar
     assert _non_setup_commands(stale_icarus) == []
 
 
+def test_group_cannot_pin_its_generation_after_the_lease_ends(
+    stale_icarus: _StaleIcarus, tmp_path: Path
+) -> None:
+    handle = stale_icarus.select()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as group:
+        pass
+    with pytest.raises(SimulationBuildSlotError, match="lease has ended"):
+        group.pin_generation(tmp_path)
+    with pytest.raises(SimulationBuildSlotError, match="lease has ended"):
+        group.bind_pinned_generation({})
+
+
+@pytest.mark.parametrize("change", ["present", "missing", "changed-key"])
+def test_a_recovered_group_binds_only_its_recorded_generation(
+    stale_icarus: _StaleIcarus, tmp_path: Path, change: str
+) -> None:
+    handle = stale_icarus.select()
+    holder = tmp_path / "holder"
+    holder.mkdir()
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as built:
+        assert built.compile().passed
+        recorded = built.pin_generation(holder)
+        evidence = built.build_recovery_document()
+    pinned_root = built.build_root
+    if change == "missing":
+        safe_rmtree(simulation_build_slot(handle) / "g" / recorded["generation"])
+    elif change == "changed-key":
+        recorded = {**recorded, "build_identity_key": "0" * 64}
+
+    with stale_icarus.execution().ordinary_group(handle, ("smoke",)) as recovered:
+        recovered.bind_authenticated_bundle(evidence)
+        assert recovered.build_root != pinned_root
+        if change == "present":
+            recovered.bind_pinned_generation(recorded)
+            assert recovered.build_root == pinned_root
+        else:
+            with pytest.raises(
+                SimulationBuildSlotError, match=r"missing|different build identity"
+            ):
+                recovered.bind_pinned_generation(recorded)
+            assert recovered.build_root != pinned_root
+
+
 class _StopBeforeBuildError(Exception):
     """Raised by the patched build session to end a group right after its variant is chosen."""
 
@@ -2128,14 +2151,14 @@ def _preview(handle: TargetHandle, selection: Any, inspection: Any = None) -> An
         return execution.preview(handle, selection)
 
 
-def test_doctor_bad_preview_uses_placeholder_without_filesystem_side_effects(
+def test_doctor_bad_preview_uses_the_ordinary_run_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    good = _preview(_handle(tmp_path), NamedTests(("smoke",)))
     monkeypatch.setenv(doctor_selftest.INTERNAL_KIND_ENV, doctor_selftest.BAD_KIND)
-    preview = _preview(_handle(tmp_path), NamedTests(("smoke",)))
+    bad = _preview(_handle(tmp_path), NamedTests(("smoke",)))
 
-    assert launched_work(preview.commands[0]).run_cwd == "<attempt>"
-    assert not tuple(tmp_path.rglob(".booley-doctor-run-cwd-*"))
+    assert launched_work(bad.commands[0]).run_cwd == launched_work(good.commands[0]).run_cwd
 
 
 @pytest.mark.parametrize(
@@ -3423,43 +3446,6 @@ def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatc
         assert entries["first.hex"]["source_path"] == "data/firmware.hex"
         assert entries["second.hex"]["source_path"] == "other/firmware.hex"
         assert entries["first.hex"]["sha256"] != entries["second.hex"]["sha256"]
-
-
-@pytest.mark.parametrize("observed", [False, True])
-def test_retained_log_failure_keeps_build_slot_failure_boundary(tmp_path, observed):
-    handle = _handle(tmp_path)
-    prepared = _prepared(handle, cocotb=False)
-    retained_root = tmp_path / "retained"
-    retained_root.mkdir()
-    retained = replace(prepared, build_root=retained_root, work_root=retained_root)
-    invoke = MagicMock()
-    execution = SimulationExecution(invoke=invoke, options=SimulationOptions())
-    sink = LiveProgressSink(tmp_path / "progress.json", tmp_path, "reuse")
-    real_begin = run_log.begin_run_log
-
-    def begin(root: Path, *args: Any, **kwargs: Any) -> Any:
-        if root == retained_root:
-            raise OSError("full")
-        return real_begin(root, *args, **kwargs)
-
-    with (
-        install_progress(sink) if observed else nullcontext(),
-        patch(
-            "booley.flows.sim.execution.engine.TargetCatalog.build",
-            return_value=_inspection(cocotb=False),
-        ),
-        patch("booley.flows.sim.execution.engine.prepare_simulation_build", return_value=prepared),
-        _compile_surface_patch(handle),
-        canned_build_session(reusable_key="key"),
-        patch.object(SimulationBuildSession, "try_reuse", return_value=retained),
-        patch.object(SimulationBuildSession, "discard_candidate") as discard,
-        patch("booley.flows.run_log.begin_run_log", side_effect=begin),
-        pytest.raises(SimulationBuildSlotError, match="cannot open retained generation log"),
-        execution.ordinary_group(handle, ()) as group,
-    ):
-        group.compile()
-    discard.assert_called_once_with(prepared.work_root)
-    invoke.assert_not_called()
 
 
 def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path: Path) -> None:

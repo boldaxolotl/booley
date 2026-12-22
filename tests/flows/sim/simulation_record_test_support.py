@@ -80,6 +80,7 @@ from booley.runtime.job_slots import CLASS_MEMORY, MemoryClaim, SlotStore, SlotT
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetInput, TargetInspection
 from tests.booley_checkouts_support import commit_all, init_repo
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution
 from tests.flows.sim.test_simulation_record_manifest_codec import (
@@ -601,12 +602,18 @@ def _shared_executor(build_root, run_log, handle, launches, compile_count, bindi
             compile_count[0] += 1
             return SimpleNamespace(passed=True)
 
+        def pin_generation(self, holder):
+            return dict(FAKE_GENERATION)
+
         def build_recovery_document(self):
             return _build_execution()
 
         def bind_authenticated_bundle(self, evidence) -> None:
             assert evidence == _build_execution()
             bindings.append(self.names)
+
+        def bind_pinned_generation(self, generation) -> None:
+            assert generation == FAKE_GENERATION
 
         def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
             assert evidence_root.name == "execution-evidence"
@@ -673,6 +680,9 @@ class _TestGroup:
     def compile(self) -> SimpleNamespace:
         return SimpleNamespace(passed=True)
 
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
+
     def build_recovery_document(self) -> dict[str, object]:
         return {
             "$schema": "booley.simulation-build-execution/v1",
@@ -703,6 +713,9 @@ class _TestGroup:
         }
 
     def bind_authenticated_bundle(self, _evidence: object) -> None:
+        return None
+
+    def bind_pinned_generation(self, _generation: object) -> None:
         return None
 
     def launch_bundle(
@@ -841,16 +854,6 @@ def _manifest_for(names: tuple[str, ...], *, access: str = "immutable"):
     return finalize_manifest(document)
 
 
-def mutate_bundle_directory(bundle_root: Path, how: str) -> None:
-    """Change a ready bundle the way a misbehaving attempt could."""
-    if how == "undeclared_entry":
-        (bundle_root / "stray.so").write_bytes(b"stray")
-        return
-    executable = bundle_root / "simv"
-    executable.chmod(0o700)
-    executable.write_bytes(b"mutated")
-
-
 class _Group:
     def __init__(
         self,
@@ -858,18 +861,22 @@ class _Group:
         build_root: Path,
         counters: dict[str, int],
         *,
-        mutate_bundle: str = "",
+        launch_error: Exception | None = None,
+        bind_error: Exception | None = None,
         disclosure: object | None = None,
         launched_bundles: list[Path] | None = None,
+        bound_generations: list[Mapping[str, str]] | None = None,
     ) -> None:
         self.names = names
         self.build_root = build_root
         self.compile_surface = TargetCompileSurface(build_root.parent, ())
         self.artifact_paths = (build_root / "simv",)
         self._counters = counters
-        self._mutate_bundle = mutate_bundle
+        self._launch_error = launch_error
+        self._bind_error = bind_error
         self._disclosure = disclosure or {}
         self._launched_bundles = [] if launched_bundles is None else launched_bundles
+        self._bound_generations = [] if bound_generations is None else bound_generations
 
     def planning_disclosure(self):
         return self._disclosure
@@ -881,6 +888,9 @@ class _Group:
         self._counters["compile"] += 1
         return SimpleNamespace(passed=True)
 
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
+
     def build_recovery_document(self):
         return _build_execution()
 
@@ -888,11 +898,16 @@ class _Group:
         assert evidence == _build_execution()
         self._counters["durable_reuse"] += 1
 
+    def bind_pinned_generation(self, generation: Mapping[str, str]) -> None:
+        self._bound_generations.append(generation)
+        if self._bind_error is not None:
+            raise self._bind_error
+
     def launch_bundle(self, bundle_root: Path, _evidence_root: Path, _run_cwd: Path):
         self._counters["launch"] += 1
         self._launched_bundles.append(bundle_root)
-        if self._mutate_bundle:
-            mutate_bundle_directory(bundle_root, self._mutate_bundle)
+        if self._launch_error is not None:
+            raise self._launch_error
         name = self.names[0]
         test = SimulationTestOutcome(name=name, verdict="pass", passed=True)
         return SimulationTargetOutcome(
@@ -913,15 +928,22 @@ class _Execution:
         build_root: Path,
         counters: dict[str, int],
         *,
-        mutate_bundle: str = "",
+        launch_error: Exception | None = None,
+        bind_error: Exception | None = None,
         disclosures: dict[str, object] | None = None,
         launched_bundles: list[Path] | None = None,
+        bound_generations: list[Mapping[str, str]] | None = None,
     ) -> None:
         self._launched_bundles = launched_bundles
+        self._bound_generations = bound_generations
         self._build_root = build_root
         self._counters = counters
-        self._mutate_bundle = mutate_bundle
+        self._launch_error = launch_error
+        self._bind_error = bind_error
         self._disclosures = disclosures or {}
+
+    def pinned_build_root(self, _handle: object, _generation: Mapping[str, str]) -> Path:
+        return self._build_root
 
     @contextmanager
     def ordinary_group(self, _handle: object, names: tuple[str, ...], _test_runs=None):
@@ -929,9 +951,11 @@ class _Execution:
             names,
             self._build_root,
             self._counters,
-            mutate_bundle=self._mutate_bundle,
+            launch_error=self._launch_error,
+            bind_error=self._bind_error,
             disclosure=self._disclosures.get(names[0]),
             launched_bundles=self._launched_bundles,
+            bound_generations=self._bound_generations,
         )
 
 
@@ -939,18 +963,22 @@ def _executor(
     build_root: Path,
     counters: dict[str, int],
     *,
-    mutate_bundle: str = "",
+    launch_error: Exception | None = None,
+    bind_error: Exception | None = None,
     disclosures: dict[str, object] | None = None,
     launched_bundles: list[Path] | None = None,
+    bound_generations: list[Mapping[str, str]] | None = None,
 ) -> SimulationRecordExecutor:
     return SimulationRecordExecutor(
         invoke=lambda *_args, **_kwargs: None,  # type: ignore[arg-type]
         execution_factory=lambda _options: _Execution(
             build_root,
             counters,
-            mutate_bundle=mutate_bundle,
+            launch_error=launch_error,
+            bind_error=bind_error,
             disclosures=disclosures,
             launched_bundles=launched_bundles,
+            bound_generations=bound_generations,
         ),  # type: ignore[arg-type,return-value]
     )
 
@@ -1104,6 +1132,7 @@ class _FixedSizing:
     def __init__(self, claim: MemoryClaim) -> None:
         self.claim = claim
         self.warnings: list[str] = []
+        self.booley_dir: Path | None = None  # no Resource History to order items by
 
     def plan_work_item(self, _request: object, *, build: bool) -> Any:
         return _planned(self.claim)
@@ -1267,11 +1296,17 @@ class _ParallelGroup:
         self.state.compile_count += 1
         return SimpleNamespace(passed=True)
 
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
+
     def build_recovery_document(self):
         return _build_execution()
 
     def bind_authenticated_bundle(self, evidence) -> None:
         assert evidence == _build_execution()
+
+    def bind_pinned_generation(self, _generation) -> None:
+        return None
 
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
         del bundle_root, evidence_root

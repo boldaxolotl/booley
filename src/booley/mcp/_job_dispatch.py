@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
 from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.timefmt import rfc3339_from_datetime
 from booley.mcp import (
     _subprocess_runner,
     call_context,
@@ -24,6 +28,7 @@ from booley.mcp.call_context import CallContext
 from booley.mcp.job_lifecycle import JobActivity, JobLifecycle, JobPoll, JobResult, OwnedPoll
 from booley.mcp.job_notice import requested_targets
 from booley.mcp.job_ownership import Caller
+from booley.mcp.wait_chain import WaitChains
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime import pid
@@ -165,6 +170,60 @@ def _effective_report_root(
     return str(parent / leaf)
 
 
+_COVERAGE_EDIT_WARNING = (
+    "Editing this Target's `.core`, RTL or testbench sources before its coverage build "
+    "has compiled invalidates the run; to be safe, wait until the simulation is running, "
+    "or, if you cannot tell, until the Job finishes."
+)
+_RESUME_PROBE_MAX_BYTES = 1024 * 1024
+# Whether each resumed Job's checkpoint is a coverage one, by run_id.
+_resumed_coverage: dict[str, bool] = {}
+
+
+def _resume_from_arg(argv: Sequence[str]) -> str | None:
+    """Return the last ``--resume-from`` value on *argv*, or ``None``."""
+    checkpoint: str | None = None
+    for index, arg in enumerate(argv):
+        if arg == "--resume-from" and index + 1 < len(argv):
+            checkpoint = argv[index + 1]
+        elif arg.startswith("--resume-from="):
+            checkpoint = arg.partition("=")[2]
+    return checkpoint
+
+
+def _checkpoint_is_coverage(path: Path) -> bool:
+    """Read a checkpoint for presentation only; an unreadable or oversized one is not coverage."""
+    try:
+        # A FIFO or device would block the render.
+        if not path.is_file() or path.stat().st_size > _RESUME_PROBE_MAX_BYTES:
+            return False
+        document: Any = json.loads(path.read_bytes())
+        return document["checkpoint"]["workload"]["coverage"] is True
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        return False
+
+
+def _coverage_edit_warning(rec: jobrec.JobRecord) -> str | None:
+    """The source-edit warning for a coverage Job; ``None`` for any other Job."""
+    if rec.endpoint != "sim":
+        return None
+    argv = rec.argv[: rec.argv.index("--")] if "--" in rec.argv else rec.argv
+    if "--coverage" in argv or "--cov" in argv:
+        return _COVERAGE_EDIT_WARNING
+    call = jobrec.call_input(rec.argv)
+    if call.get("coverage") is True:
+        return _COVERAGE_EDIT_WARNING
+    # A resume takes its coverage policy from the record, not from a flag.
+    checkpoint = _resume_from_arg(argv)
+    if checkpoint is None and isinstance(call.get("resume_from"), str):
+        checkpoint = call["resume_from"]
+    if checkpoint is None:
+        return None
+    if rec.run_id not in _resumed_coverage:
+        _resumed_coverage[rec.run_id] = _checkpoint_is_coverage(Path(checkpoint))
+    return _COVERAGE_EDIT_WARNING if _resumed_coverage[rec.run_id] else None
+
+
 def _execution_context_lines(
     run_id: str, record: jobrec.JobRecord | None = None, *, is_flow: bool | None = None
 ) -> tuple[str, ...]:
@@ -180,6 +239,8 @@ def _execution_context_lines(
         lines.append(f"Target: {targets}")
     if report_root := _effective_report_root(rec, located, is_flow=is_flow):
         lines.append(f"report_root: {report_root}")
+    if warning := _coverage_edit_warning(rec):
+        lines.append(warning)
     return tuple(lines)
 
 
@@ -293,7 +354,12 @@ def format_job_running_poll(
         f"a poll with no run_id covers only Jobs you started."
     )
     rec = job_record(run_id) or record
-    message = f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. {advice}"
+    # The poll time keeps unchanged progress from reading as a stalled Job.
+    polled_at = rfc3339_from_datetime(datetime.now(UTC), microseconds=True)
+    message = (
+        f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. "
+        f"Polled at {polled_at}. {advice}"
+    )
     progress = running_progress(run_id)
     if progress is None:
         return _with_execution_context(message, run_id, rec, is_flow=is_flow)
@@ -320,14 +386,13 @@ def running_progress(run_id: str) -> dict[str, Any] | None:
 
 
 def _running_handoff_content(text: str, run_id: str) -> CallToolResult:
-    """Running handoff text plus progress; an unreadable checkpoint is noted, not fatal."""
+    """Running handoff text only; an unreadable checkpoint is noted, not fatal."""
     try:
-        progress = running_progress(run_id)
+        # Read only so that an unreadable checkpoint is reported.
+        running_progress(run_id)
     except jobrec.JobRecordError as exc:
         return _subprocess_runner.text_result(f"{text}\nProgress unavailable: {exc}")
-    return _subprocess_runner.with_structured_report(
-        [TextContent(type="text", text=text)], progress
-    )
+    return _subprocess_runner.text_result(text)
 
 
 def _running_poll_content(
@@ -337,15 +402,31 @@ def _running_poll_content(
     record: jobrec.JobRecord | None = None,
     is_flow: bool | None = None,
 ) -> CallToolResult:
-    """Running poll card enriched with the latest durable matrix checkpoint."""
+    """Running poll card, text only, summarizing the latest durable checkpoint."""
     rec = job_record(run_id) or record
     owned = caller is None or rec is None or job_ownership.owns(rec, caller)
-    content = [
-        TextContent(
-            type="text", text=format_job_running_poll(run_id, owned, record=rec, is_flow=is_flow)
-        )
-    ]
-    return _subprocess_runner.with_structured_report(content, running_progress(run_id))
+    # No structuredContent: Claude Code would show only that and hide the next action.
+    return _subprocess_runner.text_result(
+        format_job_running_poll(run_id, owned, record=rec, is_flow=is_flow)
+    )
+
+
+def chain_budget_seconds() -> float:
+    """The wait that calls made back to back share: the inline wait.
+
+    With the inline wait disabled (every submit detaches at once) it is the poll
+    wait, so polls keep waiting.
+    """
+    return job_inline_wait_seconds() or job_poll_wait_seconds()
+
+
+def _bounded_wait(
+    jobs: JobManager, caller: Caller | None, requested: float
+) -> AbstractContextManager[float]:
+    """Cut *requested* to what the caller's chain has left; an ownerless call keeps it."""
+    if caller is None or not caller.owner:
+        return nullcontext(requested)
+    return jobs.wait_chains.bounded(caller.owner, requested, chain_budget_seconds())
 
 
 class JobManager(JobLifecycle):
@@ -356,6 +437,7 @@ class JobManager(JobLifecycle):
     def __init__(self, lifetime: JobActivity | None = None) -> None:
         super().__init__(lifetime)
         self._endpoint_is_flow: dict[str, bool] = {}
+        self.wait_chains = WaitChains()
 
     def seed_endpoint_kinds(self, mcp_tool_index: Mapping[str, Mapping[str, Any]]) -> None:
         for name, defn in mcp_tool_index.items():
@@ -466,9 +548,10 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
         progress = (
             running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
         )
-        return (
-            text if progress is None else f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
-        )
+        if progress is not None:
+            text = f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
+        warning = _coverage_edit_warning(rec)
+        return text if warning is None else f"{text}. {warning}"
 
     sections: list[str] = []
     if outcome.running:
@@ -504,12 +587,14 @@ async def _dispatch_poll_impl(
     """Validate wire inputs and compose the lifecycle's bounded poll outcome."""
     raw = arguments.get("run_id")
     run_id = raw.strip() if isinstance(raw, str) else ""
-    wait_seconds = requested_poll_wait_seconds(arguments)
+    requested = requested_poll_wait_seconds(arguments)
     if not run_id:
         caller = caller or Caller("", None)
-        outcome = await jobs.poll_owned(wait_seconds, caller)
+        with _bounded_wait(jobs, caller, requested) as wait_seconds:
+            outcome = await jobs.poll_owned(wait_seconds, caller)
         return _render_owned_poll(outcome, jobs, caller)
-    state = await jobs.poll_status(run_id, wait_seconds)
+    with _bounded_wait(jobs, caller, requested) as wait_seconds:
+        state = await jobs.poll_status(run_id, wait_seconds)
     return _render_job_poll(state, jobs, caller)
 
 
@@ -584,22 +669,27 @@ async def dispatch_async_job(
     caller: Caller | None = None,
     inline_wait: float | None = None,
     attach: bool = True,
+    legacy_cmd: list[str] | None = None,
 ) -> CallToolResult:
     """Compose inline completion or a background handoff from the lifecycle.
 
     *inline_wait* replaces the configured inline wait; 0 hands the ``run_id`` back at once.
-    *attach* False never joins identical live work.
+    *attach* False never joins identical live work. *legacy_cmd* is a second
+    command form that counts as identical; it is never run.
     """
+    requested = job_inline_wait_seconds() if inline_wait is None else inline_wait
     try:
-        submission = await jobs.submit_and_wait(
-            name,
-            cmd,
-            mcp_tool_timeout,
-            context=context,
-            wait_seconds=job_inline_wait_seconds() if inline_wait is None else inline_wait,
-            caller=caller,
-            attach=attach,
-        )
+        with _bounded_wait(jobs, caller, requested) as wait_seconds:
+            submission = await jobs.submit_and_wait(
+                name,
+                cmd,
+                mcp_tool_timeout,
+                context=context,
+                wait_seconds=wait_seconds,
+                caller=caller,
+                attach=attach,
+                legacy_cmd=legacy_cmd,
+            )
         state = submission.poll
         if state.status != "running" or (submission.attached and not state.tracked):
             return _render_job_poll(state, jobs, caller)

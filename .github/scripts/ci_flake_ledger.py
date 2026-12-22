@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any
 from xml.etree import ElementTree
 
-from ci_pytest_rerun import HIT_TAGS, RerunRefusedError, node_id
+from ci_pytest_rerun import HIT_TAGS
 
 from booley.core.boundary import (
     parse_positive_int_arg,
@@ -267,11 +267,14 @@ def _flaky_cases(data: bytes, where: str) -> list[tuple[str, str, str]]:
 
 
 def _test_id(classname: str, name: str, root: Path) -> str:
-    try:
-        return node_id(classname, name, root)
-    except RerunRefusedError:
-        # The module was deleted or moved since the run; its hits still group.
-        return f"{classname}::{name}"
+    """The pytest node id of a JUnit test: the longest module prefix that exists under *root*."""
+    parts = classname.split(".")
+    for size in range(len(parts), 0, -1):
+        module = "/".join(parts[:size]) + ".py"
+        if (root / module).is_file():
+            return "::".join([module, *parts[size:], name])
+    # The module was deleted or moved since the run; its hits still group.
+    return f"{classname}::{name}"
 
 
 def run_hits(gh: Gh, run: Run, root: Path) -> dict[str, Hit]:

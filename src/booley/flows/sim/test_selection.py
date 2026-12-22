@@ -39,11 +39,6 @@ def get_test_skips(work_dir: Path | str) -> dict[str, list[str]]:
     return load_test_configuration_field(work_dir, "skip")
 
 
-def get_test_envs(work_dir: Path | str) -> dict[str, dict[str, str]]:
-    """Load per-Target simulator environment (tests.toml ``env``)."""
-    return load_test_configuration_field(work_dir, "env")
-
-
 def _get_test_selects(work_dir: Path | str) -> dict[str, str]:
     """Load per-target explicit ``select`` templates (tests.toml ``select``).
 

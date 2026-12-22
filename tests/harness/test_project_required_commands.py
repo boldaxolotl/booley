@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.harness import booley as cli
+from booley.harness import project_context
 from booley.runtime.docs_links import SITE_URL
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.harness.test_session_runtime import _linked_project
@@ -51,8 +52,8 @@ def _command_paths(parser, prefix=()):
 REQUIRED_PATHS = [
     path
     for path in _command_paths(cli._build_parser())
-    if cli._command_project_binding(path[0], cli._build_parser().parse_args(list(path)))
-    is cli.ProjectBinding.REQUIRED
+    if project_context.command_project_binding(path[0], cli._build_parser().parse_args(list(path)))
+    is project_context.ProjectBinding.REQUIRED
 ]
 
 
@@ -201,7 +202,7 @@ def test_bare_host_help_precedes_project_and_runtime_work(
     monkeypatch.setenv("RTL_PROJECT_ROOT", str(tmp_path / "missing"))
     monkeypatch.setattr(sys, "argv", ["booley", *argv])
     place(monkeypatch, RuntimeLocation.HOST)
-    monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
+    monkeypatch.setattr(project_context, "find_project_root", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
     with pytest.raises(SystemExit) as error:
         cli.main()  # resolving the stale selections above would refuse instead of helping
@@ -243,7 +244,7 @@ def test_top_level_options_exit_before_project_work(
     monkeypatch.setattr(sys, "argv", ["booley", flag])
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX if inside else RuntimeLocation.HOST)
     # Tripwires: no output shows that the parser exits before project or runtime work.
-    monkeypatch.setattr(cli, "find_project_root", _unexpected_runtime_work)
+    monkeypatch.setattr(project_context, "find_project_root", _unexpected_runtime_work)
     monkeypatch.setattr(cli.runtime_context, "ensure_proxy_env", _unexpected_runtime_work)
     with pytest.raises(SystemExit) as exited:
         cli.main()

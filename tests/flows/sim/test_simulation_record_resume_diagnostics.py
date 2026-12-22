@@ -3,6 +3,7 @@
 import json
 import os
 import shlex
+import shutil
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -619,3 +620,242 @@ def test_resume_keeps_shared_run_directory_frozen_by_symlink_fallback(
     assert symlink_calls == []
     assert "warning:" not in resumed.result.outcome.report_text
     assert "warnings" not in resumed.result.outcome.detail["records"]["sim"]
+
+
+def _read(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _rewrite(path: Path, document: object) -> None:
+    """Rewrite a sealed document in place; the resume check reads it back."""
+    path.chmod(0o600)
+    path.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+
+
+class _PinnedRecord:
+    """The paths of an interrupted record whose first Test Run finished on its pinned build."""
+
+    def __init__(self, root: Path, sim_json: Path) -> None:
+        self.sim_json = sim_json
+        (self.build_result,) = (sim_json.parent / "record").glob(
+            "build-variants/*/attempts/*/build-result.json"
+        )
+        self.generation = _read(self.build_result)["build_generation"]["generation"]
+        (self.build_root,) = root.glob(f".booley/build/edalize/sim/*/g/{self.generation}/build")
+
+    def checkpoint(self) -> dict[str, Any]:
+        return _read(self.sim_json)
+
+    def first_result(self, document: dict[str, Any]) -> dict[str, Any]:
+        return document["checkpoint"]["work_item_states"][0]["result"]
+
+
+def _mutate_missing_generation(record: _PinnedRecord) -> None:
+    record.build_root.parent.rename(record.build_root.parent.with_name("moved"))
+
+
+def _mutate_rekeyed_generation(record: _PinnedRecord) -> None:
+    manifest = record.build_root / ".booley-build-manifest.json"
+    manifest.chmod(0o600)
+    manifest.write_bytes(manifest.read_bytes() + b" ")
+
+
+def _mutate_tampered_generation(record: _PinnedRecord) -> None:
+    image = record.build_root / "Vtop"
+    image.chmod(0o600)
+    image.write_bytes(b"tampered image")
+
+
+def _mutate_pre_pinning_record(record: _PinnedRecord) -> None:
+    built = _read(record.build_result)
+    del built["build_generation"]
+    _rewrite(record.build_result, built)
+    document = record.checkpoint()
+    document["checkpoint"]["build_generations"] = {}
+    del record.first_result(document)["build_generation"]
+    record.sim_json.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+
+
+def _mutate_result_without_generation(record: _PinnedRecord) -> None:
+    document = record.checkpoint()
+    del record.first_result(document)["build_generation"]
+    record.sim_json.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+
+
+def _mutate_result_on_other_generation(record: _PinnedRecord) -> None:
+    document = record.checkpoint()
+    record.first_result(document)["build_generation"]["generation"] = "fedcba9876543210"
+    record.sim_json.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+
+
+def _mutate_checkpoint_generation_differs(record: _PinnedRecord) -> None:
+    document = record.checkpoint()
+    (variant,) = document["checkpoint"]["build_generations"]
+    document["checkpoint"]["build_generations"][variant]["generation"] = "fedcba9876543210"
+    record.sim_json.write_text(json.dumps(document), encoding="utf-8", newline="\n")
+
+
+def _mutate_build_record_missing(record: _PinnedRecord) -> None:
+    shutil.rmtree(record.build_result.parent)
+
+
+def _mutate_built_twice(record: _PinnedRecord) -> None:
+    attempt = record.build_result.parent
+    shutil.copytree(attempt, attempt.with_name("0002-copy"))
+
+
+_RESUME_REFUSALS = {
+    "missing-generation": (_mutate_missing_generation, "is missing", False),
+    "rekeyed-generation": (
+        _mutate_rekeyed_generation,
+        "has a different build identity key",
+        False,
+    ),
+    "tampered-generation": (_mutate_tampered_generation, "pinned build artifact changed", False),
+    "pre-pinning-record": (_mutate_pre_pinning_record, "records no build generation", False),
+    "result-without-generation": (
+        _mutate_result_without_generation,
+        "finished results record no build generation",
+        False,
+    ),
+    "result-on-other-generation": (
+        _mutate_result_on_other_generation,
+        "ran on a different build generation",
+        False,
+    ),
+    "checkpoint-generation-differs": (
+        _mutate_checkpoint_generation_differs,
+        "records a different build generation",
+        False,
+    ),
+    "build-record-missing": (_mutate_build_record_missing, "no longer holds", False),
+    "built-twice": (_mutate_built_twice, "multiple settled shared builds", False),
+    "dry-run-missing-generation": (_mutate_missing_generation, "is missing", True),
+    "dry-run-result-on-other-generation": (
+        _mutate_result_on_other_generation,
+        "ran on a different build generation",
+        True,
+    ),
+}
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the mutations need POSIX write bits")
+@pytest.mark.parametrize("scenario", list(_RESUME_REFUSALS))
+def test_resume_refuses_when_the_pinned_build_cannot_be_reused(
+    tmp_path, monkeypatch, scenario
+) -> None:
+    mutate, expected, dry_run = _RESUME_REFUSALS[scenario]
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("stop on second test")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupt, flow=flow)
+    (sim_json,) = (tmp_path / "reports").rglob("simulation.json")
+    record = _PinnedRecord(tmp_path, sim_json)
+    mutate(record)
+    frozen = sim_json.read_bytes()
+    builds = len(list((sim_json.parent / "record").rglob("build-result.json")))
+
+    resumed = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        targets,
+        PASS_PROCESS,
+        flow=flow,
+        resume_from=sim_json,
+        dry_run=dry_run,
+    )
+
+    report = resumed.result.outcome.report_text
+    assert resumed.result.exit_code == 2, report
+    assert expected in report
+    assert "Start a new run instead" in report
+    assert "booley flow sim --target sim" in report
+    assert resumed.launches == []
+    assert sim_json.read_bytes() == frozen
+    assert len(list((sim_json.parent / "record").rglob("build-result.json"))) == builds
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the mutations need POSIX write bits")
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_resume_reports_a_changed_suite_before_a_missing_pinned_build(
+    tmp_path, monkeypatch, dry_run
+) -> None:
+    isolate_git(tmp_path, monkeypatch)
+    init_repo(tmp_path)
+    (tmp_path / "tracked.txt").write_bytes(b"x\n")
+    commit_all(tmp_path)
+    flow, targets = SimulateFlow(), {"sim": ["t0", "t1"]}
+
+    def interrupt(launch: Launch):
+        if launch.tests == ("t1",):
+            raise KeyboardInterrupt("stop on second test")
+        return PASS_PROCESS
+
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupt, flow=flow)
+    (sim_json,) = (tmp_path / "reports").rglob("simulation.json")
+    _mutate_missing_generation(_PinnedRecord(tmp_path, sim_json))
+
+    resumed = run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"sim": ["t0", "t1", "t2"]},
+        PASS_PROCESS,
+        flow=flow,
+        resume_from=sim_json,
+        dry_run=dry_run,
+    )
+
+    report = resumed.result.outcome.report_text
+    assert resumed.result.exit_code == 2, report
+    assert "test suite" in report
+    assert "is missing" not in report
+
+
+def _unit_resume_inputs(states: list[str]) -> tuple[Any, Any]:
+    """A manifest and checkpoint recovery of one variant whose work items have *states*."""
+    items = [
+        {"work_item_id": f"w{index}", "build_variant_id": "v"} for index, _ in enumerate(states)
+    ]
+    recovery_items = [
+        SimpleNamespace(work_item_id=f"w{index}", state=state, result={"bundle_id": None})
+        for index, state in enumerate(states)
+    ]
+    manifest = SimulationRecordManifest({"work_items": items})
+    return manifest, SimpleNamespace(items=recovery_items, document={})
+
+
+@pytest.mark.parametrize(
+    ("states", "recovered"),
+    [
+        (["complete", "pending"], None),  # never built: the resume builds it once
+        (
+            ["complete", "pending"],
+            SimpleNamespace(bundle=None),
+        ),  # a design failure launches nothing
+        (["complete", "complete"], None),  # nothing left to launch
+    ],
+    ids=["never-built", "design-failure", "finished"],
+)
+def test_resume_accepts_variants_with_no_build_to_reuse(states, recovered) -> None:
+    from booley.flows.sim.execution.record_executor import verify_resumed_builds
+
+    manifest, recovery = _unit_resume_inputs(states)
+    asked: list[str] = []
+
+    def recover(variant: str, invocation: object) -> Any:
+        asked.append(variant)
+        return recovered
+
+    store = SimpleNamespace(recover_shared_build=recover)
+    verify_resumed_builds(store, manifest, recovery, pinned_root=lambda _generation: Path())  # type: ignore[arg-type]
+    assert asked == ([] if states == ["complete", "complete"] else ["v"])

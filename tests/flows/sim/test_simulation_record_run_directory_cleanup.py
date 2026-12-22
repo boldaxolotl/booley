@@ -16,6 +16,7 @@ from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.directories import safe_rmtree
 from booley.core.file_lock import LockContentionError, acquire_file_lock
+from booley.flows.sim.build_session import SimulationBuildSession
 from booley.flows.sim.config import sim_runs_root
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import run_directory as run_directory_module
@@ -32,6 +33,8 @@ from booley.flows.sim.record.run_directory_sweep import remove_dead_invocation
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from tests.conftest import require_symlinks, running_as_root, symlink_or_skip
+from tests.flows.sim.leased_session import pinned_generation
+from tests.flows.sim.test_build_reuse import _handle
 from tests.flows.sim.test_simulation_record_resume_diagnostics import (
     _interrupted_simulation_record,
     _resume_until_execution,
@@ -485,9 +488,16 @@ def test_next_run_removes_a_killed_records_owned_directory_and_resume_still_runs
     reports, manifest, executions, leftover = _killed_with_leftover(
         tmp_path, monkeypatch, tmp_path / ".booley/build/flow-reports", booley_toml
     )
+    handle = _handle(tmp_path)
+    holder = manifest.parents[2] / "held"
+    holder.mkdir()
+    generation, _identity = pinned_generation(handle, holder)
 
     _run_again(tmp_path, reports, executions)
 
+    with SimulationBuildSession(handle, wait_s=60):
+        pass
+    assert generation.is_dir()  # the sweep leaves a killed record's pins alone
     assert not leftover.exists()
     assert (tmp_path / "tracked.txt").read_bytes() == b"tracked"  # the link, not its target, went
     _resume_until_execution(monkeypatch)
@@ -504,6 +514,10 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     run = tmp_path / ".booley/build/doctor/checks/sim.sim_0/0123456789ab/flow-reports"
     reports, _manifest, _executions, leftover = _killed_with_leftover(tmp_path, monkeypatch, run)
     [invocation] = [path for path in (reports / "sim").iterdir() if path.name.isdigit()]
+    handle = _handle(tmp_path)
+    holder = invocation / "held"
+    holder.mkdir()
+    generation, _identity = pinned_generation(handle, holder)
 
     if live:
         with simulation_record_invocation_lock(invocation):
@@ -514,6 +528,9 @@ def test_doctor_removes_a_killed_invocation_with_its_run_view(
     assert removed is not live
     assert invocation.exists() is live
     assert leftover.exists() is live
+    with SimulationBuildSession(handle, wait_s=60):
+        pass
+    assert generation.is_dir() is live
 
 
 def test_removing_a_killed_job_invocation_recreates_build_for_its_run_view(

@@ -693,14 +693,33 @@ def configuration(argv: object) -> tuple[ResultLine, ...]:
     """Expose only public selection options, never interpreter or internal flags."""
     args = _sequence(argv)
     labels = {"--target": "Target", "--test": "Test", "--tests": "Tests", "--mode": "Mode"}
-    rows = []
+    rows: list[ResultLine] = []
     for index, arg in enumerate(args):
+        # A built-in MCP call's JSON input; ``runtime.job_records.MCP_INPUT_OPTION``.
+        if arg == "--mcp-input":
+            rows.extend(_input_configuration(args[index + 1] if index + 1 < len(args) else None))
         flag, _, inline = arg.partition("=") if isinstance(arg, str) else ("", "", "")
         if flag in labels:
             value = inline or (args[index + 1] if index + 1 < len(args) else None)
             if literal(value):
                 rows.append(_row(labels[flag], value))
     return tuple(rows)
+
+
+def _input_configuration(text: object) -> list[ResultLine]:
+    """The selection rows of one JSON call input; none when it cannot be read."""
+    if not isinstance(text, str):
+        return []
+    try:
+        values = _mapping(json.loads(text))
+    except (ValueError, RecursionError):
+        return []
+    rows: list[ResultLine] = []
+    for key, label in (("target", "Target"), ("test", "Test"), ("mode", "Mode")):
+        value = values.get(key)
+        items = _sequence(value) if isinstance(value, (list, tuple)) else (value,)
+        rows.extend(_row(label, item) for item in items if literal(item))
+    return rows
 
 
 def _mode(report: Mapping[str, object]) -> str:

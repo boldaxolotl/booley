@@ -259,7 +259,6 @@ def test_immutable_step_coverage_guard_changes_only_coverage_firings(
     with _built_coverage(execution, target):
         coverage_guard = partial(
             verilator_coverage_execution._coverage_pre_sim_guard,
-            handle,
             execution._prepared,
             _run_request(target, raw_path),
             execution._artifact_paths,

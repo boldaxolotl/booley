@@ -2,21 +2,22 @@
 
 from __future__ import annotations
 
-import shutil
+import subprocess
 import sys
 import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from booley.core.booley_dir import BooleyPaths
+from booley.core.directories import safe_rmtree
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
 from booley.harness.standalone_job import standalone_log_root
-from booley.measurement.base import Base, BaseError, resolve_base
+from booley.measurement.base import Base, BaseError, ChangedFiles, resolve_base
 from booley.measurement.mcp_job import REVIEW_ENDPOINT, McpCommandJob
 from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, resolve_measurement_key
 from booley.review.declared_reviews import ReviewsFileError
@@ -25,6 +26,7 @@ from booley.review.review_run import load_review_runs
 from booley.runtime.commit_export import CommitExportError, export_commit
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.specialists.review_change import under_folder
 from booley.specialists.reviewer import ReviewerSpecialist
 from booley.specialists.specialist_workspace import initialize_snapshot_git
 from booley.targets.catalog import TargetCatalog
@@ -112,20 +114,80 @@ def stored_runs_of(main: Path, commit: str) -> list[tuple[Path, dict[str, Any]]]
         raise ReviewRefusedError(str(exc)) from exc
 
 
+def _resolved_reviews(checkout: Path, target: str | None) -> dict[str, frozenset[DeclaredReview]]:
+    """The checkout's Declared Reviews by Target identity, narrowed to *target* when given.
+
+    Raises ``ReviewsFileError``, ``FuseSocError`` or another ``ValueError`` when they cannot be read.
+    """
+    declared = load_declared_reviews(checkout).reviews
+    identity = None if target is None else TargetCatalog.build(checkout).select(target).identity
+    return {key: value for key, value in declared.items() if identity in (None, key)}
+
+
 def load_reviews(checkout: Path, target: str | None) -> dict[str, frozenset[DeclaredReview]]:
     """The checkout's Declared Reviews by Target identity, narrowed to *target* when given."""
     try:
-        declared = load_declared_reviews(checkout).reviews
-        identity = (
-            None if target is None else TargetCatalog.build(checkout).select(target).identity
-        )
+        return _resolved_reviews(checkout, target)
     except ReviewsFileError as exc:
         for error in exc.errors:
             print(error.render(), file=sys.stderr)
         raise ReviewRefusedError(str(exc)) from exc
     except FuseSocError as exc:
         raise ReviewRefusedError(f"the Declared Reviews cannot be read: {exc}") from exc
-    return {key: value for key, value in declared.items() if identity in (None, key)}
+
+
+def base_reviews(
+    project_root: Path, base_commit: str, main: Path, run_id: str, target: str | None
+) -> tuple[dict[str, frozenset[DeclaredReview]], str | None]:
+    """The Base's Declared Reviews, resolved as a Review Run resolves the reviewed commit's.
+
+    A Base that cannot be exported, prepared or read covers nothing: the result is empty and
+    the reason, on one line, is returned beside it. A cancel still propagates.
+    """
+    try:
+        with exported_commit(project_root, base_commit, main, f"{run_id}-base") as checkout:
+            return _resolved_reviews(checkout, target), None
+    except (
+        ReviewRefusedError,
+        ValueError,
+        FuseSocError,
+        OSError,
+        subprocess.SubprocessError,
+    ) as exc:
+        return {}, " ".join(str(exc).split())[:ERROR_LINE]
+
+
+def changed_paths(
+    changes: ChangedFiles, checkout: Path, declared: dict[str, frozenset[DeclaredReview]]
+) -> tuple[frozenset[str], tuple[str, ...]]:
+    """What the commit changed that can be reviewed, and the submodules it moved.
+
+    A submodule is one entry in the superproject, so the files changed inside it count. Where
+    they are unknown (the Base's pin is not in the initialized submodule) or are themselves a
+    nested submodule's pin, every declared file under that folder counts as changed.
+    """
+    changed = {file.path for file in changes.files if file.status != "D"}
+    folders = [sub.path for sub in changes.submodules]
+    opaque = [sub.path for sub in changes.submodules if sub.files is None]
+    for sub in changes.submodules:
+        changed.update(sub.files or ())
+    nested = [path for path in changed if (checkout / path).is_dir()]
+    opaque += nested
+    folders += nested
+    for reviews in declared.values():
+        for review in reviews:
+            changed.update(f for f in review.files if any(under_folder(f, o) for o in opaque))
+    return frozenset(changed), tuple(folders)
+
+
+def listed_paths(changes: ChangedFiles, changed: frozenset[str]) -> tuple[str, ...]:
+    """What a Review Run records as changed: *changed*, and what no review can read.
+
+    That is a deleted file, and a submodule whose changed files are unknown.
+    """
+    deleted = (file.path for file in changes.files if file.status == "D")
+    unknown = (sub.path for sub in changes.submodules if sub.files is None)
+    return tuple(sorted(changed.union(deleted, unknown)))
 
 
 def run_reviewer(reviewer: ReviewerSpecialist, argv: list[str]) -> EndpointOutcome:
@@ -171,7 +233,8 @@ def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) ->
         _prepare_checkout(checkout, main, run_id)
         yield checkout
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
+        with suppress(OSError):
+            safe_rmtree(scratch, protect_git_root=False)
 
 
 def _prepare_checkout(checkout: Path, main: Path, run_id: str) -> None:

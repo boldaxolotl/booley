@@ -23,11 +23,14 @@ function parseCssPalettes(css) {
 }
 
 const PALETTES = parseCssPalettes(scenario.css);
+// Fixed monospace advance in px, so label widths are deterministic.
+const CHAR_WIDTH = 6.6;
+const measure = (text) => text.length * CHAR_WIDTH;
 
 function makeCanvasCtx(ops) {
   let dash = [];
   const ctx = { strokeStyle: '', fillStyle: '', lineWidth: 1, font: '', textAlign: 'start', textBaseline: 'alphabetic' };
-  const rec = (op, args) => ops.push({ op, args, stroke: ctx.strokeStyle, fill: ctx.fillStyle, dash: [...dash] });
+  const rec = (op, args) => ops.push({ op, args, stroke: ctx.strokeStyle, fill: ctx.fillStyle, dash: [...dash], align: ctx.textAlign });
   for (const name of ['clearRect', 'fillRect', 'strokeRect', 'moveTo', 'lineTo', 'fillText', 'rect', 'setTransform']) {
     ctx[name] = (...args) => rec(name, args);
   }
@@ -35,6 +38,7 @@ function makeCanvasCtx(ops) {
     ctx[name] = () => rec(name, []);
   }
   ctx.setLineDash = (d) => { dash = [...d]; rec('setLineDash', [dash]); };
+  ctx.measureText = (text) => ({ width: measure(text) });
   return ctx;
 }
 
@@ -60,7 +64,7 @@ if (scenario.mode === 'parse') {
     catch (err) { return { ok: false, error: err.message }; }
   });
   dump({ results });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 if (scenario.mode === 'drawing') {
@@ -71,7 +75,7 @@ if (scenario.mode === 'drawing') {
   const win = scenario.windowJson !== undefined ? parseWindowJson(scenario.windowJson) : scenario.windowData;
   const cursorWin = scenario.cursorWindowJson !== undefined ? parseWindowJson(scenario.cursorWindowJson) : (scenario.cursorWindow || null);
   const selOrCursor = scenario.selection !== undefined ? scenario.selection : (scenario.cursorTick !== undefined && scenario.cursorTick !== null ? BigInt(scenario.cursorTick) : null);
-  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin);
+  const drawing = buildDrawing(scenario.info, win, scenario.width, selOrCursor, cursorWin, measure);
   const renders = {};
   for (const theme of scenario.renderThemes || []) {
     activeTheme = theme;
@@ -80,7 +84,7 @@ if (scenario.mode === 'drawing') {
     renders[theme] = ops;
   }
   dump({ drawing, renders });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 if (scenario.mode === 'nav') {
@@ -92,7 +96,7 @@ if (scenario.mode === 'nav') {
     return { ok: true, value: fn(...args) };
   });
   dump({ results });
-  process.exit(0);
+  return; // Exit naturally: process.exit() can cut off a large piped dump.
 }
 
 class FakeAbortController {
@@ -118,10 +122,11 @@ function makeEl(tag, hidden, id = '') {
     tagName: String(tag || 'DIV').toUpperCase(),
     hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
     value: '', href: '', type: '', placeholder: '', parentNode: null,
-    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0,
+    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
     get id() { return elId; },
     set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
     setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
+    removeAttribute(k) { delete el.attributes[k]; if (k === 'href') el.href = ''; },
     getAttribute(k) { return Object.prototype.hasOwnProperty.call(el.attributes, k) ? el.attributes[k] : null; },
     addEventListener: (t, fn) => listeners.push({ t, fn }),
     _emit: (t, evt) => listeners.filter((l) => l.t === t).forEach((l) => l.fn(evt)),
@@ -137,12 +142,22 @@ function makeEl(tag, hidden, id = '') {
     return c;
   };
   el.replaceChildren = (...kids) => { for (const k of kids) k.parentNode = el; el.children = [...kids]; };
+  el.closest = (selector) => {
+    const parts = selector.split(',').map((p) => p.trim());
+    const hit = (n) => parts.some((p) => {
+      if (p[0] === '.') return n.className.split(' ').includes(p.slice(1));
+      return p[0] === '#' ? n.id === p.slice(1) : n.tagName === p.toUpperCase();
+    });
+    let node = el;
+    while (node && !hit(node)) node = node.parentNode;
+    return node;
+  };
   if (elId) els[elId] = el;
   return el;
 }
 
 const staticIds = new Set([
-  'wave-header', 'wave-trace', 'wave-range', 'wave-cursor',
+  'wave-header', 'wave-trace', 'wave-trace-copy', 'wave-range', 'wave-cursor',
   'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
@@ -163,6 +178,9 @@ const controlsEl = makeEl('div', false);
 controlsEl.className = 'wave-controls';
 for (const id of ['wave-header', 'wave-status', 'wave-error', 'wave-notice', 'wave-view']) mainEl.appendChild(byId(id));
 for (const id of ['wave-zoom-in', 'wave-zoom-out', 'wave-fit']) controlsEl.appendChild(byId(id));
+for (const id of ['wave-trace', 'wave-trace-copy']) byId('wave-header').appendChild(byId(id));
+for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(byId(id));
+byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
 if (scenario.shrinkPlotOnValues !== undefined) {
@@ -176,6 +194,7 @@ if (scenario.shrinkPlotOnValues !== undefined) {
   };
 }
 const canvas = byId('wave-canvas');
+canvas.tagName = 'CANVAS';
 const ops = [];
 const ctx = makeCanvasCtx(ops);
 canvas.getContext = (kind) => (kind === '2d' ? ctx : null);
@@ -188,7 +207,24 @@ const winListeners = [];
 const mediaListeners = [];
 const fetches = [];
 const held = {};
+const holdNext = {}, failNext = {};
 const routes = scenario.routes || {};
+// Manual clock for the page's setTimeout: nothing fires until an {"advance": ms} step.
+let clockNow = 0, timerSeq = 0;
+const timers = [];
+const fakeSetTimeout = (fn, ms) => { timerSeq += 1; timers.push({ id: timerSeq, at: clockNow + (ms || 0), fn }); return timerSeq; };
+const fakeClearTimeout = (id) => { const i = timers.findIndex((t) => t.id === id); if (i !== -1) timers.splice(i, 1); };
+function advanceClock(ms) {
+  const target = clockNow + ms;
+  for (let n = 0; n < 1000; n += 1) {
+    const due = timers.filter((t) => t.at <= target).sort((a, b) => a.at - b.at || a.id - b.id)[0];
+    if (!due) break;
+    timers.splice(timers.indexOf(due), 1);
+    clockNow = due.at;
+    due.fn();
+  }
+  clockNow = target;
+}
 
 function replyWith(res) {
   if (res.reject !== undefined) return Promise.reject(new Error(res.reject));
@@ -213,7 +249,15 @@ function fetchStandIn(url, options) {
   };
   fetches.push(entry);
   const path = url.split('?')[0];
-  const res = (routes[path] || []).shift() || { status: 404, body: { error: 'Not Found' } };
+  const list = routes[path] || [];
+  let res = (list[0] && list[0].echoTicks ? list[0] : list.shift()) || { status: 404, body: { error: 'Not Found' } };
+  if (res.echoTicks) {
+    // The window answered is the one asked for: start/end come from the request's `ticks`.
+    const [start, end] = (new URL(url, 'http://127.0.0.1:8090').searchParams.get('ticks') || '').split(':').map(Number);
+    if (Number.isFinite(start) && Number.isFinite(end)) res = { ...res, body: { ...res.body, start, end } };
+  }
+  if (failNext[path]) { failNext[path] = false; res = { status: 500, body: { error: 'window failed' } }; }
+  if (holdNext[path]) { holdNext[path] = false; res = { ...res, held: true }; }
   if (!res.held) {
     if (signal) signal.addEventListener('abort', () => { entry.aborted = true; });
     return replyWith(res);
@@ -240,7 +284,9 @@ const mediaQuery = {
   addEventListener: (t, fn) => { if (t === 'change') mediaListeners.push(fn); },
 };
 const winObj = {
+  innerWidth: 1280,
   devicePixelRatio: scenario.dpr || 2,
+  innerHeight: scenario.innerHeight || 800,
   addEventListener: (t, fn) => winListeners.push({ t, fn }),
   getComputedStyle: () => ({ getPropertyValue: (k) => PALETTES[theme][k] || '' }),
   matchMedia: () => mediaQuery,
@@ -255,8 +301,12 @@ const querySelector = (sel) => {
   return null;
 };
 
+const docListeners = [];
+const emitDoc = (t, evt) => docListeners.filter((l) => l.t === t).forEach((l) => l.fn({ preventDefault() {}, ...evt }));
+const addDocListener = (t, fn) => docListeners.push({ t, fn });
+
 const context = {
-  document: { getElementById: byId, querySelector, createElement: (tag) => makeEl(tag, false), documentElement: docEl },
+  document: { addEventListener: addDocListener, getElementById: byId, querySelector, createElement: (tag) => makeEl(tag, false), documentElement: docEl },
   window: winObj,
   navigator: {
     clipboard: {
@@ -271,6 +321,7 @@ const context = {
   matchMedia: winObj.matchMedia,
   devicePixelRatio: winObj.devicePixelRatio,
   URL, URLSearchParams, AbortController: FakeAbortController, fetch: fetchStandIn,
+  setTimeout: fakeSetTimeout, clearTimeout: fakeClearTimeout,
   BigInt, Math, Number, String, Array, Object, Error, SyntaxError, RegExp, JSON,
 };
 
@@ -297,22 +348,27 @@ const snap = () => ({
   corner: byId('wave-corner').textContent,
   range: byId('wave-range').textContent,
   cursorText: byId('wave-cursor').textContent,
+  cursorTitle: byId('wave-cursor').title,
   cornerHeight: byId('wave-corner').style.height || '',
   labels: byId('wave-names').children.map((c) => ({
     className: c.className,
     text: c.textContent || c.children.map((k) => k.textContent).join(' '),
     title: c.title,
     color: c.dataset.color || null,
+    selected: c.dataset.selected === 'true',
     parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
   })),
   values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
-  header: byId('wave-header').children.length
-    ? byId('wave-header').children.map((c) => c.textContent)
-    : [byId('wave-trace').textContent, byId('wave-range').textContent, byId('wave-cursor').textContent].filter(Boolean),
+  traceText: byId('wave-trace').textContent,
+  traceTitle: byId('wave-trace').title,
+  traceCopyText: byId('wave-trace-copy').textContent,
+  headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
+  fetchCount: fetches.length,
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
   pickerPresent: Boolean(els['wave-picker']),
   pickerOpen: mainEl.dataset.pickerOpen === 'true',
@@ -333,17 +389,35 @@ const snap = () => ({
   pickerMsg: els['wave-picker-msg'] && !els['wave-picker-msg'].hidden ? els['wave-picker-msg'].textContent : '',
   linkBarPresent: Boolean(els['wave-link-bar']),
   linkBarHidden: els['wave-link-bar'] ? els['wave-link-bar'].hidden : true,
+  linkState: els['wave-link-bar']?.dataset.state || '',
   linkHref: els['wave-link-anchor'] ? els['wave-link-anchor'].href : '',
   linkText: els['wave-link-anchor'] ? els['wave-link-anchor'].textContent : '',
   linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
+  rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
+  keyPrevented: lastKeyPrevented,
+  help: els['wave-help-popover'] ? {
+    hidden: els['wave-help-popover'].hidden,
+    expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
+    rows: els['wave-help-popover'].children.map((row) => {
+      const [how, does] = row.children;
+      return { keys: how.children.map((k) => k.dataset.key), how: how.children.length ? '' : how.textContent, does: does.textContent };
+    }),
+  } : null,
 });
+
+let lastKeyPrevented = false;
+const liveShortcuts = (code) => vm.runInContext(code, context);
+
+const rowName = (index) => byId('wave-names').children.filter((c) => c.className === 'wave-label')[index].children[0];
 
 (async () => {
   vm.runInNewContext(source, context);
   await settle();
   const views = [snap()];
+  // The page's own SHORTCUTS list, read live (a top-level const of the page script).
+  const shortcuts = JSON.parse(JSON.stringify(liveShortcuts("typeof SHORTCUTS === 'undefined' ? null : SHORTCUTS")));
   for (const s of scenario.steps || []) {
     if (s.resize !== undefined) {
       plot.clientWidth = s.resize;
@@ -351,6 +425,12 @@ const snap = () => ({
     } else if (s.theme !== undefined) {
       theme = s.theme;
       emitWin('booley-theme-change', { detail: { theme } });
+    } else if (s.advance !== undefined) {
+      advanceClock(s.advance);
+    } else if (s.failNext !== undefined) {
+      failNext[s.failNext] = true;
+    } else if (s.holdNext !== undefined) {
+      holdNext[s.holdNext] = true;
     } else if (s.release !== undefined) {
       const fn = (held[s.release] || []).shift();
       if (fn) fn();
@@ -358,14 +438,26 @@ const snap = () => ({
       canvas._emit('wheel', { clientX: s.wheel.x, deltaY: s.wheel.deltaY, preventDefault() {} });
     } else if (s.clickButton !== undefined) {
       const btn = byId(s.clickButton);
-      if (!btn.disabled) btn._emit('click', { preventDefault() {} });
+      if (btn && !btn.disabled) { btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
+    } else if (s.clickRow !== undefined) {
+      const { index, ...keys } = s.clickRow;
+      emitDoc('click', { target: rowName(index), ...keys });
+    } else if (s.contextRow !== undefined) {
+      emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
+    } else if (s.clickEmpty) {
+      emitDoc('click', { target: mainEl });
+    } else if (s.hover !== undefined) {
+      canvas._emit('pointermove', { pointerId: 1, clientX: s.hover.x, clientY: s.hover.y });
+    } else if (s.leave !== undefined) {
+      canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
       emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+      emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
       const d = s.drag;
       canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
-      emitWin('pointermove', { pointerId: 1, clientX: d.toX });
+      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x });
       if (d.loseCapture) {
         canvas._emit('lostpointercapture', { pointerId: 1 });
       } else {
@@ -373,10 +465,18 @@ const snap = () => ({
         emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.clickIn !== undefined) {
+      const inside = byId(s.clickIn)?.children[0];
+      if (inside) emitDoc('click', { target: inside });
+    } else if (s.rebind !== undefined) {
+      liveShortcuts(`(() => { const e = SHORTCUTS.find((x) => x.keys && x.keys.includes(${JSON.stringify(s.rebind.from)})); e.keys = e.keys.map((k) => (k === ${JSON.stringify(s.rebind.from)} ? ${JSON.stringify(s.rebind.to)} : k)); })()`);
+    } else if (s.unbindAll) {
+      liveShortcuts('SHORTCUTS.forEach((e) => { if (e.keys) e.keys = []; })');
     } else if (s.key !== undefined) {
+      lastKeyPrevented = false;
       emitWin('keydown', {
         key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
-        target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() {},
+        target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() { lastKeyPrevented = true; },
       });
     } else if (s.clickScope !== undefined) {
       const btn = treeBtns('wave-picker-scope').find((b) => b.dataset.scope === s.clickScope);
@@ -403,5 +503,5 @@ const snap = () => ({
     await settle();
     views.push(snap());
   }
-  dump({ fetches, views, ...views[views.length - 1], ops });
+  dump({ fetches, views, shortcuts, ...views[views.length - 1], ops });
 })();

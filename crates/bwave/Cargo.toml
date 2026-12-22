@@ -20,8 +20,10 @@ rayon = "1"
 rustc-hash = "2"
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.11"
 tempfile = "3"
+toml_edit = { version = "0.25", default-features = false, features = ["parse"] }
 
 [features]
 profile = ["fst-writer/profile"]
@@ -33,6 +35,8 @@ path = "src/lib.rs"
 [dev-dependencies]
 proptest = "1"
 criterion = { version = "0.8", features = ["html_reports"] }
+miniz_oxide = "0.9"
+upstream-fst-reader = { package = "fst-reader", version = "=0.17.1" }
 
 [[bench]]
 name = "micro"

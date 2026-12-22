@@ -271,7 +271,7 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
     """A Simulation execution seam that also binds one authenticated build image."""
 
     def retaining_build_lease(self) -> AbstractContextManager[None]:
-        """Keep a build's slot lease until the context ends, so its image can be copied."""
+        """Keep a build's slot lease until the context ends, so its image can be hashed and pinned."""
         ...
 
     def set_pre_sim_evidence_sink(self, sink: Callable[[PreSimEvidence], None]) -> None:
@@ -282,17 +282,18 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
         """Return the exact authorized simulator image used by subsequent runs."""
         ...
 
-    def bind_authenticated_attempt(
-        self,
-        bundle_root: Path,
-        evidence_root: Path,
-        run_cwd: Path,
-        verify_bundle: Callable[[], None],
+    def bind_attempt(
+        self, evidence_root: Path, run_cwd: Path, before_launch: Callable[[], None]
     ) -> None:
-        """Bind subsequent runs to one authenticated bundle and run directory.
+        """Bind subsequent runs to one record attempt's evidence and run directory.
 
-        Runs write only under *evidence_root* and call *verify_bundle* before each launch.
+        Runs launch the built image, write only under *evidence_root*, and call
+        *before_launch* before each launch.
         """
+        ...
+
+    def pin_generation(self, holder: Path) -> Mapping[str, str]:
+        """Pin the built generation to *holder*; return its name and build identity key."""
         ...
 
     def build_recovery_document(self) -> Mapping[str, object]:
@@ -303,15 +304,25 @@ class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
         """Verify the pinned Verilator collector without acquiring a build slot."""
         ...
 
-    def bind_recovered_bundle(
+    def pinned_build_root(self, generation: Mapping[str, str], *, trace: bool) -> Path:
+        """Return the build root of the pinned *generation*, leasing nothing.
+
+        Raises ``SimulationBuildSlotError`` when it is missing or is a different build.
+        """
+        ...
+
+    def bind_pinned_generation(
         self,
-        bundle_root: Path,
-        executable_paths: tuple[Path, ...],
+        generation: Mapping[str, str],
+        launch_paths: tuple[str, ...],
         build_execution: Mapping[str, object],
         *,
         trace: bool,
     ) -> SimulationBuildResult:
-        """Bind a verified Simulator Bundle recovered from disk without recompiling."""
+        """Bind the generation a record pinned, without recompiling.
+
+        *launch_paths* are its launch artifacts, relative to its build root.
+        """
         ...
 
 

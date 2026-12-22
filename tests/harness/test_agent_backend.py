@@ -326,31 +326,6 @@ async def test_cache_writes_are_tracked_and_billed_at_their_own_rate(monkeypatch
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("capture", "expected"),
-    [(["ReportFindings"], {"ReportFindings": [{"n": 1}, {"n": 2}]}), (None, {})],
-    ids=["named", "nothing"],
-)
-async def test_capture_collects_only_named_tool_inputs_in_order(
-    monkeypatch, tmp_path, capture, expected
-):
-    result = await _claude(
-        monkeypatch,
-        tmp_path,
-        _assistant(
-            _tool_use("ReportFindings", {"n": 1}),
-            _tool_use("Read", {"file_path": "a.sv"}),
-            _tool_use("ReportFindings", None),
-        ),
-        _assistant(_tool_use("ReportFindings", {"n": 2})),
-        sdk_result("done"),
-        capture_agent_capability_calls=capture,
-    )
-
-    assert result.captured_agent_capability_calls == expected
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("case", ["stall", "stall-after-result", "progress"])
 async def test_idle_timeout_counts_from_the_last_stream_event(monkeypatch, tmp_path, case):
     # Total time of "progress" (about 0.5s) exceeds its timeout; every gap stays well under it.

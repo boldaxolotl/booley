@@ -9,6 +9,8 @@ one of the commands below.
 | Command | One-line |
 |---|---|
 | `build` | Parse a VCD and write an FST waveform store (`.fst`). |
+| `register` | Register a store or sim directory as an `@ALIAS` session; `--build` builds a `.vcd` first. See `reference/sessions`. |
+| `markers` | Name cycles on a session. See `reference/markers`. |
 
 Run once per simulation. Every query subcommand consumes
 the resulting `.fst` store.
@@ -54,8 +56,6 @@ The `bwave` installed with Booley wraps the native binary and adds:
 
 | Command | One-line |
 |---|---|
-| `register` | Register a store or sim directory as a session. See `reference/sessions`. |
-| `markers` | Name cycles on a session. See `reference/markers`. |
 | `gui` | Build a scoped Waveform Viewer URL for Booley UI's preview panel. See `commands/gui`. |
 
 ## Shared global options
@@ -74,8 +74,9 @@ Available on every query/introspect subcommand:
 - `--sample-mode post-edge|pre-edge`: read sync values after (default) or
   just before each clock edge. See `reference/sync-vs-async`.
 - `--limit N`: max records (rows, signal blocks, or pairs);
-  `wave` counts columns. Headers do not count. Default 2000; the Booley
-  wrapper caps it at 10000.
+  `wave` counts columns. Headers do not count. Default 2000, and 400 for
+  `list`. A query on a session (`@ALIAS` or the default session) caps it at
+  10000 with a warning; the Booley wrapper caps every query.
 
 ## Query-specific options
 

@@ -6,19 +6,17 @@ import argparse
 from collections.abc import Sequence
 from typing import Literal
 
-from booley.core.boundary import parse_positive_int_arg
+from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import HelpGroup, HelpOption
 
 
-def _mutant_count(value: str) -> int | Literal["auto"]:
+def parse_mutant_count(value: str) -> int | Literal["auto"]:
     """argparse type of ``--count``: ``auto`` in any case, or a positive integer."""
-    if value.strip().lower() == "auto":
-        return "auto"
     try:
-        return parse_positive_int_arg(value)
-    except argparse.ArgumentTypeError:
-        raise argparse.ArgumentTypeError("must be a positive integer or 'auto'") from None
+        return flow_inputs.mutant_count(value)
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(str(exc)) from None
 
 
 class _AccumulateScope(argparse.Action):
@@ -78,34 +76,23 @@ class MutationArguments(BuiltinArguments):
             "--scope",
             action=_AccumulateScope,
             default=None,
-            help=(
-                "Comma-separated RTL files eligible for mutation "
-                "(default: the Target's own RTL, without testbench, vendored "
-                "and generated files)"
-            ),
+            help=flow_inputs.field_help(flow_inputs.MutationInput, "scope"),
         )
         parser.add_argument(
             "--count",
-            type=_mutant_count,
+            type=parse_mutant_count,
             default=None,
-            help="Number of Mutants: a positive integer or 'auto' (default: 10)",
+            help=flow_inputs.field_help(flow_inputs.MutationInput, "count"),
         )
         parser.add_argument(
             "--min-detected",
             type=int,
             default=None,
-            help=(
-                "Pass threshold: minimum Mutants that must be detected "
-                "(default: ceil(0.8 x --count); some survivors may be equivalent "
-                "Mutants). Raise it to demand more, lower it to accept less."
-            ),
+            help=flow_inputs.field_help(flow_inputs.MutationInput, "min_detected"),
         )
         parser.add_argument(
             "--seed",
             type=int,
             default=0,
-            help=(
-                "Non-negative integer that selects the Mutants (default: 0). "
-                "The same RTL, --count and --seed give the same Mutants."
-            ),
+            help=flow_inputs.field_help(flow_inputs.MutationInput, "seed"),
         )

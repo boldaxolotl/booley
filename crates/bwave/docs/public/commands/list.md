@@ -12,8 +12,10 @@ stderr.
 
 `--clock` changes only the reported clock metadata; `--async` and
 `--with-reset` have no effect, and `--reset` is only checked: a bad pattern
-exits 2. `--limit` never truncates `--tree`. The
-Booley wrapper defaults `--limit` to 400.
+exits 2. `--limit` defaults to 400 and never truncates `--tree`.
+
+`bwave [@ALIAS | STORE] --grep PATTERN [options]` is short for
+`bwave [@ALIAS] list [STORE] -s PATTERN [options]`.
 
 ## Output shape
 
@@ -69,5 +71,6 @@ JSON mode produces a `listData` envelope:
 ```bash
 bwave list sim.fst
 bwave list sim.fst -s "axi*valid" -s "axi*ready"
+bwave @dut --grep "*fsm*"
 bwave list sim.fst -s "*fsm*" --format json | jq '.data.signals[].name'
 ```

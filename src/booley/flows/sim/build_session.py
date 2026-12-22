@@ -11,19 +11,20 @@ import logging
 import os
 import re
 import secrets
-import shutil
+import stat
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager
 from enum import StrEnum
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, Any, TypeVar
 
 import yaml
 
-from booley.core.boundary import as_dict
+from booley.core.atomic_files import atomic_write_once
+from booley.core.boundary import as_dict, require_dict
 from booley.core.build_paths import prepare_work_roots, work_root_for, write_build_tree_stamp
-from booley.core.directories import make_directories
+from booley.core.directories import make_directories, safe_rmtree
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
 from booley.core.file_lock import (
@@ -74,7 +75,7 @@ class CacheDecision(StrEnum):
 logger = logging.getLogger(__name__)
 
 _GENERATION_DIR = "g"
-# The names ``new_generation`` allocates; Doctor's run views share ``g/``.
+# The names ``new_generation`` allocates.
 _GENERATION_NAME = re.compile(r"[0-9a-f]{16}")
 # How long one lease attempt blocks before the wait rechecks cancellation.
 _LEASE_SLICE_S = 0.5
@@ -105,6 +106,8 @@ def _runtime_artifacts(prepared: PreparedSimulationBuild) -> tuple[Path, ...]:
     return images
 
 
+_IdentityT = TypeVar("_IdentityT")
+_BUILD_MANIFEST = ".booley-build-manifest.json"
 _RUNTIME_INPUTS_DIR = ".booley-runtime-inputs"
 # Files Booley itself writes into a generation around a build or launch.
 _RESERVED_PREFIXES = (".booley-adapter-", ".a-")
@@ -130,10 +133,12 @@ def _has_unhashed_source_name(prepared: PreparedSimulationBuild) -> bool:
     )
 
 
-def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
-    """Snapshot files already present in a newly resolved generation."""
+def _walk_build_inputs(
+    prepared: PreparedSimulationBuild, identify: Callable[[Path], _IdentityT]
+) -> dict[str, _IdentityT]:
+    """Map each file already present in a generation to *identify* of it, with the usual refusals."""
     root = prepared.work_root
-    hashes: dict[str, str] = {}
+    identities: dict[str, _IdentityT] = {}
     try:
         for path in sorted(root.rglob("*")):
             if _RUNTIME_INPUTS_DIR in path.parts:
@@ -146,11 +151,33 @@ def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
                 continue
             if not path.is_file() or not path.resolve().is_relative_to(root.resolve()):
                 raise SimulationBuildSlotError(f"unsafe generated build input: {path}")
-            relative = path.relative_to(root).as_posix()
-            hashes[relative] = file_sha256(path)
-        return hashes
+            identities[path.relative_to(root).as_posix()] = identify(path)
+        return identities
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot read generated build input: {exc}") from exc
+
+
+def snapshot_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, str]:
+    """Snapshot files already present in a newly resolved generation."""
+    return _walk_build_inputs(prepared, file_sha256)
+
+
+def stat_identity(path: Path) -> tuple[int, ...]:
+    """The inode, mode, size and times of *path*: any write, chmod or replace changes it."""
+    info = path.lstat()
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
+def stat_build_inputs(prepared: PreparedSimulationBuild) -> dict[str, tuple[int, ...]]:
+    """Like :func:`snapshot_build_inputs`, by stat identity, so no file is read."""
+    return _walk_build_inputs(prepared, stat_identity)
 
 
 def verify_existing_build_inputs(
@@ -159,6 +186,15 @@ def verify_existing_build_inputs(
     """Reject edits to staged inputs while allowing new Pre-Sim outputs."""
     after = snapshot_build_inputs(prepared)
     if any(after.get(name) != digest for name, digest in before.items()):
+        raise SimulationBuildSlotError("Simulation build input changed during Pre-Sim Commands")
+
+
+def verify_existing_build_stats(
+    prepared: PreparedSimulationBuild, before: Mapping[str, tuple[int, ...]]
+) -> None:
+    """:func:`verify_existing_build_inputs` by stat identity."""
+    after = stat_build_inputs(prepared)
+    if any(after.get(name) != identity for name, identity in before.items()):
         raise SimulationBuildSlotError("Simulation build input changed during Pre-Sim Commands")
 
 
@@ -388,12 +424,78 @@ def _matching_hashes(root: Path, recorded: Mapping[str, str]) -> bool:
     )
 
 
+def _build_identity_key(build_root: Path) -> str:
+    """The manifest's reuse input key when the build is reusable, else the manifest's digest."""
+    manifest_path = build_root / ".booley-build-manifest.json"
+    manifest = require_dict(
+        json.loads(manifest_path.read_text(encoding="utf-8")), field="build manifest"
+    )
+    if manifest["reusable"] is True:
+        return str(manifest["input_key"])
+    return file_sha256(manifest_path)
+
+
+def _seal_generation(root: Path) -> None:
+    """Clear the write bits of every file under *root*, and of its folders on POSIX.
+
+    Windows folders stay as they are: their read-only attribute does not stop adding
+    files and only gets in the way of deleting them. A link a build step left behind is
+    skipped: chmod would follow it out of the generation. A path with no write bit is
+    left alone, so pinning a sealed generation again does not touch its ctime, which a
+    coverage run launching from it compares.
+    """
+    for directory, _folders, files in os.walk(root, topdown=False):
+        for name in files:
+            path = Path(directory, name)
+            if not path.is_symlink():
+                _clear_write_bits(path)
+        if os.name != "nt":
+            _clear_write_bits(Path(directory))
+
+
+def _clear_write_bits(path: Path) -> None:
+    """Drop the write bits of *path* unless it has none."""
+    mode = stat.S_IMODE(path.stat().st_mode)
+    if mode & 0o222:
+        path.chmod(mode & ~0o222)
+
+
 def simulation_build_slot(handle: TargetHandle, variant: str = "") -> Path:
     """Return a selector-independent, checkout-local slot for one Target variant."""
     parent = work_root_for(handle.project_root, "sim", "slot").parent
     identity = f"{handle.identity}\0{variant}"
     digest = hashlib.sha256(identity.encode("utf-8")).hexdigest()
     return parent / digest[:20]
+
+
+def locate_pinned_build(slot: Path, recorded: Mapping[str, str]) -> Path:
+    """Return the build root of the generation a record pinned, without leasing *slot*.
+
+    It is the folder of the generation's one build manifest, which is written only at the
+    build root. A pin keeps the generation from pruning, so reading it needs no lease.
+
+    Raises ``SimulationBuildSlotError`` when the generation is missing or its build identity
+    key differs from the recorded one.
+    """
+    name = recorded.get("generation", "")
+    if not _GENERATION_NAME.fullmatch(name):
+        raise SimulationBuildSlotError(f"recorded Simulation generation {name!r} is invalid")
+    root = slot / _GENERATION_DIR / name
+    try:
+        manifests = [] if root.is_symlink() else list(root.rglob(_BUILD_MANIFEST))
+        if len(manifests) != 1 or manifests[0].is_symlink():
+            raise SimulationBuildSlotError("expected one build manifest")
+        build_root = manifests[0].parent
+        key = _build_identity_key(build_root)
+    except (OSError, ValueError, KeyError, TypeError, SimulationBuildSlotError) as exc:
+        raise SimulationBuildSlotError(
+            f"recorded Simulation generation {name} is missing: {exc}"
+        ) from exc
+    if key != recorded.get("build_identity_key"):
+        raise SimulationBuildSlotError(
+            f"recorded Simulation generation {name} has a different build identity key"
+        )
+    return build_root
 
 
 def preview_generation_root(handle: TargetHandle, variant: str = "") -> Path:
@@ -472,7 +574,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
     """Hold one Target slot across preparation, selected tests, and artifact capture."""
 
     def __init__(self, handle: TargetHandle, variant: str = "", *, wait_s: float) -> None:
-        """Lease one slot; leaving the lease deletes every generation the pointer does not name."""
+        """Lease one slot; leaving it deletes generations no pointer names and no pin holds."""
         self.handle = handle
         self.variant = variant
         self.slot = simulation_build_slot(handle, variant)
@@ -595,7 +697,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         """Remove the unused fresh generation after a verified hit."""
         try:
             if root.exists():
-                shutil.rmtree(root)
+                safe_rmtree(root, protect_git_root=False)
         except OSError as exc:
             raise SimulationBuildSlotError(f"cannot discard unused candidate: {exc}") from exc
 
@@ -705,6 +807,53 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
         temporary.write_text(json.dumps(pointer, sort_keys=True), encoding="utf-8")
         replace_file(temporary, self.slot / "current.json")
 
+    def pin_generation(self, prepared: PreparedSimulationBuild, holder: Path) -> dict[str, str]:
+        """Keep *prepared*'s generation while the folder *holder* exists; return its identity.
+
+        The build identity key is the manifest's reuse input key when the build is
+        reusable, else the digest of the manifest.
+        """
+        if not self._leased:
+            raise SimulationBuildSlotError("Simulation build slot is not leased")
+        try:
+            key = _build_identity_key(prepared.build_root)
+            generation = prepared.work_root.name
+            pin = state_retention.pin_text(holder, self.slot).encode("ascii")
+            pins = self.slot / state_retention.SLOT_PINS / generation
+            make_directories(pins)
+            atomic_write_once(pins / hashlib.sha256(pin).hexdigest(), pin)
+            _seal_generation(prepared.work_root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SimulationBuildSlotError(f"cannot pin Simulation generation: {exc}") from exc
+        return {"generation": generation, "build_identity_key": key}
+
+    def restore_pinned(
+        self, candidate: PreparedSimulationBuild, recorded: Mapping[str, str]
+    ) -> PreparedSimulationBuild:
+        """Rebind *candidate* to the generation a record pinned, when it is still that build.
+
+        Raises ``SimulationBuildSlotError`` when the generation is missing or its build
+        identity key differs from the recorded one.
+        """
+        if not self._leased:
+            raise SimulationBuildSlotError("Simulation build slot is not leased")
+        name = recorded.get("generation", "")
+        if not _GENERATION_NAME.fullmatch(name):
+            raise SimulationBuildSlotError(f"recorded Simulation generation {name!r} is invalid")
+        root = self.slot / _GENERATION_DIR / name
+        build_root = root / candidate.build_root.relative_to(candidate.work_root)
+        try:
+            key = _build_identity_key(build_root)
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise SimulationBuildSlotError(
+                f"recorded Simulation generation {name} is missing: {exc}"
+            ) from exc
+        if key != recorded.get("build_identity_key"):
+            raise SimulationBuildSlotError(
+                f"recorded Simulation generation {name} has a different build identity key"
+            )
+        return self._restore_prepared_build(root, candidate)
+
     def __exit__(self, _type: object, _value: object, _traceback: object) -> None:
         if self._leased:
             self._leased = False
@@ -714,7 +863,7 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
                 self._lease.__exit__(None, None, None)
 
     def _prune_generations(self) -> None:
-        """Delete every generation ``current.json`` does not name; log what cannot go."""
+        """Delete every unpinned generation ``current.json`` does not name; log what cannot go."""
         try:
             pointer = json.loads((self.slot / "current.json").read_text(encoding="utf-8"))
             current = pointer["generation"]
@@ -725,6 +874,12 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             logger.warning("not pruning Simulation generations through the link %s", generations)
             return
         try:
+            pinned = state_retention.pinned_generations(self.slot)
+        except OSError as exc:
+            pins = self.slot / state_retention.SLOT_PINS
+            logger.warning("not pruning Simulation generations; cannot read %s: %s", pins, exc)
+            return
+        try:
             entries = list(generations.iterdir())
         except FileNotFoundError:
             return
@@ -732,12 +887,32 @@ class SimulationBuildSession(AbstractContextManager["SimulationBuildSession"]):
             logger.warning("cannot list Simulation generations in %s: %s", generations, exc)
             return
         for entry in entries:
-            if entry.name == current or not _GENERATION_NAME.fullmatch(entry.name):
+            if entry.name == current or entry.name in pinned:
+                continue
+            if not _GENERATION_NAME.fullmatch(entry.name):
                 continue
             try:
-                shutil.rmtree(entry)
+                safe_rmtree(entry, protect_git_root=False)
             except OSError as exc:
                 logger.warning("cannot delete unused Simulation generation %s: %s", entry, exc)
+        self._prune_dead_pins(pinned)
+
+    def _prune_dead_pins(self, pinned: frozenset[str]) -> None:
+        """Delete the pins of generations no pin with an existing holder keeps."""
+        try:
+            folders = list((self.slot / state_retention.SLOT_PINS).iterdir())
+        except FileNotFoundError:
+            return
+        except OSError as exc:
+            logger.warning("cannot list Simulation generation pins in %s: %s", self.slot, exc)
+            return
+        for folder in folders:
+            if folder.name in pinned or not folder.is_dir():
+                continue
+            try:
+                safe_rmtree(folder, protect_git_root=False)
+            except OSError as exc:
+                logger.warning("cannot delete dead Simulation generation pins %s: %s", folder, exc)
 
 
 __all__ = [
@@ -747,10 +922,13 @@ __all__ = [
     "SimulationBuildSession",
     "SimulationBuildSlotError",
     "TargetCompileSurface",
+    "locate_pinned_build",
     "preview_generation_root",
     "project_compile_surface",
     "resolve_target_compile_surface",
     "simulation_build_slot",
     "snapshot_build_inputs",
+    "stat_build_inputs",
     "verify_existing_build_inputs",
+    "verify_existing_build_stats",
 ]

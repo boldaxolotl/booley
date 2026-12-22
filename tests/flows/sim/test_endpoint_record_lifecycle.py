@@ -19,6 +19,7 @@ from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.adapter_call_support import adapter_call
@@ -104,14 +105,14 @@ def _hook_project(tmp_path, commands, live_commands):
     return project
 
 
-def _hook_executor(build, disclosures, mutate_bundle):
+def _hook_executor(build, disclosures, launch_error):
     from tests.flows.sim.simulation_record_test_support import _executor
 
     return _executor(
         build,
         {"compile": 0, "durable_reuse": 0, "launch": 0},
         disclosures=disclosures,
-        mutate_bundle=mutate_bundle,
+        launch_error=launch_error,
     )
 
 
@@ -121,7 +122,7 @@ def _successful_pre_sim_record(
     access: str,
     *,
     commands: tuple[str, ...] = ("echo hook-out", "echo hook-err >&2"),
-    mutate_bundle: str = "",
+    launch_error: Exception | None = None,
     live_commands: tuple[str, ...] | None = None,
     transform=None,
     invocation_directory: Path | None = None,
@@ -145,7 +146,7 @@ def _successful_pre_sim_record(
     )
     invocation = invocation_directory or tmp_path / "reports/1"
     invocation.mkdir(parents=True, exist_ok=True)
-    simulation_record = SimulationRecord(_hook_executor(build, disclosures, mutate_bundle)).run(
+    simulation_record = SimulationRecord(_hook_executor(build, disclosures, launch_error)).run(
         _observed_simulation_record_request(plan, project, invocation, observer)
     )
     return invocation, simulation_record
@@ -209,7 +210,7 @@ def test_downstream_integrity_failure_retains_authenticated_current_hook(
             tmp_path,
             monkeypatch,
             "immutable",
-            mutate_bundle="changed_artifact",
+            launch_error=SimulationRecordIntegrityError("the launch failed an integrity check"),
             observer=flow._record_pre_sim_firing,  # Private seam: the corruption lands before attach
         )
     flow._reserved_invocation_dir = tmp_path / "reports/1"
@@ -1408,7 +1409,7 @@ def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target
     }
     document = {"target": target}
     request = SimpleNamespace(
-        plan=SimpleNamespace(manifest=SimpleNamespace(document=document)), record_directory=None
+        plan=SimpleNamespace(manifest=SimulationRecordManifest(document)), record_directory=None
     )
     progress = SimpleNamespace(invocation_dir=tmp_path, checkpoint=lambda **_kwargs: None)
 

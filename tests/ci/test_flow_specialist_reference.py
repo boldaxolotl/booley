@@ -269,7 +269,6 @@ def test_specialist_reference_lists_every_reviewer_focus_and_mutation_mode() -> 
 def test_mutation_flow_page_documents_simulation_record_controls() -> None:
     """The Mutation Flow page owns the campaign, seed, threshold, and timeout rules."""
     page = " ".join((REPO_ROOT / "docs" / "user" / "FLOW-MUTATION.md").read_text("utf-8").split())
-    assert "`--count <N\\|auto>`" in page
     assert "`--min-detected <N>`" in page
     assert "`--seed <N>`" in page and "(default `0`)" in page
     assert "80 % of `--count`, rounded up" in page
@@ -287,7 +286,7 @@ def test_specialist_examples_use_connected_session_arguments_without_cli_flags()
     assert "booley specialist <name> [args...]" in rendered
     assert "Goal" not in rendered
     assert "--diagnostic" not in rendered  # only current common options are named
-    assert "CLI-only controls" in rendered
+    assert "`--timeout` is a CLI-only control." in rendered
     for name in ("coverage_analyst", "reviewer"):
         assert f"Ask your Developer Agent to call the `{name}` Specialist" in rendered
     assert "booley specialist <name> --help" in rendered

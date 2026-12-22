@@ -164,6 +164,7 @@ def _build_payload(manifest: SimulationRecordManifest, checkout_root: Path) -> d
     p["manifest_sha256"] = manifest_digest(manifest)
     p["checkout_root"] = str(checkout_root.resolve())
     p["coverage_reference"] = None
+    p["build_generations"] = {}  # outside PLAN_FIELDS: not part of the plan digest
     p["work_item_states"] = [
         {"work_item_id": it["work_item_id"]} | base
         for it in cast(list[dict[str, object]], p["work_items"])
@@ -349,6 +350,31 @@ def read_existing_checkpoint_payload(
     )
 
 
+def _variants_by_item(checkpoint: Mapping[str, object]) -> dict[str, str]:
+    work_items = cast(Sequence[Mapping[str, object]], checkpoint["work_items"])
+    return {cast(str, w["work_item_id"]): cast(str, w["build_variant_id"]) for w in work_items}
+
+
+def _record_generation(checkpoint: dict[str, object], variant: str, generation: object) -> bool:
+    """Record *variant*'s generation unless it has one; return whether it was added."""
+    if generation is None:
+        return False
+    recorded = cast(dict[str, object], checkpoint.setdefault("build_generations", {}))
+    if variant in recorded:
+        return False
+    recorded[variant] = _thaw(generation)
+    return True
+
+
+def _record_reconciled_generations(checkpoint: dict[str, object]) -> None:
+    """Record the generation of each committed result for a variant that has none."""
+    variants = _variants_by_item(checkpoint)
+    for item in cast(list[dict[str, object]], checkpoint["work_item_states"]):
+        result = cast(Mapping[str, object], item.get("result") or {})
+        variant = variants[cast(str, item["work_item_id"])]
+        _record_generation(checkpoint, variant, result.get("build_generation"))
+
+
 def _reconcile_items(
     items: list[dict[str, object]], recovery_items: Sequence[CheckpointWorkItemRecovery]
 ) -> bool:
@@ -378,6 +404,7 @@ class SimulationCheckpointWriter:
         self._path, self._envelope = path, envelope
         self._lock, self.needs_sync = threading.Lock(), needs_sync
         cp = cast(dict[str, object], envelope["checkpoint"])
+        self._checkpoint, self._variants = cp, _variants_by_item(cp)
         self._items = cast(list[dict[str, object]], cp["work_item_states"])
         self._index_by_id = {cast(str, it["work_item_id"]): i for i, it in enumerate(self._items)}
 
@@ -399,6 +426,8 @@ class SimulationCheckpointWriter:
         cp = existing if existing is not None else _build_payload(manifest, checkout_root)
         items = cast(list[dict[str, object]], cp["work_item_states"])
         reconciled = _reconcile_items(items, recovery_items)
+        if reconciled:
+            _record_reconciled_generations(cp)
         complete_on_disk = (
             existing_env is not None
             and existing_env.get("complete") is True
@@ -442,9 +471,17 @@ class SimulationCheckpointWriter:
             work_item_id,
             cast(int, result.document["attempt_ordinal"]),
             {"state": "complete", "active_attempt": None, "result": _result_doc(result)},
+            generation=result.document.get("build_generation"),
         )
 
-    def _update_item(self, work_item_id: str, ordinal: int, patch: Mapping[str, object]) -> None:
+    def _update_item(
+        self,
+        work_item_id: str,
+        ordinal: int,
+        patch: Mapping[str, object],
+        *,
+        generation: object = None,
+    ) -> None:
         with self._lock:
             if (idx := self._index_by_id.get(work_item_id)) is None:
                 raise SimulationRecordIntegrityError(f"unknown work item {work_item_id!r}")
@@ -453,10 +490,14 @@ class SimulationCheckpointWriter:
                 patch, attempt_count=max(cast(int, prev["attempt_count"]), ordinal)
             )
             self._envelope["complete"] = False
+            variant = self._variants[work_item_id]
+            added = _record_generation(self._checkpoint, variant, generation)
             try:
                 self._write_locked()
             except BaseException:
                 self._items[idx] = prev
+                if added:
+                    del cast(dict[str, object], self._checkpoint["build_generations"])[variant]
                 raise
             faults.fault_point("after:simulation_checkpoint")
 

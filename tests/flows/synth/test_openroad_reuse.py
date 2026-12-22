@@ -171,7 +171,7 @@ class Bench:
         elif tool == "yosys":
             for name, text in {
                 "yosys.log": "Chip area for top module '\\dut': 6400.0\nNumber of cells: 100\n",
-                "stat_dut.txt": "Number of cells: 100\n",
+                "stat_dut.txt": "Number of cells: 100\nChip area for top module dut: 6400.0\n",
                 "premap_check_dut.txt": "Found and reported 0 problems.\n",
                 "check_dut.txt": "Found and reported 0 problems.\n",
                 "synth_dut.v": self.netlist,
@@ -650,6 +650,43 @@ def test_no_cache_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
     assert reused["openroad_reuse"]["producer_run_id"] == producer
 
 
+def test_screening_run_stops_after_yosys_and_keeps_the_openroad_slot(bench: Bench) -> None:
+    from booley.mcp._endpoint_dispatch import params_to_argv
+
+    _, physical = bench.run_fresh()
+    slot = {p: p.read_bytes() for p in sorted(bench.slot_root.rglob("*")) if p.is_file()}
+    assert slot
+
+    # The MCP schema offers the mode and its argv reaches the CLI parser.
+    properties = flow_schema(AsicSynthesizeFlow())["properties"]
+    assert set(properties["synth_mode"]["enum"]) == {"logical", "physical"}
+    argv = params_to_argv({"target": TARGET, "synth_mode": "logical"})
+    assert argv[argv.index("--synth-mode") + 1] == "logical"
+    assert parse_request(AsicSynthesizeFlow(), argv).synth_mode == "logical"
+
+    calls = bench.openroad_calls
+    bench.commands.clear()
+    outcome, screen = bench.run("--synth-mode", "logical")
+
+    assert bench.openroad_calls == calls
+    assert "openroad" not in [cmd[0] for cmd in bench.commands]
+    assert screen["synth_mode"] == "logical"
+    assert screen["area_source"] == "yosys_mapped"
+    override = {"declared": "physical", "effective": "logical"}
+    assert screen["synth_mode_override"] == override
+    recipe = screen["implementation"]["recipe"]
+    assert recipe["snapshot"]["synth_mode_override"] == override
+    assert recipe["fingerprint"] != physical["implementation"]["recipe"]["fingerprint"]
+    assert screen["run_evidence"]["recipe_sha256"] != physical["run_evidence"]["recipe_sha256"]
+    assert "logical estimate" in outcome.report_text
+    assert "OVERRIDE" in outcome.report_text
+    assert "openroad_reuse" not in screen
+    assert slot == {p: p.read_bytes() for p in sorted(bench.slot_root.rglob("*")) if p.is_file()}
+
+    _, hit = bench.run_hit()
+    assert hit["openroad_reuse"]["producer_run_id"] == physical["run_evidence"]["run_id"]
+
+
 def test_logical_mode_creates_no_slot_and_never_reports_reuse(bench: Bench) -> None:
     bench.run_fresh()
     bench.run_hit()
@@ -863,3 +900,79 @@ def test_synth_record_outcome_follows_the_failing_stage(
 
     records = resource_history.load_records(tmp_path)
     assert [r["outcome"] for r in records if r["key"]["phase"] == "synth"] == outcomes
+
+
+def test_slot_and_identity_serve_another_tool(bench: Bench, tmp_path: Path) -> None:
+    # echo prints its argument, so the identity shows which version flag was probed.
+    # The copy keeps its name: a multicall coreutils binary dispatches on it.
+    tool = tmp_path / "tools" / "echo"
+    tool.parent.mkdir()
+    shutil.copyfile(Path(shutil.which("echo") or "/bin/echo").resolve(), tool)
+    tool.chmod(0o755)
+
+    identity = openroad_reuse.sandbox_identity(str(tool), "-V")
+
+    assert identity is not None
+    assert [role for role, _ in identity] == [
+        "echo_identity",
+        "image_identity",
+        "booley_version",
+        "cpu_identity",
+    ]
+    assert identity[0][1].startswith(f"{tool.resolve()}\n-V\n")
+
+    build = tmp_path / "other-build"
+    for name, text in {
+        "yosys.log": "log",
+        "synth_dut.v": "netlist",
+        "reports/stat.txt": "stat",
+        "openroad.log": "not listed",
+    }.items():
+        (build / name).parent.mkdir(parents=True, exist_ok=True)
+        (build / name).write_text(text)
+    key = openroad_reuse.openroad_reuse_key(
+        openroad_reuse.OpenRoadInputs(files=(), texts=identity)
+    )
+    assert key is not None
+    slot = openroad_reuse.ReuseSlot(tmp_path / "slot")
+    producer = openroad_reuse.Producer(run_id="r1", started_at="2026-01-01T00:00:00Z")
+    names = ["yosys.log", "synth_dut.v", "reports/stat.txt"]
+
+    slot.store(key, build, names, producer)
+
+    entry = slot.lookup(key)
+    assert entry is not None
+    restored = tmp_path / "restored"
+    assert slot.restore(entry, restored)
+    assert {
+        p.relative_to(restored).as_posix(): p.read_text()
+        for p in restored.rglob("*")
+        if p.is_file()
+    } == {"yosys.log": "log", "synth_dut.v": "netlist", "reports/stat.txt": "stat"}
+
+
+@pytest.mark.parametrize(
+    ("name", "reason"),
+    [
+        ("absent", "Reuse declined: absent is not on PATH"),
+        ("script", "is not an ELF binary"),
+        ("false", "Reuse declined: cannot identify false:"),
+    ],
+)
+def test_identity_declines_a_tool_it_cannot_identify(
+    bench: Bench, tmp_path: Path, caplog: pytest.LogCaptureFixture, name: str, reason: str
+) -> None:
+    # bench supplies the Sandbox image environment, so only the tool can decline.
+    (tmp_path / "bin" / "script").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / "bin" / "script").chmod(0o755)
+    # An ELF whose version probe exits non-zero.
+    shutil.copyfile(
+        Path(shutil.which("false") or "/bin/false").resolve(), tmp_path / "bin" / "false"
+    )
+    (tmp_path / "bin" / "false").chmod(0o755)
+
+    with caplog.at_level("INFO", logger=openroad_reuse.logger.name):
+        identity = openroad_reuse.sandbox_identity(name, "-V")
+
+    assert identity is None
+    assert reason in caplog.text

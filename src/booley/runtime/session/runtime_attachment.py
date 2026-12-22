@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import os
 import signal
 import subprocess
 import threading
 import time
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -62,6 +63,8 @@ class ExecutionResult:
     state: str
     tree_terminal: bool
     terminal_cause: str
+    host_signal: int | None = None
+    """First host signal the attachment captured and forwarded as a cancel."""
 
 
 class SupervisedExecutionDriver:
@@ -119,7 +122,7 @@ class SupervisedExecutionDriver:
                 release_process_group(watcher)
         # Outside the signal capture: inspecting a hung Docker must stay interruptible.
         self._report(result)
-        return result
+        return replace(result, host_signal=pending.signum)
 
     def _report(self, result: ExecutionResult) -> None:
         if self._cwd is not None and result.terminal_cause in {
@@ -510,3 +513,23 @@ def run_command(
         cwd=cwd,
     )
     return driver.run(execution_id, docker_argv)
+
+
+def exit_like_command(result: ExecutionResult) -> int:
+    """Return the command's exit status, or die by the host signal it did not handle.
+
+    A command the forwarded signal ended reports ``128 + signum``. Once its cleanup is
+    complete, re-sending that signal lets the caller see this process die by it too, as
+    a Standalone Job does.
+    """
+    signum = result.host_signal
+    # Windows has no death by a signal: there os.kill(SIGINT) ends with exit code 2.
+    if (
+        os.name != "nt"
+        and result.tree_terminal
+        and signum is not None
+        and result.exit_code == 128 + signum
+    ):
+        signal.signal(signum, signal.SIG_DFL)  # pragma: no cover - the process dies
+        os.kill(os.getpid(), signum)  # pragma: no cover - before coverage saves
+    return result.exit_code

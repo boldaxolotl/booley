@@ -31,6 +31,8 @@ from booley.targets.catalog import PreparedTargetSelection
 from tests.adapter_call_support import adapter_call
 from tests.conftest import symlink_or_skip
 from tests.flows.invocation_doubles import replace_run
+from tests.flows.sim.leased_session import assert_read_only, pinned_generation
+from tests.flows.sim.test_build_reuse import _handle
 from tests.sandbox_venue_fake import place
 
 if TYPE_CHECKING:
@@ -1553,3 +1555,40 @@ def test_read_only_file_stays_where_chmod_cannot_spare_a_link(
         root.unlink("victim.log")
 
     assert victim.read_bytes() == b"log\n"
+
+
+@pytest.mark.parametrize(
+    ("record_days", "readable"),
+    [(1, True), (400, True), (1, False)],
+    ids=["live-record-keeps", "deleted-record-releases", "unreadable-pins"],
+)
+def test_a_pinned_slot_stays_while_its_record_exists(
+    tmp_path: Path, record_days: int, readable: bool
+) -> None:
+    now = time.time()
+    booley_dir = _booley_dir(tmp_path)
+    handle = _handle(tmp_path)
+    run = _reports(booley_dir) / "lint" / "1"
+    run.mkdir(parents=True)
+    generation, _identity = pinned_generation(handle, run)
+    assert_read_only(generation)  # the pin sealed it: retention still removes it
+    run.rmdir()
+    _run_folder(run.parent, 1, record_days, now)
+    slot = simulation_build_slot(handle)
+    _stamp(slot / "last-used", 400, now)
+
+    try:
+        if not readable:
+            (slot / "pins").chmod(0o000)
+            if os.access(slot / "pins", os.R_OK):  # root, and Windows
+                pytest.skip("this host does not enforce permission bits")
+        _clean(tmp_path, booley_dir, now)
+    finally:
+        if not readable:
+            (slot / "pins").chmod(0o700)
+
+    released = record_days == 400
+    assert run.exists() is not released
+    assert generation.is_dir() is not released
+    if released:
+        assert [path.name for path in slot.iterdir()] == ["lease.lock"]

@@ -1,5 +1,6 @@
 """Compatibility evidence captured before separating Flow and MCP ownership."""
 
+import argparse
 import json
 import logging
 from pathlib import Path
@@ -12,7 +13,8 @@ from booley.flows.lint.flow import LintFlow
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_identity import PINNED_VERILATOR
 from booley.flows.synth.flow import AsicSynthesizeFlow
-from booley.mcp.flow_adapter import flow_schema
+from booley.mcp.flow_adapter import flow_negative_flags, flow_schema
+from booley.mcp.registry import BUILTIN_ENDPOINTS
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.adapter_call_support import adapter_call
 from tests.flows.invocation_doubles import replace_run
@@ -23,6 +25,7 @@ from tests.flows.run_root_removal_support import (
     in_process_child,
     watchdog_alive,
 )
+from tests.harness.booley_cli_support import endpoint_class
 from tests.sandbox_venue_fake import place
 from tests.time_budget import hang_guard_s
 
@@ -81,11 +84,28 @@ def test_standalone_cli_wires_utc_formatter(monkeypatch):
     assert configured == {}
 
 
-def test_complete_builtin_schema_is_compatible():
+def test_complete_builtin_schema_is_compatible(monkeypatch):
     expected = json.loads((Path(__file__).parent / "fixtures/builtin_schemas.json").read_text())
-    for flow_type in FLOWS:
-        flow = flow_type()
+    flows = [endpoint_class(info)() for info in BUILTIN_ENDPOINTS if info.kind == "flow"]
+    # No built-in schema or negative flag is read back from a parser.
+    monkeypatch.setattr(
+        argparse, "ArgumentParser", lambda **kwargs: pytest.fail("parser constructed")
+    )
+    # MCP sends ``false`` for these as the negative flag.
+    pairs = {
+        "synth": {
+            "flatten": "--no-flatten",
+            "generic_abc_before_mapping": "--no-generic-abc-before-mapping",
+            "repair_setup": "--no-repair-setup",
+            "repair_hold": "--no-repair-hold",
+            "gate_cloning": "--no-gate-cloning",
+        }
+    }
+
+    assert {flow.name for flow in flows} == {"sim", "lint", "synth", "fpga", "mutation"}
+    for flow in flows:
         assert flow_schema(flow) == expected[flow.name], flow.name
+        assert flow_negative_flags(flow) == pairs.get(flow.name, {}), flow.name
 
 
 @pytest.fixture
@@ -458,8 +478,8 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
 def test_project_endpoint_constructor_schema_loader_and_execution(base, runtime):
     import sys
 
-    # Private seam: `_load_mcp_tool_class` runs only inside `booley tool` dispatch.
-    from booley.harness.booley import _load_mcp_tool_class
+    # Loads a Project endpoint file the way `booley flow` dispatch does.
+    from booley.harness.endpoint_cmd import load_mcp_tool_class
     from booley.mcp.catalog import find_mcp_tool_class_in_module
     from booley.mcp.registry import extract_mcp_tool_info
 
@@ -492,7 +512,7 @@ class ProjectEndpoint(BASE):
     extension.write_text(source)
     metadata = extract_mcp_tool_info(extension)
     assert metadata is not None
-    cls = _load_mcp_tool_class(metadata)
+    cls = load_mcp_tool_class(metadata)
     assert cls is not None
     loaded = find_mcp_tool_class_in_module(sys.modules[cls.__module__], str(extension))
     assert loaded is not None

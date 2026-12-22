@@ -220,7 +220,7 @@ _Avoid_: syntax check, compile-only, Elaboration Flow, simulation substitute
 
 **Specialist**:
 An optional capability the **Developer Agent** invokes for one task, with fresh
-context ([list](user/SPECIALISTS.md); see [Coverage
+context ([list](user/FLOW_REFERENCE.md#specialists); see [Coverage
 Analyst](../src/booley/flows/sim/GLOSSARY.md)). Under **Specialist Source
 Isolation**, one that judges one side of the RTL/testbench divide cannot see the
 other side's sources.
@@ -277,7 +277,9 @@ _Avoid_: Simulation Campaign, campaign, regression run, test batch
 
 **Simulator Bundle**:
 An authenticated simulator executable and its supporting outputs, shared by
-compatible work items of one **Simulation Record**.
+compatible work items of one **Simulation Record**. Every attempt
+launches it in place from the read-only build the Record pinned, with its
+hashes recorded at build.
 _Avoid_: binary cache, global build cache, simulator image
 
 **Run View**:
@@ -356,9 +358,13 @@ _Avoid_: review kind, review type, Review Goal
 **Reviewed Commit**:
 A commit whose latest **Review Run** (one stored run of its Declared Reviews,
 discovery or verify) against the default **Base** left no finding open at or
-above their threshold and had no failed review ([ADR
-0091](adr/0091-review-commits-outside-measurement.md)). It is independent of
-being a **Measured Commit**.
+above their threshold and had no failed review; a run that reviewed nothing
+never makes one, nor does a run in which a changed file lost a Declared Review
+it had at the **Base** (dropped, or kept at a laxer `resolve`), nor a verify
+run that did not re-check a covered file changed since discovery, or does not
+record those changes
+([ADR 0091](adr/0091-review-commits-outside-measurement.md)).
+It is independent of being a **Measured Commit**.
 _Avoid_: approved commit, signed-off commit, clean review; review session, review receipt (for a Review Run)
 
 ## Retired and ambiguous terminology

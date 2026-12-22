@@ -35,7 +35,7 @@ selection (spilling over to a view record when needed),
 ``GET /api/waveform/record?worktree=&record=<id>`` resolves a stored view record of the worktree
 (returning ``{"record", "selection", "trace_changed"}``),
 ``GET /api/waveform/info?worktree=&trace=&row=...`` (or ``?worktree=&record=<id>``)
-answers ``{"time_unit", "end_tick", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
+answers ``{"time_unit", "end_tick", "trace_name", "rows": [{"name", "width"}]}`` for a trace one of the worktree's
 own B-Wave sessions, view records, or finished Simulation Jobs names, with a ``null`` width for a
 row the trace lacks.
 ``GET /api/waveform/window`` and ``GET /api/waveform/point`` accept the same inline parameters or
@@ -46,7 +46,7 @@ waveform routes accept at most 256 rows, and window/point routes cap engine outp
 process of that kind. The Host of these routes must be ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
-engine process past its deadline). ``GET /waveform`` also offers a hierarchy browser and an updated-link bar:
+engine process past its deadline). ``GET /waveform`` also offers a hierarchy browser and a Copy link action for the changed view:
 ``GET /api/waveform/scope`` lists one scope's direct children with the same Host, named-trace, and
 load limits, and ``POST /api/waveform/link`` builds an inline or view-record URL behind the POST
 guard.

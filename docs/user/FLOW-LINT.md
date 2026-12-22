@@ -20,8 +20,6 @@ what all Flows share (choosing Targets, options, logs, exit codes), see
 2. Ask the Developer Agent, naming the lint Target or Targets:
 
     > *"Run lint on `lint_soc` and `lint_style` and explain every finding."*
-    >
-    > *"Lint only `rtl/fifo.sv` and fix what it reports."*
 
 3. The agent runs each Target in turn and reports the findings with file, line,
    and rule. A finding reported by several Targets appears once.
@@ -32,9 +30,10 @@ To reproduce a run yourself inside the Sandbox:
 booley flow lint --target lint_soc,lint_style --scope rtl/fifo.sv
 ```
 
-| Option | Effect |
-|---|---|
-| `--scope <path,...>` | Keep only findings whose file path contains one of the listed strings, so `rtl/fifo.sv` and `rtl/core/` both work. The whole Target is still linted, and errors are reported regardless of scope. Entries are checked against the Target's HDL file paths and the paths of reported findings; an entry that matches none ends the run with `ERROR` (exit `2`), naming the entry and a few linted paths, so a typo cannot pass. |
+`--scope` keeps only findings whose file path contains one of the listed
+strings, so `rtl/fifo.sv` and `rtl/core/` both work. The whole Target is still
+linted, and errors are reported whatever the scope. An entry that matches no
+linted file ends the run in `ERROR` (exit `2`), so a typo cannot pass.
 
 ## Reading results
 
@@ -106,14 +105,6 @@ Example (Verilator):
 RESULT: FAIL — lint_soc [verilator]: %Error: rtl/fifo.sv:3:1: Can't find definition of variable: 'zzz' (full log: .booley/build/flow-reports/lint/4/artifacts/lint_soc/run.log)
 ```
 
-Example (Verible):
-
-```text
-[lint] lint_style   [verible] ERROR: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/build/flow-reports/lint/5/artifacts/lint_style/run.log)
-…
-RESULT: FAIL — lint_style [verible]: rtl/fifo.sv:3:1: syntax error at token "endmodule" (full log: .booley/build/flow-reports/lint/5/artifacts/lint_style/run.log)
-```
-
 Each run's files are in its numbered run directory (`lint/3/` above), under
 `build/flow-reports/` in the Booley Directory or `--report-dir`
 ([Reports](FLOW_REFERENCE.md#reading-results)):
@@ -124,10 +115,6 @@ Each run's files are in its numbered run directory (`lint/3/` above), under
 | `lint/<N>/artifacts/<target>/run.log` | The linter's complete output for that Target: every error after the first, and the context around each finding. |
 
 `build/flow-reports/lint_report.json` is a copy of the latest run's report.
-
-A run with any `--scope`
-entry that matches no linted file ends in `ERROR` and records no passing
-result.
 
 ## Lint Targets
 
@@ -222,3 +209,7 @@ warnings_as_errors = false   # default true
 `warnings_as_errors = false` makes a warnings-only run exit `0`, so a CI gate
 fails only on `FAIL` and `ERROR`. The console and report still show every
 warning, and `lint_report.json` still records `passed: false`.
+
+`booley doctor --deep` also checks that lint can fail: it lints a built-in
+known-bad file under these settings, `warnings_as_errors = false` included. See
+[Self-test fixtures](DOCTOR.md#self-test-fixtures).

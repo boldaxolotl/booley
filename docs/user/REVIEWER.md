@@ -1,14 +1,14 @@
 # Reviewer
 
-The **Reviewer** is a [Specialist](SPECIALISTS.md) that reads your RTL or
-testbench code and reports the problems it finds, graded CRITICAL, MAJOR, or
-MINOR. It looks for problems that deterministic EDA tools can't judge because
-they depend on the design's intent: RTL that doesn't match its spec, protocol
-and clock-domain-crossing (CDC) mistakes, security weaknesses, and tests that
-pass without checking anything. Each review covers one focus, so it looks hard
-at one kind of problem instead of skimming for everything at once. It reads
-code and never edits it. For a pass/fail verdict from an EDA tool, use a
-[Flow](FLOW_REFERENCE.md) instead.
+The **Reviewer** is a [Specialist](FLOW_REFERENCE.md#specialists) that reads
+your RTL or testbench code and reports the problems it finds, graded CRITICAL,
+MAJOR, or MINOR. It looks for problems that deterministic EDA tools can't judge
+because they depend on the design's intent: RTL that doesn't match its spec,
+protocol and clock-domain-crossing (CDC) mistakes, security weaknesses, and
+tests that pass without checking anything. Each review covers one focus, so it
+looks hard at one kind of problem instead of skimming for everything at once.
+It reads code and never edits it. For a pass/fail verdict from an EDA tool, use
+a [Flow](FLOW_REFERENCE.md) instead.
 
 ## Choosing a focus
 
@@ -25,31 +25,27 @@ code and never edits it. For a pass/fail verdict from an EDA tool, use a
 The `bugs` review skips problems your [Lint](FLOW-LINT.md) Targets already
 report, so run lint alongside it.
 
-A `bugs`, `protocol`, or `security` review runs two searches side by side: one
-checks the code against a list of known patterns, the other hunts by tracing
-scenarios. The `bugs` hunt traces scenarios such as reset, back-to-back
-operations, and full or empty states; the `protocol` hunt traces stalls,
-back-pressure, aborts, and clock or reset domain crossings through each
-interface; the `security` hunt traces attacker-controlled inputs, debug and test
-access, resets, and error and fault paths. An `optimization` review pairs its
-checklist with a hunt for redundant, oversized, or critical-path logic and
-registers that could share storage. Each reports the findings of both searches
-and merges findings the two searches report at the same file and line. It uses
-about twice the model time and tokens of one search. A search that fails runs
-once more; if it fails again, the whole review is an error instead of a partial
-result.
+A `bugs`, `protocol`, or `security` review gives one search two methods: a
+checklist of known patterns and a hunt that traces scenarios. The `bugs` hunt
+traces scenarios such as reset, back-to-back operations, and full or empty
+states. The `protocol` hunt traces stalls, back-pressure, aborts, and clock or
+reset domain crossings through each interface. The `security` hunt traces
+attacker-controlled inputs, debug and test access, resets, and error and fault
+paths. An `optimization` review pairs its checklist with a hunt for redundant,
+oversized, or critical-path logic and registers that could share storage. A
+failed review is an error, never a partial result.
 
-A testbench `quality` review runs two searches the same way: the checklist for
-the testbench language (SystemVerilog, cocotb or C/C++), and a hunt that traces
-how each test decides pass or fail, looking for paths where a test passes
-without checking the DUT. The hunt follows the pass and fail messages and
-trace files your project configures. Expect about twice the model time and
-tokens of the checklist alone.
+A testbench `quality` review works the same way. It has the checklist for the
+testbench language (SystemVerilog, cocotb or C/C++). It also has a hunt that
+traces how each test decides pass or fail, looking for paths where a test
+passes without checking the DUT. The hunt follows the pass and fail messages
+and trace files your project configures.
 
 A review sees only one side of the RTL/testbench split. A testbench review
 never reads the RTL, so it judges the tests against the spec rather than
 against what the RTL happens to do.
-[Features](FEATURES.md#independent-specialists) explains why this matters.
+This helps catch bugs where the RTL and the tests share one misreading of the
+spec. An RTL review likewise never reads the testbench.
 
 ## Running a review
 
@@ -68,17 +64,17 @@ against what the RTL happens to do.
 
 ### Checking your fixes
 
-Run one full review, then ask the agent to re-check its findings after each
-round of fixes: *"Re-check the review's findings."* The Reviewer looks only at
-the findings that are still open, against the current files, and reports each as
-`fixed`, `still open`, or `can't tell`. It reports no new findings, and each
-`fixed` names the code that shows the fix. Repeat until every finding is fixed;
-a `can't tell` finding counts as open. A new full review replaces the earlier
-findings, so run one only when you want fresh findings.
+Run one full review, then ask the agent to re-check the review's findings
+after each round of fixes. The Reviewer looks only at the findings that are
+still open, against the current files, and reports each as `fixed`,
+`still open`, or `can't tell`. It reports no new findings, and each `fixed`
+names the code that shows the fix. Repeat until every finding is fixed; a
+`can't tell` finding counts as open. A new full review replaces the
+earlier findings, so run one only when you want fresh findings.
 
-To leave a finding as it is on purpose, propose a waiver with the re-check:
-*"Re-check the review's findings and waive finding `<ID>` because
-`<reason>`."* The Reviewer accepts or refuses each proposal. An accepted
+To leave a finding as it is on purpose, say so with the re-check, for example
+*"Re-check the findings and waive `<ID>` because `<reason>`."*
+The Reviewer accepts or refuses each proposal. An accepted
 waiver marks the finding `waived`: it does not fail a gated run, the report
 lists it under `ACCEPTED WAIVERS` with your reason, and later re-checks keep it
 waived. A refused waiver leaves the finding judged as
@@ -93,7 +89,10 @@ re-grade a finding.
 ### Reviewing only a change
 
 Ask for a review of what changed since a commit or branch, for example
-*"Review my changes since `main` for bugs."* The Reviewer focuses on the change
+*"Review my changes since `main` for bugs."* When you run it yourself, pass
+`--base <commit>` and every file of the category as `--scope`, so the
+Reviewer also reads the
+unchanged files that use the changed ones. The Reviewer focuses on the change
 itself rather than whole files or untouched lines, reading unchanged files in
 scope that reference the changed ones for context, with the diff and commit
 messages as its brief. Any pre-existing issues encountered in the changed code
@@ -168,11 +167,10 @@ Here `sim_core` gets `spec` and `bugs` reviews of its RTL files and a
 `security` review of the `.sv` files in `rtl/` resolved at `critical`. The
 generated files `rtl/gen/*.sv` are in none of them.
 
-The file fails to load, naming the table and key, when a key, focus or value
-is unknown or of the wrong kind, a table or entry names no focus, `spec` is
-not a file of the Project, or a glob in `exclude` or `paths` matches no file
-of the Target or reaches a file outside it. Write the file type
-(`rtl/*.sv`, not `rtl/**`) so a README in `rtl/` is not matched.
+Booley refuses a file it cannot use and names the table and key. Each glob in
+`exclude` or `paths` must match a file of the Target and nothing outside it, so
+write the file type (`rtl/*.sv`, not `rtl/**`); a README in `rtl/` is then not
+matched.
 
 ## Running it yourself
 
@@ -183,17 +181,7 @@ booley specialist reviewer --category rtl --focus bugs --scope rtl/fifo.sv
 booley specialist reviewer --category rtl --focus spec --scope rtl/fifo.sv --spec docs/spec.md
 ```
 
-| Option | Effect |
-|---|---|
-| `--category rtl\|tb` | Review RTL or testbench code. |
-| `--focus <focus>` | One focus from [the table above](#choosing-a-focus). |
-| `--scope <file,...>` | Files to review: Verilog and SystemVerilog (`.v`, `.vh`, `.sv`, `.svh`); with `--category tb` also Python (`.py`) and C/C++ sources and headers. |
-| `--spec <path>` / `--spec-text "<text>"` | The specification to check against (one, not both). Required for `--focus spec`. |
-| `--steer "<text>"` | Extra context for the Reviewer. Repeatable. |
-| `--base <commit>` | [Review only the change](#reviewing-only-a-change) to `--scope` files since the merge-base of `<commit>` and HEAD (uncommitted changes included), rather than whole files. Pass every file of the category as `--scope` so the Reviewer also reads the unchanged files that use the changed ones. |
-| `--fail-on critical\|major\|minor` | Exit 1 when an open finding is at or above that severity. Without it, a completed review exits 0 even with open findings. With `--recheck`, only `still open` and `can't tell` findings count. |
-| `--recheck <evidence file>` | [Re-check the open findings](#checking-your-fixes) of the saved review report at that path. It takes the category, focus and files from the report, so it refuses `--category`, `--focus`, `--scope`, `--base`, `--spec`, `--spec-text` and `--steer`. |
-| `--waive <finding ID> "<reason>"` | With `--recheck` only: [propose a waiver](#checking-your-fixes) for an open finding. Repeat it for more findings. A reason that starts with `-` is not accepted. |
-| `--dry-run` | Preview the call without running the review: lists the checks it would run; a `bugs`, `protocol`, `security`, `optimization` or testbench `quality` review shows two. |
-
-The options every Specialist shares are in [Specialists](SPECIALISTS.md#running-a-specialist).
+Every option, including `--recheck`, `--waive` and `--fail-on`, is in the
+[CLI reference](CLI-REFERENCE.md#booley-specialist-reviewer) and in
+`booley specialist reviewer --help`. The options every Specialist shares are in
+[Running a Specialist](FLOW_REFERENCE.md#running-a-specialist).

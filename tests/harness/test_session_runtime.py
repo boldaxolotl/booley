@@ -14,6 +14,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -41,6 +42,7 @@ from booley.runtime.runtime_context import RuntimeLocation
 from booley.runtime.session import (
     _session_ops,
     issuance_invalidation,
+    runtime_attachment,
     sandbox_up,
     session_argv,
     session_refresh,
@@ -1602,14 +1604,13 @@ class TestT3CodeRelay:
         relay_ports: range,
     ):
         """Run `booley session up` and `down` on the Docker fake; stop every relay at teardown."""
-        from booley.harness import booley as cli
-        from booley.harness import doctor_deep
+        from booley.harness import doctor_deep, session_cmd
 
         isolate_session_cli(monkeypatch, tmp_path)
         # Doctor, its due check and upgrade advice need a real image and host state that the
         # Docker fake lacks, and they are not what these tests observe.
         monkeypatch.setattr(health, "due_reason", lambda _root: None)
-        monkeypatch.setattr(cli, "_report_upgrade_before_session", lambda _root: None)
+        monkeypatch.setattr(session_cmd, "_report_upgrade_before_session", lambda _root: None)
         monkeypatch.setattr(
             doctor_deep,
             "observe_deep_status",
@@ -2914,6 +2915,42 @@ class TestRunProjectCommand:
         with pytest.raises(sr.SessionError, match=r"could not attach.*docker disappeared"):
             sr.run_project_command(workspace, self.COMMAND)
 
+    @pytest.mark.skipif(not hasattr(os, "fork"), reason="needs fork")
+    @pytest.mark.parametrize(
+        ("signum", "exit_code", "tree_terminal", "ends_with"),
+        [
+            pytest.param(signal.SIGINT, 130, True, -signal.SIGINT, id="unhandled-sigint"),
+            pytest.param(signal.SIGTERM, 143, True, -signal.SIGTERM, id="unhandled-sigterm"),
+            pytest.param(signal.SIGINT, 0, True, 0, id="handled-sigint-exits-zero"),
+            pytest.param(signal.SIGTERM, 143, False, 143, id="unfinished-cleanup-exits"),
+        ],
+    )
+    def test_forwarded_signal_the_command_did_not_handle_ends_the_process_by_it(
+        self,
+        workspace: Path,
+        attached: SimpleNamespace,
+        monkeypatch: pytest.MonkeyPatch,
+        signum: int,
+        exit_code: int,
+        tree_terminal: bool,
+        ends_with: int,
+    ) -> None:
+        _running_headless(attached.docker, workspace)
+        result = runtime_attachment.ExecutionResult(
+            exit_code, "terminal", tree_terminal, "cancelled", signum
+        )
+        attach_commands(monkeypatch, result=result)
+
+        pid = os.fork()
+        if pid == 0:  # the `session enter` process: its parent observes how it ends
+            try:
+                os._exit(sr.run_project_command(workspace, self.COMMAND, tty=False))
+            finally:
+                os._exit(99)
+        _, status = os.waitpid(pid, 0)
+
+        assert os.waitstatus_to_exitcode(status) == ends_with
+
     @pytest.mark.parametrize(
         ("command", "warns"),
         [
@@ -3533,7 +3570,7 @@ def _linked_sandbox(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root: Path)
     "action", ["default", "up", "up-rebuild", "down", "status", "validate", "refresh"]
 )
 def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, action):
-    from booley.harness import booley as cli
+    from booley.harness import session_cmd
 
     root, _linked = _linked_project(tmp_path, monkeypatch, external=True)
     observations = []
@@ -3541,7 +3578,7 @@ def test_session_lifecycle_from_user_worktree_uses_owner(tmp_path, monkeypatch, 
     # Private: `up`, `--rebuild` and `refresh` start T3 Code or rebuild images, which no
     # Docker fake answers; only the Project the CLI routes to is under test.
     monkeypatch.setattr(
-        cli, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
+        session_cmd, "_session_" + leaf, lambda args, selected: observations.append(selected) or 0
     )
     argv = ["session"] + (
         [] if action == "default" else ["up", "--rebuild"] if action == "up-rebuild" else [action]

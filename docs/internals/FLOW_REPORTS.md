@@ -77,12 +77,16 @@ its percent-encoded selector:
   progress.json
   targets/<target>/
     record/
-      build-variants/.../              shared simulator builds (launched read-only by every attempt) and their results
+      build-variants/.../              shared build documents, hashes and results
       work-items/.../attempts/.../     one directory per test or batch, with its attempts
     simulation.json                    versioned checkpoint, resume authority, and final Target results
     coverage.json                      coverage runs only: the Coverage Record reference
 ```
 
+- **Attempts** launch the simulator from the build the Record pinned under
+  the checkout's Booley Directory, read-only once recorded; `build-variants`
+  holds only its documents and hashes. Records from earlier versions may still
+  hold a copied simulator there, which nothing reads.
 - **Coverage** nests a Coverage Record inside one attempt (see
   [Coverage Record files](#coverage-record-files)).
 - **Resume** takes a new run number for its own `report.json` and

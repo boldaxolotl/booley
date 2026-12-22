@@ -21,6 +21,7 @@ from .model import (
     BundleBuildResult,
     FrozenJson,
     SimulationRecordDocument,
+    SimulationRecordIntegrityError,
     SimulatorBundle,
 )
 
@@ -33,10 +34,6 @@ MAX_COMMAND_BYTES = 16 * 1024
 MAX_DETAIL_BYTES = 2 * 1024
 
 _WINDOWS_DRIVE_RE = re.compile(r"[A-Za-z]:")
-
-
-class SimulationRecordIntegrityError(ValueError):
-    """An authoritative record value violates its exact contract."""
 
 
 class OlderBooleyRecordError(ValueError):
@@ -57,7 +54,7 @@ def canonical_json_bytes(value: object) -> bytes:
 # The schema of an in-memory Simulation Result; the checkpoint stores selected fields. v5 = the
 # Simulation Record identity key, on top of v3's required ``test_run`` of every observation: the
 # resolved name of the Test Run it observed (ADR 0072), and ``bundle_verification``, the
-# in-place check of the launched bundle. Observations are unique by Test Run.
+# in-place check of a coverage copy (``null`` for a launch in place). Observations are unique by Test Run.
 RESULT_SCHEMA = "booley.simulation-result/v5"
 
 _BUILD_ATTEMPT_FIELDS = frozenset(

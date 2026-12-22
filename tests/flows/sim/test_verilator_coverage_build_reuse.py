@@ -51,6 +51,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle
 from tests.canned_process_support import measured_flow
 from tests.flows.sim import test_verilator_build_reuse_engine as engine
+from tests.flows.sim.leased_session import assert_read_only
 from tests.flows.sim.test_execution_engine import _project_bytes
 from tests.fusesoc_test_support import is_fusesoc_command
 from tests.time_budget import hang_guard_s, scaled
@@ -218,6 +219,29 @@ def test_unchanged_coverage_target_reuses_its_verified_image(coverage_env: Path)
     assert len(list(root.parent.parent.iterdir())) == 1  # unused candidate discarded
     assert run.verdict == "pass", run.output
     assert len(invoker.launches) == 1 and "IMAGE=OLD" in invoker.launches[0]
+
+
+def test_a_pinned_coverage_generation_is_reused_read_only(coverage_env: Path) -> None:
+    invoker = _Invoker(coverage_env)
+    execution = _execution(coverage_env, invoker)
+    holder = coverage_env.parent / "record"
+    holder.mkdir()
+    _build(execution, coverage_env)
+    with execution.retaining_build_lease():
+        _build(execution, coverage_env)
+        identity = execution.pin_generation(holder)
+    slot = simulation_build_slot(_handle(coverage_env), _PLAIN.name)
+    generation = slot / "g" / identity["generation"]
+    before = engine._tree_state(generation)
+
+    with execution.retaining_build_lease():
+        second = _build(execution, coverage_env)
+
+    assert _HIT in second.output
+    assert invoker.builds == 1
+    # The reuse hit wrote nothing into the pinned generation, which stays read-only.
+    assert engine._tree_state(generation) == before
+    assert_read_only(generation)
 
 
 def _build_plain(project: Path, invoker: _Invoker, *, trace: bool = False) -> bool:
@@ -425,7 +449,7 @@ def test_killed_compiler_with_a_passing_record_authorizes_no_image(coverage_env:
     assert build.output == "successful build has no authenticated image"
 
 
-def test_pre_sim_change_to_the_core_is_refused(coverage_env: Path) -> None:
+def test_pre_sim_change_to_the_core_still_launches(coverage_env: Path) -> None:
     core = coverage_env / "demo.core"
     invoker = _Invoker(coverage_env)
     command = f"echo '# changed' >> {shlex.quote(str(core))}"
@@ -435,9 +459,9 @@ def test_pre_sim_change_to_the_core_is_refused(coverage_env: Path) -> None:
         _build(execution, coverage_env)
         run = execution.run(_run_request(coverage_env))
 
-    assert (run.verdict, run.infrastructure_error) == ("inconclusive", True), run.output
-    assert "Project compile inputs changed during Pre-Sim Commands" in run.output
-    assert invoker.launches == []
+    assert not run.infrastructure_error, run.output
+    assert run.verdict != "inconclusive", run.output
+    assert len(invoker.launches) == 1
 
 
 @pytest.mark.parametrize(
@@ -524,7 +548,7 @@ def _generation_names(project: Path) -> list[str]:
 
 
 @pytest.mark.parametrize("reusable", [True, False], ids=["reusable", "never-promoted"])
-def test_retained_build_lease_covers_the_image_copy_then_prunes(
+def test_retained_build_lease_covers_the_image_hash_and_pin_then_prunes(
     coverage_env: Path, monkeypatch: pytest.MonkeyPatch, reusable: bool
 ) -> None:
     """The lease outlives ``build`` until the context ends; then only the current build stays."""

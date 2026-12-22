@@ -11,9 +11,9 @@ columns where an annotation can be rendered.
 | `wave` | Accepted and rendered above the matching time column. |
 | `build`, `list`, `signal`, `value`, `find`, `sample`, `diff`, `distance`, `stats`, `stuck`, `schema`, `docs`, `skill` | Rejected during argument parsing with exit 2. |
 
-This matrix concerns the native option. The Python wrapper's persisted marker
-names remain usable as time references on other commands; see
-[Wrapper integration](#wrapper-integration-bwave-markers).
+This matrix concerns the native option. A persisted marker name remains usable
+as a time reference on other commands; see
+[Persisted markers](#persisted-markers-bwave-markers).
 
 ## Native `wave` usage
 
@@ -36,10 +36,11 @@ $ bwave wave trace.fst -s clk -s data -t 4:9 --marker err_start 5 --marker done 
 data[7:0]  3          4  5  6     7
 ```
 
-## Wrapper integration: `bwave markers`
+## Persisted markers: `bwave markers`
 
-The Booley Python wrapper persists named cycle references per registered trace
-alias, and each checkout has its own:
+`bwave markers [@ALIAS] set|list|delete` persists named cycle references per
+registered trace alias, and each checkout has its own. The native binary and the
+Booley Python wrapper write the same sessions:
 
 1. Register a trace: `bwave register sim.fst --as dut`. A traced
    `booley flow sim` run registers `@<target>` and the default alias itself;
@@ -57,18 +58,24 @@ time always means that time, and `:` stays free to separate the two ends of a
 `-t` range. `bwave markers set` refuses a name that breaks these rules and
 suggests one, such as `at_5c`.
 
-The wrapper substitutes those names into time arguments before invoking the
-native binary. Stored cycles are passed as explicit `Nc` tokens where the
-native command accepts typed time. For `wave`, the wrapper additionally passes
-each persisted marker as `--marker NAME Nc`, so the native renderer draws its
-label.
+A query addressed by `@ALIAS` or the default session resolves that session's
+marker names itself, in one process: in `-t`/`--time`, `--at`,
+`--before`/`--after` (under `--async`, the tick of that cycle), and the two
+points of `diff`. The native binary resolves none for a query that names a
+store path. Stored cycles become explicit `Nc` tokens where the command
+accepts typed time. For `wave`, every persisted marker is also passed as
+`--marker NAME Nc`, so the native renderer draws its label.
 
-The native binary does not persist markers and does not resolve names across
-invocations. Native `--marker` annotates only the current `wave` output.
+A name that is neither a stored marker nor a time token exits 2 and lists the
+available markers. A stored marker named like a time token keeps its time
+meaning and warns once.
+
+The native binary does not persist markers. Native `--marker` annotates only
+the current `wave` output.
 
 ## Examples
 
-Persist markers through the wrapper and reuse them across commands:
+Persist markers and reuse them across commands (the wrapper resolves the names):
 
 ```bash
 bwave markers @dut set err_start 1234

@@ -29,6 +29,7 @@ requires the Sandbox.
 | `booley help` | either | Show top-level help, same as `booley --help` |
 | `booley init` | either | Initialize the Project; scaffold, reseed, and image work are host-only |
 | `booley resources` | either | Show measured peak memory and run time per Target and Job phase |
+| `booley setup` | either | `booley setup scan` prints the Project Setup candidates in this Git repository as JSON and writes nothing |
 | `booley targets` | either | List or filter Targets; full detail resolution requires the Sandbox |
 
 #### Host-only commands
@@ -107,7 +108,7 @@ Key Flow-specific controls:
 
 - `sim`: `--mode elab-only` compiles, elaborates, and links without running tests; `--mode elab-only-standalone` adds the stronger module sweep. Repeat `--test <test-run>` for an exact ordered suite or use `--tests-file <path>`; a Test Run is `test`, `test+variant`, `test@seed`, `test+variant@seed`, or `test[+variant]@xN` for N drawn seeds, and `--seed <N>|random` sets or draws the seed of every selected Test Run; there is no CLI `--skip`, and configured skips apply only to unfiltered selection. A Developer Agent's MCP tool call passes the same suite as a `test` array. Resume one exact durable Simulation Record with `--resume-from <simulation.json>` (optionally with `--dry-run`): ordinary HDL and coverage runs skip finished Test Runs (coverage reuses the verified original build and redoes an interrupted merge without rerunning tests); Cocotb outside coverage retries the whole batch. `--coverage` / `--cov` collects a native Coverage Record, and `--trace` captures waveforms for the simulation run. Each attempt runs in its own Run View by default so a Target's Test Runs run in parallel (`--coverage` stays serial), and each Run View is removed once the attempt finishes. Focused Cocotb output summarizes unselected skips; the complete XML and JSON results are always retained
 - `lint`: `--scope <file,...>` filters reported findings to selected files
-- `synth`: `--baseline <ref>` compares metrics against a git revision; physical Targets must own an SDC fileset that creates a clock
+- `synth`: `--baseline <ref>` compares metrics against a git revision; physical Targets must own an SDC fileset that creates a clock; `--synth-mode logical` screens a physical Target with Yosys only (area-only exploration), so run physical for timing, Fmax, critical-path changes, and anything measured
 - `fpga`: `--baseline <ref>` compares metrics against a git revision; `--ppa-profile compact|balanced|max_frequency` selects portable optimization intent; `--no-cache` forces a fresh implementation
 - `mutation`: `--target` names exactly one Simulation Target whose complete suite judges each Mutant; `--scope <rtl-file,...>` chooses mutation sites (default: the Target's own RTL, minus testbench, vendored, and generated files); `--count N|auto` sets the Mutant count (default 10; `auto` scales 3-25 from source size and the time budget) and `--min-detected K` the pass threshold (default ceil(0.8 x count), of the Mutants scored when fewer run); `--seed <N>` (default 0) picks another reproducible Mutant set; `--dry-run` previews the count without running a simulator. A Mutant that fails to build is dropped and the next candidate takes its place; a timed-out Mutant counts as `detected (timeout)`; the default is 10 Mutants with 8 detected
 <!-- END GENERATED: flows -->
@@ -115,7 +116,11 @@ Key Flow-specific controls:
 With several Jobs running, the Developer Agent calls `booley_poll` with no
 `run_id` and handles whichever of its Jobs finishes first, passing a `run_id`
 only to wait for one specific Job; it never waits with `sleep` loops or log
-tails.
+tails. Calls it makes back to back share one inline wait (240 s by default), so
+a later call can hand back its `run_id` at once. Where a tool accepts several
+Targets, the Developer Agent starts them in one call (`target="a,b"`, CLI:
+`--target a,b`); it waits on several Jobs with one `booley_poll` without a
+`run_id`.
 
 #### Test Runs
 
@@ -140,7 +145,7 @@ a `seed` template.
 <!-- BEGIN GENERATED: specialists -->
 Specialists running in scoped, isolated workspaces:
 
-Ask your Developer Agent session to invoke a Specialist by name with the arguments below (written as it passes them, `name="value"`; the CLI spells each as a flag, `--name value`). Or run `booley specialist <name> [args...]` inside the Sandbox. `booley specialist` lists visible Specialists; `booley specialist <name> --help` shows their arguments. `--max-turns` and `--timeout` are CLI-only controls.
+Ask your Developer Agent session to invoke a Specialist by name with the arguments below (written as it passes them, `name="value"`; the CLI spells each as a flag, `--name value`). Or run `booley specialist <name> [args...]` inside the Sandbox. `booley specialist` lists visible Specialists; `booley specialist <name> --help` shows their arguments. `--timeout` is a CLI-only control.
 
 For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl`. Common options are `-C/--project PATH`, `--report-dir`, and `--target` where supported. `--timeout DURATION` accepts positive seconds (`90` or `90s`), minutes (`30m`), hours (`2h`), and combinations (`1h30m`). Model-call minimum budgets apply; seconds-only providers round up. A CLI run is a Standalone Job: it shows in the Dashboard and copies its output to `common/job_logs/standalone/<run_id>/job.log` in the Project's common Booley Directory (the main checkout's `.booley` from a linked worktree).
 

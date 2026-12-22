@@ -1,8 +1,8 @@
 """``booley review [<sha>]``: discover findings in one commit and store the Review Run (#3272).
 
 The command composes existing pieces. It chooses the commit's Base as ``booley measure``
-does, exports the commit into a clean checkout, reads that checkout's own Declared Reviews,
-and for each distinct review that has a changed file runs the Reviewer in the export, one
+does, exports the commit into a clean checkout, reads that checkout's own Declared Reviews
+(and the Base's, from a second export, to find coverage a changed file lost), and for each distinct review that has a changed file runs the Reviewer in the export, one
 run after another and in this process. Two Targets that declare the same review share one
 Reviewer run. The result is stored as a Review Run in the Main Booley Directory, unless
 ``--target`` is given: such a run is only printed. ``--verify`` and ``--status`` are routed
@@ -36,9 +36,12 @@ from booley.harness.review_support import (
     ReviewProgress,
     ReviewRefusedError,
     ReviewRequest,
+    base_reviews,
+    changed_paths,
     exported_commit,
     failure_text,
     key_of,
+    listed_paths,
     load_live_settings,
     load_reviews,
     publish_review_report,
@@ -48,10 +51,9 @@ from booley.harness.review_support import (
     stored_runs_of,
 )
 from booley.harness.review_verify import review_status, verify_review
-from booley.measurement.base import ChangedFiles, changed_files
+from booley.measurement.base import changed_files
 from booley.review.declared_reviews import review_rules_changes
 from booley.review.review_report import markdown_report, terminal_report
-from booley.review.review_resolution import DeclaredReview
 from booley.review.review_run import (
     DISCOVERY_KIND,
     ERROR,
@@ -62,12 +64,13 @@ from booley.review.review_run import (
     ReviewResult,
     RunFacts,
     exit_code_of,
+    lost_coverage,
     new_run_id,
     plan_reviews,
     review_document,
     store_review_run,
 )
-from booley.specialists.review_change import committed_review_change, under_folder
+from booley.specialists.review_change import committed_review_change
 from booley.specialists.reviewer import ReviewerSpecialist
 
 _EXIT_REFUSED = 2
@@ -134,29 +137,6 @@ def _refuse_conflicts(request: ReviewRequest) -> None:
         for option, given in (("--base", request.base is not None), ("--json", request.as_json)):
             if given:
                 raise ReviewRefusedError(f"{option} cannot be used with --status")
-
-
-def _changed_paths(
-    changes: ChangedFiles, checkout: Path, declared: dict[str, frozenset[DeclaredReview]]
-) -> tuple[frozenset[str], tuple[str, ...]]:
-    """What the commit changed that can be reviewed, and the submodules it moved.
-
-    A submodule is one entry in the superproject, so the files changed inside it count. Where
-    they are unknown (the Base's pin is not in the initialized submodule) or are themselves a
-    nested submodule's pin, every declared file under that folder counts as changed.
-    """
-    changed = {file.path for file in changes.files if file.status != "D"}
-    folders = [sub.path for sub in changes.submodules]
-    opaque = [sub.path for sub in changes.submodules if sub.files is None]
-    for sub in changes.submodules:
-        changed.update(sub.files or ())
-    nested = [path for path in changed if (checkout / path).is_dir()]
-    opaque += nested
-    folders += nested
-    for reviews in declared.values():
-        for review in reviews:
-            changed.update(f for f in review.files if any(under_folder(f, o) for o in opaque))
-    return frozenset(changed), tuple(folders)
 
 
 @dataclass(frozen=True)
@@ -231,25 +211,28 @@ def _review(project_root: Path, request: ReviewRequest) -> int:
     with exported_commit(project_root, commit, main, run_id) as checkout:
         keyed = key_of(project_root, commit)
         declared = load_reviews(checkout, request.target)
-        changed, folders = _changed_paths(
-            changed_files(project_root, base_commit, commit), checkout, declared
-        )
+        old, base_error = base_reviews(project_root, base_commit, main, run_id, request.target)
+        changes = changed_files(project_root, base_commit, commit)
+        changed, folders = changed_paths(changes, checkout, declared)
         under = _Commit(project_root, checkout, base_commit, commit, changed, folders)
         plans = plan_reviews(declared, changed, checkout)
         progress = ReviewProgress(sum(planned.needed for planned in plans))
         results = tuple((planned, _run_reviewer(planned, under, progress)) for planned in plans)
         rules_changed = review_rules_changes(project_root, commit, base_commit)
+        lost = lost_coverage(old, declared, changed)
     facts = RunFacts(
         run_id,
         rfc3339_from_datetime(started_at),
         rfc3339_from_datetime(datetime.now(UTC)),
         commit,
         base,
-        tuple(sorted(changed)),
+        listed_paths(changes, changed),
         results,
         keyed.message,
         rules_changed,
         earlier,
+        lost,
+        base_error,
     )
     return _report(main, request, review_document(facts), results)
 

@@ -40,7 +40,7 @@ from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
-from booley.core import booley_dir_parts
+from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
@@ -50,7 +50,6 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.doctor_selftest import BAD_KIND, INTERNAL_KIND_ENV
 from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
@@ -158,10 +157,11 @@ _REQUIRED_FLOW_TABLES = ("sim", "lint", "synth")
 _PLAIN_DOCTOR_FLOWS = (*_REQUIRED_FLOW_TABLES, "fpga")
 _DEEP_DOCTOR_FLOWS = _PLAIN_DOCTOR_FLOWS
 # --deep fail-path self-test conventions. Simulation runs its normal smoke test
-# against a project-owned bad overlay; lint uses a conventional known-bad
-# ``.core`` Target. See _run_selftest_checks (QA-4/QA-5).
+# against a project-owned bad overlay; lint runs Booley's packaged known-bad
+# fixture. See _run_selftest_checks (QA-4/QA-5).
 _SELFTEST_FLOWS = ("sim", "lint")
-_LINT_SELFTEST_BAD_TARGET = "lint_selftest_bad"
+# A Project-committed known-bad Target that Doctor no longer runs.
+_LEGACY_LINT_SELFTEST_TARGET = "lint_selftest_bad"
 
 
 _PROJECT_CONTEXT_ENV = frozenset(
@@ -178,30 +178,6 @@ _PROJECT_CONTEXT_ENV = frozenset(
         "BOOLEY_WORKTREE",
     }
 )
-#: Per-Flow footprint note appended to the "fail-path unvalidated" advisory.
-#: Adding a selftest is a *project-footprint* decision — a known-bad fixture
-#: is a broken artifact living in someone's repo — and no doc said so, which is
-#: why the fpu port hand-proved its fail paths instead (F-20). Name the cost and
-#: the cheaper alternative where one exists.
-_SELFTEST_FOOTPRINT_NOTE = {
-    # Simulation overlays are project-owned fixtures but framework-owned
-    # behavior: no Doctor-only shell belongs in booley.toml.
-    "sim": (
-        "Footprint: mirror only the broken staged file(s) beneath "
-        ".booley/config/selftest/sim/bad-overlay/; Doctor applies that overlay "
-        "only to its bad run."
-    ),
-    # lint has no pre_run_commands hook, so its bad Target resolves through a
-    # dedicated tracked .core. ``doctor_selftest`` metadata keeps the broken
-    # Target out of the public Target surface while Doctor can still resolve it.
-    "lint": (
-        "Footprint: lint's conventional 'lint_selftest_bad' must live in a "
-        "dedicated tracked .core with booley.doctor_selftest metadata, alongside "
-        "a small known-bad source file. Booley hides it from ordinary Target "
-        "listings and selection. If that footprint is unacceptable, prove the "
-        "fail path by hand and record the decision; this stays a WARN, never a FAIL."
-    ),
-}
 # Flow exit-code contract:
 # 0 = pass, 1 = graded design failure (fail/elab_error), 2 = infra/contract error.
 _TOOL_EXIT_PASS = 0
@@ -605,6 +581,7 @@ def _run_deep_phase(
         reporter.warn_,
         reporter.skip_,
         reporter.fail_,
+        _note=reporter.note_,
         _diagnostics=reporter.diagnostics,
         completeness=tracker,
     )
@@ -643,13 +620,10 @@ def _run_core_resolution(
 def _track_developer_probe(
     project: ProjectAudit, reporter: Reporter, tracker: doctor_deep.DeepCheckTracker
 ) -> None:
-    """Measure the agent before EDA children can contaminate its RSS observation.
-
-    Then probe every other resolved model for provider access (``model-access``).
-    """
+    """Probe provider authorization, then every other resolved model for access (``model-access``)."""
     tracker.require("developer-probe")
     tracker.require("model-access")
-    if reporter.agent_check_enabled("Specialist provider authorization and memory probe"):
+    if reporter.agent_check_enabled("Specialist provider authorization probe"):
         record = _run_developer_probe(
             project, reporter.pass_, reporter.skip_, reporter.fail_, completeness=tracker
         )
@@ -829,16 +803,21 @@ def _check_sandbox_memory(
     """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget Jobs are admitted against.
 
     Unset, the budget falls back to the installed memory, which an agent and the
-    Jobs then share, so Doctor WARNs. Set, Doctor compares it with the live limit
-    the Memory Budget reads.
+    Jobs then share. Doctor WARNs when ASIC synthesis or FPGA implementation is
+    enabled (Project Setup sizes the value from their peaks) and NOTEs otherwise.
+    Set, Doctor compares it with the live limit the Memory Budget reads.
     """
-    unset_warn = warning_sink(_warn, "sandbox.memory-unset")
     if project is None:
         _skip("sandbox memory skipped - no valid project config")
         return
     mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
     if not mem_str:
-        unset_warn(
+        report = (
+            warning_sink(_warn, "sandbox.memory-unset")
+            if _implementation_flow_enabled(project)
+            else _note
+        )
+        report(
             "[sandbox].memory is unset: the Memory Budget falls back to installed memory",
             'set [sandbox] memory = "<size>" (booley resources shows Job peaks)',
         )
@@ -848,6 +827,14 @@ def _check_sandbox_memory(
     _check_live_sandbox_memory(
         mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
     )
+
+
+def _implementation_flow_enabled(project: ProjectAudit) -> bool:
+    """Whether ``booley.toml`` has a ``[flows.synth]`` or ``[flows.fpga]`` table not set ``enabled = false``."""
+    from booley.core.boundary import as_dict
+
+    flows = as_dict(project.booley_toml.get("flows"), default={}) or {}
+    return any(name in flows and _flow_enabled(project, name) for name in ("synth", "fpga"))
 
 
 _MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
@@ -1006,11 +993,14 @@ def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:
     """Whether the internal model's Agent CLI is Codex on the gateway, hidden from this session."""
     from booley.config.agent import BackendConfigError, load_agent_settings
+    from booley.runtime.agents import launch_settings
 
     if not doctor_agent_credentials.gateway_hidden_here():
         return False
     try:
-        settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+        settings = launch_settings(
+            load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+        )
         cli = settings.cli_for_model_id(settings.internal_model())
     except (
         ValueError,
@@ -1043,7 +1033,7 @@ def _report_developer_probe_error(
                 check_id=_DEVELOPER_PROBE_CHECK_ID,
             )
         return record
-    _skip(f"Specialist provider memory probe skipped - {exc}")
+    _skip(f"Specialist provider authorization probe skipped - {exc}")
     return record
 
 
@@ -1055,12 +1045,12 @@ def _run_developer_probe(
     *,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> AgentCallRecord | None:
-    """Measure the provider CLI's peak RSS.
+    """Check that the Specialist provider is reachable and authorized.
 
-    ``--deep``-only and in-container-only: the number that matters is the
-    agent CLI's footprint *inside* the Sandbox. Fail-soft for probe LIMITATIONS (no process accounting, no RSS
-    reading, hit usage cap) — those degrade to a SKIP. But a failure of the agent CALL itself (auth, dead
-    backend) is a real project defect — other agent calls would fail
+    ``--deep``-only and in-container-only, where Specialists run. Fail-soft for
+    probe LIMITATIONS (unreadable config, unusable temp directory, hit usage cap,
+    timeout) — those degrade to a SKIP. But a failure of the agent CALL itself
+    (auth, dead backend) is a real project defect — other agent calls would fail
     for the same reason — and is reported as a FAIL, not hidden in a SKIP
     (the 2026-07-23 expired-creds incident sailed through a green doctor
     exactly this way). Doctor must never crash on the probe.
@@ -1073,28 +1063,25 @@ def _run_developer_probe(
 
     if not runtime_context.inside_session_runtime():
         _skip(
-            "Specialist provider memory probe: runs in-container (it measures the provider CLI footprint)"
+            "Specialist provider authorization probe: runs in-container "
+            "(Specialists run in the Sandbox)"
         )
         return None
     _announce_long_check(
-        "provider-backed check: Specialist provider memory and authorization probe",
+        "provider-backed check: Specialist provider authorization probe",
         "one internal-model provider turn; usually seconds, times out after "
         f"{format_duration(developer_probe.PROBE_TIMEOUT_S)}",
     )
     try:
-        measurement = developer_probe.measure_developer_rss(project.project_root)
+        usage = developer_probe.probe_model_access(
+            project.project_root, None, booley_dir=project.booley_dir
+        )
     except Exception as exc:  # noqa: BLE001 — fail-soft by contract (Decision 12); SKIP, never crash
         return _report_developer_probe_error(project, exc, _skip, _fail)
-    record = AgentCallRecord("agent probe", measurement.usage)
-    bound = "" if measurement.exact else " (upper bound)"
-    _pass(
-        "provider CLI peak RSS measured: "
-        f"{resource_policy.format_memory(measurement.peak_rss_bytes)}{bound}"
-    )
     _pass("Specialist provider live authorization check completed successfully")
     if completeness is not None:
-        completeness.completed("developer-probe", measurement.peak_rss_bytes > 0)
-    return record
+        completeness.completed("developer-probe", True)
+    return AgentCallRecord("agent probe", usage)
 
 
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
@@ -1113,7 +1100,7 @@ def _run_model_access_probes(
 ) -> None:
     """Probe every model the ``[models]`` table resolves, so a refusal fails Doctor, not a later Specialist run.
 
-    The memory probe already exercised the internal model. Each distinct Specialist model
+    The provider probe already exercised the internal model. Each distinct Specialist model
     gets one trivial provider turn on the Agent CLI it implies. A gateway fixes the model
     server-side, so gateway-routed Codex models add no probe. Without a working internal
     call (host run, auth failure, usage cap) the extra spend is pointless and the check
@@ -1121,6 +1108,7 @@ def _run_model_access_probes(
     """
     from booley.config.agent import SPECIALISTS, load_agent_settings
     from booley.harness import developer_probe
+    from booley.runtime.agents import launch_settings
 
     if internal_record is None:
         return
@@ -1129,7 +1117,9 @@ def _run_model_access_probes(
     ):
         reporter.skip_("Specialist model access probes skipped - the provider probe failed")
         return
-    settings = load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+    settings = launch_settings(
+        load_agent_settings(project.project_root, booley_dir=project.booley_dir)
+    )
     probed_all = True
     # model -> verdict; one probe per model even when several [models] lists share it.
     verdicts: dict[str, _ModelProbe] = {}
@@ -1245,7 +1235,7 @@ def _probe_model_list(
             continue
         cli = settings.cli_for_model_id(model)
         if model == settings.internal_model() and internal_record is not None:
-            # The memory probe already called it: reuse its verdict.
+            # The provider probe already called it: reuse its verdict.
             refused = isinstance(internal_record.error, ModelUnavailableError)
             probe = _ModelProbe("refused" if refused else "accepted")
         elif settings.auth_for(cli) == GATEWAY_AUTH:
@@ -2536,11 +2526,13 @@ def _run_deep_checks(
     _skip: Check,
     _fail: FailWithId,
     *,
+    _note: Check,
     _diagnostics: Diagnostics,
     completeness: doctor_deep.DeepCheckTracker | None = None,
 ) -> None:
     """Run the real EDA smoke matrix selected by ``.core`` metadata."""
     tracker = completeness or doctor_deep.DeepCheckTracker()
+    lint_smoke: tuple[str, _FlowCheckOutcome] | None = None
     for flow_name in _DEEP_DOCTOR_FLOWS:
         if not _flow_enabled(project, flow_name):
             _skip(f"{flow_name} deep check skipped - disabled")
@@ -2553,7 +2545,7 @@ def _run_deep_checks(
             _skip(f"{flow_name} deep check skipped - no Doctor Target selected")
             continue
         timeout_s = _deep_timeout_s(project, flow_name)
-        for target in targets:
+        for index, target in enumerate(targets):
             _announce_long_check(
                 f"{flow_name} deep check [{target}]",
                 f"real EDA run; timeout {format_duration(timeout_s)}",
@@ -2567,10 +2559,24 @@ def _run_deep_checks(
                 dry_run=False,
                 folders=folders,
                 timeout_s=timeout_s,
+                # The lint self-test's good case grades the first Target's run, so a
+                # run that will FAIL that proof keeps the folder its hint names.
+                keep_unless_exit_0=flow_name == "lint" and index == 0,
             )
             _diagnostics(outcome.report)
             tracker.completed(identifier, outcome.completed)
-    _run_selftest_checks(project, folders, _pass, _warn, _fail, completeness=tracker)
+            if flow_name == "lint" and index == 0 and outcome.process is not None:
+                lint_smoke = (target, outcome)
+    _run_selftest_checks(
+        project,
+        folders,
+        _pass,
+        _warn,
+        _fail,
+        _note=_note,
+        completeness=tracker,
+        lint_smoke=lint_smoke,
+    )
 
 
 @dataclass(frozen=True)
@@ -2590,59 +2596,64 @@ class _SelftestPlan:
     bad: _SelftestCase
 
 
-def _warn_unvalidated_selftest(flow_name: str, _warn: Check) -> None:
-    """Explain the missing conventional fixture for one enabled Flow."""
-    if flow_name == "sim":
-        requirement = "add at least one file beneath .booley/config/selftest/sim/bad-overlay/"
-    else:
-        requirement = (
-            f"add a known-bad Target named {_LINT_SELFTEST_BAD_TARGET!r} in a dedicated "
-            ".core with booley.doctor_selftest metadata"
-        )
-    warning_sink(_warn, "flow.fail-path-unvalidated", subject=flow_name)(
-        f"{flow_name} fail-path unvalidated - {requirement} so --deep proves a "
-        "known-bad grades as a failure (not a false pass). The setup agent authors "
-        f"the known-bad fixture. {_SELFTEST_FOOTPRINT_NOTE[flow_name]} "
-        "A waiver stops this warning counting as a problem but doesn't make deep "
-        f"checks current: deep Doctor stays due until {flow_name} has its known-bad "
+def _warn_unvalidated_selftest(_warn: Check) -> None:
+    """Explain the missing sim known-bad fixture."""
+    # A known-bad fixture is a broken artifact in someone's repository, so the
+    # warning names that footprint (F-20).
+    warning_sink(_warn, "flow.fail-path-unvalidated", subject="sim")(
+        "sim fail-path unvalidated - add at least one file beneath "
+        ".booley/config/selftest/sim/bad-overlay/ so --deep proves a known-bad grades "
+        "as a failure (not a false pass). The setup agent authors the known-bad "
+        "fixture. Footprint: mirror only the broken staged file(s) beneath "
+        ".booley/config/selftest/sim/bad-overlay/; Doctor applies that overlay only to "
+        "its bad run. A waiver stops this warning counting as a problem but doesn't "
+        "make deep checks current: deep Doctor stays due until sim has its known-bad "
         "fixture, so both its good and bad self-tests run."
     )
 
 
-def _selftest_plan(project: ProjectAudit, flow_name: str, _warn: Check) -> _SelftestPlan | None:
-    """Resolve conventional good/bad cases, or warn when the fixture is absent."""
+def _selftest_plan(
+    project: ProjectAudit, flow_name: str, _warn: Check, _note: Check
+) -> _SelftestPlan | None:
+    """Resolve the good/bad cases, or warn when the sim fixture is absent."""
     targets = _doctor_targets(project, flow_name)
     if not targets:
         return None  # The ordinary Flow target check owns this configuration failure.
     target = targets[0]
-    if flow_name == "sim":
-        if not selftest_overlay.has_bad_overlay(project.booley_dir, flow_name):
-            _warn_unvalidated_selftest(flow_name, _warn)
-            return None
-        test = _first_smoke_test(project, target)
-        display = test or target
-        return _SelftestPlan(
-            good=_SelftestCase(target, test, display),
-            bad=_SelftestCase(target, test, f"{display} + bad overlay"),
-        )
-    previous_kind = os.environ.get(INTERNAL_KIND_ENV)
-    os.environ[INTERNAL_KIND_ENV] = BAD_KIND
+    if flow_name == "lint":
+        return _lint_selftest_plan(project, target, _note)
+    if not selftest_overlay.has_bad_overlay(project.booley_dir, flow_name):
+        _warn_unvalidated_selftest(_warn)
+        return None
+    test = _first_smoke_test(project, target)
+    display = test or target
+    return _SelftestPlan(
+        good=_SelftestCase(target, test, display),
+        bad=_SelftestCase(target, test, f"{display} + bad overlay"),
+    )
+
+
+def _lint_selftest_plan(project: ProjectAudit, target: str, _note: Check) -> _SelftestPlan | None:
+    """Pair *target* with the packaged known-bad Target of its lint tool family."""
     try:
-        bad_handle = TargetCatalog.build(project.project_root).select(_LINT_SELFTEST_BAD_TARGET)
+        catalog = TargetCatalog.build(project.project_root)
+        eda_tool = catalog.select(target, include_rejected=True).eda_tool
     except FuseSocError:
-        _warn_unvalidated_selftest(flow_name, _warn)
-        return None
-    finally:
-        if previous_kind is None:
-            os.environ.pop(INTERNAL_KIND_ENV, None)
-        else:
-            os.environ[INTERNAL_KIND_ENV] = previous_kind
-    if not bad_handle.doctor_private:
-        _warn_unvalidated_selftest(flow_name, _warn)
-        return None
+        return None  # The deep lint check fails this Target.
+    family = LINT_EDA_TOOL_FAMILIES.get(eda_tool or "")
+    if family is None:
+        return None  # The Target compatibility check fails this Target.
+    name = _LEGACY_LINT_SELFTEST_TARGET
+    if catalog.declaration_count(name, include_private=True):
+        _note(
+            "lint self-test uses Booley's built-in known-bad fixture; the committed "
+            f"{name!r} Target is unused - remove it, its .core and its known-bad source"
+        )
     return _SelftestPlan(
         good=_SelftestCase(target, None, target),
-        bad=_SelftestCase(_LINT_SELFTEST_BAD_TARGET, None, _LINT_SELFTEST_BAD_TARGET),
+        bad=_SelftestCase(
+            doctor_selftest.LINT_FIXTURE_SELECTORS[family], None, f"built-in fixture ({family})"
+        ),
     )
 
 
@@ -2653,12 +2664,20 @@ def _run_selftest_checks(
     _warn: Check,
     _fail: FailWithId,
     *,
+    _note: Check,
     completeness: doctor_deep.DeepCheckTracker | None = None,
+    lint_smoke: tuple[str, _FlowCheckOutcome] | None = None,
 ) -> None:
     """Prove enabled verification Flows pass good and reject known-bad fixtures.
 
-    The project supplies conventional fixtures. Exit 0 is required for the good
-    case and graded-design-failure exit 1 for the bad case; absent fixtures WARN.
+    The project supplies the sim fixture and Booley the lint one. Exit 0 is
+    required for the good case and graded-design-failure exit 1 for the bad
+    case; an absent sim fixture WARNs.
+
+    *lint_smoke* is the deep check's completed lint run, as ``(Target, outcome)``.
+    The lint good case is that same invocation (no test, same Target), so when
+    the plan's Target matches, that run is graded instead of launching lint
+    again; otherwise the good case runs separately.
     """
     tracker = completeness or doctor_deep.DeepCheckTracker()
     for flow_name in _SELFTEST_FLOWS:
@@ -2669,19 +2688,25 @@ def _run_selftest_checks(
         # adapters' (the C910 re-port gate found this check silently skipping builtin).
         tracker.require(f"{flow_name}.selftest.good")
         tracker.require(f"{flow_name}.selftest.bad")
-        plan = _selftest_plan(project, flow_name, _warn)
+        plan = _selftest_plan(project, flow_name, _warn, _note)
         if plan is None:
             continue
-        completed = _run_one_selftest(
-            project,
-            flow_name,
-            plan.good,
-            expect_pass=True,
-            folders=folders,
-            _pass=_pass,
-            _warn=_warn,
-            _fail=_fail,
-        )
+        if flow_name == "lint" and lint_smoke is not None and lint_smoke[0] == plan.good.target:
+            _grade_reused_good_selftest(
+                project, plan.good, lint_smoke[1], _pass=_pass, _fail=_fail
+            )
+            completed = True
+        else:
+            completed = _run_one_selftest(
+                project,
+                flow_name,
+                plan.good,
+                expect_pass=True,
+                folders=folders,
+                _pass=_pass,
+                _warn=_warn,
+                _fail=_fail,
+            )
         tracker.completed(f"{flow_name}.selftest.good", completed)
         completed = _run_one_selftest(
             project,
@@ -2710,7 +2735,10 @@ def _prepare_selftest_invocation(
         test_override=case.test,
     )
     env = _doctor_subprocess_env(project)
-    env[INTERNAL_KIND_ENV] = kind
+    lint_bad = flow_name == "lint" and kind == "bad"
+    env[doctor_selftest.INTERNAL_KIND_ENV] = (
+        doctor_selftest.LINT_FIXTURE_KIND if lint_bad else kind
+    )
     timeout_s = _deep_timeout_s(project, flow_name)
     return cmd, env, timeout_s
 
@@ -2887,7 +2915,8 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_dis
     if result.returncode == _TOOL_EXIT_PASS:
         return (
             f"check that the bad overlay under {overlay_display} "
-            "injects a defect the selected smoke Test catches; if the bad design did fail "
+            "injects a defect the selected smoke Test catches (a data file read at run time "
+            "must be a `file_type: user` entry with `copyto`); if the bad design did fail "
             "in the log, fix the Simulation Flow's verdict or sentinel configuration"
         )
     output = f"{result.stderr or ''}\n{result.stdout or ''}"
@@ -2902,11 +2931,6 @@ def _sim_bad_selftest_hint(result: subprocess.CompletedProcess[str], overlay_dis
         return (
             f"fix the bad overlay under {overlay_display} "
             "(non-empty regular files only, no symlinks, staying inside the build tree)"
-        )
-    if error_kind == "runtime":
-        return (
-            "fix the Doctor runtime view or [flows.sim].run_cwd permissions, symlinks, "
-            "or directory layout shown above so the bad run can stage and clean up"
         )
     cause = _selftest_error_cause(result)
     if cause:
@@ -2988,6 +3012,54 @@ def _grade_selftest_result(
         _print_output_excerpt(result)
 
 
+def _selftest_fail_sink(
+    project: ProjectAudit,
+    flow_name: str,
+    kind: str,
+    report_root: Path,
+    _fail: FailWithId,
+    failures: list[str],
+) -> Fail:
+    """Return the FAIL sink of one self-test case: it records and names *report_root*."""
+
+    def fail(message: str, fix: str) -> None:
+        failures.append(message)
+        _fail(
+            message,
+            f"{fix}; see {_display_report_dir(project, report_root)}",
+            check_id=_SELFTEST_CHECK_ID,
+            subject=f"{flow_name}:{kind}",
+        )
+
+    return fail
+
+
+def _grade_reused_good_selftest(
+    project: ProjectAudit,
+    case: _SelftestCase,
+    smoke: _FlowCheckOutcome,
+    *,
+    _pass: Check,
+    _fail: FailWithId,
+) -> None:
+    """Grade the lint deep check's run as the good case, which launches nothing.
+
+    Same verdict as a separate run: exit 0 passes; any other exit FAILs, so a
+    lint exit 1 that the deep check accepts as findings still fails this proof.
+    """
+    process = smoke.process
+    assert process is not None  # The caller reuses only a run that completed.
+    _grade_selftest_result(
+        process,
+        f"lint self-test good case '{case.display}'",
+        flow_name="lint",
+        overlay_display="",
+        expect_pass=True,
+        _pass=_pass,
+        _fail=_selftest_fail_sink(project, "lint", "good", smoke.report_root, _fail, []),
+    )
+
+
 def _run_one_selftest(
     project: ProjectAudit,
     flow_name: str,
@@ -3007,15 +3079,7 @@ def _run_one_selftest(
     )
     check = folders.begin(key, flow_name)
     failures: list[str] = []
-
-    def fail(message: str, fix: str) -> None:
-        failures.append(message)
-        _fail(
-            message,
-            f"{fix}; see {_display_report_dir(project, check.root)}",
-            check_id=_SELFTEST_CHECK_ID,
-            subject=f"{flow_name}:{kind}",
-        )
+    fail = _selftest_fail_sink(project, flow_name, kind, check.root, _fail, failures)
 
     _announce_long_check(label, f"real EDA run; timeout {format_duration(timeout_s)}")
     result = _execute_selftest(project, cmd, env, timeout_s, label, flow_name, _fail=fail)
@@ -3321,6 +3385,7 @@ class _FlowCheckOutcome:
     process: subprocess.CompletedProcess[str] | None
     # The Flow ran and was not the stateless sim dry-run tb_top skip.
     completed: bool
+    report_root: Path
 
 
 def _run_flow_check(
@@ -3331,8 +3396,13 @@ def _run_flow_check(
     dry_run: bool,
     folders: DoctorReportFolders,
     timeout_s: int,
+    keep_unless_exit_0: bool = False,
 ) -> _FlowCheckOutcome:
-    """Run one Flow smoke check and return its graded report."""
+    """Run one Flow smoke check and return its graded report.
+
+    *keep_unless_exit_0* keeps the report folder of any run that did not exit 0,
+    for a later check that grades this run and names the folder in its FAIL hint.
+    """
     findings = Findings()
     label = f"{flow_name} {'dry-run' if dry_run else 'deep check'} [{target}]"
     cmd = _flow_command(
@@ -3355,7 +3425,9 @@ def _run_flow_check(
     )
     if result is None:
         reports.finish(failed=True)
-        return _FlowCheckOutcome(findings.report(), None, completed=False)
+        return _FlowCheckOutcome(
+            findings.report(), None, completed=False, report_root=reports.root
+        )
     _grade_flow_check_result(
         project,
         flow_name,
@@ -3368,8 +3440,10 @@ def _run_flow_check(
     )
     completed = not _is_simulate_tb_top_skip(reports.root, flow_name, dry_run, result)
     report = findings.report()
-    reports.finish(failed=report.health.fail_count > 0)
-    return _FlowCheckOutcome(report, result, completed=completed)
+    reports.finish(
+        failed=report.health.fail_count > 0 or (keep_unless_exit_0 and result.returncode != 0)
+    )
+    return _FlowCheckOutcome(report, result, completed=completed, report_root=reports.root)
 
 
 def _is_simulate_tb_top_skip(

@@ -90,9 +90,9 @@ def test_taxi_parallel_fixture_is_a_checkpoint_booley_reads() -> None:
     projection = decode_simulation_projection(
         json.loads(simulation.read_bytes()), coverage_expected=False
     )
-    assert projection.trust == "authenticated"
-    manifest = recover_simulation_checkpoint(simulation).plan.document
-    assert [item["work_item_id"] for item in manifest["work_items"]] == list(WORK_ITEMS)
+    plan = recover_simulation_checkpoint(simulation).plan
+    assert projection["simulation_record_id"] == plan.simulation_record_id
+    assert plan.work_item_ids == WORK_ITEMS
 
 
 def test_taxi_attempt_isolation_rejects_tampered_evidence(validator, evidence) -> None:

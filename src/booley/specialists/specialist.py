@@ -23,9 +23,9 @@ from booley.agent_workspace.isolation import remove_shadow_package
 from booley.config.agent import AgentSettings, BackendConfigError
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
-from booley.core.boundary import parse_positive_int_arg
 from booley.core.directories import make_directories
 from booley.core.models import AgentCallParams
+from booley.flows import endpoint_cli
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
 from booley.flows.job_estimates import JobRequest
@@ -37,8 +37,8 @@ from booley.runtime.agents import (
     ModelRun,
     call_with_fallback,
     configure_agent_call,
-    entry_skip_reason,
     get_backend_config,
+    launch_credential_refusal,
 )
 from booley.runtime.exception_diagnostics import (
     exception_report_text,
@@ -83,35 +83,15 @@ def _format_timeout_ms(milliseconds: int) -> str:
     return f"{seconds}s"
 
 
-class UnsupportedAgentOptionError(ValueError):
-    """Raised when an explicitly passed Specialist option is unsupported on the active Agent CLI."""
-
-
-class _MaxTurnsAction(argparse.Action):
-    """Store ``--max-turns`` and record that the caller passed it explicitly."""
-
-    def __call__(
-        self,
-        parser: argparse.ArgumentParser,
-        namespace: argparse.Namespace,
-        values: Any,
-        option_string: str | None = None,
-    ) -> None:
-        del parser, option_string
-        setattr(namespace, self.dest, values)
-        namespace._max_turns_explicit = True
-
-
 class Specialist(McpTool):
     """Base for Specialists that invoke an LLM agent.
 
     Subclasses implement ``_add_agent_args``, ``_build_prompt``, and
     ``_interpret_output``. The base handles model selection, agent invocation,
     and transcript capture. Do not override ``_add_args``: it registers
-    ``--instruction``, ``--transcript-dir``, ``--max-turns``, and the timeout
+    ``--instruction``, ``--transcript-dir``, and the timeout
     (``--timeout-ms``; ``--timeout`` on the human CLI), then calls
-    ``_add_agent_args``. The turn and timeout controls never appear in the MCP
-    schema.
+    ``_add_agent_args``. The timeout control never appears in the MCP schema.
 
     Class attributes:
 
@@ -148,21 +128,13 @@ class Specialist(McpTool):
     JOB_CLASS = job_slots.CLASS_MEMORY
     uses_resource_history = False
 
-    def _concurrent_agent_calls(self) -> int:
-        """Maximum concurrent Agent CLI calls this invocation may run."""
-        return 1
-
     def _memory_admission_plan(
         self,
         project: Path | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
         requests: Sequence[JobRequest] | None,  # noqa: ARG002 — overrides EndpointState._memory_admission_plan
     ) -> MemoryAdmissionPlan:
-        fanout = self._concurrent_agent_calls()
-        self._admitted_concurrency = fanout
-        return measure_specialist_claim(fanout)
+        return measure_specialist_claim()
 
-    # Default max conversation turns
-    default_max_turns: int | None = None
     # Default timeout in seconds
     default_timeout: int = 1800
     # Minimum timeout — developer can't go below this (prevents premature exit-2)
@@ -187,14 +159,6 @@ class Specialist(McpTool):
         self._last_session_id: str | None = None
         # The model the latest agent call ran on (and any [models] list fallback).
         self._model_run: ModelRun | None = None
-        # Concurrent agent calls (one per Reviewer guide kind) share the totals above.
-        self._usage_lock = threading.Lock()
-        self._thread_model_run = threading.local()
-        self._admitted_concurrency: int | None = None
-
-    def reset_report_metadata(self) -> None:
-        super().reset_report_metadata()
-        self._admitted_concurrency = None
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -212,13 +176,6 @@ class Specialist(McpTool):
             default=None,
             help="Directory for Specialist transcript output",
         )
-        parser.add_argument(
-            "--max-turns",
-            action=_MaxTurnsAction,
-            type=parse_positive_int_arg,
-            default=self.default_max_turns,
-            help="Maximum Specialist conversation turns (Claude Code only; not supported on Codex)",
-        )
         add_timeout_args(
             parser,
             human=isinstance(parser, HumanParser),
@@ -227,41 +184,26 @@ class Specialist(McpTool):
         )
         self._add_agent_args(parser)
 
-    def _max_turns_explicit(self) -> bool:
-        return bool(getattr(self._args, "_max_turns_explicit", False))
+    def transport_arguments(
+        self, values: dict[str, Any], *, work_dir: str | None, transcript_dir: Path | None
+    ) -> argparse.Namespace:
+        """The arguments the parser yields for an MCP call with the input *values*.
 
-    def _codex_max_turns_refusal(self) -> str:
-        return (
-            f"{self.name}: --max-turns is not supported on the codex Agent CLI; "
-            "omit --max-turns or use --timeout to bound each model call."
+        Only for the built-in Specialists, whose input models name parser dests
+        and which take no ``--target``.
+        """
+        args = argparse.Namespace(
+            **{
+                "work_dir": Path.cwd() if work_dir is None else Path(work_dir),
+                "report_dir": None,
+                "instruction": "",
+                "transcript_dir": transcript_dir,
+                "timeout_ms": self.default_timeout * 1000,
+                **values,
+            }
         )
-
-    def _max_turns_unsupported_result(self) -> McpToolResult | None:
-        if not self._max_turns_explicit():
-            return None
-        try:
-            settings = self._settings()
-        except BackendConfigError as exc:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=f"{self.name} failed: {exc}")
-        candidates = settings.model_candidates(self.name)
-        if candidates is None:
-            is_codex = self._resolve_cli() == "codex"
-        else:
-            first_usable = next(
-                (
-                    settings.cli_for_model_id(m)
-                    for m in candidates
-                    if entry_skip_reason(settings, m) is None
-                ),
-                None,
-            )
-            is_codex = first_usable == "codex" or (
-                bool(candidates)
-                and all(settings.cli_for_model_id(m) == "codex" for m in candidates)
-            )
-        if is_codex:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=self._codex_max_turns_refusal())
-        return None
+        endpoint_cli.collapse_steer(args)
+        return args
 
     def _clamp_timeout_with_notice(self) -> None:
         asked_ms = self.args.timeout_ms
@@ -277,14 +219,11 @@ class Specialist(McpTool):
         )
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | McpToolResult:
-        refusal = self._max_turns_unsupported_result()
-        if refusal is not None:
-            return refusal
         self._clamp_timeout_with_notice()
         return super().prepare_endpoint_invocation()
 
     def _pre_state_gate(self) -> McpToolResult | None:
-        """Refuse host or disabled execution before loading state or admission."""
+        """Refuse host, disabled, or credential-less execution before state or admission."""
         from booley.mcp.endpoint_config import (
             EndpointConfigError,
             endpoint_is_enabled,
@@ -303,7 +242,20 @@ class Specialist(McpTool):
             return McpToolResult(
                 exit_code=EXIT_ERROR, report_text=f"Specialist {self.name!r} is disabled."
             )
-        return None
+        return self._credential_gate()
+
+    def _credential_gate(self) -> McpToolResult | None:
+        """Refuse a run whose Agent CLI has no credential; a dry run needs none."""
+        if getattr(self.args, "dry_run", False):
+            return None
+        try:
+            settings = self._settings()
+        except BackendConfigError:
+            return None  # the run reports invalid agent settings itself
+        refusal = launch_credential_refusal(settings, self.name)
+        if refusal is None:
+            return None
+        return McpToolResult(exit_code=EXIT_ERROR, report_text=refusal)
 
     def model_call_timeout_ms(self, asked_ms: int) -> int:
         """The timeout a model call really gets: *asked_ms*, raised to this Specialist's minimum."""
@@ -450,16 +402,8 @@ class Specialist(McpTool):
                 self.emit_progress(f"trying [models] entry {model} on {cli}")
             return self._invoke_agent_once(call_params, on_event)
 
-        result, model_run = call_with_fallback(settings, self.name, attempt)
-        with self._usage_lock:
-            self._model_run = model_run
-        # Concurrent calls share ``_model_run``; each thread also keeps the model its own call ran on.
-        self._thread_model_run.value = model_run
+        result, self._model_run = call_with_fallback(settings, self.name, attempt)
         return result
-
-    def last_call_model_run(self) -> ModelRun | None:
-        """The model the calling thread's latest ``_invoke_agent`` ran on."""
-        return getattr(self._thread_model_run, "value", None)
 
     def _on_agent_workspace(self, workspace_cwd: Path) -> None:
         """Hook invoked inside an isolated snapshot right before the agent call runs."""
@@ -474,8 +418,6 @@ class Specialist(McpTool):
         """
         if params.agent_cli is None:
             params = dataclasses.replace(params, agent_cli=self._resolve_cli())
-        if self._max_turns_explicit() and params.agent_cli == "codex":
-            raise UnsupportedAgentOptionError(self._codex_max_turns_refusal())
         if params.nested_mcp_tools is None:
             params = dataclasses.replace(params, nested_mcp_tools=nested_mcp_tools_for(self.name))
         # Reclaim scratch left by runs that were killed before they could clean up.
@@ -503,13 +445,12 @@ class Specialist(McpTool):
         # standalone runs a real persistence path, anything non-str would now
         # reach `Path.write_text` and raise instead of being quietly ignored.
         session_id = getattr(result, "session_id", None)
-        with self._usage_lock:
-            self._total_input_tokens += getattr(result, "input_tokens", 0)
-            self._total_output_tokens += getattr(result, "output_tokens", 0)
-            self._total_cached_tokens += getattr(result, "cached_tokens", 0)
-            self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
-            self._total_cost_usd += getattr(result, "cost_usd", 0.0)
-            self._last_session_id = session_id if isinstance(session_id, str) else None
+        self._total_input_tokens += getattr(result, "input_tokens", 0)
+        self._total_output_tokens += getattr(result, "output_tokens", 0)
+        self._total_cached_tokens += getattr(result, "cached_tokens", 0)
+        self._total_cache_create_tokens += getattr(result, "cache_create_tokens", 0)
+        self._total_cost_usd += getattr(result, "cost_usd", 0.0)
+        self._last_session_id = session_id if isinstance(session_id, str) else None
         return result
 
     # --- Session persistence helpers ---
@@ -562,7 +503,6 @@ class Specialist(McpTool):
             disallowed_agent_capabilities=self._disallowed_agent_capabilities(),
             system_prompt=self._system_prompt(),
             output_format=self._output_format(),
-            max_turns=self.args.max_turns,
             timeout_seconds=self.timeout_seconds(),
             transcript_path=self.transcript_path(),
             label=self.name,
@@ -587,12 +527,11 @@ class Specialist(McpTool):
 
         params = self._agent_call_params()
         logger.info(
-            "Invoking Specialist %s (cli=%s, model=%s, effort=%s, max_turns=%s, timeout=%dms)",
+            "Invoking Specialist %s (cli=%s, model=%s, effort=%s, timeout=%dms)",
             self.name,
             self._resolve_cli(),
             params.model,
             params.reasoning_effort or "default",
-            self.args.max_turns,
             self.args.timeout_ms,
         )
         self.emit_progress(
@@ -602,8 +541,6 @@ class Specialist(McpTool):
 
         try:
             result = self._invoke_agent(params)
-        except UnsupportedAgentOptionError as exc:
-            return McpToolResult(exit_code=EXIT_ERROR, report_text=str(exc))
         except Exception as exc:  # noqa: BLE001 — normalize the agent-provider boundary
             return self._agent_failure_result(exc, params.transcript_path)
         finally:
@@ -703,7 +640,6 @@ def parent_death_watchdog(label: str, interval: float = _PARENT_WATCHDOG_INTERVA
     No-op when disabled by env, on Windows (no reparenting to observe), or
     when already parented to init (nothing left to lose).
     """
-    import threading
 
     if (os.environ.get(_PARENT_WATCHDOG_ENV, "") or "").strip() in {"0", "false", "no"}:
         yield

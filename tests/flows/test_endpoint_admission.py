@@ -539,7 +539,7 @@ def _target_selection(
     # Private seam: Target selection reads the Flow's parsed request, and preparing it through
     # execute needs a resolved FuseSoC core.
     flow._args = SimpleNamespace(
-        work_dir=work_dir, target=",".join(names), baseline=None, frontend=None
+        work_dir=work_dir, target=",".join(names), baseline=None, frontend=None, synth_mode=None
     )
     selection = SimpleNamespace(handles=handles, matches=lambda *_args: True)
     return _prepared_for(TargetSelectionInvocation(flow, selection, flow._run))  # type: ignore[arg-type]
@@ -715,10 +715,10 @@ def test_mutation_coordinator_holds_a_zero_ordinary_claim(memory_runtime: Path) 
         assert context.memory_sizing.warnings == []
 
 
-def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
+def test_reviewer_reserves_fixed_memory_for_one_call(
     memory_runtime: Path, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Reviewer reserves 512 MiB times guide fan-out as an ordinary claim before execution (AC1)."""
+    """Reviewer reserves 512 MiB, for its one call, as an ordinary claim before execution."""
     from booley.specialists.reviewer import ReviewerSpecialist
     from tests.memory_budget_support import pin_budget
 
@@ -730,8 +730,8 @@ def test_reviewer_reserves_fixed_memory_scaled_by_guide_fanout(
 
     cases = [
         (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "spec"], 512.0),
-        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 1024.0),
-        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 1024.0),
+        (["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"], 512.0),
+        (["--scope", "tb/tb.sv", "--category", "tb", "--focus", "quality"], 512.0),
         (["--recheck", "prior.json"], 512.0),
     ]
     for args, expected_mb in cases:

@@ -37,6 +37,7 @@ from booley.flows.sim.record.model import SimulationRecordManifest, create_simul
 from booley.flows.sim.record.planning import finalize_manifest, manifest_digest
 from booley.flows.sim.record_reports import write_compatibility_projection
 from tests.flows.sim.fault_point_support import inject_faults
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.simulation_record_test_support import (
     _admission,
     _coverage_simulation_record_plan,
@@ -145,11 +146,17 @@ class _CrashGroup:
     def for_work_item(self, _names, _test_runs):
         return self
 
+    def pin_generation(self, holder):
+        return dict(FAKE_GENERATION)
+
     def build_recovery_document(self):
         return _build_execution()
 
     def bind_authenticated_bundle(self, evidence):
         assert evidence == _build_execution()
+
+    def bind_pinned_generation(self, _generation):
+        return None
 
     def launch_bundle(self, bundle_root: Path, evidence_root: Path, run_cwd: Path):
         self.launches.append(1)
@@ -278,7 +285,7 @@ def test_serial_publication_boundary_resume_matrix(
     full = {result.document["work_item_id"]: result.document for result in handed}
     for work_item_id, result in committed.items():
         assert full[work_item_id]["$schema"] == RESULT_SCHEMA
-        assert full[work_item_id]["bundle_verification"]["verified_after_exit"] is True
+        assert full[work_item_id]["bundle_verification"] is None
         assert all("test_run" in observation for observation in result["observations"])
         attempt = store.work_item_directory(work_item_id) / "attempts"
         attempt /= f"{result['attempt_ordinal']:04d}-{result['attempt_id']}"

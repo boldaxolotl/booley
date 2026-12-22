@@ -26,7 +26,7 @@ from booley.core.boundary import BoundaryError
 from booley.core.build_paths import work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_lock import LockContentionError
-from booley.flows import state_retention
+from booley.flows import flow_inputs, state_retention
 from booley.flows.base import ResultCardLink
 from booley.flows.cli_help import CliHelp
 from booley.flows.display import format_flow_display_label
@@ -80,6 +80,7 @@ from ..base import BuiltinFlow
 from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
 from .build import SimulationBuildPreparationError
+from .coverage_provenance import coverage_preflight_digest
 from .coverage_transaction import (
     CoverageProgress,
     coverage_evaluation_digest,
@@ -94,7 +95,6 @@ from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
 from .pre_sim_presentation import pre_sim_integrity_failure, published_pre_sim_outcome
 from .record import (
-    ManifestTarget,
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
@@ -103,7 +103,6 @@ from .record import (
     SimulationRecordCancellationError,
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
-    SimulationRecordManifestView,
     SimulationRecordOutcome,
     SimulationRecordOutcomeView,
     SimulationRecordPlan,
@@ -135,14 +134,8 @@ from .watchdog_sizing import simulation_job_time_budget_s
 logger = logging.getLogger(__name__)
 
 
-def _coverage_request_target(request: NewSimulationRecordPreviewRequest) -> ManifestTarget:
-    """Expose the typed Target projection from one immutable record request."""
-    manifest_view = SimulationRecordManifestView(request.plan.manifest)
-    return manifest_view.target
-
-
 def _coverage_request_selector(request: NewSimulationRecordPreviewRequest) -> str:
-    return _coverage_request_target(request).selector
+    return request.plan.manifest.target.selector
 
 
 def _coverage_preflight_findings_outcome(findings: Sequence[Any]) -> EndpointOutcome:
@@ -250,6 +243,8 @@ class SimulateFlow(
     BuiltinFlow[SimRequest],
 ):
     """Run RTL simulation for one or more Targets."""
+
+    target_help: str = flow_inputs.SIM_TARGET_HELP
 
     def __init__(
         self,
@@ -533,10 +528,7 @@ class SimulateFlow(
             return refusal
         selected, test_names_map = self._replay_simulation_record(resume)
         self._validate_simulation_knobs()
-        if (
-            SimulationRecordManifestView(resume.manifest).is_coverage
-            and (refusal := self._prepare_coverage()) is not None
-        ):
+        if resume.manifest.is_coverage and (refusal := self._prepare_coverage()) is not None:
             return refusal
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
 
@@ -1117,7 +1109,7 @@ class SimulateFlow(
         """Preserve nested evaluation or derive policy before an outcome exists."""
         if isinstance(error, CoverageAggregateError):
             return cast(str, error.detail["evaluation"])
-        identity = _coverage_request_target(request).identity
+        identity = request.plan.manifest.target.identity
         matches = [
             plan for plan in self._coverage_prepared.targets if plan.handle.identity == identity
         ]
@@ -1167,6 +1159,7 @@ class SimulateFlow(
             required_suite_catalog_backed=True,
             no_waivers=self.args.no_waivers,
             evaluation_sha256=coverage_evaluation_digest(plan),
+            coverage_preflight_sha256=coverage_preflight_digest(plan),
             recorded_run_cwd=self._resumed_run_cwd,
         )
 
@@ -1307,6 +1300,11 @@ class SimulateFlow(
         result.report_text = "\n".join(lines)
         return result
 
+    def _ordinary_simulation_record_executor(self) -> SimulationRecordExecutor:
+        return SimulationRecordExecutor(
+            invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
+        )
+
     def _ordinary_simulation_record_run(
         self, planning: OrdinarySimulationRecordPlanning, record_directory: Path | None = None
     ) -> SimulationRecordRun:
@@ -1320,9 +1318,7 @@ class SimulateFlow(
             manifest_published: Callable[[Path], None],
         ) -> SimulationRecordSteps:
             simulation_record = SimulationRecord(
-                SimulationRecordExecutor(
-                    invoke=self._execute_boundary, custom_metrics=self._custom_sim_metrics or None
-                ),
+                self._ordinary_simulation_record_executor(),
                 manifest_published=manifest_published,
                 work_item_request=self.work_item_job_request,
             )
@@ -1418,6 +1414,11 @@ class SimulateFlow(
                     admission,
                     pre_sim_firing_published=self._record_pre_sim_firing,
                     record_directory=record_directory,
+                    resumed_build_check=(
+                        None
+                        if record_directory is None
+                        else self._resumed_build_check(self._target_handle(planned.selector))
+                    ),
                 )
             )
         return requests
@@ -1453,18 +1454,38 @@ class SimulateFlow(
         if invocation is None:
             return
         views = [SimulationRecordOutcomeView(outcome) for outcome in outcomes]
-        completed = [view.target.selector for view in views]
+        self._publish_progress(
+            targets,
+            [view.target.selector for view in views],
+            simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            phase=phase,
+            complete=complete,
+        )
+
+    def _publish_progress(
+        self,
+        targets: Sequence[str],
+        completed: Sequence[str],
+        detail: dict[str, Any],
+        *,
+        phase: str,
+        complete: bool,
+    ) -> None:
+        """Publish one `progress.json` checkpoint of the invocation's record."""
+        invocation = self.reserve_invocation_dir()
+        if invocation is None:
+            return
         payload = progress_document(
             flow=self.name,
             run_id=os.environ.get("BOOLEY_RUN_ID", ""),
             phase=phase,
             targets=targets,
             completed_targets=completed,
-            detail=simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
+            detail=detail,
             extra={"mode": self._mode.value},
         )
         if complete != bool(payload["complete"]):
-            raise ValueError("Simulation Record progress complete and phase disagree")
+            raise ValueError("sim progress complete and phase disagree")
         publish_checkpoint(invocation / "progress.json", payload)
 
     def _preview_ordinary_simulation_records(
@@ -1581,8 +1602,7 @@ class SimulateFlow(
 
     def _record_simulation_record_tool(self, manifest: SimulationRecordManifest) -> None:
         """Use the frozen execution recipe, including when execution later fails."""
-        view = SimulationRecordManifestView(manifest)
-        self._record_eda_tool(view.target.selector, view.eda_tool_kind)
+        self._record_eda_tool(manifest.target.selector, manifest.eda_tool_kind)
 
     def _simulation_record_policy(self) -> SimulationRecordPolicy:
         return SimulationRecordPolicy(

@@ -17,6 +17,7 @@ from booley.core import boundary
 from booley.core.booley_dir import BooleyPaths
 from booley.evidence.fields import ACCEPTANCE_FACTS_SCHEMA_V2
 from booley.flows.endpoint_admission import AdmissionContext
+from booley.flows.job_estimates import JobRequest
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
 from booley.flows.sim.coverage_json import content_digest
@@ -38,6 +39,7 @@ from booley.flows.sim.record_reports import (
     simulation_record_invocation_lock,
     target_report_directory,
 )
+from booley.runtime import resource_history
 from booley.runtime.endpoint_execution import (
     note_final_work_item_oom_kill,
     work_item_limit_oom_killed,
@@ -94,6 +96,7 @@ from .run_directory import (
     target_run_key,
 )
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
+from .start_order import longest_first
 from .test_run_binding import observation_test_runs
 
 # v2 names the Test Run and its fingerprint of every observation and of every
@@ -182,6 +185,11 @@ class SimulationRecordBatchError(RuntimeError):
         self.cause = cause
 
 
+ResumedBuildCheck = Callable[
+    [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
+]
+
+
 @dataclass(frozen=True, slots=True)
 class NewSimulationRecordPreviewRequest:
     plan: SimulationRecordPlan
@@ -190,6 +198,8 @@ class NewSimulationRecordPreviewRequest:
     policy: SimulationRecordPolicy
     # An existing Simulation Record this run continues.
     record_directory: Path | None = field(default=None, kw_only=True)
+    # Refuses a continued record whose original build cannot launch its remaining work.
+    resumed_build_check: ResumedBuildCheck | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True, slots=True)
@@ -366,7 +376,7 @@ class SimulationRecord:
             [SimulatorBundleStore, SimulationRecordManifest, CheckpointRecovery], None
         ],
     ) -> None:
-        """Verify a resumed coverage record's original Simulator Bundle through its store."""
+        """Verify a resumed coverage record's original build through its store."""
         verify(
             SimulatorBundleStore(validated.record_directory),
             validated.manifest,
@@ -394,6 +404,8 @@ class SimulationRecord:
         recovery, stored = _continued_checkpoint(continued, request.plan.manifest)
         if any(item.state != "complete" for item in recovery.items):
             _preflight_run_directory(stored, request.project_root)
+            if request.resumed_build_check is not None:
+                request.resumed_build_check(continued, stored, recovery)
 
     def iter_batch(
         self, requests: Sequence[NewSimulationRecordRunRequest]
@@ -673,8 +685,37 @@ class SimulationRecord:
             scheduler = self._scheduler(
                 capacity, store, manifest, project_root, invocation, request
             )
-            scheduler.run(phase)
+            scheduler.run(self._start_order(capacity, request.admission, manifest, phase))
             self._raise_if_cancelled(request)
+
+    def _start_order(
+        self,
+        capacity: SimulationRecordCapacity,
+        admission: AdmissionContext,
+        manifest: SimulationRecordManifest,
+        items: Sequence[Mapping[str, object]],
+    ) -> Sequence[Mapping[str, object]]:
+        """The order to start *items* in: longest expected first when several lanes run them.
+
+        Manifest order when one lane runs them, or when an item or the Resource History
+        cannot be read: the order only shortens the wall-clock time.
+        """
+        flow_claim, sizing = self._flow_claim, admission.memory_sizing
+        if flow_claim is None or sizing is None or sizing.booley_dir is None:
+            return items
+        if not capacity.managed or capacity.max_lanes <= 1 or len(items) <= 1:
+            return items
+        requests: list[JobRequest] = []
+        for item in items:
+            item_request = flow_claim.item_request(manifest, item)
+            if item_request is None:
+                return items
+            requests.append(item_request)
+        try:
+            records = resource_history.load_records(sizing.booley_dir)
+        except (OSError, ValueError):
+            return items
+        return longest_first(items, requests, records)
 
     def _scheduler(
         self, capacity, store, manifest, project_root, invocation, request

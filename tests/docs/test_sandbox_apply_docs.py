@@ -13,33 +13,26 @@ from booley.runtime.sandbox_apply import APPLY_DOC_URL, UNKNOWN_SANDBOX_STEPS, a
 SANDBOX_MD = Path(__file__).resolve().parents[2] / "docs" / "user" / "SANDBOX.md"
 
 
-def _section(text: str, start: str, end: str) -> str:
-    head = text.index(start)
-    return text[head : text.index(end, head + len(start))]
-
-
-def _commands(section: str) -> list[str]:
-    """Return the backticked commands of the section's "Run ... on the host" step."""
-    match = re.search(r"\bRun\s+(`booley.*?)\s+on\s+the\s+host", section, re.S)
-    assert match is not None, section
-    return re.findall(r"`([^`]+)`", " ".join(match.group(1).split()))
-
-
-def _documented() -> dict[bool, list[str]]:
-    """The documented commands, keyed by whether Booley manages the image."""
-    text = SANDBOX_MD.read_text(encoding="utf-8")
-    managed = _section(text, "### After changing Sandbox settings", "### After upgrading")
-    own = _section(text, "<summary>With your own image</summary>", "</details>")
-    return {True: _commands(managed), False: _commands(own)}
-
-
 def _printed(steps: str) -> list[str]:
     return re.findall(r"`([^`]+)`", steps)
 
 
+def _documented(row: str = "Sandbox settings") -> dict[bool, list[str]]:
+    """The commands of one "Applying Sandbox changes" row, keyed by whether Booley builds the image."""
+    text = SANDBOX_MD.read_text(encoding="utf-8")
+    section = text.split("\n## Applying Sandbox changes\n", 1)[1]
+    cells = next(
+        line.strip("|").split("|") for line in section.splitlines() if line.startswith(f"| {row}")
+    )
+    return {True: _printed(cells[1]), False: _printed(cells[2])}
+
+
+@pytest.mark.parametrize(
+    "row", ["Sandbox settings", "Booley upgrade"], ids=["settings", "upgrade"]
+)
 @pytest.mark.parametrize("managed", [True, False], ids=["booley-image", "own-image"])
-def test_apply_steps_match_the_documented_workflow(managed: bool) -> None:
-    assert _printed(apply_steps(managed=managed)) == _documented()[managed]
+def test_apply_steps_match_the_documented_workflow(row: str, managed: bool) -> None:
+    assert _printed(apply_steps(managed=managed)) == _documented(row)[managed]
 
 
 def test_project_scoped_steps_keep_the_documented_commands() -> None:

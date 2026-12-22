@@ -6,11 +6,12 @@ from collections.abc import Iterable, Mapping
 from dataclasses import InitVar, dataclass, field
 from pathlib import Path
 from types import MappingProxyType
-from typing import cast
+from typing import Literal, cast, get_args
 
 from booley.targets import target_naming
 
-TARGET_AWARE_FLOWS: tuple[str, ...] = ("synth", "fpga", "lint", "sim")
+TargetAwareFlow = Literal["synth", "fpga", "lint", "sim"]
+TARGET_AWARE_FLOWS: tuple[str, ...] = get_args(TargetAwareFlow)
 
 
 _SIM_EDA_TOOLS = frozenset({"verilator", "icarus", "iverilog"})

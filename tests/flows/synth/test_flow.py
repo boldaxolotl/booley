@@ -27,6 +27,7 @@ import pytest
 
 from booley.core.build_paths import work_root_for
 from booley.flows import artifacts, run_evidence
+from booley.flows import base as flow_base
 from booley.flows.base import SubprocessResult
 from booley.flows.edam import work_root_lease
 from booley.flows.progress_lifecycle import abort_open_progress
@@ -34,6 +35,7 @@ from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import parsing as yosys_parsing
 from booley.flows.synth.backends.yosys.structure import STRUCTURE_ARGV
 from booley.flows.synth.flow import AsicSynthesizeFlow, SynthMetrics, synth_target_report_slug
+from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.recipe import (
     default_recipe_args,
     resolve_synth_mode,
@@ -417,6 +419,8 @@ _REAL_CONFIGURE_SYNTH = AsicSynthesizeFlow._configure_synth
 
 def _canned_configure(flow: AsicSynthesizeFlow, target: str, planned: Any) -> syn_make.SynthPlan:
     mode = resolve_synth_mode(planned.resolved.flow_options, target=target)
+    if getattr(flow.args, "synth_mode", None) == "logical":  # a screening call lowers the mode
+        mode = SynthMode.LOGICAL
     return _stub_plan(Path(flow.args.work_dir), target, mode=mode)
 
 
@@ -1099,10 +1103,35 @@ def test_unusable_sdc_fails_physical_planning(
 
         monkeypatch.setattr(Path, "read_bytes", read_bytes_or_deny)
 
-    outcome = synth_cli.run("--dry-run")
+    # A screening run of a physical Target still needs the Target's SDC.
+    for extra in ((), ("--synth-mode", "logical")):
+        outcome = synth_cli.run("--dry-run", *extra)
+
+        assert outcome.exit_code == EXIT_ERROR
+        assert message in outcome.report_text, outcome.report_text
+
+
+def test_synth_mode_override_keeps_the_target_rules(synth_cli: SynthCli) -> None:
+    # The fake `lite` Target is logical: asking for its own mode changes nothing.
+    assert (
+        synth_cli.plan("--synth-mode", "logical")["work_units"][0]["recipe"]
+        == synth_cli.plan()["work_units"][0]["recipe"]
+    )
+
+    outcome = synth_cli.run("--synth-mode", "physical")
 
     assert outcome.exit_code == EXIT_ERROR
-    assert message in outcome.report_text, outcome.report_text
+    assert "'lite'" in outcome.report_text
+    assert "only lower" in outcome.report_text
+    assert synth_cli.commands == []
+
+    # The Target's own OpenROAD settings are validated as authored, then ignored.
+    synth_cli.config(
+        'synth_mode = "physical"\n[flows.synth.advanced_settings_openroad]\nutilization_pct = 150\n'
+    )
+    outcome = synth_cli.run("--dry-run", "--synth-mode", "logical")
+    assert outcome.exit_code == EXIT_ERROR
+    assert "utilization_pct must be between 0 and 100" in outcome.report_text
 
 
 def test_paths_resolve_from_a_worktree_behind_a_linked_ancestor(
@@ -4235,11 +4264,9 @@ def _run_generated_latch_case(
         )
         return syn_make.configure_synthesis(spec, stub.build_dir)
 
-    def run_tool(cmd: list[str]) -> SubprocessResult:
+    def run_tool(cmd: list[str]) -> _Run:
         if tuple(cmd) == STRUCTURE_ARGV:  # real Yosys 0.71 output for a latch
-            report = _only_structure(_SV2V_STRUCTURE, "icg_wrap/")
-            (synth_cli.child.directory / "structure_dut.txt").write_text(report, encoding="utf-8")
-            return SubprocessResult(returncode=0)
+            return _ok(), {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
         process = run_bounded_child(
             cmd,
             cwd=synth_cli.child.directory,
@@ -4261,7 +4288,10 @@ def _run_generated_latch_case(
 @pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])
 @pytest.mark.parametrize("mode", ["logical", "physical"])
-def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode):
+def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode, monkeypatch):
+    # A runner's file clock can lag its dispatch clock; the fakes' outputs must still be fresh.
+    lagging = SimpleNamespace(time=lambda: time.time() + 0.02, monotonic=time.monotonic)
+    monkeypatch.setattr(flow_base, "time", lagging)
     result, report = _run_generated_latch_case(synth_cli, frontend, mode)
     assert result.exit_code == EXIT_FAILURE
     assert report["returncode"] == 1
@@ -4595,6 +4625,121 @@ def test_captured_tristate_cases_reach_verdict(
         assert area_kge > 0
         if area_um2 is not None:
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
+
+
+def _module_stat(name: str, area: float, children: tuple[tuple[str, int], ...] = ()) -> str:
+    """One module's ``stat -liberty`` section, with its child instance counts."""
+    kids = "".join(f"  {count}  -   {child}\n" for child, count in children)
+    submodules = f"  {len(children)}  -  submodules\n{kids}" if children else ""
+    return (
+        f"=== {name} ===\n\n  1  {area}  cells\n{submodules}\n"
+        f"   Chip area for module '\\{name}': {area}\n\n"
+    )
+
+
+def _stat_report(*sections: str, top_area: float) -> str:
+    hierarchy = f"=== design hierarchy ===\n\n  1  {top_area}  cells\n\n"
+    top = f"   Chip area for top module '\\dut': {top_area}\n"
+    return "8. Printing statistics.\n\n" + "".join(sections) + hierarchy + top
+
+
+_AREA_NOTE = (
+    "  lite: NOTE -- area by module{suffix}, pre-placement Yosys mapped area with hierarchy "
+    "kept (differs from a flattened run and, in physical mode, from the Area column):"
+)
+_LEAF_MID_DUT = [
+    "    leaf: 0.1 kGE (80.864 µm²), 72.4%, 4 instances",
+    "    dut: 0.0 kGE (18.088 µm²), 16.2%",
+    "    mid: 0.0 kGE (12.768 µm²), 11.4%, 2 instances",
+]
+_TEN_CHILDREN = tuple((f"c{index}", 1) for index in range(11))
+_TOP_TEN = [
+    "    c10: 0.0 kGE (11 µm²), 16.7%",
+    "    c9: 0.0 kGE (10 µm²), 15.2%",
+    "    c8: 0.0 kGE (9 µm²), 13.6%",
+    "    c7: 0.0 kGE (8 µm²), 12.1%",
+    "    c6: 0.0 kGE (7 µm²), 10.6%",
+    "    c5: 0.0 kGE (6 µm²), 9.1%",
+    "    c4: 0.0 kGE (5 µm²), 7.6%",
+    "    c3: 0.0 kGE (4 µm²), 6.1%",
+    "    c2: 0.0 kGE (3 µm²), 4.5%",
+    "    c1: 0.0 kGE (2 µm²), 3.0%",
+]
+
+
+def _paramod_without(pattern: str) -> str:
+    return re.sub(pattern, "", load_capture("area_hier_yosys_0_71.txt")["paramod/stat_dut.txt"])
+
+
+@pytest.mark.parametrize(
+    ("stat", "frontend", "flatten", "suffix", "rows"),
+    [
+        ("paramod/stat_dut.txt", "sv2v", False, "", _LEAF_MID_DUT),
+        ("specialized/stat_dut.txt", "sv2v", False, "", _LEAF_MID_DUT),
+        ("slang/stat_dut.txt", "slang", False, "", _LEAF_MID_DUT),
+        (
+            _stat_report(_module_stat("dut", 9.044), top_area=9.044),
+            "sv2v",
+            False,
+            "",
+            ["    dut: 0.0 kGE (9.044 µm²), 100.0%"],
+        ),
+        (
+            _stat_report(
+                _module_stat("dut", 0, _TEN_CHILDREN),
+                *(_module_stat(f"c{index}", index + 1) for index in range(11)),
+                top_area=66,
+            ),
+            "sv2v",
+            False,
+            ", top 10 of 11",
+            _TOP_TEN,
+        ),
+        ("paramod/stat_dut.txt", "sv2v", True, None, []),
+        (_paramod_without(r"   Chip area for module '\\mid'.*\n"), "sv2v", False, None, []),
+        (
+            _paramod_without(r"(?s)=== \$paramod.*?(?==== design hierarchy)"),
+            "sv2v",
+            False,
+            None,
+            [],
+        ),
+    ],
+    ids=[
+        "sv2v-paramod",
+        "sv2v-specialized",
+        "slang",
+        "single-module",
+        "top-10",
+        "flattened",
+        "module-area-missing",
+        "missing-child",
+    ],
+)
+def test_area_by_module_note(synth_cli: SynthCli, stat, frontend, flatten, suffix, rows):
+    # Real Yosys 0.71 output (#7702): leaf is instantiated twice under mid, and
+    # mid twice under dut. Rows are own area times total instances, folded into
+    # RTL definitions, and sum to the top module's area. A flattened run and
+    # unusable per-module data print no breakdown; the verdict is unchanged.
+    text = load_capture("area_hier_yosys_0_71.txt").get(stat, stat)
+    result, report = _synthesize(
+        synth_cli, _yosys_outputs(text), plan={"frontend": frontend, "flatten": flatten}
+    )
+
+    assert result.exit_code == EXIT_SUCCESS
+    assert report["passed"] is True
+    lines = result.report_text.splitlines()
+    if suffix is None:
+        assert not any("area by module" in line for line in lines)
+        return
+    start = lines.index(_AREA_NOTE.format(suffix=suffix))
+    assert lines[start + 1 : start + 1 + len(rows)] == rows
+    assert not lines[start + 1 + len(rows)].startswith("    ")
+    if not suffix:
+        listed = sum(float(re.search(r"\(([\d.]+) µm²\)", row)[1]) for row in rows)
+        assert listed == pytest.approx(report["implementation"]["metrics"]["area_um2"])
+    # The breakdown is text only: no definition name reaches the JSON report.
+    assert "leaf" not in json.dumps(report) + json.dumps(result.detail)
 
 
 _SV2V_STRUCTURE = ("structure_sv2v_yosys_0_71.txt", "structure_dut.txt")
@@ -5425,6 +5570,59 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
     report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
     assert report["baseline"]["reused"] is False
     assert report["baseline"]["measurement_run_id"] is None
+
+
+def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
+    synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from tests.flows.baseline_reuse_helpers import (
+        baseline_payload_from_report,
+        unmarked_payload,
+        write_stored_baseline_run,
+    )
+
+    _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
+    seed = synth_cli.run(
+        "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
+    )
+    assert seed.exit_code == EXIT_SUCCESS, seed.report_text
+    seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    payload = unmarked_payload(baseline_payload_from_report(seed_report, flow="synth"))
+    payload["metrics"]["synth_mode"] = "physical"
+    payload["metrics"]["area_source"] = "openroad_post_optimization"
+    payload["status"]["completion"]["timing"] = True
+    write_stored_baseline_run(
+        project,
+        revision,
+        flow="synth",
+        target="lite",
+        identity=seed_report["baseline_target_identity"],
+        payload=payload,
+        run_id="mrun-synth-physical",
+    )
+    synth_cli.resolution.resolve = _resolving(
+        lambda root: _with_synth_mode(_fake_synth_resolved(root), "physical")
+    )
+    dry = synth_cli.run("--baseline", revision, "--dry-run")
+    assert any(
+        "reused from Measurement Run mrun-synth-physical" in d
+        for d in dry.detail["planning_disclosures"]
+    ), dry.report_text
+
+    runs.clear()
+    synth_cli.commands.clear()
+    outcome = synth_cli.run(
+        "--baseline", revision, "--synth-mode", "logical", "--report-dir", str(project / "check")
+    )
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(runs) == 2
+    assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
+    report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
+    assert report["baseline"]["reused"] is False
+    assert report["baseline"]["synth_mode"] == "logical"
+    assert report["synth_mode"] == "logical"
+    assert not any(cmd[0] == "openroad" for cmd in synth_cli.commands)
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"

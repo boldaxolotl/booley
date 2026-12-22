@@ -37,6 +37,7 @@ from booley.flows.test_runs import TestRun, build_test_run, test_run_document
 from booley.runtime.endpoint_execution import note_job_oom_kill
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import running_as_root, symlink_or_skip
+from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_flow import (
     _configure_custom_main_coverage,
     _coverage,
@@ -743,6 +744,7 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     resumed = _coverage(resumed_root, resume_exec, resume_from=sim_json)
     assert resumed.exit_code == 0, resumed.outcome.report_text
     assert resume_exec.builds == 0 and [r.test.run_name for r in resume_exec.runs] == names[2:]
+    assert resume_exec.bound_generations == [FAKE_GENERATION]
 
     monkeypatch.undo()
     plain_root = tmp_path / "uninterrupted"
@@ -788,23 +790,43 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     _assert_design_failure_merge_only_resume(tmp_path, monkeypatch)
 
 
-def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
+def _mutate_resumed_build_for_scenario(
+    sim_json: Path, scenario: str, resumed: NativeExecution
+) -> None:
     import uuid
 
     from booley.core.directories import safe_rmtree
 
     record_root = sim_json.parent / "record"
     build_dir = next((record_root / "build-variants").rglob("build-result.json")).parent
-    if scenario in {"tampered-bundle", "dry-run-tampered"}:
-        simv = build_dir / "simv"
-        simv.chmod(0o600)
-        simv.write_bytes(b"tampered simulator")
+    if scenario in {"tampered-generation", "dry-run-tampered-generation"}:
+        resumed.executable.write_bytes(b"tampered simulator")
+    elif scenario in {"missing-generation", "dry-run-missing-generation"}:
+        safe_rmtree(resumed.build_root)
+    elif scenario == "rekeyed-generation":
+        resumed.generation["build_identity_key"] = "cd" * 32
+    elif scenario in {"no-generation-ready", "dry-run-no-generation"}:
+        br_path = build_dir / "build-result.json"
+        br_doc = json.loads(br_path.read_text(encoding="utf-8"))
+        del br_doc["build_generation"]
+        br_path.chmod(0o600)
+        br_path.write_text(json.dumps(br_doc), encoding="utf-8")
+    elif scenario == "no-generation-kept":
+        cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
+        for state in cp_doc["checkpoint"]["work_item_states"]:
+            if state["state"] == "complete":
+                del state["result"]["build_generation"]
+        sim_json.write_text(json.dumps(cp_doc), encoding="utf-8")
     elif scenario in {"missing-bundle-ready", "missing-bundle-blocked"}:
         safe_rmtree(build_dir)
     elif scenario == "bundle-id-mismatch":
         cp_doc = json.loads(sim_json.read_text(encoding="utf-8"))
         cp_doc["checkpoint"]["work_item_states"][0]["result"]["bundle_id"] = str(uuid.uuid4())
         sim_json.write_text(json.dumps(cp_doc), encoding="utf-8")
+    elif scenario == "edited-bundle-manifest":
+        manifest = build_dir / "evidence" / "bundle.json"
+        manifest.chmod(0o600)
+        manifest.write_bytes(manifest.read_bytes() + b" ")
     elif scenario == "missing-build-execution":
         br_path = build_dir / "build-result.json"
         br_doc = json.loads(br_path.read_text(encoding="utf-8"))
@@ -813,15 +835,60 @@ def _mutate_resumed_build_for_scenario(sim_json: Path, scenario: str) -> None:
         br_path.write_text(json.dumps(br_doc), encoding="utf-8")
 
 
+@pytest.mark.parametrize("edited", ["rtl/counter.sv", "counter.core"], ids=["rtl", "core"])
+def test_flagged_coverage_resume_refuses_sources_changed_since_its_build(
+    tmp_path, monkeypatch, edited
+):
+    _setup_flagged_project(tmp_path, monkeypatch)
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
+    sim_json = _sim_json(tmp_path)
+    mark = b"# edited\n" if edited.endswith(".core") else b"// edited\n"
+    (tmp_path / edited).write_bytes((tmp_path / edited).read_bytes() + mark)
+    frozen = sim_json.read_bytes()
+
+    execution = NativeExecution()
+    resumed = _coverage(tmp_path, execution, resume_from=sim_json)
+
+    assert resumed.exit_code == 2, resumed.outcome.report_text
+    assert "Target recipe" in resumed.outcome.report_text
+    assert "booley flow sim --target sim_0" in resumed.outcome.report_text
+    assert execution.builds == 0 and execution.runs == []
+    assert sim_json.read_bytes() == frozen
+    assert not list((tmp_path / "reports").rglob("coverage-record/coverage.json"))
+
+
 @pytest.mark.parametrize(
     ("scenario", "expected_error"),
     [
-        ("tampered-bundle", "bundle artifact changed"),
+        ("tampered-generation", "pinned build artifact changed"),
+        ("missing-generation", "is missing"),
+        ("rekeyed-generation", "has a different build identity key"),
+        ("no-generation-ready", "records no build generation"),
+        ("no-generation-kept", "Test Run results record no build generation"),
+        ("edited-bundle-manifest", "bundle manifest changed"),
         ("missing-bundle-ready", "original instrumented Simulator Bundle is missing"),
         ("missing-bundle-blocked", "original instrumented Simulator Bundle is missing"),
         ("bundle-id-mismatch", "disagrees with kept Test Run results"),
         ("missing-build-execution", "simulation_build_execution evidence"),
-        ("dry-run-tampered", "bundle artifact changed"),
+        ("dry-run-tampered-generation", "pinned build artifact changed"),
+        ("dry-run-missing-generation", "is missing"),
+        ("dry-run-no-generation", "records no build generation"),
+    ],
+    ids=[
+        "tampered-generation",
+        "missing-generation",
+        "rekeyed-generation",
+        "no-generation-ready",
+        "no-generation-kept",
+        "edited-bundle-manifest",
+        "missing-bundle-ready",
+        "missing-bundle-blocked",
+        "bundle-id-mismatch",
+        "missing-build-execution",
+        "dry-run-tampered-generation",
+        "dry-run-missing-generation",
+        "dry-run-no-generation",
     ],
 )
 def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
@@ -850,13 +917,13 @@ def test_flagged_coverage_resume_refuses_unverified_or_missing_original_build(
             _coverage(tmp_path, _StopAfterRuns(1), test=("reset+short", "wrap@5"))
 
     sim_json = _sim_json(tmp_path)
-    _mutate_resumed_build_for_scenario(sim_json, scenario)
+    exec_obj = NativeExecution()
+    _mutate_resumed_build_for_scenario(sim_json, scenario, exec_obj)
     record_root = sim_json.parent / "record"
     frozen = sim_json.read_bytes()
     attempts_before = sorted((record_root / "work-items").rglob("attempts/*"))
-    exec_obj = NativeExecution()
     resumed = _coverage(
-        tmp_path, exec_obj, resume_from=sim_json, dry_run=scenario == "dry-run-tampered"
+        tmp_path, exec_obj, resume_from=sim_json, dry_run=scenario.startswith("dry-run")
     )
     assert resumed.exit_code == 2 and expected_error in resumed.outcome.report_text
     assert "booley flow sim --target sim_0" in resumed.outcome.report_text
@@ -1095,10 +1162,8 @@ def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(tmp_pat
         _coverage(tmp_path, _StopAfterRuns(1), test=("reset", "wrap"))
 
     class _CollectorChangesAtBind(NativeExecution):
-        def bind_recovered_bundle(self, bundle_root, executable_paths, build_execution, *, trace):
-            super().bind_recovered_bundle(
-                bundle_root, executable_paths, build_execution, trace=trace
-            )
+        def bind_pinned_generation(self, generation, launch_paths, build_execution, *, trace):
+            super().bind_pinned_generation(generation, launch_paths, build_execution, trace=trace)
             return SimulationBuildResult(
                 True, collector=VerilatorCollectorIdentity("v5.000", "0" * 40)
             )

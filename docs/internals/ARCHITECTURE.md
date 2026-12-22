@@ -141,8 +141,10 @@ Agent CLIs call MCP tools natively, so a Flow is a typed function call rather
 than prose turned into a shell command. It also gives Booley:
 
 - **Schemas with no drift**, derived from each command-line parser. A built-in
-  Specialist's comes from a Pydantic input model that a contract test keeps in
-  step with its CLI options; `bwave`'s is written by hand.
+  Flow's or Specialist's comes from a Pydantic input model that a contract test
+  keeps in step with its CLI options. `bwave` and the other utility tools also
+  declare Pydantic input models; a test checks those of `booley_measure` and
+  `booley_review` against their CLI commands.
 - **Curated results**: exit code, output tails, and main report fields.
 - **Hidden tools stay hidden**: allowlists remove them from the agent's list.
 
@@ -166,9 +168,8 @@ runs and their logs into metrics and a report. Once its Job is admitted, the
 Flow resolves the Target with FuseSoC, which also builds the EDA tool command
 for lint, sim, and fpga; synth renders its own Yosys and OpenROAD scripts.
 Mutation testing is a Flow (`booley flow mutation`), not a Specialist. A Flow
-that drives interchangeable EDA tools keeps one adapter per tool. The catalogs
-are in [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md) and
-[SPECIALISTS.md](../user/SPECIALISTS.md).
+that drives interchangeable EDA tools keeps one adapter per tool. Both catalogs
+are in [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md).
 
 ### Why FuseSoC
 

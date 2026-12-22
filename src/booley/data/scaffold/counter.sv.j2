@@ -1,0 +1,40 @@
+{% if doctor_bad %}
+// Doctor-only known-bad replacement for rtl/{{ c.name }}.sv.
+//
+// This file is intentionally wrong: reset loads all ones instead of zero. It
+// is copied over the staged good RTL only for Doctor's bad simulation run, so
+// a clean scaffold proves that its Simulation Flow detects a behavioral bug.
+{% else %}
+// {{ c.name }} — starter IP scaffolded by `booley init --scaffold`.
+//
+// A parameterized synchronous counter: small enough to read in a minute, real
+// enough to exercise every configured flow (sim / lint{% if c.asic %} / synth{% endif %}{% if c.fpga_part %} / fpga{% endif %}).
+// Replace it with your design and keep the surrounding wiring — the
+// `.core` Targets, tests.toml entries, and testbench layout are the pattern.
+//
+// The timescale must match the testbench's: Verilator 5 promotes a
+// mixed-presence timescale (TIMESCALEMOD) to an error under --timing.
+{% endif %}
+`timescale 1ns / 1ps
+
+module {{ c.name }} #(
+    parameter int unsigned WIDTH = 8
+) (
+    input  logic             clk,
+    input  logic             rst_n,  // asynchronous active-low reset
+    input  logic             en,     // count enable
+    output logic [WIDTH-1:0] count
+);
+
+  // A named constant keeps the adder operands at the same width.
+  localparam logic [WIDTH-1:0] STEP = 1;
+
+  always_ff @(posedge clk or negedge rst_n) begin
+    if (!rst_n) begin
+      count <= {{ "'1;  // Deliberate Doctor self-test defect." if doctor_bad else "'0;" }}
+    end else if (en) begin
+      count <= count + STEP;
+    end
+  end
+
+endmodule

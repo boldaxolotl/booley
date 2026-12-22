@@ -22,6 +22,7 @@ from booley import __version__
 from booley.audit import resource_policy
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import SANDBOX_IMAGE
+from booley.core import doctor_selftest
 from booley.core.resources import package_data_dir
 from booley.harness import developer_probe, doctor, egress_probes, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
@@ -125,7 +126,9 @@ def patch_doctor_environment(
         image_inspection, "compare_issued_build", lambda *_args, **_kwargs: comparison
     )
     fake = GitCommandFake.install(monkeypatch)
-    fake.others = lambda cmd, **_kw: _other_command(cmd, runtime_booley_version)
+    fake.others = lambda cmd, **kw: _other_command(
+        cmd, runtime_booley_version, kw.get("env") or {}
+    )
     _answer_git(fake, root, _issued_git_identity(booley_dir), real_worktrees)
     return fake.commands
 
@@ -166,8 +169,12 @@ def _answer_git(
     answer("check-ignore", returncode=1)
 
 
-def _other_command(cmd, runtime_booley_version: str):  # noqa: PLR0911 - command table
+def _other_command(cmd, runtime_booley_version: str, env):  # noqa: PLR0911 - command table
     """Answer what no Git rule did: Docker, the Sandbox's probes, or "ok"."""
+    kind = env.get(doctor_selftest.INTERNAL_KIND_ENV)
+    if kind is not None and kind == doctor_selftest.LINT_FIXTURE_KIND:
+        # A healthy linter rejects Doctor's known-bad fixture.
+        return subprocess.CompletedProcess(cmd, 1, stdout="RESULT: FAIL\n", stderr="")
     if cmd[:3] == [sys.executable, "-c", "import booley.runtime"]:
         return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
     if cmd[1] == "ps":
@@ -248,9 +255,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     config = _project_config(booley_dir)
     _answer_sandbox_limits(monkeypatch, root, config)
     _issue_git_identity(monkeypatch, booley_dir)
-    # Booley's own probes, answered whole: they start the Project's Agent CLI and read child
-    # RSS, which a test host cannot. A test about a probe calls use_real_developer_probes and
-    # answers the agent call itself (install_agent, raise_child_peak_rss).
+    # Booley's own probes, answered whole: they start the Project's Agent CLI,
+    # which a test host cannot. A test about a probe calls use_real_developer_probes and
+    # answers the agent call itself (install_agent).
     answer_developer_probes(monkeypatch)
     # The MCP server the start hook serves for the offered CLIs, answered whole; a test
     # about that check calls use_real_mcp_server_check.
@@ -322,10 +329,7 @@ def _issue_git_identity(monkeypatch, booley_dir: Path) -> None:
         monkeypatch.setenv(f"GIT_CONFIG_VALUE_{index}", value)
 
 
-_REAL_DEVELOPER_PROBES = (
-    developer_probe.measure_developer_rss,
-    developer_probe.probe_model_access,
-)
+_REAL_MODEL_PROBE = developer_probe.probe_model_access
 
 
 _REAL_MCP_SERVER_CHECK = incontainer_setup.inspect_http_server
@@ -359,22 +363,15 @@ def use_real_mcp_server_check(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def use_real_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Undo ``answer_developer_probes`` for a test that answers the agent calls themselves."""
-    measure, probe = _REAL_DEVELOPER_PROBES
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", measure)
-    monkeypatch.setattr(developer_probe, "probe_model_access", probe)
+    monkeypatch.setattr(developer_probe, "probe_model_access", _REAL_MODEL_PROBE)
 
 
 def answer_developer_probes(monkeypatch: pytest.MonkeyPatch) -> None:
     """Healthy provider-backed probes; a test installs its own after this."""
-    healthy = developer_probe.ProbeMeasurement(
-        resource_policy.GIB_BYTES, True, developer_probe.ProbeUsage(1, 0, 1, 0.0)
-    )
-    monkeypatch.setattr(developer_probe, "measure_developer_rss", lambda *_a, **_kw: healthy)
     monkeypatch.setattr(
         developer_probe,
         "probe_model_access",
         lambda *_args, **_kw: developer_probe.ProbeUsage(100, 0, 5, 0.001),
-        raising=False,
     )
 
 

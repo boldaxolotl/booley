@@ -59,14 +59,14 @@ know. Custom Flows and Specialists your Project adds use the same switch.
 After changing `[flows.<name>].enabled` or `[specialists.<name>].enabled`, run
 `booley session down` then `booley session up` on the host so the Developer
 Agent sees the updated list of Flows and Specialists. See
-[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 <details markdown>
 <summary>With host-installed licensed tools</summary>
 
 When a Project is configured to use a Vivado Grant, toggling the FPGA Flow's
 `enabled` setting changes the Sandbox's Vivado mount or license setup: apply
-it with [the Sandbox settings steps](SANDBOX.md#after-changing-sandbox-settings)
+it with [the Sandbox settings steps](SANDBOX.md#applying-sandbox-changes)
 instead. See
 [Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning).
 
@@ -76,7 +76,10 @@ To choose a Specialist's model, see [`[models]`](#model-selection-models).
 
 ## Jobs & concurrency (`[jobs]`)
 
-Every Flow or Specialist run is a **Job**. Every Job is admitted against a
+Parallel Developer Agents don't know what the others started, so together their
+EDA tools can need more memory than the Sandbox has; the kernel then kills one
+(an OOM kill) and its run is lost. Booley guards against that by admitting work:
+every Flow or Specialist run is a **Job**, and every Job is admitted against a
 **Memory Budget**. Jobs start first come, first served, each once its memory
 reservation fits in what the budget has left; until then it waits instead of
 failing. The first Job that cannot start holds back every Job that arrives
@@ -98,25 +101,26 @@ less what the running agents and Booley's own services use. Without
 swap the budget is smaller, so fewer Jobs run at once: give the Sandbox
 [swap](SANDBOX.md#project-settings-sandbox). Without `[sandbox].memory` the
 Sandbox has no limit, so Booley starts from the machine's installed memory;
-`booley doctor` warns while it is unset.
+`booley doctor` warns while it is unset and ASIC synthesis or FPGA
+implementation is enabled, and notes it otherwise.
 
-Booley Flow Jobs reserve what they used on earlier runs
-([resource history](#job-resource-history)), memory and swap together, plus a
-margin. Specialists reserve a fixed amount, and a Mutation Flow reserves memory
-for each build and simulation. With no record of its own, a Flow Job borrows
-from the same step on the same Target, then anywhere in the Project. ASIC
-synthesis and FPGA
-implementation borrow only from the same Target, because their memory grows
-with the design: the first run of such a Target runs alone, and Booley says
-it has no measurement yet. A step with no record at all also runs alone. A
-Simulation Record gives each Test Run its own
+Earlier runs predict the next, so Booley Flow Jobs reserve the largest peak on
+record for them ([resource history](#job-resource-history)), memory and swap
+together, plus a margin. Specialists reserve a fixed amount, and a Mutation
+Flow reserves memory for each build and simulation. With no record of its own,
+a Flow Job borrows from the same step on the same Target, then anywhere in the
+Project. ASIC synthesis and FPGA implementation borrow only from the same
+Target, because their memory grows with the design: the first run of such a
+Target runs alone, and Booley says it has no measurement yet. A step with no
+record at all also runs alone. A Simulation Record gives each Test Run its own
 [Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
 its tests run in parallel while their reservations fit; they run one at a time
 under `--coverage` or when attempts share a run directory. A physical-mode ASIC
 synthesis Job lowers its reservation to what OpenROAD needs once Yosys
-finishes. A Target's
-[Pre-Sim Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
-reserve as much as that Target's build until Booley has measured them.
+finishes. A Target's [Pre-Sim
+Commands](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands) and the
+coverage merge reserve as much as that Target's build until Booley has measured
+them.
 
 If the kernel kills a Job for running out of memory because the Sandbox has
 used `[sandbox].memory` plus its
@@ -240,7 +244,7 @@ email = "developer@example.com"
 Without it, commits use `Dev <dev@localhost>`. It overrides any gitconfig in the
 Sandbox and leaves your host checkout alone; `git -c`, `--author`, and
 `GIT_AUTHOR_*`/`GIT_COMMITTER_*` still win. After a change,
-[recreate the Sandbox](SANDBOX.md#after-changing-sandbox-settings). Doctor run
+[recreate the Sandbox](SANDBOX.md#applying-sandbox-changes). Doctor run
 in the Sandbox warns when Git would use another identity, and names the fix.
 
 ## Model selection (`[models]`)
@@ -381,7 +385,7 @@ one. To switch one off, prefix its filename with `_`, for example
 After adding, editing, or switching off a custom MCP tool, run
 `booley session down` then `booley session up` on the host so the Developer
 Agent sees the updated list of custom MCP tools. See
-[Applying Sandbox changes](SANDBOX.md#after-changing-flows-specialists-or-custom-mcp-tools).
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
 
 ## Something wrong here?
 

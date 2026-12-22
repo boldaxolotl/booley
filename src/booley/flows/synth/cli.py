@@ -5,9 +5,11 @@ from __future__ import annotations
 import argparse
 import logging
 
+from booley.flows import flow_inputs
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import BASELINE_HELP, EXPERT_GUIDANCE, PPA_HELP, HelpGroup, HelpOption
 from booley.flows.synth.backends.yosys.core import FRONTEND_CHOICES
+from booley.flows.synth.mode import SYNTH_MODE_CHOICES
 from booley.flows.synth.ppa_config import add_ppa_arguments
 
 logger = logging.getLogger(__name__)
@@ -32,6 +34,7 @@ class SynthArguments(BuiltinArguments):
                     "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image); "
                     "overrides the selected Target's flow_options.frontend",
                 ),
+                HelpOption("synth_mode", "When omitted, use Target flow_options.synth_mode."),
                 PPA_HELP,
                 HelpOption(
                     "no_cache",
@@ -108,7 +111,9 @@ class SynthArguments(BuiltinArguments):
     @staticmethod
     def add_args(parser: argparse.ArgumentParser) -> None:
         parser.add_argument(
-            "--baseline", default=None, help="Baseline git ref (SHA/branch/tag) for comparison"
+            "--baseline",
+            default=None,
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "baseline"),
         )
         # flatten is an A/B experiment toggle, so it lives on the Flow CLI.
         # Tri-state: unset (None) means "use the selected Target's
@@ -119,8 +124,7 @@ class SynthArguments(BuiltinArguments):
             dest="flatten",
             action="store_true",
             default=None,
-            help="Flatten the hierarchy before tech-mapping (overrides the "
-            "selected Target's flow_options.flatten).",
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "flatten"),
         )
         parser.add_argument(
             "--no-flatten",
@@ -136,15 +140,18 @@ class SynthArguments(BuiltinArguments):
             "--frontend",
             choices=list(FRONTEND_CHOICES),
             default=None,
-            help="RTL frontend: 'sv2v' (transpile + read_verilog) or 'slang' "
-            "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image). "
-            "Overrides the selected Target's flow_options.frontend (default sv2v).",
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "frontend"),
+        )
+        parser.add_argument(
+            "--synth-mode",
+            choices=list(SYNTH_MODE_CHOICES),
+            default=None,
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "synth_mode"),
         )
         parser.add_argument(
             "--no-cache",
             dest="no_cache",
             action="store_true",
-            help="Run OpenROAD even when its inputs match the last run of this Target, "
-            "and replace the stored OpenROAD result.",
+            help=flow_inputs.field_help(flow_inputs.SynthInput, "no_cache"),
         )
         add_ppa_arguments(parser)

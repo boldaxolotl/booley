@@ -42,7 +42,7 @@ from booley.flows.job_resources import (
     resolved_source_bytes,
 )
 from booley.flows.run_log import RunLogIdentity, write_run_log
-from booley.flows.sim import selftest_overlay, trace_patch
+from booley.flows.sim import trace_patch
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
@@ -67,6 +67,7 @@ from booley.flows.sim.build_session import (
     SimulationBuildSlotError,
     TargetBuildLease,
     TargetCompileSurface,
+    locate_pinned_build,
     preview_generation_root,
     project_compile_surface,
     resolve_target_compile_surface,
@@ -476,23 +477,6 @@ class PreparedOrdinaryGroup:
         """Normalized build outcome after :meth:`compile`."""
         return self._build
 
-    @contextmanager
-    def runtime_view(self, run_cwd: Path, attempt_token: str) -> Iterator[Path]:
-        """Expose the attempt-scoped Doctor view when fail-path testing is active."""
-        if not bad_selftest_requested(os.environ):
-            yield run_cwd
-            return
-        booley_dir = BooleyPaths.for_checkout(self._handle.project_root).checkout_dir
-        with selftest_overlay.managed_runtime_view(
-            self._handle.project_root,
-            booley_dir,
-            "sim",
-            run_cwd,
-            self._attempt.prepared.work_root.parent,
-            attempt_token,
-        ) as view:
-            yield view
-
     def prepared_source_entries(self) -> tuple[dict[str, object], ...]:
         """Return the canonical staged source closure produced by setup."""
         if project_compile_surface(self._compile_surface) != self._sources_before:
@@ -671,6 +655,22 @@ class PreparedOrdinaryGroup:
             compatibility_policy,
             self._started,
         )
+
+    def pin_generation(self, holder: Path) -> dict[str, str]:
+        """Pin this group's generation to *holder* while the build lease is held."""
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        return self._session.pin_generation(self._attempt.prepared, holder)
+
+    def bind_pinned_generation(self, recorded: Mapping[str, str]) -> None:
+        """Point this group at the generation a record pinned, while the build lease is held.
+
+        Raises ``SimulationBuildSlotError`` when that generation is gone or is a different build.
+        """
+        if not self._lease_active:
+            raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
+        prepared = self._session.restore_pinned(self._attempt.prepared, recorded)
+        self._attempt = replace(self._attempt, prepared=prepared)
 
     def build_recovery_document(self) -> dict[str, object]:
         """Return the exact compiler process and normalized build for durability."""
@@ -941,6 +941,14 @@ class SimulationExecution:
                     group._release_lease()
                 self._build_session = None
                 self._coverage = None
+
+    def pinned_build_root(self, handle: TargetHandle, recorded: Mapping[str, str]) -> Path:
+        """Return the build root of the generation a record pinned, without taking a lease.
+
+        Raises ``SimulationBuildSlotError`` when that generation is missing or is a different build.
+        """
+        slot = simulation_build_slot(handle, _build_variant(self._options.trace))
+        return locate_pinned_build(slot, recorded)
 
     def build(
         self,
@@ -1225,20 +1233,19 @@ class SimulationExecution:
         )
         if selected is None:
             return replace(attempt, build_inputs=inputs, cache_key=key, cache_decision=decision)
-        candidate = attempt.prepared.work_root
         reused = self._prepare_attempt(
             handle,
             attempt.test_names,
             prepared_override=(selected, TraceMode(attempt.work.trace_mode)),
             adapter_override=attempt.adapter,
             test_runs=attempt.test_runs,
+            open_log=False,
         )
-        session.discard_candidate(candidate)
-        try:
-            _require_attempt_log(handle, reused)
-        except OSError as exc:
-            raise SimulationBuildSlotError(f"cannot open retained generation log: {exc}") from exc
-        return replace(reused, cache_key=key, reused=True, cache_decision=decision)
+        # The candidate keeps its preparation log: nothing is written into the retained
+        # generation, which a record pins read-only. The lease's prune removes the candidate.
+        return replace(
+            reused, log=attempt.log, cache_key=key, reused=True, cache_decision=decision
+        )
 
     def _observed_adapter(
         self, handle: TargetHandle, attempt: _Attempt, request: AdapterAttemptRequest
@@ -1729,9 +1736,6 @@ def private_run_directory(
     ``{attempt}`` take *attempt_token*, which keeps each launch's directory its own.
     """
     root = handle.project_root
-    if bad_selftest_requested(os.environ):
-        yield root / work.run_cwd
-        return
     own = own_run_cwd(root)
     if own is not None:
         fallback = _private_run_view_fallback(root)
@@ -1784,21 +1788,7 @@ def _build_own_run_directory(
         raise ValueError(str(exc)) from exc
 
 
-def _simulation_run_cwd(
-    root: Path,
-    work_root: Path,
-    *,
-    attempt_token: str | None = None,
-    configured_run_cwd: Path | None = None,
-) -> str:
-    if bad_selftest_requested(os.environ):
-        if attempt_token is None:
-            return "<attempt>"
-        return (
-            selftest_overlay.doctor_runtime_view_path(root, work_root.parent, attempt_token)
-            .relative_to(root)
-            .as_posix()
-        )
+def _simulation_run_cwd(root: Path, *, configured_run_cwd: Path | None = None) -> str:
     if configured_run_cwd is None:
         return _unfilled_view_run_cwd(root)
     try:
@@ -1887,12 +1877,7 @@ def prepare_simulation_work(
         raise SimulationBuildPreparationError(str(exc)) from exc
     return PreparedSimulationWork(
         build_dir=edam_layer.relpath_for_make(prepared.build_root, root),
-        run_cwd=_simulation_run_cwd(
-            root,
-            prepared.work_root,
-            attempt_token=identity.attempt_token,
-            configured_run_cwd=configured_run_cwd,
-        ),
+        run_cwd=_simulation_run_cwd(root, configured_run_cwd=configured_run_cwd),
         timeout_s=max(1, (options.timeout_ms or resolve_sim_timeout_ms(root)) // 1000),
         eda_tool=prepared.eda_tool,
         trace=trace,
@@ -1922,7 +1907,7 @@ def _preview_work(
     root = handle.project_root
     return PreparedSimulationWork(
         build_dir=rel,
-        run_cwd=_simulation_run_cwd(root, root / rel),
+        run_cwd=_simulation_run_cwd(root),
         timeout_s=max(1, execution._effective_timeout_ms(handle) // 1000),
         eda_tool=eda_tool,
         trace=execution._options.trace,

@@ -170,7 +170,7 @@ class TestWindowsProjectDataLineEndings:
     ) -> None:
         booley_dir = repo / ".booley"
         (booley_dir / "config").mkdir(parents=True, exist_ok=True)
-        # booley-setup Step 3 authors the canonical guidance; init links it.
+        # booley-setup Step 2 authors the canonical guidance; init links it.
         (booley_dir / "config" / "AGENTS.md").write_bytes(_GUIDANCE)
 
         assert _run_full_init(repo) == 0

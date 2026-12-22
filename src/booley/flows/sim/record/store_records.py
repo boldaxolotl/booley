@@ -1,4 +1,4 @@
-"""Bundle-store persistence, bundle verification, and document builders for Simulation Records."""
+"""Bundle-store persistence and document builders for Simulation Records."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
 
 from booley.core.boundary import BoundaryError, as_str
 from booley.core.directories import make_directories
+from booley.core.file_hash import file_sha256_and_size
 from booley.core.timefmt import utc_now_rfc3339
 from booley.flows.sim import faults
 from booley.flows.sim.backends.cocotb_results import decode_results_payload, reconcile
@@ -31,7 +32,6 @@ from booley.flows.sim.execution.contract import (
     SimulationTestOutcome,
 )
 from booley.flows.sim.live_progress import attempt_scope
-from booley.flows.sim.record.bundle import BundleVerificationCache, verify_bundle_in_place
 from booley.flows.sim.record_files import create_immutable, document_digest, record_reference
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputBinding,
@@ -55,7 +55,6 @@ from .codec import (
     reads_simulation_record_documents,
 )
 from .coordinator import WorkExecutionRequest
-from .manifest_view import SimulationRecordManifestView
 from .model import (
     AssertionObservation,
     BundleBuildAttempt,
@@ -92,22 +91,17 @@ from .test_run_files import TRACE_VALIDATION_CODE, TRACE_WARNING_CODE
 BUILD_FAILED_REASON = "build failed"
 #: Where a build directory keeps its Simulator Bundle manifest.
 _BUNDLE_MANIFEST_PATH = "evidence/bundle.json"
-# Bundle artifacts are read-only; only the simulator executable stays executable.
-_READ_ONLY = stat.S_IRUSR | stat.S_IRGRP | stat.S_IROTH
-_ARTIFACT_MODES = {
-    "simulator_executable": _READ_ONLY | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH,
-    "shared_library": _READ_ONLY,
-    "runtime_data": _READ_ONLY,
-    "runtime_input": _READ_ONLY,
-}
-
 
 _StateT = TypeVar("_StateT")
 _NextStateT = TypeVar("_NextStateT")
 
 
-class CoverageBundleVerificationError(SimulationRecordIntegrityError):
-    """A resumed coverage Simulation Record's original Simulator Bundle failed verification."""
+class ResumedBuildVerificationError(SimulationRecordIntegrityError):
+    """A resumed Simulation Record's original build failed its resume check."""
+
+
+class CoverageBundleVerificationError(ResumedBuildVerificationError):
+    """A resumed coverage Simulation Record's original build failed its resume check."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,17 +125,11 @@ class SharedReadyBundle(Generic[_StateT]):
     bundle: SimulatorBundle
     build_execution: Mapping[str, object]
     state: _StateT
-    verification_cache: BundleVerificationCache | None = None
 
     def with_state(self, state: _NextStateT) -> SharedReadyBundle[_NextStateT]:
         """Attach executor-specific launch state to this verified bundle."""
         return SharedReadyBundle(
-            self.directory,
-            self.result,
-            self.bundle,
-            self.build_execution,
-            state,
-            verification_cache=self.verification_cache,
+            self.directory, self.result, self.bundle, self.build_execution, state
         )
 
 
@@ -170,6 +158,14 @@ class RecoveredSharedBuild(Protocol):
     def build_execution(self) -> Mapping[str, object] | None: ...
 
 
+class SharedBuildRecoveryStore(Protocol):
+    """Structural view of ``SimulatorBundleStore.recover_shared_build``."""
+
+    def recover_shared_build(
+        self, build_variant_id: str, producer_invocation_id: int | None
+    ) -> RecoveredSharedBuild | None: ...
+
+
 class SharedBuildMemo(Generic[_StateT]):
     """Single per-record, per-variant shared-build memo for all Simulation Record executors."""
 
@@ -190,15 +186,13 @@ class SharedBuildMemo(Generic[_StateT]):
         build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
         recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
         validate_failure: Callable[[SharedBuildFailure], None] | None = None,
-        cross_invocation: bool = False,
     ) -> SettledSharedBuild[_StateT]:
-        """Settle the work item's shared build once per key under its variant lock."""
+        """Settle the work item's shared build once per key under its variant lock.
+
+        A resuming invocation adopts the build any earlier invocation of the record settled.
+        """
         variant_id = cast(str, request.work_item["build_variant_id"])
-        scope_id = (
-            SimulationRecordManifestView(request.manifest).origin_invocation_id
-            if cross_invocation
-            else request.producer_invocation_id
-        )
+        scope_id = request.manifest.origin_invocation_id
         key = (request.bundle_store.root, variant_id, scope_id)
         with self._lock(key):
             return self._settle_locked(
@@ -208,7 +202,6 @@ class SharedBuildMemo(Generic[_StateT]):
                 build=build,
                 recover=recover,
                 validate_failure=validate_failure,
-                cross_invocation=cross_invocation,
             )
 
     def _settle_locked(
@@ -220,15 +213,12 @@ class SharedBuildMemo(Generic[_StateT]):
         build: Callable[[], SharedReadyBundle[_StateT] | SharedBuildFailure],
         recover: Callable[[SharedReadyBundle[None]], SharedReadyBundle[_StateT]],
         validate_failure: Callable[[SharedBuildFailure], None] | None,
-        cross_invocation: bool,
     ) -> SettledSharedBuild[_StateT]:
         if (failed := self._failure.get(key)) is not None:
             return SettledSharedBuild(failure=failed)
         if (cached := self._ready.get(key)) is not None:
             return SettledSharedBuild(ready=cached, fresh=False)
-        recovered = request.bundle_store.recover_shared_build(
-            variant_id, None if cross_invocation else request.producer_invocation_id
-        )
+        recovered = request.bundle_store.recover_shared_build(variant_id, None)
         if recovered is not None:
             return self._adopt_recovered(key, recovered, recover, validate_failure)
         built = build()
@@ -252,15 +242,12 @@ class SharedBuildMemo(Generic[_StateT]):
             self._failure[key] = failure
             return SettledSharedBuild(failure=failure)
         assert recovered.bundle is not None and recovered.build_execution is not None
-        cache = BundleVerificationCache()
-        verify_bundle_in_place(recovered.bundle, recovered.result, recovered.directory, cache)
         base = SharedReadyBundle(
             recovered.directory,
             recovered.result,
             recovered.bundle,
             recovered.build_execution,
             None,
-            verification_cache=cache,
         )
         ready = recover(base)
         self._ready[key] = ready
@@ -427,16 +414,13 @@ def publish_shared_build_attempt(request: WorkExecutionRequest) -> tuple[Path, B
     return directory, attempt
 
 
-def capture_bundle_evidence(
-    paths: tuple[Path, ...], source_root: Path, directory: Path, workload: Mapping[str, object]
+def hashed_bundle_evidence(
+    paths: tuple[Path, ...], source_root: Path, workload: Mapping[str, object]
 ) -> list[dict[str, object]]:
-    """Capture a built image into *directory* between its publication boundaries."""
+    """Hash a built image in place between its publication boundaries."""
     faults.fault_point("before:bundle_evidence")
-    artifacts = capture_private_image(
-        paths,
-        source_root,
-        directory,
-        cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"]),
+    artifacts = hash_launch_image(
+        paths, source_root, cast(tuple[Mapping[str, str], ...], workload["runtime_inputs"])
     )
     faults.fault_point("after:bundle_evidence")
     return artifacts
@@ -511,37 +495,6 @@ def staged_runtime_inputs(
     ) as bindings:
         faults.fault_point("after:runtime_inputs")
         yield bindings
-
-
-@dataclass(frozen=True, slots=True)
-class VerifiedBundle:
-    """A Simulator Bundle that passed its in-place check before launch."""
-
-    directory: Path
-    result: BundleBuildResult
-    bundle: SimulatorBundle
-    pre_launch_sha256: str
-    cache: BundleVerificationCache | None = None
-
-    def verify(self) -> str:
-        """Check the bundle in place; return its inventory digest."""
-        return verify_bundle_in_place(self.bundle, self.result, self.directory, self.cache)
-
-    def after_exit(self) -> dict[str, object]:
-        """Check again once the process tree is dead; return the Result's record."""
-        return bundle_verification(self.result, self.pre_launch_sha256, self.verify())
-
-
-def verified_before_launch(
-    directory: Path,
-    result: BundleBuildResult,
-    bundle: SimulatorBundle,
-    cache: BundleVerificationCache | None = None,
-) -> VerifiedBundle:
-    """Verify the bundle in place before anything launches from it."""
-    active_cache = cache if cache is not None else BundleVerificationCache()
-    pre_launch = verify_bundle_in_place(bundle, result, directory, active_cache)
-    return VerifiedBundle(directory, result, bundle, pre_launch, active_cache)
 
 
 def simulation_attempt(request: WorkExecutionRequest) -> tuple[SimulationAttempt, RunDirectory]:
@@ -708,12 +661,15 @@ def publish_ready_build_result(
     artifacts: list[dict[str, object]],
     execution_ref: dict[str, object] | None,
     elapsed: float,
+    *,
+    generation: Mapping[str, str],
 ) -> tuple[BundleBuildResult, SimulatorBundle]:
     """Publish the Simulator Bundle and ready build result of *build_attempt*.
 
     The sharing scope, owner and build-attempt id come from *build_attempt*.
     *execution_ref* is the build-execution record; native coverage captures
     its image without a recorded compiler process, so it passes ``None``.
+    *generation* names the pinned build generation and its build identity key.
     """
     faults.fault_point("before:build_result")
     bundle = _simulator_bundle(request, build_attempt, artifacts)
@@ -722,6 +678,7 @@ def publish_ready_build_result(
     document = _ready_result_document(
         request, build_directory, build_attempt, bundle, bundle_raw, execution_ref, elapsed
     )
+    document["build_generation"] = dict(generation)
     # freeze_json checks the values when the document is constructed.
     result = BundleBuildResult(cast(Mapping[str, FrozenJson], document))
     request.bundle_store.publish_build_result(build_directory, result)
@@ -1010,26 +967,12 @@ def blocked_shared_result(
     )
 
 
-def bundle_verification(
-    build_result: BundleBuildResult, pre_launch: str, post_exit: str
-) -> dict[str, object]:
-    """The Result's record of the bundle inventory that passed each check."""
-    return {
-        "bundle_manifest_sha256": cast(Mapping[str, object], build_result.document["bundle"])[
-            "manifest_sha256"
-        ],
-        "pre_launch_sha256": pre_launch,
-        "post_exit_sha256": post_exit,
-        "verified_after_exit": True,
-    }
-
-
 def bundle_result(
     request: WorkExecutionRequest,
     build_directory: Path,
     build_result: BundleBuildResult,
     bundle: SimulatorBundle,
-    verification: dict[str, object],
+    verification: dict[str, object] | None,
     outcome: SimulationTargetOutcome,
     bindings: tuple[RuntimeInputBinding, ...],
     elapsed: float,
@@ -1148,6 +1091,8 @@ def simulation_result(
             *request.bundle_store.pre_sim_references(request.attempt_directory),
         ],
     }
+    if "build_generation" in build_result.document:
+        document["build_generation"] = build_result.document["build_generation"]
     return SimulationResult(document)
 
 
@@ -1419,17 +1364,12 @@ def settled_state(observations: list[dict[str, object]]) -> str:
     return "completed"
 
 
-def capture_private_image(
-    paths: tuple[Path, ...],
-    source_root: Path,
-    destination: Path,
-    runtime_declarations: tuple[Mapping[str, str], ...],
-) -> list[dict[str, object]]:
-    """Copy the build artifacts into *destination* and return their evidence records."""
+def _image_sources(
+    paths: tuple[Path, ...], source_root: Path, runtime_declarations: tuple[Mapping[str, str], ...]
+) -> list[tuple[Path, str]]:
+    """The launch artifacts and runtime inputs of an image, each with its kind."""
     if not paths:
         raise SimulationRecordIntegrityError("successful build has no authenticated image")
-    make_directories(destination.parent)
-    destination.mkdir(mode=0o700, exist_ok=True)
     sources: list[tuple[Path, str]] = []
     executable_assigned = False
     for source in paths:
@@ -1453,18 +1393,22 @@ def capture_private_image(
         sources.append((source_root / relative, "runtime_input"))
     if not executable_assigned:
         raise SimulationRecordIntegrityError("private image has no simulator executable")
-    records = []
-    for source, kind in sources:
+    return sources
+
+
+def hash_launch_image(
+    paths: tuple[Path, ...], source_root: Path, runtime_declarations: tuple[Mapping[str, str], ...]
+) -> list[dict[str, object]]:
+    """Return the evidence records of the build artifacts, hashed where they are."""
+    records: list[dict[str, object]] = []
+    for source, kind in _image_sources(paths, source_root, runtime_declarations):
         authenticated = _regular_child(source_root, source.relative_to(source_root).as_posix())
-        target = destination / authenticated.relative_to(source_root)
-        make_directories(target.parent)
-        raw = authenticated.read_bytes()
-        create_immutable(target, raw, mode=_ARTIFACT_MODES[kind])
+        digest, size = file_sha256_and_size(authenticated)
         records.append(
             {
-                "path": target.relative_to(destination).as_posix(),
-                "bytes": len(raw),
-                "sha256": content_digest(raw),
+                "path": authenticated.relative_to(source_root).as_posix(),
+                "bytes": size,
+                "sha256": f"sha256:{digest}",
                 "kind": kind,
             }
         )
@@ -1664,19 +1608,17 @@ __all__ = [
     "PreparedAttempts",
     "RecordWorkExecutor",
     "SharedBuildFailure",
-    "VerifiedBundle",
     "authenticate_planning_disclosure",
     "blocked_shared_result",
     "bounded_build_execution_document",
     "build_failure_from_outcome",
     "bundle_build_attempt",
     "bundle_result",
-    "bundle_verification",
     "capture_build_execution",
-    "capture_bundle_evidence",
-    "capture_private_image",
     "claimed_attempt_run_directory",
     "common_record_fields",
+    "hash_launch_image",
+    "hashed_bundle_evidence",
     "link_hook_entries",
     "observation_document",
     "publish_ready_build_result",
@@ -1690,5 +1632,4 @@ __all__ = [
     "simulation_attempt",
     "simulation_result",
     "staged_runtime_inputs",
-    "verified_before_launch",
 ]

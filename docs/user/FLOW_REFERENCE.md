@@ -20,8 +20,9 @@ Booley ships five:
   RTL and check that your tests catch them.
 
 This page covers what they share: choosing Targets, common options, following
-a run, and reading the result. **Specialists**, the LLM agents that review code
-or explain coverage, have their own page: [Specialists](SPECIALISTS.md).
+a run, and reading the result. It also covers running
+[Specialists](#specialists), the LLM agents that review code or explain
+coverage.
 
 For everyday work [Usage](USAGE.md) is enough: the Developer Agent picks the
 Flow, Target, and options for you. Read on when you want to understand a
@@ -32,11 +33,7 @@ result, or run a Flow yourself to check your setup or reproduce a problem.
 Ask the Developer Agent. Name the Target, and for simulation the test, or ask
 for the whole suite:
 
-> Lint `lint_soc`.
-
 > Run the `reset` test on `sim_soc`.
-
-> Synthesize `synth_soc` and compare the area with `main`.
 
 The agent replies with the verdict and the paths to the report and logs.
 
@@ -65,6 +62,8 @@ one specific Job. Jobs started by another Booley UI thread, another Codex
 conversation, or a nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not
 polled yet (up to ten, then a count of the rest; input prompts carry none).
+Calls the Developer Agent makes back to back share one inline wait, so a turn
+with several calls still answers within about four minutes.
 
 ### Resource use
 
@@ -87,28 +86,19 @@ simulation resume (`sim --resume-from`) always uses the Target of the run it
 resumes.
 
 To run several Targets in one go, repeat the flag, use commas, or both:
-`--target a --target b,c` runs `a`, `b`, then `c`. Naming the same Target
-twice is an error.
+`--target a --target b,c` runs `a`, `b`, then `c`. `mutation` takes exactly
+one simulation Target and always needs `--target`.
 
 If two `.core` files declare the same Target name, use the longer name
 `booley targets` prints, such as `lowrisc:ibex:ibex_top#lint`.
 
 ### Common options
 
-Every built-in Flow accepts these. Options specific to one Flow are on its own
-page.
-
-| Option | Effect |
-|---|---|
-| `--target <name,...>` | Targets to run (see [Choosing Targets](#choosing-targets)). |
-| `-C/--project PATH` | Run in another Project or worktree; see [Selecting a Project](CLI-REFERENCE.md#selecting-a-project). |
-| `--timeout DURATION` | Time limit per unit of work, for example `90s`, `30m`, or `1h30m`. Time spent waiting in the queue doesn't count. |
-| `--dry-run` | Print what would run and stop. No EDA tool runs. |
-| `--report-dir <path>` | Write reports here instead of the default location. |
-| `-q/--quiet` | Hide live progress and log paths; show only the verdict and errors. |
-
-`mutation` is the exception to the Target rules above: it requires `--target`
-and takes exactly one simulation Target.
+Every built-in Flow accepts `--target`, `-C/--project`, `--timeout`,
+`--dry-run`, `--report-dir` and `-q/--quiet`. Each option's text is in the
+[CLI reference](CLI-REFERENCE.md#options) and in `booley flow <name> --help`;
+options specific to one Flow are on its own page. `--timeout` limits active
+time per unit of work, so time spent waiting in the queue doesn't count.
 
 Without `--timeout`, a Flow uses `[flows.<name>].timeout_ms` from
 `booley.toml`, or its built-in default. Simulation builds have their own limit,
@@ -125,9 +115,7 @@ and inputs match what a fresh baseline run would use, and you did not pass
 commit again; otherwise the baseline runs fresh from an exported copy of that
 commit with no `.git` directory (so generators or post-setup hooks that call
 `git` fail there). The `baseline:` header states whether the baseline was reused
-(naming the Measurement Run ID) or run fresh. Repositories whose committed
-`.gitattributes` uses Git LFS, another Git filter, or `working-tree-encoding`
-are refused before any build runs.
+(naming the Measurement Run ID) or run fresh.
 
 ### Live progress and logs
 
@@ -256,7 +244,9 @@ never deleted.
 Simulation keeps each Target's latest reusable build under
 `.booley/build/edalize/sim/` in the checkout for
 [build reuse](FLOW-SIM.md#build-reuse). Within a Target's folder, Booley
-deletes a build once a newer one replaces it or nothing can reuse it.
+deletes a build once a newer one replaces it or nothing can reuse it, but a
+build a kept Simulation run used stays until that run's report folder is
+deleted. A resumed run keeps its builds with the folder of the run it resumes.
 
 When a Flow starts, Booley also deletes the Simulation, FPGA, Synthesis, Lint
 and `booley targets <name>` build folders under `.booley/build/edalize/` in the
@@ -267,9 +257,72 @@ them. On Windows, Booley keeps the Lint and `booley targets <name>` folders.
 Booley always keeps:
 
 - a folder a run is using;
+- a build a kept Simulation run used, and the folder holding it;
 - the folders of the Targets the starting Flow is about to run;
 - a folder it has not seen used before, which counts from the first Flow start
   that finds it.
 
 You can delete the whole `.booley/build/edalize/sim/` directory when no
-simulation is running. The next run rebuilds.
+simulation is running. The next run rebuilds. A build a Simulation Record
+kept is read-only, so make it writable first:
+`chmod -R u+w .booley/build/edalize/sim && rm -rf .booley/build/edalize/sim`.
+Booley's own cleanup removes it without this step.
+
+## Specialists
+
+A **Specialist** is a helper (an LLM agent) that checks the Developer Agent's
+work for one focused task. Booley runs a Specialist as a separate agent with
+a fresh context. It didn't write the code and doesn't know the reasoning behind
+it, so it judges the code as it is, not as it was meant to be. Booley builds
+its brief (the Reviewer's from expert-written guides); the Developer Agent
+chooses the inputs, such as what to review and which spec to use, and can add
+notes of its own. Use a Specialist when you want a second opinion on RTL or
+tests. For a pass/fail verdict from an EDA tool, use a [Flow](#running-a-flow)
+instead. Checking that your tests catch planted bugs needs no LLM, so it is a
+Flow: [mutation testing](FLOW-MUTATION.md).
+
+Booley ships two:
+
+- **[Reviewer](REVIEWER.md)** reviews RTL or testbench code for one concern at
+  a time, such as bugs, protocol, or spec compliance.
+- **Coverage Analyst** explains a coverage report and suggests what to test
+  next. See [Analyzing a Coverage
+  Record](COVERAGE.md#analyzing-a-coverage-record).
+
+### Running a Specialist
+
+Ask the agent; [Reviewer](REVIEWER.md#running-a-review) and
+[Coverage Analyst](COVERAGE.md#analyzing-a-coverage-record) show how. It
+replies with the findings and the path to the report.
+
+To run one yourself, in a container terminal:
+
+```bash
+booley specialist                             # list the Specialists
+booley specialist reviewer --help             # its options
+```
+
+Each Specialist's options are in the
+[CLI reference](CLI-REFERENCE.md#booley-specialist).
+
+Specialists accept `-C/--project`, `--report-dir`, and, where
+it applies, `--target`. `--timeout` exists only on the command line:
+
+- `--timeout DURATION` limits each model call, not the whole run, in the
+  format of a Flow's [`--timeout`](#common-options). A value below the
+  Specialist's minimum of 10 minutes is raised to it.
+
+Reports go to `build/mcp-tool-reports/` in the Booley Directory, or under
+`--report-dir`.
+
+### Configuring Specialists
+
+- Pin a Specialist to a model, and with it the Agent CLI it runs on, with
+  [`[models]`](CONFIG.md#model-selection-models). A model from the other vendor
+  misses different things than the one that wrote the code: with the Developer
+  Agent on Claude Code, `reviewer = "gpt-…"` runs the Reviewer on Codex.
+- Turn one off with
+  [`enabled = false`](CONFIG.md#flow-and-specialist-availability-enabled).
+
+If a Specialist misbehaves, report it as described in
+[When Booley itself misbehaves](USAGE.md#when-booley-itself-misbehaves).

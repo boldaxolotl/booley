@@ -28,6 +28,7 @@ from booley.flows.base import ResultCardLink
 from booley.flows.sim import faults
 from booley.flows.sim.coverage_json import REFERENCE_JSON
 from booley.flows.sim.record_files import read_bounded
+from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.runtime.session_paths import RUNTIME_DIR
 
 _MAX_PROJECTION_BYTES = 64 * 1024 * 1024
@@ -37,6 +38,19 @@ _BUILD_NAME = BUILD.under(Path()).name
 def target_report_directory(invocation: Path, selector: str) -> Path:
     """Encode qualified selectors as one portable, collision-free path component."""
     return invocation / "targets" / quote(selector, safe="")
+
+
+def trace_display_name(trace: Path) -> str:
+    """``<Target> · <file>`` for a trace under a Target's Simulation Record, else the file name.
+
+    Reads the path alone, no file and no Job: ``<target_report_directory>/record/...``
+    names the Target.
+    """
+    parts = trace.parts
+    for index in range(len(parts) - 3, 0, -1):
+        if parts[index - 1] == "targets" and parts[index + 1] == RECORD_DIRECTORY:
+            return f"{unquote(parts[index])} · {trace.name}"
+    return trace.name
 
 
 def write_simulation_record_json(path: Path, document: dict[str, object]) -> None:

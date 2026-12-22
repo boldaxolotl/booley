@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+import gc
 import html
 import json
 import os
@@ -1611,6 +1612,7 @@ def _rev_entry(
         "outcome": outcome,
         "introduced": intro or [],
         "error": error,
+        "targets": [],
     }
     if pre is not None:
         entry["pre_existing"] = pre
@@ -1967,6 +1969,7 @@ def _review_discovery_doc(
         "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "message": f"Edit alu{s}\n\nBody detail{s}.",
         "rules_changed": [],
+        "changed_files": [],
         "reviews": reviews,
         "outcome": "pass" if clean else "error",
     }
@@ -2034,6 +2037,7 @@ def _review_verify_doc(
         "base": {"commit": "b" * 40, "choice": "merge-base", "requested": requested},
         "discovery": {"commit": "a" * 40, "run_id": "20261008T100000-rev1"},
         "commits": ["d" * 40, "c" * 40],
+        "since_discovery": [{"path": "rtl/alu.sv", "read": "re-checked"}],
         "message": f"Fix findings{s}\n\nVerify body{s}.",
         "rules_changed": [],
         "reviews": reviews,
@@ -2106,8 +2110,8 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     assert "rules Base" in older_html and "protected edits in the Booley Directory" in older_html
 
 
-def test_report_page_marks_clean_requested_base_reviews_not_reviewed(world, monkeypatch):
-    """#7927: a clean run against a requested Base never shows Reviewed."""
+def test_report_page_never_marks_an_unreviewed_run_reviewed(world, monkeypatch):
+    """#7925, #7927, #7935: unread changes, a requested Base or no review never show Reviewed."""
     asked = "b" * 40
     _write_root_job(
         world, "rev-disc-req", "review", _review_discovery_doc(clean=True, requested=asked)
@@ -2115,10 +2119,76 @@ def test_report_page_marks_clean_requested_base_reviews_not_reviewed(world, monk
     _write_root_job(
         world, "rev-ver-req", "review", _review_verify_doc(clean=True, requested=asked)
     )
+    empty = _review_discovery_doc(clean=True)
+    empty.update(reviews=[], outcome="nothing-to-review", changed_files=["rtl/alu.sv"])
+    _write_root_job(world, "rev-disc-none", "review", empty)
+    unread = _review_verify_doc(clean=True)
+    unread.update(
+        outcome="unreviewed-changes", since_discovery=[{"path": "rtl/b.sv", "read": "unreviewed"}]
+    )
+    _write_root_job(world, "rev-ver-unread", "review", unread)
+    older = _review_verify_doc(clean=True)
+    older.pop("since_discovery", None)  # published by an earlier release
+    _write_root_job(world, "rev-ver-older", "review", older)
 
-    for name, page in _fetch_reports(world, monkeypatch).items():
+    lost = [
+        {
+            "path": "rtl/b.sv",
+            "role": "rtl",
+            "focus": "bugs",
+            "spec": None,
+            "resolve": "major",
+            "now": None,
+        }
+    ]
+    for name, doc in (
+        ("rev-disc-lost", _review_discovery_doc(clean=True)),
+        ("rev-ver-lost", _review_verify_doc(clean=True)),
+    ):
+        _write_root_job(world, name, "review", {**doc, "lost_coverage": lost})
+
+    pages = _fetch_reports(world, monkeypatch)
+    for name in ("rev-disc-lost", "rev-ver-lost"):
+        page = pages.pop(name).text
+        assert "report-banner-fail" in page and ">REVIEWED<" not in page, name
+        assert "Not Reviewed: review coverage reduced" in page, name
+        assert "rtl/b.sv lost rtl bugs, resolve major" in page, name
+    page = pages.pop("rev-ver-unread").text
+    assert "report-banner-fail" in page and ">REVIEWED<" not in page
+    assert "Not Reviewed: fix commits changed files no review read: rtl/b.sv" in page
+    assert "changed since discovery, unreviewed: rtl/b.sv" in page
+    page = pages.pop("rev-ver-older").text
+    assert "report-banner-warn" in page and ">REVIEWED<" not in page
+    assert "does not record what its fix commits changed" in page
+    for name, page in pages.items():
         assert "report-banner-warn" in page.text and ">REVIEWED<" not in page.text, name
-        assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
+        if name != "rev-disc-none":
+            assert f"Not Reviewed: requested Base {asked[:12]}" in page.text, name
+    page = pages["rev-disc-none"].text
+    assert "Not Reviewed: nothing to review: no Declared Review" in page
+    assert "rtl/alu.sv" in page.split("Changed files no Declared Review covers", 1)[1]
+
+
+def _render_root_report_without_fs(monkeypatch: pytest.MonkeyPatch, doc: Any) -> Any:
+    from booley.harness.dashboard.web_job_report_runs import render_root_report
+
+    def _forbid(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("render_root_report must not probe or read the filesystem")
+
+    # Drain finalizers first: an unraisable-hook traceback under live guards crashes CI.
+    gc.collect()
+    with monkeypatch.context() as guard:
+        for obj, attr in (
+            (Path, "stat"),
+            (Path, "exists"),
+            (Path, "open"),
+            (Path, "read_bytes"),
+            (Path, "read_text"),
+            (os, "stat"),
+            (builtins, "open"),
+        ):
+            guard.setattr(obj, attr, _forbid)
+        return render_root_report("review", doc)
 
 
 def test_report_page_renders_review_reports(world, monkeypatch):
@@ -2219,22 +2289,7 @@ def test_report_page_renders_review_reports(world, monkeypatch):
         and ">REVIEWED<" in pages["rev-ver-ok"].text
     )
 
-    from booley.harness.dashboard.web_job_report_runs import render_root_report
-
-    def _forbid(*args: Any, **kwargs: Any) -> Any:
-        raise AssertionError("render_root_report must not probe or read the filesystem")
-
-    for obj, attr in (
-        (Path, "stat"),
-        (Path, "exists"),
-        (Path, "open"),
-        (Path, "read_bytes"),
-        (Path, "read_text"),
-        (os, "stat"),
-        (builtins, "open"),
-    ):
-        monkeypatch.setattr(obj, attr, _forbid)
-    view = render_root_report("review", verify_doc)
+    view = _render_root_report_without_fs(monkeypatch, verify_doc)
     assert view is not None and "F-FIX" in view.body_html
     assert view.body_html.index("<h2>Waivers</h2>") < view.body_html.index("<h2>Re-grades</h2>")
 

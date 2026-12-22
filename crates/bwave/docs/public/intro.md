@@ -22,7 +22,7 @@ map of the docs; each topic below is one `bwave docs show <topic>` away.
   edge keywords.
 - `reference/virtual-signals`: `--virtual` predicates.
 - `reference/markers`: named times in `wave` and the wrapper.
-- `reference/sessions`: `@<alias>` sessions in the Booley wrapper.
+- `reference/sessions`: `@<alias>` sessions and the default trace.
 
 `bwave docs topics` lists every topic and `bwave docs search <text>`
 searches them. `bwave <command> --help` is authoritative for flags, and

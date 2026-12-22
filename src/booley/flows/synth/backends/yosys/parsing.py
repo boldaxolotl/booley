@@ -44,6 +44,8 @@ _LATCH_MAPPING_RE = re.compile(
     r"^\s+\\(?P<cell>\S+)\s+(?P<internal>_DLATCH(?:SR)?_[NP]+[01]?_)\s+\(", re.MULTILINE
 )
 _CHIP_AREA_RE = re.compile(r"Chip area for (?P<module>[^\n:]+):\s*(?P<value>\S+)")
+_SUBMODULES_RE = re.compile(rf"^\s*\d+\s+{_AREA_COLUMN}\s+submodules\s*$", re.MULTILINE)
+_SUBMODULE_RE = re.compile(rf"^\s*(?P<count>\d+)\s+{_AREA_COLUMN}\s+(?P<name>\S+)\s*$")
 
 
 @dataclass(frozen=True)
@@ -56,6 +58,15 @@ class StatSummary:
     wires: int = 0
     processes: int = 0
     latch_types: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class ModuleArea:
+    """A module's (or folded definition's) own mapped area over all its instances."""
+
+    name: str
+    area_um2: float
+    instances: int
 
 
 def _finite_number(token: str) -> float | None:
@@ -179,6 +190,65 @@ def parse_stage_stat(stat: str | None, log: str | None) -> StatSummary:
         processes=counts.get("processes", 0),
         latch_types=latches,
     )
+
+
+def _submodule_counts(body: str) -> dict[str, int]:
+    """The child instance counts listed after a module's ``submodules`` row."""
+    summary = _SUBMODULES_RE.search(body)
+    children: dict[str, int] = {}
+    if summary is None:
+        return children
+    for line in body[summary.end() :].splitlines()[1:]:
+        child = _SUBMODULE_RE.match(line)
+        if child is None:
+            break
+        children[child["name"]] = children.get(child["name"], 0) + int(child["count"])
+    return children
+
+
+def module_areas(section: str, top: str) -> tuple[ModuleArea, ...] | None:
+    """Each module's own mapped area times its total instance count; None unless complete.
+
+    Complete means: a section for *top* exists, every section reports a finite
+    ``Chip area for module``, and the modules reachable from *top* through the
+    ``submodules`` lists are exactly the sections present. A stat without
+    ``-liberty``, a cut-short report or a grammar without those lists is
+    therefore never read as a partial breakdown.
+    """
+    own: dict[str, float] = {}
+    children: dict[str, dict[str, int]] = {}
+    bodies = list(_MODULE_RE.finditer(section))
+    for index, match in enumerate(bodies):
+        end = bodies[index + 1].start() if index + 1 < len(bodies) else len(section)
+        body = section[match.end() : end]
+        name = match["name"]
+        if name.lower() == "design hierarchy":
+            continue
+        chip = _CHIP_AREA_RE.search(body)
+        area = None if chip is None else _finite_number(chip["value"])
+        if area is None or name in own:
+            return None
+        own[name] = area
+        children[name] = _submodule_counts(body)
+    if top not in own or any(child not in own for kids in children.values() for child in kids):
+        return None
+    pending = {name: sum(name in kids for kids in children.values()) for name in own}
+    if pending[top]:
+        return None
+    instances = dict.fromkeys(own, 0)
+    instances[top] = 1
+    ready, ordered = [top], 0
+    while ready:
+        parent = ready.pop()
+        ordered += 1
+        for child, count in children[parent].items():
+            instances[child] += instances[parent] * count
+            pending[child] -= 1
+            if pending[child] == 0:
+                ready.append(child)
+    if ordered != len(own):
+        return None
+    return tuple(ModuleArea(name, own[name] * instances[name], instances[name]) for name in own)
 
 
 def area_to_kge(area_um2: float | None) -> float | None:

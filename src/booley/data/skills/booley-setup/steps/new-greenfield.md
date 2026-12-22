@@ -3,7 +3,8 @@
 > Part of the `booley-setup` skill. This path runs when `$ARGUMENTS` is `new`
 > (or `greenfield`): a project **born with Booley** (`booley init --scaffold`),
 > not a port of existing RTL. It replaces the plan phase (Steps 0–1) with a
-> lightweight grill; the shared Steps 3–4 and report-writing Step 6 run at the end.
+> lightweight grill; Step 2's `AGENTS.md` section and Step 4 run at the end,
+> plus report-writing Step 6 in report mode.
 >
 > **Run it on the host, after plain `booley init`.** The grill and the
 > `booley init --scaffold` run happen there; only the shared steps after the
@@ -15,7 +16,8 @@
 > the grill below and take that branch at the end of this file.
 
 In the initial scaffold, every flow is green by construction, including
-conventional simulation and lint fail-path fixtures that let deep Doctor prove known-bad inputs fail, so there is
+a conventional simulation fail-path fixture. With lint's known-bad file, which
+Booley ships, it lets deep Doctor prove that known-bad inputs fail, so there is
 **no feasibility triage**. But
 the choices still get made deliberately: run a **lightweight, dependency-aware
 grill** in the **onboarding voice** (SKILL.md). Map the choices below as a
@@ -52,12 +54,13 @@ The grill covers:
 
 When the frontier is empty, summarize the shared understanding and ask the user
 to confirm it. Do not write config or scaffold the project before confirmation.
-Then record the answers in a minimal `SETUP-PLAN.md` (decision sheet + approval
-only):
+Then record the answers in a minimal `SETUP-PLAN.md` (header with `Report:`,
+decision sheet, approval, and §3 status list; Steps 1 and 5 are `skipped`), and
+create the setup scratch root per `SKILL.md`, "Setup scratch":
 
 - **`SETUP-PLAN.md` approved with `scaffold: applied`** (checked first): the
   grill and scaffold already ran on the host. Do not re-grill; continue with
-  Step 3 (optional), Step 4, Step 6 and Step 7 as below.
+  the container steps below.
 - **Repo not yet scaffolded** (no `.core`, no RTL): run
   `booley init --scaffold <name>` on the host, passing **every** answer as a flag
   (`booley init --scaffold` asks nothing and defaults a missing flag):
@@ -90,16 +93,16 @@ only):
 With row 6a `now`, apply Step 2 §2d to the scaffold's simulation Target before
 the Step 4 gate.
 
-In the container, before Step 3, reuse the **Run ID** that `SETUP-PLAN.md` §3
-records; when it records none, allocate the run's scratch root with
-`booley cleanup prepare` and record its run ID and scratch root there, as Step 0
-does. The Delivered Flow results snapshot and Step 7 use that ID.
+In the container, reuse the setup scratch root (`SKILL.md`, "Setup scratch";
+report mode reads the Run ID from §3).
 
-Then, in the container, run **Step 3 (optional — offer it) and Step 4
-(the doctor gate)**. Use plain `booley doctor` while fixing the scaffold, then
-follow Step 4's single final deep gate over the settled files; this summary does
-not schedule an additional run. Do **not** declare the project ready until both
-plain and deep Doctor exit 0 with zero active warnings.
+Then, in the container, run **Step 2's
+[`AGENTS.md` section](2-project-config.md#2e-agentsmd-row-15) (optional — offer
+it) and Step 4 (the doctor gate)**. Follow Step 4's one plain and one deep
+Doctor run over the settled files; this summary does not schedule an additional
+run. Do **not** declare the project ready until the final
+`booley doctor --deep` and `booley host doctor` exit 0 with zero active
+warnings.
 For a scaffolded project
 the sim/lint/synth smokes should pass before a line of design is written; that
 green gate is the whole point of the mode. Confirm deep Doctor ran both the good
@@ -130,10 +133,11 @@ The scaffold is a runnable counter starter. Record each extra request in SETUP-P
 - IP name, simulator, TB style, linter, ASIC/FPGA enablement and part, optional
   AGENTS.md: use the existing choices above.
 
-After Doctor, run **Step 6 §2 (write the report), §3 (walk through it), and §5
-(close out)** per the shared **Delivered Flow results** contract in SKILL.md,
-including its snapshot into `.booley/common/setup-evidence/<run-id>/`; triage
-and any `/booley-feedback` draft keep Step 6's existing consent requirements.
-Then run **Step 7** for cleanup, removing the run's scratch root. The final
-summary reuses the report's evidence rows, including unverified checks and
-deviations.
+In report mode, after Doctor run **Step 6 §2 (write the report), §3 (walk
+through it), and §5 (close out)** per the shared **Delivered Flow results**
+contract in `refs/reporting.md`, including its snapshot into
+`.booley/common/setup-evidence/<run-id>/`; triage and any `/booley-feedback`
+draft keep Step 6's existing consent requirements. The final summary then reuses
+the report's evidence rows, including unverified checks and deviations.
+
+In both modes, finish with SKILL.md's cleanup item (execution item 8).

@@ -160,6 +160,7 @@ _RELEASE_SENSITIVE_PREFIXES = (
     ".github/scripts/",
     ".github/workflows/",
     "demo/",
+    "src/booley/data/scaffold/",
     "src/booley/eda/provisioning/",
     "src/booley/flows/sim/",
     "src/booley/flows/synth/",
@@ -462,7 +463,7 @@ def _linux_entries(linux_shard_count: int) -> list[dict[str, object]]:
             "python": py,
             "mode": "shard",
             "group": f"linux-{py}",
-            "shard_index": index,
+            "shard_index": index + 1,
             "shard_count": linux_shard_count,
             "mark_expression": SUITE_MARK_EXPRESSION,
         }
@@ -507,7 +508,7 @@ def build_test_matrix(
             "python": "3.14",
             "mode": "shard",
             "group": "windows",
-            "shard_index": index,
+            "shard_index": index + 1,
             "shard_count": windows_shard_count,
             "mark_expression": WINDOWS_MARK_EXPRESSION,
         }
@@ -702,13 +703,20 @@ def _parse_args() -> argparse.Namespace:
         default="",
     )
     parser.add_argument("--riscv-measurement", choices=RISCV_MEASUREMENT_ARMS, default="automatic")
+    parser.add_argument(
+        "--durations-dir", type=Path, help="main's recorded pytest durations, for flake-stress"
+    )
     parser.add_argument("--head-ref", default="", help="pull request head branch")
     parser.add_argument("--ref", default="", help="the run's github.ref")
     return parser.parse_args()
 
 
 def _stress_plans(
-    repo: Path, entries: list[tuple[str, tuple[str, ...]]], event_name: str, head_ref: str
+    repo: Path,
+    entries: list[tuple[str, tuple[str, ...]]],
+    event_name: str,
+    head_ref: str,
+    durations_dir: Path | None,
 ) -> StressLegs:
     """Plan flake-stress per OS for ordinary pull requests and announce capped modules."""
     empty = StressLegs(StressPlan((), 0, ()), StressPlan((), 0, ()))
@@ -718,7 +726,9 @@ def _stress_plans(
     if not modules:
         return empty
     plans = plan_stress_legs(
-        modules, module_costs(modules, repo), os_specific_modules(tuple(modules), repo)
+        modules,
+        module_costs(modules, repo, durations_dir),
+        os_specific_modules(tuple(modules), repo),
     )
     for label, plan in (("ubuntu", plans.linux), ("windows", plans.windows)):
         if plan.unstressed:
@@ -736,7 +746,9 @@ def main() -> int:
         base = _diff_base(args.repo, args.base, args.head, args.event_name)
         entries = _diff_entries(_git_diff(args.repo, base, args.head))
         paths = [path for _status, entry_paths in entries for path in entry_paths]
-        stress = _stress_plans(args.repo, entries, args.event_name, args.head_ref)
+        stress = _stress_plans(
+            args.repo, entries, args.event_name, args.head_ref, args.durations_dir
+        )
         main_push = is_main_push(args.event_name, args.ref)
         if args.windows_shard_benchmark or args.linux_shard_benchmark:
             categories = {"python_source"}

@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 
 import booley.flows.sim as sim_package
-from booley.flows.sim.record import ManifestTarget
+from booley.flows.sim.record import model as record_model
 from tests.flows.sim.test_sim_flow_metrics import _coverage_outcome, _MixedCoverageExecution
 
 
@@ -49,7 +49,7 @@ def test_view_types_a_coverage_outcome_and_leaves_its_documents_unchanged(
 
     view = SimulationRecordOutcomeView(outcome)
 
-    assert view.target == ManifestTarget(
+    assert view.target == record_model.SimulationRecordTarget(
         "sim_0", "acme:demo:counter:1", "sim_0", "candidate", "unversioned"
     )
     assert [
@@ -111,11 +111,12 @@ def test_consumers_read_outcome_mappings_only_through_the_view() -> None:
             }:
                 receiver = node.value
                 bound = getattr(receiver, "id", getattr(receiver, "attr", ""))
-                # A publication failure and a dry-run preview are not outcomes.
+                # A publication failure, a dry-run preview, and a manifest are not outcomes.
                 if not bound.endswith("view") and f"{bound}.{node.attr}" not in {
                     "failure.observations",
                     "failure.coverage_reference",
                     "preview.target",
+                    "manifest.target",
                 }:
                     found.append(f"{name}:{node.lineno}:{bound}.{node.attr}")
 

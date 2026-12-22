@@ -30,10 +30,9 @@ threshold applies to it.
 1. Make sure the Target simulates with Verilator and every testbench file in
    its fileset carries the `tb` tag. An untagged testbench file is counted as
    RTL and skews the numbers.
-2. Ask the agent for a coverage run, for example "Run sim_soc with coverage."
-   The agent runs `booley flow sim --target sim_soc --coverage` (short form
-   `--cov`). It runs the same Test Runs as a plain `sim` run, up to 999 per
-   Target
+2. Ask the agent for a coverage run, for example "Run sim_soc with coverage.",
+   or run `booley flow sim --target sim_soc --coverage` yourself. It runs the
+   same Test Runs as a plain `sim` run, up to 999 per Target
    ([selecting Test Runs](FLOW-SIM.md#test-runs-test-variants-and-seeds)).
 3. Read the result (next section).
 4. To find out what is missing and why, ask the agent to run the
@@ -63,34 +62,28 @@ therefore run once per Test Run, each with one Test in `BOOLEY_TEST_NAMES`.
 
 If a coverage run is interrupted, ask the Developer Agent to resume that Target
 or run `booley flow sim --resume-from <simulation.json>` (add `--dry-run` to
-list unfinished Test Runs without running them). Do not pass `--coverage` or
-`--no-waivers`; `simulation.json` restores the run's coverage and waiver policy.
+list unfinished Test Runs without running them). `simulation.json` restores the
+run's coverage and waiver policy.
 Shared resume rules live in
 [Resuming an interrupted run](FLOW-SIM.md#resuming-an-interrupted-run); for
 coverage specifically:
 
 - **What is kept:** finished Test Runs (including failures), their raw coverage
-  data, the verified original instrumented build, and the frozen waiver policy.
-  Resuming a completed record skips execution and merge while preserving the
-  recorded verdict and exit code.
+  data, the original instrumented build (the read-only build the run pinned),
+  and the frozen waiver policy. Resuming a completed record skips execution and
+  merge while preserving the recorded verdict and exit code.
 - **What reruns:** unfinished Test Runs, and any interrupted merge (redone from
   the kept data without rerunning tests).
-- **When resume is refused:** in addition to the shared refusals in
-  [Resuming an interrupted run](FLOW-SIM.md#resuming-an-interrupted-run) (a new
-  commit or removed registered Test fails preflight with exit `2`; uncommitted
-  source, Test, or setting changes print a fresh-run command), Booley exits `2`
-  and prints the exact `booley flow sim ... --coverage` command for a fresh run
-  when the original instrumented build fails verification or approved waivers
-  change.
+- **When resume is refused:** besides the shared refusals, including those
+  about the pinned build, when approved waivers change. Booley then prints the
+  command for a fresh run. `--dry-run` refuses the same way.
 
 ## Reading results
 
 Each Target gets its own **Coverage Record**: the coverage evidence of one
 Target in one run. The easiest way to read it is to ask the agent, for example
-"What coverage did sim_soc reach?". The agent gets every metric's percentage,
-any threshold and whether it was met, and the Coverage Record's location.
-
-A run you start yourself prints a block per Target. Example (Verilator):
+"What coverage did sim_soc reach?". A run you start yourself prints a block per
+Target. Example (Verilator):
 
 ```text
 sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS (Simulation Record …)
@@ -232,14 +225,8 @@ splitting on them.
 - Only points that count toward the percentage are listed. Testbench and
   generated code is skipped, and so are [waived](#coverage-waivers) points, which the
   last line counts.
-- `--metric` takes `line`, `branch`, `expression`, `toggle`, or
-  `cover_property`. `--source` matches the path exactly, and a path that
-  matches nothing prints `0 uncovered points`.
-- The exit code is `0` whether or not points are uncovered: this is a reader,
-  not a gate. It is `2`, with a message naming the file, when the file is
-  missing, is not a coverage record, or its point store is damaged. It is also
-  `2`, with a message listing the valid metrics, for any other `--metric`
-  value, such as `Branch` or `fsm`.
+- Exit `0` whether or not points are uncovered: this is a reader, not a gate.
+  A `--source` path that matches nothing prints `0 uncovered points`.
 - A run whose coverage collection failed (anything but `COMPLETE` in the
   result) prints a warning first: its list may be incomplete, and is not a
   coverage result.
@@ -254,10 +241,6 @@ splitting on them.
   without passing through symlinked folders.
 - For a per-file count, pipe the list:
   `booley coverage uncovered <coverage.json> | awk -F: 'NF > 1 {print $1}' | sort | uniq -c | sort -rn`.
-
-Ask the Developer Agent, which runs the
-[Coverage Analyst](#analyzing-a-coverage-record), to explain why points are
-uncovered.
 
 ## Coverage waivers
 
@@ -288,11 +271,9 @@ Every coverage run applies current waivers: waived points are reported as
 
 How to add a waiver:
 
-1. Find the point's `point_id` and `source_lines_sha256`. Run
-   `booley coverage uncovered <coverage.json> --waiver-entries` to print
-   ready-to-paste `[[waiver]]` entries, or ask the Developer Agent to run the
-   [Coverage Analyst](#analyzing-a-coverage-record), which reports screened
-   Waiver Candidates with each point's `point_id` and `source_lines_sha256`.
+1. Run `booley coverage uncovered <coverage.json> --waiver-entries`, or take
+   each point's `point_id` and `source_lines_sha256` from a
+   [Coverage Analyst](#analyzing-a-coverage-record) report.
 2. Add the `[[waiver]]` entry to the mirrored `.toml` file in your
    [waiver directory](#waiver-directory-coveragewaivers), filling in `reason`
    and `justification`. Either you or the Developer Agent can write the entry.
@@ -311,9 +292,7 @@ The **Coverage Analyst** is a Specialist that explains one Coverage Record:
 what is uncovered, the likely reasons, which tests to add, and which points
 look like Waiver Candidates. Ask the agent, for example "Why is
 branch coverage on sim_soc so low?". Its model only reads the evidence: it
-never runs simulation or writes waivers. Screened Waiver Candidates include
-each point's `point_id` and `source_lines_sha256` (when verified sources are
-available) as advice for writing a waiver entry. Pick its model like
+never runs simulation or writes waivers. Pick its model like
 any Specialist's, under [`[models]`](CONFIG.md#model-selection-models).
 
 To run it yourself inside the Sandbox, pass the Target's

@@ -116,6 +116,7 @@ from booley.flows.synth.backends.yosys.core import (
     structure_traces_instances,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
+from booley.flows.synth.backends.yosys.parsing import ModuleArea
 from booley.flows.synth.backends.yosys.structure import (
     STRUCTURE_ARGV,
     STRUCTURE_LOG,
@@ -171,6 +172,7 @@ from .implementation_report import (
     synth_metrics_from_baseline_payload,
 )
 from .recipe import (
+    effective_synth_mode,
     resolve_synth_mode,
     sv2v_inputs,
     synthesis_recipe_snapshot,
@@ -406,6 +408,8 @@ def _timing_report_paths(work_dir: Path) -> int | None:
 # Standard-cell NAND2_X1 equivalent conversion for Nangate.
 # 1 GE is one NAND2_X1 cell; 1 kGE is 1000 NAND2_X1 cells.
 KGE_DIVISOR = NAND2_AREA_UM2 * 1000.0
+# Rows of the per-module area note a kept-hierarchy run prints.
+_AREA_ROWS = 10
 
 
 # ---------------------------------------------------------------------------
@@ -530,6 +534,9 @@ class SynthMetrics:
     #: The Project's Synth Waivers; None for metrics rebuilt from a stored baseline
     #: (raw counts judge it) or for an infrastructure error.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
+    #: Pre-placement Yosys mapped area per definition of a kept-hierarchy run,
+    #: largest first. Text only: the JSON report does not carry it.
+    area_by_module: tuple[ModuleArea, ...] | None = None
 
     def __post_init__(self) -> None:
         """Normalize string-compatible construction at the metrics interface."""
@@ -888,6 +895,7 @@ def _stage_metrics(results: StageResults, elapsed_s: float, mode: SynthMode) -> 
         elapsed_s=elapsed_s,
         latches=results.latch_mentions if inventory is None else sum(inventory.values()),
         latch_types=inventory,
+        area_by_module=results.area_by_module,
     )
 
 
@@ -1236,6 +1244,8 @@ def _build_report_dict(
         report["unconstrained"] = metrics.unconstrained.to_detail()
     if metrics.openroad_reuse:
         report["openroad_reuse"] = dict(metrics.openroad_reuse)
+    if "synth_mode_override" in metrics.recipe_snapshot:
+        report["synth_mode_override"] = dict(metrics.recipe_snapshot["synth_mode_override"])
     if baseline_metrics and baseline_ref:
         report["baseline"] = _baseline_report_detail(
             baseline_metrics,
@@ -1348,7 +1358,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         "frontend, synth_mode, and advanced_settings_yosys/advanced_settings_openroad "
         "recipe knobs belong in the selected .core Target's flow_options. "
         "Per-call flags can override ppa_profile, flatten, frontend, and expert "
-        "backend settings; synth_mode remains Target-owned. [flows.synth] in "
+        'backend settings. synth_mode: "logical" lowers a physical Target to Yosys-only '
+        "synthesis for one call (mapped area and estimated Fmax): use it for area-only "
+        "exploration, and run physical for timing, Fmax, changes on the critical path, "
+        'and anything measured; "physical" on a logical Target is refused. '
+        "[flows.synth] in "
         "booley.toml is only for enablement, verdict, and report "
         "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
         "timing_report_paths."
@@ -1573,7 +1587,11 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             return tool_phases(SynthMode.PHYSICAL, "sv2v")
         try:
             options = catalog.inspect(handle).flow_options
-            mode = resolve_synth_mode(options, target=handle.selector)
+            mode = effective_synth_mode(
+                resolve_synth_mode(options, target=handle.selector),
+                self.args.synth_mode,
+                target=handle.selector,
+            )
             frontend = (
                 resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
             )
@@ -1876,7 +1894,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         """
         key = identity = None
         if getattr(self, "_execution_role", "candidate") == "candidate":
-            identity = openroad_reuse.sandbox_identity()
+            identity = openroad_reuse.sandbox_identity("openroad", "-version")
             key = openroad_reuse.openroad_reuse_key(
                 openroad_reuse.collect_openroad_inputs(plan, identity)
             )
@@ -1921,7 +1939,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         )
         try:
             self._openroad_slot(target).store(
-                run.key, plan.build_dir, plan.spec.design_name, producer
+                run.key,
+                plan.build_dir,
+                openroad_reuse.openroad_outputs(plan.build_dir, plan.spec.design_name),
+                producer,
             )
         except OSError:
             logger.warning("Synth %s: could not store the OpenROAD result", target, exc_info=True)
@@ -2644,9 +2665,41 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             if published != "":
                 self._baseline_timing[candidate] = published
 
+    @classmethod
+    def _area_note_lines(cls, tgt: str, cur: SynthMetrics) -> list[str]:
+        """The per-definition area breakdown of a kept-hierarchy run, whatever its verdict."""
+        rows = cur.area_by_module
+        if not rows:
+            return []
+        total = sum(row.area_um2 for row in rows)
+        suffix = "" if len(rows) <= _AREA_ROWS else f", top {_AREA_ROWS} of {len(rows)}"
+        lines = [
+            note_line(
+                tgt,
+                "NOTE",
+                f"area by module{suffix}, pre-placement Yosys mapped area with hierarchy kept "
+                "(differs from a flattened run and, in physical mode, from the Area column):",
+            )
+        ]
+        for row in rows[:_AREA_ROWS]:
+            area = cls._fmt_area(row.area_um2 / KGE_DIVISOR, round(row.area_um2, 3), pad=False)
+            count = f", {row.instances} instances" if row.instances > 1 else ""
+            lines.append(f"    {row.name}: {area}, {row.area_um2 / total * 100:.1f}%{count}")
+        return lines
+
     def _target_note_lines(self, tgt: str, cur: SynthMetrics) -> list[str]:
         """Render the notes (everything but the table row) for one target."""
         lines: list[str] = []
+        if "synth_mode_override" in cur.recipe_snapshot:
+            lines.append(
+                note_line(
+                    tgt,
+                    "OVERRIDE",
+                    "synth_mode logical for this run; the Target declares physical. "
+                    "Mapped area and estimated Fmax only; run physical for timing, "
+                    "Fmax and anything measured",
+                )
+            )
         if cur.passed:
             detail = self._format_detail_note(tgt, cur)
             if detail:
@@ -2669,6 +2722,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                     "run did not complete; do not use these numbers as final QoR",
                 )
             )
+        lines.extend(self._area_note_lines(tgt, cur))
         if not cur.structural_checks_complete and (
             cur.latches or cur.comb_loops or cur.multi_driven or cur.process_count
         ):
@@ -3081,7 +3135,7 @@ def _synth_target_warnings(top: str, defines: list[str]) -> list[str]:
 
     Both point at the same fix: synthesize a dedicated synth target whose
     toplevel is the DUT and that leaves ``SIMULATION`` undefined (see the
-    ``booley-setup`` skill, Step 6, ASIC synthesis). Returns human-readable
+    ``booley-setup`` skill, Step 2, ASIC synthesis). Returns human-readable
     warnings.
     """
     warnings: list[str] = []

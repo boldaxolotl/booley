@@ -1,0 +1,43 @@
+// The SV testbench owns clock and stimulus. Honor Booley's tracefile argument.
+// Coverage builds must retain the exactly-once write hook while the model lives.
+#include "Vtb_{{ c.name }}.h"
+#include "verilated.h"
+#if VM_TRACE
+#include "verilated_vcd_c.h"
+#endif
+#if VM_COVERAGE
+#include "booley_coverage.h"
+#endif
+
+int main(int argc, char** argv) {
+    VerilatedContext context;
+    context.commandArgs(argc, argv);
+#if VM_TRACE
+    context.traceEverOn(true);
+#endif
+    Vtb_{{ c.name }} top{&context};
+#if VM_TRACE
+    VerilatedVcdC trace;
+    top.trace(&trace, 99);
+    const char* argument = context.commandArgsPlusMatch("tracefile=");
+    const char* destination = argument[0] ? argument + sizeof("+tracefile=") - 1 : "";
+    if (destination[0]) trace.open(destination);
+    else trace.open("dump.vcd");
+#endif
+    while (!context.gotFinish()) {
+        top.eval();
+#if VM_TRACE
+        trace.dump(context.time());
+#endif
+        if (context.gotFinish() || !top.eventsPending()) break;
+        context.time(top.nextTimeSlot());
+    }
+    top.final();
+#if VM_COVERAGE
+    booley_coverage_write();
+#endif
+#if VM_TRACE
+    trace.close();
+#endif
+    return context.gotFinish() ? 0 : 1;
+}

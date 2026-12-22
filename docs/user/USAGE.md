@@ -16,7 +16,8 @@ with AI coding agents to follow it.
     [reviewing changes](#what-the-developer-agent-is-allowed-to-do),
     [editing instructions](#editing-project-instructions),
     [waveforms](#viewing-waveforms)
-4. [Reporting problems and feedback](#when-booley-itself-misbehaves)
+4. [Worktrees](#worktrees)
+5. [Reporting problems and feedback](#when-booley-itself-misbehaves)
 
 Every command is listed in [CLI-REFERENCE.md](CLI-REFERENCE.md).
 
@@ -39,7 +40,8 @@ Booley offers two kinds of capability:
 - **Flows** (`sim`, `lint`, `synth`, `fpga`, `mutation`) run EDA tools, or
   your tests, in a fixed, predictable way. No AI is involved.
 - **Specialists** (`reviewer`, `coverage_analyst`) are small AI capabilities
-  that each do one focused job. See [Specialists](SPECIALISTS.md).
+  that each do one focused job. See
+  [Specialists](FLOW_REFERENCE.md#specialists).
 
 Both run inside the **Sandbox**, a Docker container that holds the EDA tools
 and keeps the Developer Agent away from the rest of your computer.
@@ -80,9 +82,8 @@ Don't continue until `booley host doctor` shows no failures or warnings.
   change it also walks you through the
   [upgrade review](DOCTOR.md#upgrade-review).
 - For a quick overview of Booley, start with `booley cheat`. It lists the
-  available sections; print the ones you need, for example `booley cheat --metrics`
-  or `booley cheat --commands --project-files`. Use `booley cheat --all` for the
-  whole cheatsheet; `booley cheat --list` also shows the section list.
+  available sections; print the ones you need, for example
+  `booley cheat --metrics` or `booley cheat --commands --project-files`.
 - In a container terminal, `booley doctor` checks the configuration, Targets,
   EDA tools and agent setup. `booley doctor --deep` goes further and runs
   short real simulations, lints, and syntheses. Run it in a container terminal
@@ -97,34 +98,20 @@ Don't continue until `booley host doctor` shows no failures or warnings.
 
 ### Open your first Developer Agent session
 
-1. In a **host terminal** at the Project Root, run `booley session up`. It
-   starts the Sandbox and prints a pairing link.
+1. Open Booley UI and start a thread on the main checkout (your Project
+   folder), as in
+   [Open the Project in Booley UI](SETUP.md#open-the-project-in-booley-ui--host).
+   If the agent can't sign in, run `booley auth --status` in a container
+   terminal and follow its advice.
 
-2. Open the link in a browser on this machine. Booley UI, the web interface
-   the Sandbox serves, opens with your Project. The other `booley session`
-   commands are in [SANDBOX.md](SANDBOX.md).
-
-3. For `subscription` CLIs, sign in once per Project inside Booley UI with the
-   **Sign in to Claude** or **Sign in to Codex** action rather than the Welcome
-   setup (see [Sign-in and billing](SETUP.md#sign-in-and-billing)). Then start
-   a thread on the main checkout (your Project folder) and choose Claude or
-   Codex.
-
-    Both Agent CLIs get Booley's tools and skills and the sign-in their
-    `[agent] auth` policy in `.booley/config/booley.toml` allows. See
-    [Agent CLI logins in the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
-
-    If the agent still can't sign in, run `booley auth --status` in a container
-    terminal and follow its advice.
-
-4. Type this first request into the chat:
+2. Type this first request into the chat:
 
     > Check whether Booley is ready in this session. List the available
     > Targets and explain what each one is for.
 
     The agent asks Booley for this and summarizes what it found.
 
-5. If the agent listed a simulation Target, pick one and run it:
+3. If the agent listed a simulation Target, pick one and run it:
 
     > Run the `<target>` simulation.
 
@@ -135,8 +122,8 @@ before you keep going. Just ask for what you want.
 
 ### What you can ask for
 
-Simulation is only one of Booley's Flows. Your project has a Target for each
-kind of run that Project Setup configured, so ask the agent which ones you have.
+Simulation is only one of Booley's Flows. Your Project has a Target for
+each kind of run Project Setup configured; ask the agent which ones you have.
 
 | Flow or Specialist | What it does | Try asking | Guide |
 | --- | --- | --- | --- |
@@ -153,10 +140,9 @@ the goal and any limits, and it works out the details. Options and results
 shared by all Flows are in [FLOW_REFERENCE.md](FLOW_REFERENCE.md); which EDA
 tools each Flow supports is in [SUPPORTED-EDA-TOOLS.md](SUPPORTED-EDA-TOOLS.md).
 
-**New module or test?** Ask the agent to add it, for example *"Add a test for
-the new `fifo_ptr` module to the `sim_full` Target."* It updates the `.core`
-file and `.booley/config/tests.toml` for you. The background is in
-[TARGETS.md](TARGETS.md) and [TESTS.md](TESTS.md).
+The agent also adds modules and tests for you, updating the `.core` file and
+`.booley/config/tests.toml`; see [TARGETS.md](TARGETS.md) and
+[TESTS.md](TESTS.md).
 
 ### Booley skills
 
@@ -233,11 +219,11 @@ Each Job has a short handle that carries its kind, as in `J-SIM25`, `J-SYN34`,
 ### Several agents at once
 
 Agents that share a checkout overwrite each other's edits. Start each parallel
-task as its own Booley UI thread on a new worktree: Booley creates and prepares
-the worktree, and the thread's Booley tool calls run in it. Read-only threads,
+task as its own Booley UI thread on a new worktree, and the thread's Booley tool
+calls run in it. Read-only threads,
 such as one that only explains code or runs reviews, can share the main
 checkout. What a worktree gets, and how to prepare one you made
-yourself, is in [Worktrees](WORKTREES.md).
+yourself, is in [Worktrees](#worktrees).
 
 ### What the Developer Agent is allowed to do
 
@@ -280,29 +266,87 @@ When a simulation with tracing fails, the Developer Agent reads the waveform on
 its own with `bwave` and can also open a scoped waveform view for you in Booley
 UI's preview panel.
 
-1. Ask the Developer Agent for the signals and time window you want to see, for
-   example: *"show the FIFO handshake signals around the failure"*.
-2. The agent opens the scoped Waveform Viewer in Booley UI's preview panel, or
-   gives you a link to open there. Waveform links open only in Booley UI's
-   preview panel, because they are served inside the Sandbox and cannot open in
-   a host browser tab.
+Ask the Developer Agent for the signals and time window you want to see, for
+example *"show the FIFO handshake signals around the failure"*. It opens the
+scoped Waveform Viewer in Booley UI's preview panel or gives you a link to open
+there. Waveform links open only in that panel, because the Sandbox serves them;
+a host browser tab can't open them.
 
 To reopen a traced simulation later, click **Waveform** on its finished Job
 card in the Dashboard to open a default view of its top-level signals.
 
 Inside the Waveform Viewer:
 
+- **Shortcuts:** press `?` or click **?** in the header to list the viewer's
+  keys and mouse gestures.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
   `-`, `0`, and `f` keys.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
-- **Add or remove signals:** click a signal in the **Signals** panel. **Copy
-  link** shares the changed view.
+- **Add or remove signals:** click a signal in the **Signals** panel.
+- **Share the view:** after any zoom, pan, cursor, or signal change, **View
+  changed** in the header opens the view as it is now; the copy button beside
+  it copies its link to share.
+- **Remove rows:** click a row name to select it (`Shift`-click for a range,
+  `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
+  `Backspace`, or right-click and choose **Remove**. `Escape` clears the
+  selection. The view keeps at least one row.
 
 The underlying trace is a standard FST file, so you can also open it in an
 external viewer such as GTKWave or Surfer.
+
+## Worktrees
+
+A **worktree** is a second checkout of your Project where a separate Developer
+Agent can work without touching your files, for example one for each task you
+run in parallel; see [Several agents at once](#several-agents-at-once).
+A Booley UI thread started on a new worktree gets one in `t3-worktrees/` in the
+Main Booley Directory (`.booley/t3-worktrees/` by default), on a branch Booley
+names. Run the commands below in a container terminal.
+
+### Preparing a worktree
+
+A new worktree has no Booley Directory of its own and uses the main checkout's
+configuration until it is prepared. Booley prepares each worktree created from
+Booley UI before the thread's first turn; if that fails, the thread does not
+start. For one made with `git worktree add`, run this in it:
+
+```bash
+booley worktree prepare [PATH]
+```
+
+`PATH` is any folder in the worktree (default: the current directory). The
+worktree gets the Booley Directory (the `.booley/` folder): nothing when Git
+tracks it, otherwise a **Snapshot**, a copy of the Booley Directory's
+configuration (`config/`: settings, `cores/`, and hooks).
+
+Then the Project's `post-setup` hook (`.booley/config/hooks/post-setup.sh`,
+`.py`, or no suffix), if it has one, runs in the worktree. Its output is shown
+and saved to `common/worktrees/.logs/<folder>.log` in the Main Booley Directory
+(`.booley/common/worktrees/.logs/<folder>.log` in the main checkout), where
+`<folder>` is the worktree's folder name. If the hook fails, Booley removes
+what the run created and exits nonzero. After the hook, Prepare links the
+worktree's root `AGENTS.md` and `CLAUDE.md` to the guidance file in the
+worktree's own Booley Directory, if it has one. Running the command again keeps
+what exists, repairs those links, and runs the hook again. Git submodules are
+not filled in.
+
+Outside a Booley Project the command does nothing and exits 0. It refuses the
+main checkout.
+
+### Removing a worktree
+
+Deleting the last thread that uses a worktree in Booley UI deletes the
+worktree. To remove one made with Git, run `git worktree remove <worktree>`
+from the main checkout or another worktree.
+
+Nothing copies anything out first. Deleting a worktree deletes the Flow reports
+and build trees kept in it, and uncommitted edits in its Booley Directory. Its
+commits stay on its branch, but commits made on a detached HEAD belong to no
+branch: create a branch for them first. Copy out a report you still need before
+you delete the worktree.
 
 ## When Booley itself misbehaves
 

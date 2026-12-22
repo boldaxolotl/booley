@@ -28,6 +28,15 @@ endpoint runs and interprets its output, and the coordinator records the result.
 Everything runs inside the Sandbox; for extra software, use a
 [custom Sandbox Image](../user/SANDBOX.md#custom-sandbox-image).
 
+## Running Job results
+
+The `QUEUED` or `RUNNING` handoff, the attached handoff, and a `booley_poll`
+of a running Job carry text only, never `structuredContent`. Claude Code shows
+the model only `structuredContent` when it is present, which would hide the next
+action. The `booley_poll` card for one `run_id` also says when the poll ran, so
+unchanged progress does not read as a stalled Job. Only a finished result, and
+`booley_report`, attach the report as `structuredContent`.
+
 ## Discovery and visibility
 
 Put a Project endpoint in `config/mcp_tools/*.py` in the selected Booley

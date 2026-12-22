@@ -67,7 +67,7 @@ test = [
     "cryptography==51.0.1",
     "hypothesis>=6.170.15",
     "pytest==9.2.0",
-    "pytest-asyncio==1.4.1.post1",
+    "pytest-asyncio==1.5.0",
     # official_build (tests/harness/test_image_build_contracts.py) builds with
     # --no-isolation, so the test environment carries the build backend; keep
     # the floor equal to [build-system] requires.
@@ -76,17 +76,22 @@ test = [
     # affinity; Windows uses work stealing to balance slower real-Git tests.
     # tests/conftest.py gives every worker its own temp root for
     # subprocess-visible caches.
-    "pytest-xdist==3.8.0",
+    "pytest-xdist==3.9.0",
     # Bounds every test's wall-clock so a wedged subprocess/stall test fails
     # loudly instead of hanging the whole suite (default applied in tests/conftest.py).
     "pytest-timeout==2.4.0",
     # --count=N repeats tests; the flake-stress CI job uses it to catch flaky
     # changed tests before merge. Inert without --count.
     "pytest-repeat==0.9.4",
+    # Selects each sharded CI job's tests (--splits/--group) from recorded durations.
+    "pytest-split==0.11.0",
+    # Reruns each failed test once in its own worker in the CI pytest steps
+    # (--reruns=1); .github/scripts/ci_pytest_rerun.py records the hits.
+    "pytest-rerunfailures==16.7",
     # Exact pin: pytest-cov owns xdist data collection/combining, while its
     # subprocess support depends on coverage.py's configured patch mechanism.
     "pytest-cov==7.1.0",
-    "coverage==7.17.5",
+    "coverage==7.18.0",
     # CI quality gate (changed-line coverage). Exact pin keeps hosted results reproducible.
     "diff-cover==12.0.0",
     # The Mutant generator tests parse real Verilog.
@@ -103,7 +108,7 @@ quality = [
     # Exact pin: a floor let three different ruff versions coexist locally, so
     # `ruff format --check` disagreed with CI. Before bumping, re-run
     # `ruff check .` + `ruff format --check .`.
-    "ruff==0.17.4",
+    "ruff==0.17.8",
 ]
 # Every development tool: the union of the extras above.
 dev = [

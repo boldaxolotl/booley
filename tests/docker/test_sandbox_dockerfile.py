@@ -407,7 +407,6 @@ case "$1" in
 esac
 # {browser}
 """
-# From T3 Code 0.1.16 the preview browser version is a minified constant.
 _MINIFIED_BROWSER = "WK=`1.2.3.4`,bbe={linux64:{bytes:0x7df8ec9}}"
 _SANDBOX_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local/|etc/t3code))")
 _AGENT_CLI_PATHS = re.compile(r"(?<![\w.:-])(?=/(?:tmp/|opt/|usr/local(?:/|\b)|var/lib/|root/))")
@@ -1041,6 +1040,74 @@ def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
         "verible-verilog-format",
         "verible-verilog-lint",
     ]
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the build step needs a POSIX shell")
+@pytest.mark.parametrize(
+    ("dockerfile_name", "marker", "tool", "job_flag", "ref_name"),
+    [
+        pytest.param("base", "Building Yosys", "cmake", "--parallel ", "YOSYS_REF", id="yosys"),
+        pytest.param("base", "Building Icarus", "make", "-j", "ICARUS_REF", id="icarus"),
+        pytest.param("riscv", "Building Spike", "make", "-j", "SPIKE_REF", id="spike"),
+        pytest.param("wheel", "cargo build", "cargo", "--jobs ", None, id="bwave"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("cpus", "mem_kib", "jobs"),
+    [
+        pytest.param(4, 67108864, 4, id="few-cpus"),
+        pytest.param(24, 16252928, 7, id="memory-bound"),
+        pytest.param(8, 1572864, 1, id="floor"),
+    ],
+)
+def test_source_compiles_bound_jobs_by_cpus_and_memory(
+    tmp_path: Path,
+    dockerfile_name: str,
+    marker: str,
+    tool: str,
+    job_flag: str,
+    ref_name: str | None,
+    cpus: int,
+    mem_kib: int,
+    jobs: int,
+) -> None:
+    """Issue #7754: one job per CPU, at most one per 2 GiB of MemTotal, at least one."""
+    dockerfile = (_DOCKER_DIR / f"Dockerfile.{dockerfile_name}").read_text(encoding="utf-8")
+    body = next(
+        i.value
+        for i in logical_instructions(dockerfile)
+        if i.keyword == "RUN" and marker in i.value
+    )
+    root, stubs, meminfo = tmp_path / "root", tmp_path / "stubs", tmp_path / "meminfo"
+    (root / "tmp").mkdir(parents=True)
+    stubs.mkdir()
+    meminfo.write_bytes(f"MemTotal:       {mem_kib} kB\n".encode())
+    _write_stub(stubs, "nproc", f"echo {cpus}")
+    _write_stub(stubs, "apt-get", "exit 0")
+    _write_stub(stubs, "booley-retry", 'exec "$@"')
+    _write_stub(
+        stubs,
+        "git",
+        'case "$1" in init) mkdir -p "$2"; : > "$2/autoconf.sh"; '
+        'echo "#!/bin/sh" > "$2/configure"; chmod +x "$2/configure";; '
+        'rev-parse) echo "$REF";; esac',
+    )
+    build = PathToolFake(stubs, tool)
+    if tool == "cmake":
+        build.answer("--build", returncode=97)  # configure succeeds, the compile stops
+        build.answer()
+    else:
+        build.answer(returncode=97)
+    env = {**os.environ, "PATH": f"{stubs}{os.pathsep}{os.environ['PATH']}"}
+    if ref_name:
+        env[ref_name] = env["REF"] = dockerfile_syntax.argument_default(dockerfile, ref_name)
+    script = _REWRITE_PATHS.sub(str(root), body).replace("/proc/meminfo", str(meminfo))
+
+    result = run_bounded_child(["sh", "-c", script], env=env, check=False)
+
+    assert result.returncode == 97, result.stderr
+    assert f" {job_flag}{jobs} " in f" {' '.join(build.calls()[-1].args)} "
+    assert f"Using {jobs} compiler jobs" in result.stdout
 
 
 def _setup_spike_build_stubs(

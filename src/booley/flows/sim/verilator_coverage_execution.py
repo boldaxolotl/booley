@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import functools
-import hashlib
 import os
 import posixpath
 import re
@@ -28,10 +27,11 @@ from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.sim.build_session import (
     SimulationBuildSlotError,
-    project_compile_surface,
-    resolve_target_compile_surface,
-    snapshot_build_inputs,
-    verify_existing_build_inputs,
+    locate_pinned_build,
+    simulation_build_slot,
+    stat_build_inputs,
+    stat_identity,
+    verify_existing_build_stats,
 )
 from booley.flows.sim.config import resolve_pre_sim_commands
 from booley.flows.sim.coverage_record import CoverageFinding
@@ -66,7 +66,7 @@ from booley.flows.test_runs import TestRun
 from booley.fusesoc.core_schema import core_target_coverage_errors, coverage_target_metadata_errors
 from booley.fusesoc.target_sources import canonical_project_path
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
-from booley.targets.catalog import TargetCatalog, TargetCompileSurface
+from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetInput, TargetInspection
 
 from .coverage_record import SimulationVerdict
@@ -103,10 +103,8 @@ class _PreSimStateChangedError(SimulationBuildSlotError):
 class _PreSimSnapshot:
     """Protected coverage state captured immediately before one Project hook."""
 
-    compile_surface: TargetCompileSurface
-    compile_hashes: Mapping[str, str]
-    build_inputs: Mapping[str, str]
-    image: tuple[tuple[str, int, int, str], ...]
+    build_inputs: Mapping[str, tuple[int, ...]]
+    image: tuple[tuple[str, tuple[int, ...]], ...]
     raw: ArtifactStamp | None
     hook: ArtifactStamp | None
 
@@ -144,9 +142,9 @@ class VerilatorCoverageExecution:
         self._group: PreparedOrdinaryGroup | None = None
         self._artifact_paths: tuple[Path, ...] = ()
         self._attempt_run_cwd: Path | None = None
-        self._bundle_bound = False
+        self._attempt_bound = False
         self._evidence_root: Path | None = None
-        self._verify_bundle: Callable[[], None] | None = None
+        self._before_launch: Callable[[], None] | None = None
         # Size of the resolved Target's files, labelled on every later command.
         self._source_bytes: int | None = None
         # Set by ``retaining_build_lease``; ``build`` then enters its group here.
@@ -158,9 +156,10 @@ class VerilatorCoverageExecution:
     def retaining_build_lease(self) -> Iterator[None]:
         """Keep each build's slot lease until the context ends, then prune the slot.
 
-        The caller copies the built image inside the context. A run that is
-        not bound to a Simulator Bundle must also happen inside it: without
-        it the slot lease ends when ``build`` returns, and ``run`` refuses.
+        The caller hashes and pins the built image inside the context. A run
+        that is not bound to a record attempt must also happen inside it:
+        without it the slot lease ends when ``build`` returns, and ``run``
+        refuses.
         """
         with ExitStack() as stack:
             self._retained_lease = stack
@@ -178,9 +177,9 @@ class VerilatorCoverageExecution:
         self._artifact_paths = ()
         self._lease_held = False
         self._attempt_run_cwd = None
-        self._bundle_bound = False
+        self._attempt_bound = False
         self._evidence_root = None
-        self._verify_bundle = None
+        self._before_launch = None
         self._source_bytes = None
         if request.target.identity != self._handle.identity:
             return SimulationBuildResult(False, "coverage Target identity does not match handle")
@@ -240,6 +239,11 @@ class VerilatorCoverageExecution:
         """Install an attempt-owned publisher before any coverage run starts."""
         self._pre_sim_evidence_sink = sink
 
+    def pin_generation(self, holder: Path) -> Mapping[str, str]:
+        """Pin the last build's generation to *holder* while its build lease is held."""
+        assert self._group is not None, "a built coverage group has a generation"
+        return self._group.pin_generation(holder)
+
     def build_recovery_document(self) -> Mapping[str, object]:
         """Return the ``booley.simulation-build-execution/v1`` evidence of the last build."""
         assert self._group is not None, "a built coverage group has build recovery evidence"
@@ -252,19 +256,31 @@ class VerilatorCoverageExecution:
             return SimulationBuildResult(False, version_output, infrastructure_error=True)
         return SimulationBuildResult(True, collector=identity)
 
-    def bind_recovered_bundle(
+    def pinned_build_root(self, generation: Mapping[str, str], *, trace: bool) -> Path:
+        """Return the build root of the pinned *generation* without leasing its slot.
+
+        Raises ``SimulationBuildSlotError`` when it is missing or is a different build.
+        """
+        variant = SimulationBuildVariant(trace=trace, coverage=True).name
+        return locate_pinned_build(simulation_build_slot(self._handle, variant), generation)
+
+    def bind_pinned_generation(
         self,
-        bundle_root: Path,
-        executable_paths: tuple[Path, ...],
+        generation: Mapping[str, str],
+        launch_paths: tuple[str, ...],
         build_execution: Mapping[str, object],
         *,
         trace: bool,
     ) -> SimulationBuildResult:
-        """Bind a verified Simulator Bundle recovered from disk without recompiling."""
+        """Bind the generation a record pinned, without recompiling.
+
+        *launch_paths* are the generation's launch artifacts, relative to its build root.
+        Raises ``SimulationBuildSlotError`` when the generation is missing or is a different build.
+        """
         checked = self.check_collector_identity()
         if not checked.success:
             return checked
-        if not executable_paths:
+        if not launch_paths:
             raise SimulationBuildSlotError("recovered coverage build has no simulator executable")
         execution = SimulationExecution(
             invoke=self._launch_invoke, options=replace(self._options, trace=trace)
@@ -275,18 +291,19 @@ class VerilatorCoverageExecution:
         )
         with execution.ordinary_group(self._handle, (), coverage=variant) as group:
             group.bind_authenticated_bundle(build_execution)
+            group.bind_pinned_generation(generation)
         self._group = group
-        self._prepared = replace(group.prepared, work_root=bundle_root, build_root=bundle_root)
-        self._artifact_paths = executable_paths
+        self._prepared = group.prepared
+        self._artifact_paths = tuple(group.prepared.build_root / path for path in launch_paths)
         self._source_bytes = resolved_source_bytes(group.prepared.resolved)
         self._lease_held = False
-        self._bundle_bound = False
+        self._attempt_bound = False
         return checked
 
     def _run_prepared(
         self, request: SimulationRunRequest, built: PreparedOrdinaryGroup
     ) -> SimulationRunResult:
-        if not (self._bundle_bound or self._lease_held):
+        if not (self._attempt_bound or self._lease_held):
             raise SimulationBuildSlotError(BUILD_LEASE_ENDED)
         prepared = self._prepared
         assert prepared is not None, "a built group has a prepared image"
@@ -317,9 +334,8 @@ class VerilatorCoverageExecution:
                     pre_sim,
                     infrastructure_error=pre_sim.status == "spawn_error",
                 )
-            if self._verify_bundle is not None:
-                # Pre-Sim Commands and the run before this one could change the bundle.
-                self._verify_bundle()
+            if self._before_launch is not None:
+                self._before_launch()
             result = _launch_run(group, prepared.build_root, evidence_root, run_cwd)
             return replace(result, pre_sim=pre_sim)
 
@@ -350,7 +366,7 @@ class VerilatorCoverageExecution:
             fire,
             publish=functools.partial(self._publish_pre_sim, fired),
             guard=functools.partial(
-                _coverage_pre_sim_guard, self._handle, prepared, request, self._artifact_paths
+                _coverage_pre_sim_guard, prepared, request, self._artifact_paths
             ),
         )
 
@@ -394,33 +410,19 @@ class VerilatorCoverageExecution:
             raise SimulationBuildSlotError("coverage simulator image has no artifacts")
         return prepared.build_root, self._artifact_paths
 
-    def bind_authenticated_attempt(
-        self,
-        bundle_root: Path,
-        evidence_root: Path,
-        run_cwd: Path,
-        verify_bundle: Callable[[], None],
+    def bind_attempt(
+        self, evidence_root: Path, run_cwd: Path, before_launch: Callable[[], None]
     ) -> None:
-        """Execute from the record's bundle, writing only to *evidence_root*.
+        """Execute the built image for one record attempt, writing only to *evidence_root*.
 
-        *verify_bundle* runs before every launch, after the run's Pre-Sim Commands.
+        *before_launch* runs before every launch, after the run's Pre-Sim Commands.
         """
-        prepared = self._prepared
-        if prepared is None:
+        if self._prepared is None:
             raise SimulationBuildSlotError("coverage simulator image is not authorized")
-        try:
-            rebound_paths = tuple(
-                bundle_root / path.relative_to(prepared.build_root)
-                for path in self._artifact_paths
-            )
-        except ValueError as exc:
-            raise SimulationBuildSlotError("coverage image escapes its authorized root") from exc
-        self._prepared = replace(prepared, work_root=bundle_root, build_root=bundle_root)
-        self._artifact_paths = rebound_paths
         self._attempt_run_cwd = run_cwd
         self._evidence_root = evidence_root
-        self._verify_bundle = verify_bundle
-        self._bundle_bound = True
+        self._before_launch = before_launch
+        self._attempt_bound = True
 
     def _collector_identity(self) -> tuple[VerilatorCollectorIdentity | None, str]:
         version = self._invoke(["verilator", "--version"], timeout=30)
@@ -705,13 +707,12 @@ def _prepare_artifact_directories(request: SimulationRunRequest) -> None:
 
 
 def _coverage_pre_sim_guard(
-    handle: TargetHandle,
     prepared: PreparedSimulationBuild,
     request: SimulationRunRequest,
     artifact_paths: tuple[Path, ...],
 ) -> Callable[[], None]:
     """Snapshot the protected coverage state and return the check after the firing."""
-    before = _snapshot_pre_sim_state(handle, prepared, request, artifact_paths)
+    before = _snapshot_pre_sim_state(prepared, request, artifact_paths)
 
     def check() -> None:
         try:
@@ -723,16 +724,12 @@ def _coverage_pre_sim_guard(
 
 
 def _snapshot_pre_sim_state(
-    handle: TargetHandle,
     prepared: PreparedSimulationBuild,
     request: SimulationRunRequest,
     artifact_paths: tuple[Path, ...],
 ) -> _PreSimSnapshot:
-    surface = resolve_target_compile_surface(handle)
     return _PreSimSnapshot(
-        compile_surface=surface,
-        compile_hashes=project_compile_surface(surface),
-        build_inputs=snapshot_build_inputs(prepared),
+        build_inputs=stat_build_inputs(prepared),
         image=_image_identity(prepared.build_root, artifact_paths),
         raw=snapshot_artifact(request.raw_path),
         hook=(
@@ -749,9 +746,7 @@ def _verify_pre_sim_state(
     artifact_paths: tuple[Path, ...],
     before: _PreSimSnapshot,
 ) -> None:
-    verify_existing_build_inputs(prepared, before.build_inputs)
-    if project_compile_surface(before.compile_surface) != before.compile_hashes:
-        raise SimulationBuildSlotError("Project compile inputs changed during Pre-Sim Commands")
+    verify_existing_build_stats(prepared, before.build_inputs)
     if _image_identity(prepared.build_root, artifact_paths) != before.image:
         raise SimulationBuildSlotError("coverage image changed during Pre-Sim Commands")
     if snapshot_artifact(request.raw_path) != before.raw:
@@ -762,7 +757,10 @@ def _verify_pre_sim_state(
         raise SimulationBuildSlotError("Coverage Window evidence changed during Pre-Sim Commands")
 
 
-def _image_identity(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[str, int, int, str], ...]:
+def _image_identity(
+    root: Path, paths: tuple[Path, ...]
+) -> tuple[tuple[str, tuple[int, ...]], ...]:
+    """Stat identities of the launch image: a write, chmod or replace changes one."""
     try:
         resolved_root = root.resolve(strict=True)
         if root.is_symlink() or not resolved_root.is_dir():
@@ -776,9 +774,7 @@ def _image_identity(root: Path, paths: tuple[Path, ...]) -> tuple[tuple[str, int
             mode = stat.S_IMODE(info.st_mode)
             if os.name != "nt" and not mode & (stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH):
                 raise SimulationBuildSlotError(f"coverage image is not executable: {path}")
-            content = path.read_bytes()
-            relative = path.relative_to(root).as_posix()
-            identities.append((relative, mode, len(content), hashlib.sha256(content).hexdigest()))
+            identities.append((path.relative_to(root).as_posix(), stat_identity(path)))
         return tuple(identities)
     except OSError as exc:
         raise SimulationBuildSlotError(f"cannot verify coverage image: {exc}") from exc

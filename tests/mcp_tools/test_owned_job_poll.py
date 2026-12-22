@@ -107,7 +107,7 @@ def _text(payload: CallToolResult) -> str:
 def _gated(
     monkeypatch, gates: dict[str, asyncio.Event], spawned: asyncio.Event | None = None
 ) -> None:
-    """Fake Job child: finishes once the gate named by its ``--target`` is set.
+    """Fake Job child: finishes once the gate named by its Target is set.
 
     ``spawned``, when given, is set right after the child reports its PID, so a
     test can wait for the PID to be persisted instead of relying on loop order.
@@ -117,7 +117,7 @@ def _gated(
         on_spawn(_FAKE_CHILD_PID)
         if spawned is not None:
             spawned.set()
-        target = cmd[cmd.index("--target") + 1]
+        target = jobrec.target_arg(cmd)
         await gates[target].wait()
         return (0, f"OUT-{target}", "", False)
 
@@ -173,19 +173,21 @@ def test_first_finished_owned_job_returned_with_other_listed(monkeypatch, tmp_pa
     assert "OUT-a" in second
 
 
-def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
+@pytest.mark.parametrize("coverage", [False, True], ids=["plain", "coverage"])
+def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path, coverage):
     gates = {"a": asyncio.Event()}
     _gated(monkeypatch, gates)
     app, me = _app(monkeypatch, tmp_path), _context()
 
     async def scenario():
-        run_a = await _submit(app, "a", me)
+        extra = {"coverage": True} if coverage else {}
+        run_a = _run_id_from(_text(await app("sim", {"target": "a", **extra}, None, me)))
         payload = await _booley_poll(app, me, wait=1)  # the schema takes whole seconds
         gates["a"].set()
         return run_a, payload
 
     run_a, payload = asyncio.run(scenario())
-    text = _text(payload)
+    text = mcp_runner_fake.model_view(payload)
     assert payload.structured_content is None
     assert "RUNNING" in text
     assert run_a in text
@@ -193,6 +195,7 @@ def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path):
     assert f"work_dir={Path.cwd()}" in text
     assert "Target a" in text
     assert f"report_root={tmp_path / 'runtime' / 'flow-reports'}" in text
+    assert ("before its coverage build has compiled" in text) is coverage
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):

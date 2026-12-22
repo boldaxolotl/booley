@@ -12,9 +12,10 @@ starts with ``_`` and the ``SKIP_MODULES`` names are skipped. A file registers
 the first class with a direct base named ``BooleyFlow``, ``Specialist``, or
 ``McpTool`` (or a built-in Flow base) and literal ``name`` and ``description``
 strings; a class that reaches those bases only through a base of your own is
-not found. The protocol utilities (``booley_status`` and the like) live in
-``booley.mcp.catalog``, not here. The MCP server evaluates discovery and
-visibility once at startup, and ``ensure_unique_names`` refuses two enabled
+not found. The protocol utilities (``booley_status`` and the like) are not
+endpoints: ``UTILITY_TOOLS`` names them with their Pydantic input models, and
+``booley.mcp.catalog`` decides which are visible. The MCP server evaluates
+discovery and visibility once at startup, and ``ensure_unique_names`` refuses two enabled
 endpoints of one name, so a custom endpoint that reuses a built-in name blocks
 server startup until it is renamed and the server restarts. A
 ``[specialists.<name>]`` table that names no discovered Specialist is rejected.
@@ -23,8 +24,8 @@ server startup until it is renamed and the server restarts. A
 from __future__ import annotations
 
 import ast
+import importlib
 import logging
-import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -51,8 +52,13 @@ class McpToolInfo:
     # non-Flow MCP endpoint.
     kind: str = "mcp_tool"
     # "module:Class" of the Pydantic input model behind the MCP schema. A string,
-    # so listing endpoints imports neither pydantic nor the Specialist.
+    # so listing endpoints imports neither pydantic nor the endpoint.
     input_model: str = ""
+
+    @property
+    def module_name(self) -> str:
+        """The module of a built-in entry, whose ``path`` is relative to ``booley``."""
+        return "booley." + self.path.removesuffix(".py").replace("/", ".")
 
 
 # Modules in the Project MCP tools folder that must be excluded from discovery even
@@ -85,6 +91,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "for debugging via the B-Wave (`bwave`) MCP tool."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:SimInput",
     ),
     McpToolInfo(
         name="lint",
@@ -94,6 +101,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "resolved Target's flow_options.tool (Verilator or Verible)."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:LintInput",
     ),
     McpToolInfo(
         name="synth",
@@ -113,12 +121,17 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "frontend, synth_mode, and advanced_settings_yosys/advanced_settings_openroad "
             "recipe knobs belong in the selected .core Target's flow_options. "
             "Per-call flags can override ppa_profile, flatten, frontend, and expert "
-            "backend settings; synth_mode remains Target-owned. [flows.synth] in "
+            'backend settings. synth_mode: "logical" lowers a physical Target to Yosys-only '
+            "synthesis for one call (mapped area and estimated Fmax): use it for area-only "
+            "exploration, and run physical for timing, Fmax, changes on the critical path, "
+            'and anything measured; "physical" on a logical Target is refused. '
+            "[flows.synth] in "
             "booley.toml is only for enablement, verdict, and report "
             "policy such as enabled, timeout_ms, fail_on_timing_violation, and "
             "timing_report_paths."
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:SynthInput",
     ),
     McpToolInfo(
         name="fpga",
@@ -127,6 +140,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "Run FPGA implementation for one or more Targets with optional baseline comparison"
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:FpgaInput",
     ),
     McpToolInfo(
         name="mutation",
@@ -136,6 +150,7 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "Operators, each built and tested in isolation"
         ),
         kind="flow",
+        input_model="booley.flows.flow_inputs:MutationInput",
     ),
     McpToolInfo(
         name="coverage_analyst",
@@ -161,6 +176,37 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
 )
 
 
+@dataclass(frozen=True)
+class UtilityTool:
+    """A built-in MCP tool that is not an endpoint."""
+
+    name: str
+    # "module:Class", as McpToolInfo.input_model: reading the table imports no model.
+    input_model: str
+
+
+_UTILITY_INPUTS = "booley.mcp.utility_inputs"
+
+UTILITY_TOOLS: tuple[UtilityTool, ...] = (
+    UtilityTool("bwave", f"{_UTILITY_INPUTS}:BwaveInput"),
+    UtilityTool("booley_status", f"{_UTILITY_INPUTS}:StatusInput"),
+    UtilityTool("booley_report", f"{_UTILITY_INPUTS}:ReportInput"),
+    UtilityTool("booley_poll", f"{_UTILITY_INPUTS}:PollInput"),
+    UtilityTool("booley_cancel", f"{_UTILITY_INPUTS}:CancelInput"),
+    UtilityTool("booley_targets", f"{_UTILITY_INPUTS}:TargetsInput"),
+    UtilityTool("booley_measure", "booley.mcp.measure_tool:MeasureInput"),
+    UtilityTool("booley_review", "booley.mcp.review_tool:ReviewInput"),
+    UtilityTool("coverage_evidence", f"{_UTILITY_INPUTS}:CoverageEvidenceInput"),
+)
+
+
+def utility_tool_model(name: str) -> type[BaseModel]:
+    """Import and return the input model of the utility tool *name*."""
+    models = {tool.name: tool.input_model for tool in UTILITY_TOOLS}
+    module, _, class_name = models[name].partition(":")
+    return getattr(importlib.import_module(module), class_name)
+
+
 def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:
     """Return the input model of a built-in endpoint class, or None for any other class.
 
@@ -168,9 +214,9 @@ def builtin_input_model(endpoint_class: type) -> type[BaseModel] | None:
     """
     name = getattr(endpoint_class, "name", None)
     for entry in BUILTIN_ENDPOINTS:
-        module, _, class_name = entry.input_model.partition(":")
-        if entry.name == name and module == endpoint_class.__module__:
-            return getattr(sys.modules[module], class_name)
+        if entry.name == name and entry.module_name == endpoint_class.__module__:
+            module, _, class_name = entry.input_model.partition(":")
+            return getattr(importlib.import_module(module), class_name)
     return None
 
 

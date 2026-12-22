@@ -8,9 +8,6 @@ document: Booley product datasheet
   <section class="mast" aria-labelledby="part">
     <h1 class="mast__part" id="part">BOOLEY</h1>
     <p class="mast__title">Open-source Agentic Development Environment (ADE) for RTL design and verification</p>
-    <div class="mast__sub">
-      <span>Package <strong>booley-rtl</strong> on PyPI. Works with Claude Code or Codex.</span>
-    </div>
   </section>
 
   <div class="front">
@@ -19,103 +16,86 @@ document: Booley product datasheet
       <p>Booley combines the speed of agentic workflows with strict,
       deterministic EDA checks and thorough reviews by engineers and LLMs.
       Agents get every tool hardware design needs, safely sandboxed. You get a
-      control panel to orchestrate them and metrics you can trust.</p>
+      control panel to orchestrate them and design metrics taken from the EDA
+      tools’ reports, not from an agent’s summary.</p>
     </section>
 
     <div class="order" aria-labelledby="order-h">
       <div class="order__h" id="order-h">Quick start</div>
 <pre><code style="all:unset"><span class="p">$ </span>pipx install booley-rtl
 <span class="p">$ </span>booley bootstrap
-<span class="p"># in your RTL repository</span>
+<span class="p">$ </span>cd your-rtl-project
 <span class="p">$ </span>booley init</code></pre>
-      <div class="order__f">Then run <code>/booley-setup</code> in your Claude
-      Code or Codex chat. It plans the setup with you and hands you to
-      <code>booley session up</code>, whose pairing link opens Booley UI in your
-      browser. Run <code>/booley-setup</code> again in a thread on the main
-      checkout to finish. Commit what setup wrote, then start each task in a
-      thread on a new worktree. Every step:
-      <a href="docs/setup/">setup guide</a>; requirements and upgrades:
-      <a href="docs/install/">installation guide</a>.</div>
+      <div class="order__f">Then follow the
+      <a href="docs/setup/">setup guide</a>.</div>
     </div>
   </div>
 
-  <!-- Word for word the README's "What it does" cards, same order
-       (tests/test_site_contract.py). Each card: title, three paragraphs, and
-       its diagram from website/illustration/ (styled by features.css). -->
+  <!-- Word for word the README's "What it does" list, same order. Each
+       row: the feature's name, then what it does and why it matters. -->
   <section aria-labelledby="features">
     <h2 class="sec" id="features"><span class="n">2</span>Features</h2>
-    <div class="feat">
-      <div class="feat__card">
-        <div class="feat__txt">
-          <h3>Agents equipped for hardware work</h3>
-          <p>A general-purpose coding agent knows little about EDA tools, so
-          Booley gives it one short command per job: simulate, synthesize, lint,
-          build for FPGA. The same commands work whichever EDA tool runs
-          underneath, such as Verilator or Icarus Verilog for simulation.</p>
-          <p>It also gets tools for checking its own work. Waveform queries let
-          it ask questions about real simulation traces (“when did
-          <code>data_o</code> equal <code>0xDEADBEEF</code>?”) instead of
-          guessing from the RTL, and the agent can open scoped waveform views
-          for you in Booley UI’s preview panel. Mutation testing plants small
-          bugs in the RTL and counts how many the testbench catches, which shows
-          whether the tests would notice a real bug.</p>
-          <p>For a second opinion, the agent can call an independent reviewer
-          that didn’t write the code. Reviewers follow guides written by
-          hardware engineers, covering common RTL bugs, style rules and typical
-          optimization opportunities. Each review looks for one kind of problem,
-          so nothing gets skimmed.</p>
-        </div>
-        <div class="feat__fig">
---8<-- "feature-tools.svg"
-        </div>
+    <dl class="feat">
+      <div>
+        <dt>Sandboxed agents</dt>
+        <dd>Agents run in the Booley Sandbox, a container that sees only your
+        project, with internet access limited to the LLM provider. You can leave
+        one running unattended on a long task; it can’t touch the rest of your
+        machine.</dd>
       </div>
-      <div class="feat__card">
-        <div class="feat__txt">
-          <h3>Run many agents, stay in control</h3>
-          <p>Agents work best when they don’t stop to ask permission, and Booley
-          makes that safe. Each agent runs in a container that sees only your
-          project, with internet access limited to the LLM provider. You can
-          leave it running unattended; it can’t touch the rest of your machine.
-          The same container gives everyone on the team identical tool
-          versions.</p>
-          <p>Run several agents at once. Booley gives each one a separate git
-          worktree and branch, so they work independently and never overwrite
-          each other. A built-in scheduler learns how much memory each
-          simulation or synthesis run needs and starts as many together as your
-          machine can hold.</p>
-          <p>Agent chats and terminals sit in Booley UI, a web interface in your
-          browser built on open-source
-          <a href="https://github.com/pingdotgg/t3code">T3 Code</a>, and a
-          dashboard in its preview panel shows each worktree’s Jobs and links to
-          each traced simulation’s waveform view.</p>
-        </div>
-        <div class="feat__fig">
---8<-- "feature-parallel.svg"
-        </div>
+      <div>
+        <dt>One command per job</dt>
+        <dd>Simulate, synthesize, lint, build for FPGA: one short command each,
+        for agents and humans, the same whichever EDA tool runs underneath
+        (built on open-source <a
+        href="https://github.com/olofk/fusesoc">FuseSoC</a>). Booley reads the
+        numbers out of the tool’s reports, so no agent spends tokens on ad-hoc
+        scripts or misreads a log.</dd>
       </div>
-      <div class="feat__card">
-        <div class="feat__txt">
-          <h3>Results you can trust</h3>
-          <p>Normally the result of a task reaches you second-hand: a
-          project-specific script runs the EDA tool, then the agent reads the
-          log and tells you what it found. Each hand-off can go wrong.</p>
-          <p>Booley comes with built-in, tested recipes for each supported EDA
-          tool, built on the open-source FuseSoC. They launch the run and read
-          the numbers out of the tool’s reports, the same way on every project.
-          Nobody writes a script for your repo, and no agent interprets a
-          log.</p>
-          <p>Set limits for your design, such as area, timing, coverage or
-          mutation score. An agent works far better against a bound it can check
-          than against “make it smaller”. Booley measures every finished commit
-          against all of them, so a change that cuts area but halves Fmax fails
-          instead of slipping through, and the recorded numbers show how the
-          design moved over time.</p>
-        </div>
-        <div class="feat__fig">
---8<-- "feature-results.svg"
-        </div>
+      <div>
+        <dt>Many agents at once</dt>
+        <dd>Run several Claude Code and Codex agents side by side in Booley UI,
+        a web interface in your browser built on open-source <a
+        href="https://github.com/pingdotgg/t3code">T3 Code</a>. Each agent works
+        in its own git worktree and branch, so they never overwrite each
+        other.</dd>
       </div>
-    </div>
+      <div>
+        <dt>Memory-aware scheduling</dt>
+        <dd>A built-in scheduler learns how much memory each simulation or
+        synthesis run needs and starts as many together as your machine can
+        hold. Several agents can launch EDA tools at once without running the
+        machine out of memory.</dd>
+      </div>
+      <div>
+        <dt>Design metrics with limits</dt>
+        <dd>Set limits on area, timing, coverage, lint findings, cycle counts or
+        mutation score. One command measures a commit against all of them and
+        writes a report, so a change that cuts area but halves Fmax fails
+        instead of slipping through.</dd>
+      </div>
+      <div>
+        <dt>Waveform queries</dt>
+        <dd>The agent asks questions of real simulation traces (“when did
+        <code>data_o</code> equal <code>0xDEADBEEF</code>?”) and can open a
+        scoped waveform view for you in Booley UI. Without these queries, an
+        agent can’t read a waveform file and has to reason about a complex bug
+        from the code alone, which is error-prone.</dd>
+      </div>
+      <div>
+        <dt>Mutation testing</dt>
+        <dd>Booley plants small bugs in the RTL and counts how many the
+        testbench catches. The resulting mutation score gives the agent a number
+        to improve its testbench against.</dd>
+      </div>
+      <div>
+        <dt>Independent reviewers</dt>
+        <dd>AI reviewers that didn’t write the code follow guides written by
+        hardware engineers, covering common RTL bugs, style rules and typical
+        optimization opportunities. They catch bugs and rule violations that
+        deterministic EDA tools can’t.</dd>
+      </div>
+    </dl>
   </section>
 
   <!-- Figure 1: where Booley runs. The switch flips Local / Server; your PC

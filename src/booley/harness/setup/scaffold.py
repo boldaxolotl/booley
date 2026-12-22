@@ -32,13 +32,16 @@ import os
 import re
 import tomllib
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 
 import tomlkit
+from jinja2 import Environment, FileSystemLoader, StrictUndefined
 
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_dir_parts import in_linked_worktree
+from booley.core.resources import package_data_dir
 from booley.harness.setup.common import InitContext, err, info, ok, warn
 from booley.harness.setup.project_origin import record_scaffold_origin
 from booley.runtime.docs_links import docs_url, sandbox_doc_path
@@ -63,9 +66,19 @@ LINT_EDA_TOOLS = ("verilator", "verible")
 
 _NAME_RE = re.compile(r"[a-z][a-z0-9_]*\Z")
 
-# The ``description:`` texts of the scaffold's cores.
-_DESIGN_DESCRIPTION = "{name} starter IP (scaffolded by booley init --scaffold)"
-_SELFTEST_DESCRIPTION = "Doctor-only fail-path fixture for {name}"
+# Named so the installed-artifact validator can require each template in the wheel.
+SCAFFOLD_TEMPLATE_DIR = "scaffold"
+SCAFFOLD_TEMPLATES = (
+    "counter.sv.j2",
+    "tb.sv.j2",
+    "test_cocotb.py.j2",
+    "sim_main.cpp.j2",
+    "design.core.j2",
+    "booley.toml.j2",
+    "tests.toml.j2",
+    "constraints.sdc.j2",
+    "constraints.xdc.j2",
+)
 
 
 @dataclass(frozen=True)
@@ -288,7 +301,7 @@ def gather_scaffold_choices(args) -> ScaffoldChoices | None:
 # Refusal gate — scaffold only ever runs in a design-free repo
 # ---------------------------------------------------------------------------
 
-_RTL_SUFFIXES = {".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"}
+RTL_SUFFIXES = frozenset({".sv", ".svh", ".v", ".vh", ".vhd", ".vhdl"})
 
 
 def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
@@ -309,7 +322,7 @@ def existing_design_files(root: Path, limit: int = 5) -> list[Path]:
             continue
         if not path.is_file() or rel.name.startswith("."):
             continue
-        if path.suffix == ".core" or path.suffix.lower() in _RTL_SUFFIXES:
+        if path.suffix == ".core" or path.suffix.lower() in RTL_SUFFIXES:
             found.append(rel)
             if len(found) >= limit:
                 break
@@ -342,683 +355,61 @@ def _config_is_populated(path: Path, ignored_tables: tuple[str, ...] = ()) -> bo
 
 
 # ---------------------------------------------------------------------------
-# File generators (pure: choices in, {relative path: content} out)
+# File generators (pure: choices in, {relative path: content} out). The text of
+# each starter file is a packaged template under ``data/scaffold/``.
 # ---------------------------------------------------------------------------
 
 
-def _counter_header(c: ScaffoldChoices, *, doctor_bad: bool) -> str:
-    if doctor_bad:
-        return f"""\
-// Doctor-only known-bad replacement for rtl/{c.name}.sv.
-//
-// This file is intentionally wrong: reset loads all ones instead of zero. It
-// is copied over the staged good RTL only for Doctor's bad simulation run, so
-// a clean scaffold proves that its Simulation Flow detects a behavioral bug.
-"""
-    flows = ["sim", "lint"]
-    if c.asic:
-        flows.append("synth")
-    if c.fpga_part:
-        flows.append("fpga")
-    enabled = " / ".join(flows)
-    return f"""\
-// {c.name} — starter IP scaffolded by `booley init --scaffold`.
-//
-// A parameterized synchronous counter: small enough to read in a minute, real
-// enough to exercise every configured flow ({enabled}).
-// Replace it with your design and keep the surrounding wiring — the
-// `.core` Targets, tests.toml entries, and testbench layout are the pattern.
-//
-// The timescale must match the testbench's: Verilator 5 promotes a
-// mixed-presence timescale (TIMESCALEMOD) to an error under --timing.
-"""
-
-
-def _counter_body(c: ScaffoldChoices, *, doctor_bad: bool) -> str:
-    reset = "'1;  // Deliberate Doctor self-test defect." if doctor_bad else "'0;"
-    return f"""\
-`timescale 1ns / 1ps
-
-module {c.name} #(
-    parameter int unsigned WIDTH = 8
-) (
-    input  logic             clk,
-    input  logic             rst_n,  // asynchronous active-low reset
-    input  logic             en,     // count enable
-    output logic [WIDTH-1:0] count
-);
-
-  // A named constant keeps the adder operands at the same width.
-  localparam logic [WIDTH-1:0] STEP = 1;
-
-  always_ff @(posedge clk or negedge rst_n) begin
-    if (!rst_n) begin
-      count <= {reset}
-    end else if (en) begin
-      count <= count + STEP;
-    end
-  end
-
-endmodule
-"""
-
-
-def _counter_rtl(c: ScaffoldChoices, *, doctor_bad: bool) -> str:
-    """Render the shared counter, injecting only Doctor's deliberate reset defect."""
-    return _counter_header(c, doctor_bad=doctor_bad) + _counter_body(c, doctor_bad=doctor_bad)
-
-
-def _rtl_source(c: ScaffoldChoices) -> str:
-    return _counter_rtl(c, doctor_bad=False)
-
-
-def _sim_bad_overlay(c: ScaffoldChoices) -> str:
-    """A compiling RTL replacement whose reset behavior fails both scaffold tests."""
-    return _counter_rtl(c, doctor_bad=True)
-
-
-def _lint_bad_source(c: ScaffoldChoices) -> str:
-    """A known-bad source graded as a design finding by either scaffold linter."""
-    return f"""\
-// Doctor-only known-bad source for the lint_selftest_bad Target.
-//
-// The untyped parameter is a default Verible finding; Verilator rejects the
-// undeclared RHS. Keeping both in one tiny file lets either supported scaffold
-// linter prove that its Lint Flow rejects a known-bad design.
-module {c.name}_lint_selftest_bad #(
-    parameter WIDTH = 1
-) (
-    input  logic clk,
-    output logic value
-);
-
-  always_ff @(posedge clk) begin
-    value <= undeclared_rhs;
-  end
-
-endmodule
-"""
-
-
-def _sv_testbench(c: ScaffoldChoices) -> str:
-    return f"""\
-// tb_{c.name} — self-checking testbench for the scaffold counter.
-//
-// Booley decides pass/fail by scanning stdout: print exactly ONE
-// `[SIM_RESULT] PASSED` or `[SIM_RESULT] FAILED` line, then $finish.
-// Test selection arrives as `+test_id=<index>` — the 0-based position of the
-// test name in `.booley/config/tests.toml` `[sim_{c.name}] tests = [...]`.
-`timescale 1ns / 1ps
-
-module tb_{c.name} #(
-    parameter int unsigned WIDTH = 8
-);
-
-  // 10 ns period = 100 MHz scaffold stimulus clock.
-  localparam int unsigned CLK_HALF_NS = 5;
-
-  logic             clk;
-  logic             rst_n;
-  logic             en;
-  logic [WIDTH-1:0] count;
-
-  int unsigned n_errors = 0;
-
-  // The DUT instance MUST be named `dut` — coverage tooling derives the
-  // `<tb_module>.dut.*` hierarchy from it (tb_style_guide.md §12).
-  {c.name} #(
-      .WIDTH(WIDTH)
-  ) dut (
-      .clk  (clk),
-      .rst_n(rst_n),
-      .en   (en),
-      .count(count)
-  );
-
-  initial clk = 1'b0;
-  always #(CLK_HALF_NS) clk = ~clk;
-
-  // Watchdog: a hung test must FAIL, never stall the harness silently.
-  initial begin
-    #1ms;
-    $display("ERROR: watchdog timeout");
-    $display("[SIM_RESULT] FAILED");
-    $finish;
-  end
-
-  // Stimulus is driven on the falling edge so it can never race the DUT's
-  // rising-edge sampling. (The style guide prefers a clocking block; negedge
-  // driving is the portable equivalent that Icarus also handles.)
-  task automatic apply_reset();
-    en    = 1'b0;
-    rst_n = 1'b0;
-    repeat (3) @(negedge clk);
-    rst_n = 1'b1;
-    @(negedge clk);
-  endtask
-
-  task automatic check(input bit cond, input string what);
-    if (!cond) begin
-      n_errors++;
-      $display("ERROR: %s (count=%0d)", what, count);
-    end
-  endtask
-
-  // Test 0 — deterministic: reset clears the counter and it holds while idle.
-  task automatic test_reset();
-    apply_reset();
-    check(count == '0, "count not zero after reset");
-    repeat (5) @(negedge clk);
-    check(count == '0, "count changed while en=0");
-  endtask
-
-  // Test 1 — randomized enable pattern against a reference model, long enough
-  // to cover the wrap at 2**WIDTH (random vectors AND the edge case, §8).
-  task automatic test_count();
-    logic [WIDTH-1:0] expected;
-    apply_reset();
-    expected = '0;
-    for (int i = 0; i < 600; i++) begin
-      en = (($urandom % 4) != 0);  // ~75% enable duty
-      @(negedge clk);
-      if (en) expected = expected + {{{{(WIDTH - 1) {{1'b0}}}}, 1'b1}};
-      check(count == expected, "count diverged from reference model");
-    end
-  endtask
-
-  initial begin
-    int unsigned test_id;
-    if (!$value$plusargs("test_id=%d", test_id)) test_id = 0;
-
-    case (test_id)
-      0: test_reset();
-      1: test_count();
-      default: begin
-        n_errors++;
-        $display("ERROR: unknown test_id %0d", test_id);
-      end
-    endcase
-
-    $display("tb_{c.name}: test_id=%0d finished with %0d error(s)", test_id, n_errors);
-    if (n_errors == 0) $display("[SIM_RESULT] PASSED");
-    else $display("[SIM_RESULT] FAILED");
-    $finish;
-  end
-
-endmodule
-"""
-
-
-def _cocotb_testbench(c: ScaffoldChoices) -> str:
-    return f'''\
-# test_{c.name} — cocotb testbench for the scaffold counter (Cocotb Target).
-# The verdict comes from cocotb's results.xml: a test passes when its
-# coroutine returns and fails when it raises — assert, never print sentinels.
-# One @cocotb.test() per behavior; `.booley/config/tests.toml` lists exactly these
-# function names.
-
-import random
-
-import cocotb
-from cocotb.clock import Clock
-from cocotb.triggers import ClockCycles, FallingEdge
-
-
-async def init(dut):
-    """Shared bring-up: clock, reset, defaults."""
-    # Positional time unit — the keyword was renamed between cocotb 1.x/2.x.
-    cocotb.start_soon(Clock(dut.clk, 10, "ns").start())
-    dut.en.value = 0
-    dut.rst_n.value = 0
-    await ClockCycles(dut.clk, 3)
-    dut.rst_n.value = 1
-    # Drive on falling edges from here on, so stimulus never races the DUT's
-    # rising-edge sampling.
-    await FallingEdge(dut.clk)
-
-
-@cocotb.test()
-async def test_reset(dut):
-    """Reset clears the counter and it holds at zero while disabled."""
-    await init(dut)
-    assert int(dut.count.value) == 0, "count not zero after reset"
-    await ClockCycles(dut.clk, 5)
-    assert int(dut.count.value) == 0, "count changed while en=0"
-
-
-@cocotb.test()
-async def test_count(dut):
-    """Randomized enable pattern against a reference model, covering the wrap
-    at 2**WIDTH. cocotb seeds `random` (RANDOM_SEED), so runs are reproducible."""
-    await init(dut)
-    width = len(dut.count)
-    expected = 0
-    for _ in range(600):
-        en = random.random() < 0.75
-        dut.en.value = int(en)
-        await FallingEdge(dut.clk)
-        if en:
-            expected = (expected + 1) % (1 << width)
-        assert int(dut.count.value) == expected, "count diverged from reference model"
-'''
-
-
-def _tb_fileset(c: ScaffoldChoices) -> str:
-    """Render the Source-Isolation-tagged testbench fileset."""
-    if c.tb_style == "cocotb":
-        return f"""\
-  tb:
-    files:
-      # Python TBs stage into the build root via copyto;
-      # the basename MUST match flow_options.cocotb_module below.
-      - tb/test_{c.name}.py: {{file_type: user, copyto: test_{c.name}.py}}
-    tags: [tb]
-"""
-    return f"""\
-  tb:
-    files:
-      - tb/tb_{c.name}.sv: {{file_type: systemVerilogSource}}
-    tags: [tb]
-"""
+@cache
+def _environment(template_dir: Path) -> Environment:
+    # Starter files are plain text, not HTML, so nothing is autoescaped.
+    return Environment(
+        loader=FileSystemLoader(str(template_dir)),
+        undefined=StrictUndefined,
+        keep_trailing_newline=True,
+        trim_blocks=True,
+        lstrip_blocks=True,
+    )
 
 
 def _owns_sim_main(c: ScaffoldChoices) -> bool:
     return c.sim_eda_tool == "verilator" and c.tb_style == "sv"
 
 
-def _sim_main_fileset(c: ScaffoldChoices) -> str:
-    if not _owns_sim_main(c):
-        return ""
-    return """\
-  tb_cpp:
-    files:
-      - tb/sim_main.cpp: {file_type: cppSource}
-    tags: [tb]
-"""
-
-
-def _sim_main(c: ScaffoldChoices) -> str:
-    return f"""// The SV testbench owns clock and stimulus. Honor Booley's tracefile argument.
-// Coverage builds must retain the exactly-once write hook while the model lives.
-#include "Vtb_{c.name}.h"
-#include "verilated.h"
-#if VM_TRACE
-#include "verilated_vcd_c.h"
-#endif
-#if VM_COVERAGE
-#include "booley_coverage.h"
-#endif
-
-int main(int argc, char** argv) {{
-    VerilatedContext context;
-    context.commandArgs(argc, argv);
-#if VM_TRACE
-    context.traceEverOn(true);
-#endif
-    Vtb_{c.name} top{{&context}};
-#if VM_TRACE
-    VerilatedVcdC trace;
-    top.trace(&trace, 99);
-    const char* argument = context.commandArgsPlusMatch("tracefile=");
-    const char* destination = argument[0] ? argument + sizeof("+tracefile=") - 1 : "";
-    if (destination[0]) trace.open(destination);
-    else trace.open("dump.vcd");
-#endif
-    while (!context.gotFinish()) {{
-        top.eval();
-#if VM_TRACE
-        trace.dump(context.time());
-#endif
-        if (context.gotFinish() || !top.eventsPending()) break;
-        context.time(top.nextTimeSlot());
-    }}
-    top.final();
-#if VM_COVERAGE
-    booley_coverage_write();
-#endif
-#if VM_TRACE
-    trace.close();
-#endif
-    return context.gotFinish() ? 0 : 1;
-}}
-"""
-
-
-def _sim_flow_options(c: ScaffoldChoices) -> tuple[str, str]:
-    """Return rendered simulation options and the matching toplevel."""
-    sim_opts = [f"      tool: {c.sim_eda_tool}"]
-    sim_opts.extend(["      booley:", "        doctor: [sim]"])
-    if c.tb_style == "cocotb":
-        sim_opts.append(f"      cocotb_module: test_{c.name}")
-        sim_opts.append("      timescale: 1ns/1ps")
-        if c.sim_eda_tool == "verilator":
-            sim_opts.append("      # The x-assign/x-initial options serve `xinit` in tests.toml.")
-            sim_opts.append(
-                "      verilator_options: "
-                "[--timing, -Wno-fatal, --x-assign, unique, --x-initial, unique]"
-            )
-        else:  # icarus; SV sources need -g2012
-            sim_opts.append("      iverilog_options: [-g2012]")
-        sim_toplevel = c.name  # cocotb drives the DUT directly — no HDL wrapper
-    else:
-        if c.sim_eda_tool == "verilator":
-            sim_opts.extend(["        coverage:", "          custom_main_hooks: [write_hook]"])
-            # The SV TB owns timing; the authored main owns tracing and cleanup.
-            sim_opts.append("      # The x-assign/x-initial options serve `xinit` in tests.toml.")
-            sim_opts.append(
-                "      verilator_options: [--timing, --exe, --x-assign, unique, --x-initial, unique]"
-            )
-        elif c.sim_eda_tool == "icarus":
-            sim_opts.append("      iverilog_options: [-g2012]")
-        sim_toplevel = f"tb_{c.name}"  # a sim target's toplevel is its TB top
-    return "\n".join(sim_opts), sim_toplevel
-
-
-def _constraint_filesets(c: ScaffoldChoices) -> str:
-    rendered = ""
-    if c.asic and c.synth_mode == "physical":
-        rendered += f"""\
-  constraints:
-    files:
-      - constraints/{c.name}.sdc: {{file_type: SDC}}
-"""
-    if c.fpga_part:
-        rendered += f"""\
-  xdc:
-    files:
-      - constraints/{c.name}.xdc: {{file_type: xdc}}
-"""
-    return rendered
-
-
-def _lint_language_option(c: ScaffoldChoices) -> str:
-    """Keep SystemVerilog mode explicit for any future Icarus lint Target."""
-    sv_lang_flag = ", iverilog_options: [-g2012]" if c.lint_eda_tool == "icarus" else ""
-    return sv_lang_flag
-
-
-def _lint_tool_options(c: ScaffoldChoices) -> str:
-    """Verilator lint Targets add ``-Wall``; Edalize's lint flow adds only ``--lint-only``."""
-    if c.lint_eda_tool == "verilator":
-        return ", verilator_options: [-Wall]"
-    return _lint_language_option(c)
-
-
-def _sim_target(c: ScaffoldChoices) -> str:
-    flow_options, toplevel = _sim_flow_options(c)
-    filesets = "rtl, tb, tb_cpp" if _owns_sim_main(c) else "rtl, tb"
-    return f"""\
-  sim_{c.name}:
-    flow: sim
-    flow_options:
-{flow_options}
-    filesets: [{filesets}]
-    toplevel: {toplevel}
-    parameters: [WIDTH]
-"""
-
-
-def _lint_target(c: ScaffoldChoices) -> str:
-    language_option = _lint_tool_options(c)
-    return f"""\
-  lint_{c.name}:
-    flow: lint
-    flow_options: {{tool: {c.lint_eda_tool}{language_option}, booley: {{doctor: [lint]}}}}
-    filesets: [rtl]
-    toplevel: {c.name}
-"""
-
-
-def _style_lint_target(c: ScaffoldChoices) -> str:
-    if not c.style_lint:
-        return ""
-    return f"""\
-  lint_{c.name}_style:
-    flow: lint
-    flow_options: {{tool: verible, booley: {{doctor: [lint]}}}}
-    filesets: [rtl]
-    toplevel: {c.name}
-"""
-
-
-def _synth_target(c: ScaffoldChoices) -> str:
-    if not c.asic:
-        return ""
-    filesets = "rtl, constraints" if c.synth_mode == "physical" else "rtl"
-    return f"""\
-  synth_{c.name}:  # synth
-    flow: generic
-    # arch is required by Edalize's Yosys backend even though Booley overrides the pass.
-    flow_options: {{tool: yosys, arch: xilinx, synth_mode: {c.synth_mode}, booley: {{doctor: [synth]}}}}
-    filesets: [{filesets}]
-    toplevel: {c.name}
-    parameters: [WIDTH]
-"""
-
-
-def _fpga_target(c: ScaffoldChoices) -> str:
-    if not c.fpga_part:
-        return ""
-    return f"""\
-  fpga_{c.name}:  # fpga
-    flow: generic
-    flow_options: {{tool: vivado, part: {c.fpga_part}, ppa_profile: balanced, out_of_context: true, booley: {{doctor: [fpga]}}}}
-    filesets: [rtl, xdc]
-    toplevel: {c.name}
-    parameters: [WIDTH]
-"""
-
-
-def _core_file(c: ScaffoldChoices) -> str:
-    """Render the public scaffold design description."""
-    filesets = _tb_fileset(c) + _sim_main_fileset(c) + _constraint_filesets(c)
-    targets = (
-        _sim_target(c)
-        + _lint_target(c)
-        + _style_lint_target(c)
-        + _synth_target(c)
-        + _fpga_target(c)
-    )
-    return f"""\
-CAPI=2:
-name: ::{c.name}:0
-description: {_DESIGN_DESCRIPTION.format(name=c.name)}
-
-filesets:
-  rtl:
-    files:
-      # copyto gives Doctor's bad overlay a stable staged destination.
-      - rtl/{c.name}.sv: {{file_type: systemVerilogSource, copyto: {c.name}.sv}}
-{filesets}parameters:
-  WIDTH: {{datatype: int, paramtype: vlogparam, default: 8}}
-
-targets:
-{targets}"""
-
-
-def _lint_selftest_core(c: ScaffoldChoices) -> str:
-    """Render Doctor's tracked, non-public lint fail-path Target."""
-    language_option = _lint_language_option(c)
-    return f"""\
-CAPI=2:
-name: ::{c.name}_booley_doctor_selftest:0
-description: {_SELFTEST_DESCRIPTION.format(name=c.name)}
-
-filesets:
-  lint_selftest_bad:
-    files:
-      - booley_doctor_selftest/lint_bad.sv: {{file_type: systemVerilogSource}}
-
-targets:
-  lint_selftest_bad:
-    flow: lint
-    flow_options: {{tool: {c.lint_eda_tool}{language_option}, booley: {{doctor_selftest: true}}}}
-    filesets: [lint_selftest_bad]
-    toplevel: {c.name}_lint_selftest_bad
-"""
-
-
-def _booley_toml(c: ScaffoldChoices) -> str:
-    # One builder (the built-in FuseSoC/Edalize flow), and every Flow
-    # executes inside the Sandbox. ``enabled = false`` turns a Flow off.
-    lines = [
-        f"# booley.toml — generated by `booley init --scaffold` for the '{c.name}' starter IP.",
-        f"# Knob reference: {sandbox_doc_path('CONFIG.md')} (Sandbox), {docs_url('CONFIG.md')} (online)",
-        "",
-        "[project]",
-        f'name = "{c.name}"',
-        "",
-        "[sandbox]",
-        "# Sizes the Memory Budget that Jobs are admitted against.",
-        'memory = "8g"',
-        "",
-        "[flows]",
-        "",
-        "[flows.sim]",
-    ] + (['trace_files = ["dump.vcd"]'] if _owns_sim_main(c) else [])
-    lines += [
-        "# A per-test non-RTL build step (e.g. compiling a firmware image before",
-        "# each run) goes here — shell lines run inside the Sandbox, per test:",
-        '#   pre_run_commands = ["make -C tests build CASE=$BOOLEY_TEST_NAME"]',
-        "",
-        "[flows.lint]",
-    ]
-
-    lines += ["", "[flows.synth]"]
-    if not c.asic:
-        lines += [
-            f"# Disabled at scaffold time. To enable: add a `synth_{c.name}` Target with",
-            "# doctor: [synth] metadata; physical mode also requires an SDC fileset.",
-            "# Then drop the `enabled` line:",
-            "enabled = false",
-        ]
-
-    if c.fpga_part:
-        lines += [
-            "",
-            "[flows.fpga]",
-            "# Register and grant the built-in Vivado policy with `booley eda` before",
-            "# running this Flow. The Target uses out_of_context because the scaffolded",
-            "# XDC has no board pins yet — drop it once you add LOCs.",
-            "",
-            "[jobs.seats]",
-            "# How many Vivado licence seats you own; Booley never guesses it. Raise it",
-            "# if you own more than one.",
-            "vivado = 1",
-        ]
-
-    else:
-        lines += ["", "[flows.fpga]", "enabled = false"]
-
-    return "\n".join(lines) + "\n"
-
-
-def _tests_toml(c: ScaffoldChoices) -> str:
-    if c.tb_style == "cocotb":
-        seed_note = (
-            "cocotb's seed variable and Verilator +verilator+seed+<seed>"
-            if c.sim_eda_tool == "verilator"
-            else "cocotb's seed variable"
-        )
-        return f"""\
-# tests.toml — per-Target verification-intent test lists (generated by --scaffold).
-
-[sim_{c.name}]
-# Exact cocotb test IDs in tb/test_{c.name}.py: a @cocotb.test() function name,
-# or a parametrized test's rendered ID (e.g. "test_x/width=8"). No `select` —
-# cocotb tests are chosen by name; a select plusarg on a Cocotb Target is a
-# setup-time error.
-tests = ["test_reset", "test_count"]
-# Each Test Run is seeded through {seed_note}, and a run that names
-# no seed uses the Default Seed, 1. Rerun one seed with `--test test_reset@42`;
-# set `default_seed = <n>` here to change the default.
-{_xinit_variants(c)}"""
-    return f"""\
-# tests.toml — per-Target verification-intent test lists (generated by --scaffold).
-
-[sim_{c.name}]
-tests = ["reset", "count"]
-# {{index}} = the 0-based position in `tests`, so the TB receives +test_id=<n>.
-select = "+test_id={{index}}"
-# Each Test Run is seeded: Verilator receives +verilator+seed+<seed>, and a
-# run that names no seed uses the Default Seed, 1. Rerun one seed with
-# `--test reset@42`; set `default_seed = <n>` here to change the default.
-{_xinit_variants(c)}"""
-
-
-def _xinit_variants(c: ScaffoldChoices) -> str:
-    """The `xinit` Test Variant of each scaffold Test, for a Verilator Target (HDL or Cocotb)."""
-    if c.sim_eda_tool != "verilator":
-        return ""
-    tests = ("test_reset", "test_count") if c.tb_style == "cocotb" else ("reset", "count")
-    tables = "".join(
-        f"""
-[sim_{c.name}.variants.{test}]
-default = "plain"
-plain = []
-xinit = ["+verilator+rand+reset+2"]
-"""
-        for test in tests
-    )
-    return f"""
-# `xinit` starts every variable the design does not reset (and any HDL
-# testbench's own) at a random value instead of zero, so state missing from
-# reset can make a Test fail. Run it at several seeds:
-# `--test {tests[0]}+xinit@x4`; each seed is recorded and replays exactly.
-# The bare Test name runs `plain`, which adds no argument.
-# More: {docs_url("FLOW-SIM.md", "reset-and-x-checking")}
-{tables}"""
-
-
-def _sdc_file(c: ScaffoldChoices) -> str:
-    return f"""\
-# constraints/{c.name}.sdc — timing constraints for the `synth_{c.name}` Target.
-# Physical synthesis requires a Target-owned SDC fileset — no silent
-# default clock. 10 ns = 100 MHz scaffold clock; keep in sync with the TB.
-create_clock -name clk -period 10.0 [get_ports clk]
-# Only synchronous data ports carry clock-relative I/O delay. rst_n is an
-# asynchronous assertion/deassertion input in this starter and is intentionally
-# excluded from recovery/removal timing; replace this assumption when the reset
-# crosses into a real clock domain.
-set_input_delay  -clock clk 0.0 [get_ports en]
-set_output_delay -clock clk 0.0 [get_ports count]
-set_false_path -from [get_ports rst_n]
-"""
-
-
-def _xdc_file(c: ScaffoldChoices) -> str:
-    return f"""\
-# constraints/{c.name}.xdc — FPGA constraints for the `fpga_{c.name}` Target.
-# Scaffolded for out-of-context implementation (no board pins). When targeting
-# a real board, add pin LOCs/IOSTANDARDs here and drop `out_of_context` from
-# [flows.fpga] in .booley/config/booley.toml.
-create_clock -name clk -period 10.000 [get_ports clk]
-"""
-
-
 def scaffold_files(c: ScaffoldChoices) -> dict[str, str]:
     """All scaffolded files as {repo-relative POSIX path: content}."""
+    environment = _environment(package_data_dir() / SCAFFOLD_TEMPLATE_DIR)
+    context: dict[str, object] = {
+        "c": c,
+        "owns_sim_main": _owns_sim_main(c),
+        "config_doc_path": sandbox_doc_path("CONFIG.md"),
+        "config_doc_url": docs_url("CONFIG.md"),
+        "xinit_doc_url": docs_url("FLOW-SIM.md", "reset-and-x-checking"),
+    }
+
+    def render(template: str, *, doctor_bad: bool = False) -> str:
+        return environment.get_template(template).render(context, doctor_bad=doctor_bad)
+
     files = {
-        f"rtl/{c.name}.sv": _rtl_source(c),
-        f"{c.name}.core": _core_file(c),
-        "verif/booley_doctor_selftest.core": _lint_selftest_core(c),
-        "verif/booley_doctor_selftest/lint_bad.sv": _lint_bad_source(c),
-        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}": _booley_toml(c),
-        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}": _tests_toml(c),
+        f"rtl/{c.name}.sv": render("counter.sv.j2"),
+        f"{c.name}.core": render("design.core.j2"),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.BOOLEY_TOML.pattern}": render("booley.toml.j2"),
+        f"{BOOLEY_DIR_NAME}/{booley_dir_parts.TESTS_TOML.pattern}": render("tests.toml.j2"),
+        # A compiling RTL replacement whose reset behavior fails both scaffold tests.
         f"{BOOLEY_DIR_NAME}/{booley_dir_parts.SELFTEST.pattern}sim/bad-overlay/{c.name}.sv": (
-            _sim_bad_overlay(c)
+            render("counter.sv.j2", doctor_bad=True)
         ),
     }
     if c.tb_style == "cocotb":
-        files[f"tb/test_{c.name}.py"] = _cocotb_testbench(c)
+        files[f"tb/test_{c.name}.py"] = render("test_cocotb.py.j2")
     else:
-        files[f"tb/tb_{c.name}.sv"] = _sv_testbench(c)
+        files[f"tb/tb_{c.name}.sv"] = render("tb.sv.j2")
     if _owns_sim_main(c):
-        files["tb/sim_main.cpp"] = _sim_main(c)
+        files["tb/sim_main.cpp"] = render("sim_main.cpp.j2")
     if c.asic and c.synth_mode == "physical":
-        files[f"constraints/{c.name}.sdc"] = _sdc_file(c)
+        files[f"constraints/{c.name}.sdc"] = render("constraints.sdc.j2")
     if c.fpga_part:
-        files[f"constraints/{c.name}.xdc"] = _xdc_file(c)
+        files[f"constraints/{c.name}.xdc"] = render("constraints.xdc.j2")
     return files
 
 

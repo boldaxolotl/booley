@@ -22,8 +22,6 @@ suite of Tests on the baseline, so the Tests must already pass.
 2. Ask the Developer Agent:
 
     > *"Check whether the FIFO tests catch injected bugs."*
-    >
-    > *"Run mutation testing on `sim_fifo` with 20 Mutants."*
 
 3. The agent reports how many Mutants were detected, which survived, and the
    path to the report.
@@ -34,19 +32,8 @@ To reproduce a run yourself inside the Sandbox:
 booley flow mutation --target sim_fifo --count 20 --seed 1
 ```
 
-Mutation takes exactly one Target; `--target` is required and a list is
-refused.
-
-| Option | Effect |
-|---|---|
-| `--scope <file,...>` | RTL files to plant Mutants in; repeat the flag to add more. Default: the Target's own RTL, without testbench, vendored, and generated files. A file you name must be a Verilog or SystemVerilog source of the Target inside the Project: testbench files are refused, while vendored and generated files may be named explicitly. |
-| `--count <N\|auto>` | Number of Mutants (default `10`). `auto` derives it from the size of the scope, capped by the time limit (about one Mutant per 150 seconds, at least 3). |
-| `--seed <N>` | Non-negative integer that selects the Mutants (default `0`). Change it to try a different sample. |
-| `--min-detected <N>` | Detected Mutants needed to pass. Default: 80 % of `--count`, rounded up; when fewer Mutants are scored than `--count` (the candidates ran out or failed to build), 80 % of the Mutants scored, rounded up. |
-| `--dry-run` | Print the run's plan as JSON and save it as `mutation/flow_plan.json` in the report directory. Its `recipe` holds the count, threshold, seed, and how `auto` derived the count. Nothing is built or simulated. |
-
-The shared options (`-C/--project`, `--timeout`, `--report-dir`,
-`-q/--quiet`) work as for every Flow.
+Mutation takes exactly one Target. Every option is in the
+[CLI reference](CLI-REFERENCE.md#booley-flow-mutation).
 
 ## How a run works
 
@@ -173,12 +160,25 @@ Only design code is mutated. Booley skips:
    small `--count` therefore covers different kinds of bugs instead of many of
    one kind.
 
-If fewer candidates exist than `--count`, all of them that build run and the
-report says so. An unset `--min-detected` then becomes 80 % of the Mutants that ran, rounded
-up, and the tally labels that base as scored. The knobs are `--scope` (where to
-look), `--count` (how many), and `--seed` (which sample); there is no filter by
-operator. The same RTL, scope, count, and seed choose the same Mutants (on a
-Verilator Target, with the same Verilator version).
+Three knobs control the choice; there is no filter by operator:
+
+- `--scope <file,...>`: where to look. By default the Target's own RTL, without
+  testbench, vendored and generated files. A file you name must be a Verilog or
+  SystemVerilog source of the Target inside the Project; vendored and generated
+  files may be named.
+- `--count <N|auto>`: how many Mutants, 10 by default. `auto` derives the count
+  from the size of the scope, capped by the time limit (about one Mutant per
+  150 seconds, at least 3).
+- `--seed <N>`: which sample (default `0`). Change it to try a different one.
+
+`--min-detected <N>` sets the detected Mutants needed to pass. It defaults to
+80 % of `--count`, rounded up. If fewer Mutants are scored than `--count` (fewer
+candidates exist, or some fail to build), the report says so; an unset
+`--min-detected` then becomes 80 % of the Mutants scored, rounded up, and the
+tally labels that base as scored.
+
+The same RTL, scope, count, and seed choose the same Mutants (on a Verilator
+Target, with the same Verilator version).
 
 ## Reading results
 
@@ -197,6 +197,10 @@ the candidate Mutants) and, on a Verilator Target, the Verilator version
 …
 RESULT: PASS (8/10 detected)
 ```
+
+A dry run (`--dry-run`) builds and simulates nothing. It saves its plan as
+`mutation/flow_plan.json` in the report directory, and the plan's `recipe`
+shows how `auto` derived the count.
 
 Survivors are listed with file, line, and the original and mutated code: each
 is a spot your tests do not check. When candidates did not build, a line

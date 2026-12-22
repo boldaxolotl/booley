@@ -92,7 +92,10 @@ _FLOW_KEY_CONTROLS: dict[str, str] = {
         "output summarizes unselected skips; the complete XML and JSON results are always retained"
     ),
     "synth": (
-        f"{_BASELINE_CONTROL}; physical Targets must own an SDC fileset that creates a clock"
+        f"{_BASELINE_CONTROL}; physical Targets must own an SDC fileset that creates a clock; "
+        "`--synth-mode logical` screens a physical Target with Yosys only (area-only "
+        "exploration), so run physical for timing, Fmax, critical-path changes, and "
+        "anything measured"
     ),
 }
 
@@ -293,7 +296,7 @@ def render_specialists_reference() -> str:
         "Or run `booley specialist <name> [args...]` inside the Sandbox. "
         "`booley specialist` lists visible Specialists; "
         "`booley specialist <name> --help` shows their arguments. "
-        "`--max-turns` and `--timeout` are CLI-only controls.",
+        "`--timeout` is a CLI-only control.",
         "",
         "For example: `booley specialist reviewer --category rtl --focus bugs --scope rtl`. "
         "Common options are `-C/--project PATH`, `--report-dir`, "
