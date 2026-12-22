@@ -146,10 +146,6 @@ def test_simulation_admission_reports_malformed_runtime_identity(
         def _memory_admitted() -> bool:
             return True
 
-        @staticmethod
-        def _get_head_sha() -> str:
-            return "head"
-
         def admission(self, prepared):
             return admission(self, prepared)
 

@@ -92,7 +92,6 @@ from booley.mcp.base import EXIT_ERROR, McpToolResult
 class DrcCheckFlow(BooleyFlow):
     name = "drc_check"
     description = "Run project DRC rules against RTL"
-    code_modifying = False
 
     def _add_args(self, parser):
         parser.add_argument("--rule-set", default="default")

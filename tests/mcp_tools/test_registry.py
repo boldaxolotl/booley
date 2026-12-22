@@ -78,16 +78,16 @@ SYNTAX_ERROR_SRC = """\
 @pytest.mark.parametrize(
     ("source", "expected"),
     [
-        (VALID_MCP_TOOL_SRC, ("run_sim", "mcp_tool", False)),
-        (VALID_MCP_TOOL_CODE_MODIFYING, ("apply_patch", "mcp_tool", True)),
-        (FLOW_SRC, ("lint_check", "flow", False)),
-        (SPECIALIST_SRC, ("debug_agent", "specialist", False)),
-        (_endpoint_source("module.McpTool", '"fancy"'), ("fancy", "mcp_tool", False)),
-        (_endpoint_source("BuiltinFlow[LintRequest]", '"lint"'), ("lint", "flow", False)),
-        (_endpoint_source("base.BuiltinFlow[LintRequest]", '"lint"'), ("lint", "flow", False)),
+        (VALID_MCP_TOOL_SRC, ("run_sim", "mcp_tool")),
+        (VALID_MCP_TOOL_CODE_MODIFYING, ("apply_patch", "mcp_tool")),
+        (FLOW_SRC, ("lint_check", "flow")),
+        (SPECIALIST_SRC, ("debug_agent", "specialist")),
+        (_endpoint_source("module.McpTool", '"fancy"'), ("fancy", "mcp_tool")),
+        (_endpoint_source("BuiltinFlow[LintRequest]", '"lint"'), ("lint", "flow")),
+        (_endpoint_source("base.BuiltinFlow[LintRequest]", '"lint"'), ("lint", "flow")),
         (
             VALID_MCP_TOOL_SRC + VALID_MCP_TOOL_SRC.replace("run_sim", "second"),
-            ("run_sim", "mcp_tool", False),  # the first matching class wins
+            ("run_sim", "mcp_tool"),  # the first matching class wins
         ),
         (_endpoint_source("McpTool", "prefix + 'x'"), None),  # a non-constant name
         (NO_ENDPOINT_CLASS_SRC, None),
@@ -116,7 +116,7 @@ def test_extract_mcp_tool_info_reads_metadata_without_import(tmp_path, source, e
 
     info = extract_mcp_tool_info(path)
 
-    assert (info and (info.name, info.kind, info.code_modifying)) == expected
+    assert (info and (info.name, info.kind)) == expected
     if info is not None:
         assert info.path == str(path)
 
@@ -155,8 +155,8 @@ def test_builtin_entry_matches_its_endpoint_class():
     classes = [endpoint_class(entry) for entry in registry.BUILTIN_ENDPOINTS]
 
     # Comparing whole lists reports every drifted entry, each with its name.
-    assert [(c.name, c.description, c.endpoint_kind, c.code_modifying) for c in classes] == [
-        (e.name, e.description, e.kind, e.code_modifying) for e in registry.BUILTIN_ENDPOINTS
+    assert [(c.name, c.description, c.endpoint_kind) for c in classes] == [
+        (e.name, e.description, e.kind) for e in registry.BUILTIN_ENDPOINTS
     ]
 
 
