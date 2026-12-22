@@ -104,7 +104,6 @@ from .record import (
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
     SimulationRecordOutcome,
-    SimulationRecordOutcomeView,
     SimulationRecordPlan,
     SimulationRecordPolicy,
     ValidatedResumeManifest,
@@ -323,7 +322,6 @@ class SimulateFlow(
         ),
         example="booley flow sim --target sim_soc --test reset",
     )
-    code_modifying: bool = False
 
     # Simulation is memory-admitted as a Sandbox job.
     def _resolve_job_class(self) -> str:
@@ -388,18 +386,16 @@ class SimulateFlow(
         if not self._projection_failures:
             return result
         for outcome, error in self._projection_failures:
-            view = SimulationRecordOutcomeView(outcome)
             normalize_completion_error(
                 result,
                 error,
                 "publish Simulation Record projections",
-                path=view.simulation_report_path,
+                path=outcome.simulation_report_path,
             )
         pending = result.detail.get("pending_targets")
-        failed_views = [SimulationRecordOutcomeView(item) for item, _ in self._projection_failures]
         result.detail["pending_targets"] = [
             *(cast(list[str], pending) if isinstance(pending, list) else []),
-            *(view.target.selector for view in failed_views),
+            *(failed.target.selector for failed, _ in self._projection_failures),
         ]
         return result
 
@@ -419,16 +415,12 @@ class SimulateFlow(
             return
         try:
             # A Target whose projection failed keeps its measured counts.
-            views = [
-                SimulationRecordOutcomeView(outcome)
-                for outcome in (*outcomes, *(failed for failed, _ in self._projection_failures))
-            ]
             rows = {
-                view.target.selector: [
+                outcome.target.selector: [
                     {"test": item.test, "cycle_count": item.cycle_count}
-                    for item in view.observations
+                    for item in outcome.observations
                 ]
-                for view in views
+                for outcome in (*outcomes, *(failed for failed, _ in self._projection_failures))
             }
             self.cycle_report_json = json.dumps({"cycle_counts": rows}) if rows else "{}"
         except Exception:  # optional metadata cannot change verdict or acceptance
@@ -1453,10 +1445,9 @@ class SimulateFlow(
         invocation = self.reserve_invocation_dir()
         if invocation is None:
             return
-        views = [SimulationRecordOutcomeView(outcome) for outcome in outcomes]
         self._publish_progress(
             targets,
-            [view.target.selector for view in views],
+            [outcome.target.selector for outcome in outcomes],
             simulation_record_detail(outcomes, custom_metrics=self._custom_sim_metrics),
             phase=phase,
             complete=complete,
@@ -1633,8 +1624,7 @@ class SimulateFlow(
         self, outcomes: Sequence[SimulationRecordOutcome]
     ) -> str | None:
         """Describe the requested Targets and trustworthy observed test scope."""
-        views = [SimulationRecordOutcomeView(outcome) for outcome in outcomes]
-        tests = [item.test for view in views for item in view.observations]
+        tests = [item.test for outcome in outcomes for item in outcome.observations]
         if not tests or any(test is None or not test.strip() for test in tests):
             return format_flow_display_label(self._requested_targets(), tests=None)
         return format_flow_display_label(self._requested_targets(), tests=cast(list[str], tests))

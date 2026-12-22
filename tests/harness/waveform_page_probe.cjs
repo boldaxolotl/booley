@@ -122,7 +122,13 @@ function makeEl(tag, hidden, id = '') {
     tagName: String(tag || 'DIV').toUpperCase(),
     hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
     value: '', href: '', type: '', placeholder: '', parentNode: null,
-    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
+    style: {
+      vars: {},
+      setProperty(k, v) { this.vars[k] = String(v); if (el.onStyleVar) el.onStyleVar(); },
+      getPropertyValue(k) { return this.vars[k] || ''; },
+      removeProperty(k) { delete this.vars[k]; },
+    },
+    dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
     get id() { return elId; },
     set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
     setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
@@ -161,6 +167,7 @@ const staticIds = new Set([
   'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
+  'wave-names-splitter', 'wave-values-splitter',
 ]);
 const hiddenDefaults = new Set(['wave-header', 'wave-error', 'wave-notice']);
 const disabledDefaults = new Set(['wave-zoom-in', 'wave-zoom-out', 'wave-fit']);
@@ -183,6 +190,27 @@ for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(by
 byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
+// The names and Value panes hold their splitters, as in waveform.html.
+const panes = {};
+for (const col of ['names', 'values']) {
+  panes[col] = makeEl('div', false);
+  panes[col].className = col === 'names' ? 'wave-labels' : 'wave-values';
+  panes[col].appendChild(byId(`wave-${col}-splitter`));
+  byId('wave-view').appendChild(panes[col]);
+}
+if (scenario.layout) {
+  // One-line grid model: a pane is its CSS variable (else its default); the plot gets the rest.
+  const view = byId('wave-view');
+  view.clientWidth = scenario.layout.view;
+  const width = (col, dflt) => parseFloat(view.style.getPropertyValue(`--wave-${col}-width`)) || dflt;
+  const relayout = () => {
+    panes.names.offsetWidth = width('names', scenario.layout.names);
+    panes.values.offsetWidth = width('values', 128);
+    plot.clientWidth = view.clientWidth - panes.names.offsetWidth - panes.values.offsetWidth;
+  };
+  relayout();
+  view.onStyleVar = relayout;
+}
 if (scenario.shrinkPlotOnValues !== undefined) {
   const valuesNode = byId('wave-values');
   const origReplace = valuesNode.replaceChildren;
@@ -283,7 +311,14 @@ const mediaQuery = {
   get matches() { return theme === 'dark'; },
   addEventListener: (t, fn) => { if (t === 'change') mediaListeners.push(fn); },
 };
+const STORE_KEY = 'booley-waveform-columns';
+const store = new Map();
+if (scenario.storage && scenario.storage !== 'throws') store.set(STORE_KEY, JSON.stringify(scenario.storage));
+const blocked = () => { throw new Error('storage blocked'); };
 const winObj = {
+  localStorage: scenario.storage === 'throws'
+    ? { getItem: blocked, setItem: blocked }
+    : { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { store.set(k, String(v)); } },
   innerWidth: 1280,
   devicePixelRatio: scenario.dpr || 2,
   innerHeight: scenario.innerHeight || 800,
@@ -365,6 +400,8 @@ const snap = () => ({
   headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  zoomBand: els['wave-zoom-band'] ? { hidden: els['wave-zoom-band'].hidden, left: els['wave-zoom-band'].style.left, width: els['wave-zoom-band'].style.width } : null,
+  zoomReadout: els['wave-zoom-readout'] ? { hidden: els['wave-zoom-readout'].hidden, text: els['wave-zoom-readout'].textContent } : null,
   tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
@@ -395,6 +432,8 @@ const snap = () => ({
   linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
+  columns: { names: byId('wave-view').style.getPropertyValue('--wave-names-width'), values: byId('wave-view').style.getPropertyValue('--wave-values-width') },
+  storage: store.has(STORE_KEY) ? JSON.parse(store.get(STORE_KEY)) : null,
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
   keyPrevented: lastKeyPrevented,
   help: els['wave-help-popover'] ? {
@@ -451,20 +490,30 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     } else if (s.leave !== undefined) {
       canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
-      emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+      const at = { clientX: s.clickCanvas.x, clientY: s.clickCanvas.y, shiftKey: Boolean(s.clickCanvas.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, ...at, preventDefault() {} });
+      emitWin('pointerup', { button: 0, pointerId: 1, ...at });
       emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
-      const d = s.drag;
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
-      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x });
+      const d = s.drag, keys = { clientY: d.y, shiftKey: Boolean(d.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, ...keys, preventDefault() {} });
+      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x, ...keys });
       if (d.loseCapture) {
         canvas._emit('lostpointercapture', { pointerId: 1 });
       } else {
         const upX = d.releaseOutside ? d.toX + 200 : d.toX;
-        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
+        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX, ...keys });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.pointer !== undefined) {
+      const { type, x, y, shiftKey } = s.pointer, evt = { button: 0, pointerId: 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
+      if (type === 'down') canvas._emit('pointerdown', evt); else emitWin(type === 'up' ? 'pointerup' : 'pointermove', evt);
+    } else if (s.splitter !== undefined) {
+      byId(s.splitter.id)._emit('pointerdown', { button: 0, pointerId: 1, clientX: 0, preventDefault() {} });
+      for (const x of s.splitter.moves) emitWin('pointermove', { pointerId: 1, clientX: x });
+      if (s.splitter.release !== false) emitWin('pointerup', { pointerId: 1, clientX: 0 });
+    } else if (s.splitterUp !== undefined) {
+      emitWin('pointerup', { pointerId: 1, clientX: 0 });
     } else if (s.clickIn !== undefined) {
       const inside = byId(s.clickIn)?.children[0];
       if (inside) emitDoc('click', { target: inside });

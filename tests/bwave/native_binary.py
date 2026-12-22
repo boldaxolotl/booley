@@ -80,14 +80,14 @@ def main() -> None:
     args, remaining = parser.parse_known_args()
     sys.argv[1:] = remaining
 
-    from booley.bwave import cli
+    from booley.bwave import cli, native_query
     from booley.runtime import paths
 
     def resolve() -> Path:
         return require_exact_binary(args.binary)
 
     paths.native_bwave_binary = resolve
-    cli.native_bwave_binary = resolve
+    native_query.native_bwave_binary = resolve
     try:
         cli.main()
     except FileNotFoundError as error:

@@ -12,6 +12,9 @@ const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
 const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
+// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css.
+const NAMES_MIN = 80, VALUES_MIN = 48, PLOT_MIN = 160, NAMES_AUTO_MIN = 160, VALUES_DEFAULT = 128;
+const COLUMNS_KEY = 'booley-waveform-columns';
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -21,6 +24,31 @@ function singleParam(pairs, key) {
   return values[0];
 }
 const optParam = (pairs, key) => { const vs = pairs.filter(([k]) => k === key).map(([, v]) => v); if (vs.length > 1) throw new Error(`${key}: must appear at most once`); return vs[0] ?? null; };
+
+// Fit the names and Value widths (px) into the view, leaving the plot its minimum. `keep` names the
+// column that must not change (the other one yields first); with none, names yield before values.
+function fitColumns(widths, viewWidth, keep = null) {
+  const mins = { names: NAMES_MIN, values: VALUES_MIN };
+  const out = { names: Math.max(NAMES_MIN, widths.names), values: Math.max(VALUES_MIN, widths.values) };
+  let excess = out.names + out.values - Math.max(0, viewWidth - PLOT_MIN);
+  for (const col of ['names', 'values']) {
+    if (col === keep || excess <= 0) continue;
+    const cut = Math.min(excess, out[col] - mins[col]);
+    out[col] -= cut; excess -= cut;
+  }
+  return { names: Math.round(out.names), values: Math.round(out.values) };
+}
+// Stored widths: a throwing or malformed store gives no preference, so the defaults apply.
+function readColumns() {
+  try {
+    const raw = JSON.parse(window.localStorage.getItem(COLUMNS_KEY) || '{}'), prefs = {};
+    for (const col of ['names', 'values']) if (Number.isFinite(raw?.[col]) && raw[col] > 0) prefs[col] = raw[col];
+    return prefs;
+  } catch (_err) { return {}; }
+}
+function writeColumns(prefs) {
+  try { window.localStorage.setItem(COLUMNS_KEY, JSON.stringify(prefs)); } catch (_err) { /* storage blocked: keep the widths for this page only */ }
+}
 
 function parseRow(value, recover, notices) {
   const split = value.lastIndexOf('%');
@@ -196,6 +224,14 @@ function panWindow(start, end, traceEnd, deltaTicks) {
   let nextStart = s + delta;
   nextStart = nextStart < 0n ? 0n : (nextStart > maxEnd - span ? maxEnd - span : nextStart);
   return { start: nextStart, end: nextStart + span };
+}
+// The dragged interval as a time window: in either drag direction, inside the trace, at least one tick.
+function intervalWindow(a, b, traceEnd) {
+  const maxEnd = traceBound(traceEnd), clamp = (t) => (t > maxEnd ? maxEnd : t);
+  let [s, e] = [clamp(BigInt(a)), clamp(BigInt(b))];
+  if (s > e) [s, e] = [e, s];
+  if (e === s) { if (e < maxEnd) e += 1n; else s -= 1n; }
+  return { start: s, end: e };
 }
 function xToTick(x, start, end, width) {
   const [s, e, w] = [BigInt(start), BigInt(end), Math.max(1, Number(width) || 1)];
@@ -527,13 +563,14 @@ const SHORTCUTS = [
   { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
   { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
   { gesture: 'Drag the waveform', does: 'Pan' },
+  { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
   { gesture: 'Click a row name', does: 'Select the row' },
   { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
   { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
   { gesture: 'Right-click a row name', does: 'Open the Remove menu' },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
-  { keys: ['Escape'], does: 'Close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
+  { keys: ['Escape'], does: 'Cancel a zoom drag, close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
 const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→' };
@@ -698,6 +735,7 @@ function boot() {
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
   let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
+  let columnPrefs = readColumns(), colDrag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
@@ -715,7 +753,7 @@ function boot() {
   const picker = createHierarchyPicker({
     mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
-    onToggleVisibility: () => { if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
+    onToggleVisibility: () => { applyColumns(); if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
   const help = createShortcutHelp(document.querySelector?.('.wave-controls') || null);
   // Row indexes are valid only while the drawn rows are the pending selection's rows.
@@ -819,9 +857,22 @@ function boot() {
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
+  const splitters = { names: byId('wave-names-splitter'), values: byId('wave-values-splitter') };
+  const setColumn = (col, px) => viewEl.style.setProperty(`--wave-${col}-width`, `${px}px`);
+  // Apply the stored widths, clamped to this view; the stored preference itself is left as the user set it.
+  function applyColumns() {
+    const stored = Object.keys(columnPrefs);
+    if (!stored.length || !viewEl.clientWidth) return;
+    const keep = stored.length === 2 ? null : (columnPrefs.names === undefined ? 'names' : 'values');
+    const fit = fitColumns({ names: columnPrefs.names ?? NAMES_AUTO_MIN, values: columnPrefs.values ?? VALUES_DEFAULT }, viewEl.clientWidth, keep);
+    for (const col of stored) setColumn(col, fit[col]);
+  }
   const tipEl = Object.assign(document.createElement('div'), { id: 'wave-tip', className: 'wave-tip', hidden: true });
   tipEl.setAttribute('role', 'tooltip');
   plotEl.appendChild(tipEl);
+  const bandEl = Object.assign(document.createElement('div'), { id: 'wave-zoom-band', className: 'wave-zoom-band', hidden: true });
+  const readoutEl = Object.assign(document.createElement('div'), { id: 'wave-zoom-readout', className: 'wave-tip wave-zoom-readout', hidden: true });
+  plotEl.appendChild(bandEl); plotEl.appendChild(readoutEl);
   let shown = null;
   const hideTip = () => { tipEl.hidden = true; };
   function fetchCursor(tick) {
@@ -857,6 +908,8 @@ function boot() {
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
+    // The page changed the plot's width itself (wider names, a released splitter): ask for that width once.
+    if (postWidth !== requestedWidth && !windowBusy && !colDrag) fetchWindow(postWidth);
     if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
@@ -866,6 +919,7 @@ function boot() {
     markRows();
     shown = drawing;
     hideTip();
+    if (drag?.interval) showZoom();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   traceCopyEl?.addEventListener('click', () => {
@@ -897,6 +951,8 @@ function boot() {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
+          // A width released while this request ran was deferred: fetch it now (never the failed width again).
+          if (currentWidth() !== requestedWidth && !colDrag) fetchWindow(currentWidth());
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
@@ -911,8 +967,8 @@ function boot() {
     zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
-    // Escape closes the topmost layer only: the help first, then the row selection.
-    escape: () => { if (help.isOpen()) help.close(); else clearRows(); },
+    // Escape closes the topmost layer only: a zoom drag first, then the help, then the row selection.
+    escape: () => { if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else clearRows(); },
     toggleHelp: () => help.toggle(),
   };
   function placeCursor(tick) {
@@ -1008,8 +1064,21 @@ function boot() {
   }
   const endDrag = (pid) => {
     if (canvasEl.hasPointerCapture && canvasEl.hasPointerCapture(pid)) canvasEl.releasePointerCapture(pid);
-    drag = null; delete canvasEl.dataset.dragging;
+    drag = null; delete canvasEl.dataset.dragging; bandEl.hidden = true; readoutEl.hidden = true;
   };
+  // Draws the dragged interval (held in ticks) against the window drawn now, in the ruler's display unit.
+  function showZoom() {
+    const [ws, we, w] = [BigInt(latestWindow.start), BigInt(latestWindow.end), shown.width];
+    const { start, end } = drag.interval, edge = (t) => tickToX(t < ws ? ws : (t > we ? we : t), ws, we, w);
+    const [x0, x1] = [edge(start), edge(end)], bandW = Math.max(1, x1 - x0);
+    const scale = timeScale(latestInfo.time_unit, we - ws), f = (t) => scale.format(t, scale.readout);
+    Object.assign(bandEl.style, { left: `${x0}px`, width: `${bandW}px`, height: `${shown.height}px` });
+    // Measured shown and at the left edge, so its width is neither zero nor squeezed by the right edge.
+    readoutEl.textContent = `${f(start)} – ${f(end)} (length ${f(end - start)})`;
+    readoutEl.style.left = '0px'; readoutEl.hidden = false; bandEl.hidden = false;
+    readoutEl.style.left = `${Math.max(0, Math.min(x0, w - (Number(readoutEl.offsetWidth) || 0)))}px`;
+    readoutEl.style.top = `${shown.headerHeight + 2}px`;
+  }
   const canvasPoint = (e) => {
     const box = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : { left: 0, top: 0 };
     return { x: e.clientX - box.left, y: e.clientY - box.top };
@@ -1033,6 +1102,7 @@ function boot() {
     showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
     populateValues(null);
     picker.start(selection);
+    applyColumns();
     const initialWidth = currentWidth();
     fetch(buildRequests(selection, initialWidth, viewId, null, activeRecordId).infoUrl, { cache: 'no-store' })
       .then((res) => readResponse(res, parseWindowJson))
@@ -1070,22 +1140,35 @@ function boot() {
   canvasEl.addEventListener('pointerleave', hideTip);
   canvasEl.addEventListener('pointerdown', (e) => {
     if (!isReady() || e.button !== 0) return;
-    drag = { pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: currentWidth(), moved: false };
+    const { x, y } = canvasPoint(e), onRuler = y >= shown.markerHeight && y < shown.headerHeight;
+    const zoom = onRuler || e.shiftKey, w = currentWidth();
+    drag = {
+      pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: w, moved: false,
+      mode: zoom ? 'zoom' : 'pan', shift: Boolean(e.shiftKey), interval: null,
+      startTick: zoom ? xToTick(x, latestWindow.start, latestWindow.end, w) : null,
+    };
     if (canvasEl.setPointerCapture) canvasEl.setPointerCapture(e.pointerId);
   });
   window.addEventListener('pointermove', (e) => {
     if (!drag || e.pointerId !== drag.pointerId) return;
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
-    drag.moved = true; canvasEl.dataset.dragging = 'true';
+    drag.moved = true; canvasEl.dataset.dragging = drag.mode === 'zoom' ? 'zoom' : 'true';
     hideTip();
+    if (drag.mode === 'zoom') {
+      const tick = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
+      drag.interval = intervalWindow(drag.startTick, tick, latestInfo.end_tick);
+      showZoom();
+      return;
+    }
     navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
   });
   window.addEventListener('pointerup', (e) => {
     if (!drag || e.pointerId !== drag.pointerId) return;
-    const wasDrag = drag.moved;
+    const [wasDrag, interval, shift] = [drag.moved, drag.interval, drag.shift];
     endDrag(e.pointerId);
-    if (!wasDrag && isReady()) {
+    if (interval) navigateTo(interval);
+    else if (!wasDrag && !shift && isReady()) {
       const raw = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       const maxTick = BigInt(latestInfo.end_tick);
       const before = shownViewKey();
@@ -1094,6 +1177,34 @@ function boot() {
     }
   });
   window.addEventListener('pointercancel', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
+  function finishColumnDrag(pointerId) {
+    if (!colDrag || pointerId !== colDrag.pointerId) return;
+    const { col, width } = colDrag;
+    delete splitters[col].dataset.dragging; delete viewEl.dataset.resizing;
+    colDrag = null;
+    if (width !== undefined) { columnPrefs[col] = width; writeColumns(columnPrefs); }
+    redraw(); // fetches once at the final plot width; the view and its link are unchanged
+  }
+  for (const col of ['names', 'values']) {
+    const handle = splitters[col], other = col === 'names' ? 'values' : 'names';
+    handle.addEventListener('pointerdown', (e) => {
+      if (e.button !== 0 || colDrag) return;
+      e.preventDefault();
+      colDrag = { col, other, pointerId: e.pointerId, startX: e.clientX, startWidth: handle.parentNode.offsetWidth, otherWidth: splitters[other].parentNode.offsetWidth, width: undefined };
+      if (handle.setPointerCapture) handle.setPointerCapture(e.pointerId);
+      handle.dataset.dragging = 'true'; viewEl.dataset.resizing = 'true';
+    });
+    handle.addEventListener('lostpointercapture', (e) => finishColumnDrag(e.pointerId));
+  }
+  window.addEventListener('pointermove', (e) => {
+    if (!colDrag || e.pointerId !== colDrag.pointerId) return;
+    const { col, other } = colDrag;
+    colDrag.width = fitColumns({ [col]: colDrag.startWidth + e.clientX - colDrag.startX, [other]: colDrag.otherWidth }, viewEl.clientWidth, other)[col];
+    setColumn(col, colDrag.width);
+    hideTip(); redraw();
+  });
+  window.addEventListener('pointerup', (e) => finishColumnDrag(e.pointerId));
+  window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
   canvasEl.addEventListener('lostpointercapture', (e) => { if (drag && e.pointerId === drag.pointerId) endDrag(e.pointerId); });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#wave-help, #wave-help-popover')) help.close();
@@ -1101,7 +1212,7 @@ function boot() {
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
-    else if (!e.target.closest('.wave-row-menu, .wave-help, button, input, a, canvas')) clearRows();
+    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-splitter, button, input, a, canvas')) clearRows();
   });
   document.addEventListener('contextmenu', (e) => {
     const label = e.target.closest('.wave-label');
@@ -1129,6 +1240,7 @@ function boot() {
   window.addEventListener('booley-theme-change', () => redraw());
   window.addEventListener('resize', () => {
     if (fatal || !selection) return;
+    applyColumns();
     const nextWidth = currentWidth();
     if (nextWidth !== requestedWidth) fetchWindow(nextWidth);
   });
@@ -1137,7 +1249,7 @@ function boot() {
 if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
-    zoomWindow, panWindow, fitWindow, xToTick, buildDrawing, renderWaveform, readPalette,
+    zoomWindow, panWindow, fitWindow, intervalWindow, xToTick, fitColumns, buildDrawing, renderWaveform, readPalette,
     MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildScopeRequest, buildLinkRequest,
     selectionPayload, toggleSignalInSelection, signalDisplayName, filterLoadedScopes,
   };

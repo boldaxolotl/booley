@@ -189,7 +189,6 @@ def _report_endpoint(flow, invocation, eda_tool):
         report_schema="booley.simulation-report/v3",
         _skip_report_detail_refresh=False,
         _eda_tools={},
-        _pre_run_head=None,
         _automatic_target_notice="",
         _automatic_target_notice_published=False,
         _console_publication_requested=True,

@@ -1377,7 +1377,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         ),
         example="booley flow synth --target synth_soc --baseline main",
     )
-    code_modifying: bool = False
     # ``[flows.synth].timing_report_paths``, latched by ``_run_policy_error``.
     _report_path_count: int | None = None
     # ``[[synth_waivers]]``, latched by ``_run_policy_error``.

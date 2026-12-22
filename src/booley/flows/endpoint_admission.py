@@ -47,7 +47,6 @@ class AdmissionEndpoint(RunRootEndpoint, Protocol):
     endpoint_kind: ClassVar[str]
     uses_resource_history: ClassVar[bool]
     _args: Any
-    _pre_run_head: str | None
 
     @property
     def _selected_target(self) -> str: ...
@@ -57,7 +56,6 @@ class AdmissionEndpoint(RunRootEndpoint, Protocol):
     def _memory_admission_plan(
         self, project: Path | None, requests: Sequence[JobRequest] | None
     ) -> MemoryAdmissionPlan: ...
-    def _get_head_sha(self) -> str | None: ...
 
 
 logger = logging.getLogger(__name__)
@@ -262,7 +260,6 @@ def admission(
         return
     with ExitStack() as held:
         borrowed = _enter_admission(endpoint, held, prepared)
-        endpoint._pre_run_head = endpoint._get_head_sha()
         yield borrowed
 
 

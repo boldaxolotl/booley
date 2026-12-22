@@ -13,14 +13,14 @@ the CLI dispatch layer). Concretely this module holds:
 Consumers:
   - ``booley.bwave.cli`` re-exports these symbols for backward compatibility
     and calls a few of them from its CLI dispatch / marker-resolution code.
+  - ``booley.bwave.gui_view`` and ``booley.bwave.gui_selection`` resolve
+    aliases, Markers, and trace directories through it.
   - ``booley.flows.sim.bwave_registration`` calls ``register_trace`` to register
     a traced simulation run's waveforms into the run's own checkout store.
 
-Cross-module coupling is one-directional at import time: ``bwave`` imports this
-module eagerly; this module imports ``bwave`` only *lazily* (inside functions)
-to reach names that stay in ``bwave`` — the CLI subcommand tables
-(``_V02_SUBCOMMANDS`` / ``_KNOWN_COMMANDS``) and the trace-discovery helpers
-(``find_trace`` / ``_trace_diagnostics``). That keeps both import orders clean.
+This module imports nothing from ``booley.bwave.cli``: the native-binary call
+plumbing and command tables live in ``booley.bwave.native_query``, and the trace
+lookup shared by register, query, and gui lives here.
 
 Store location (issue #3483): every checkout keeps its own sessions, so
 ``@<target>`` and the default session are that checkout's latest traced run.
@@ -40,16 +40,27 @@ import contextlib
 import json
 import os
 import re
+import shutil
 import sys
 import tempfile
+import time
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import NoReturn
+from typing import IO, NoReturn
 
+from booley.bwave import native_query
 from booley.bwave.contract import decode_list_metadata
 from booley.bwave.contract import exit_usage as _exit_usage
-from booley.bwave.waveform_store import ExistingStorePolicy, convert_vcd, inspect_store
+from booley.bwave.waveform_store import (
+    ExistingStorePolicy,
+    conversion_failure_messages,
+    convert_vcd,
+    discover_waveform,
+    inspect_store,
+    waveform_cache_dir,
+)
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import keep_unreadable
 from booley.core.booley_dir import BooleyPaths, create_build_folder
@@ -60,13 +71,15 @@ from booley.core.directories import make_directories
 from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from booley.core.host_shell import quote_arg
 from booley.core.sharing_retry import replace_file, unlink_file, write_file_text
-from booley.core.timefmt import format_age, utc_now_rfc3339
+from booley.core.timefmt import format_age, parse_timestamp, utc_now_rfc3339
 from booley.runtime.project_discovery import session_store_checkout
 
 # ---------------------------------------------------------------------------
 # Session file (named aliases)
 # ---------------------------------------------------------------------------
-_DEFAULT_ALIAS = "_last"
+DEFAULT_ALIAS = "_last"
+# Commands the CLI wrapper owns (or hands to the Waveform Viewer helper): not valid Marker names.
+WRAPPER_COMMANDS = ("register", "markers", "gui")
 # Bounded wait for the registration lock: a held lock is another registration.
 _LOCK_TIMEOUT_S = 5
 # Failures that mean "this directory has no Booley Directory to keep sessions in".
@@ -257,19 +270,19 @@ def _store_lock(store: SessionStore) -> Iterator[None]:
 def _register_trace_locked(trace: Path, alias: str | None, store: SessionStore) -> str:
     """Load-modify-save one registration; the caller holds the store lock."""
     sessions = _sessions_for_update(store)
-    alias = alias or _DEFAULT_ALIAS
+    alias = alias or DEFAULT_ALIAS
     entry = {"trace": store.record(trace), "registered_at": utc_now_rfc3339()}
     # Preserve existing markers
     if alias in sessions and "markers" in sessions[alias]:
         entry["markers"] = sessions[alias]["markers"]
     sessions[alias] = entry
-    if alias != _DEFAULT_ALIAS:
-        if _DEFAULT_ALIAS not in sessions:
-            sessions[_DEFAULT_ALIAS] = entry
+    if alias != DEFAULT_ALIAS:
+        if DEFAULT_ALIAS not in sessions:
+            sessions[DEFAULT_ALIAS] = entry
         else:
             # Update _last trace but keep its own markers
-            sessions[_DEFAULT_ALIAS]["trace"] = entry["trace"]
-            sessions[_DEFAULT_ALIAS]["registered_at"] = entry["registered_at"]
+            sessions[DEFAULT_ALIAS]["trace"] = entry["trace"]
+            sessions[DEFAULT_ALIAS]["registered_at"] = entry["registered_at"]
     if not _save_sessions(sessions, store):
         raise OSError(f"could not write session file {store.path} (PermissionError)")
     return alias
@@ -288,11 +301,9 @@ def _trace_identity(trace: Path) -> str:
     """
     import subprocess
 
-    from booley.bwave import cli as bwave  # lazy: binary resolution lives in bwave
-
     try:
         result = subprocess.run(
-            [*bwave._bwave_cmd(), "list", str(trace), "--format", "json", "--limit", "1"],
+            [*native_query.bwave_cmd(), "list", str(trace), "--format", "json", "--limit", "1"],
             capture_output=True,
             text=True,
             timeout=60,
@@ -401,10 +412,162 @@ def _resolve_raw_vcd(trace: Path, build: bool, diagnostics: str = "") -> Path:
     return out
 
 
+def find_trace(work_dir: Path, *, progress_stream: IO[str] | None = None) -> Path | None:
+    """Find and, when needed, convert a waveform for CLI registration."""
+    stream = sys.stdout if progress_stream is None else progress_stream
+    result = discover_waveform(work_dir, cache_dir=waveform_cache_dir(work_dir))
+    if result.failure_kind == "ambiguous":
+        sys.exit(result.detail)
+    if result.conversion is not None:
+        for event in result.conversion.events:
+            print(f"[bwave] {event}", file=stream)
+        for message in conversion_failure_messages(
+            result.conversion, warning="VCD conversion failed"
+        ):
+            print(message, file=sys.stderr)
+    if result.conversion is not None and result.conversion.success and result.selected:
+        return _publish_discovered_store(work_dir, result.selected)
+    return result.selected
+
+
+def _publish_discovered_store(work_dir: Path, selected: Path) -> Path:
+    """Materialize a converted result for the CLI's legacy registration path."""
+    published = work_dir / "trace.fst"
+    try:
+        if selected.resolve() != published.resolve():
+            shutil.copy2(selected, published)
+        return published
+    except OSError:
+        return selected
+
+
+def _trace_diagnostics(target: Path) -> str:
+    """Return trace manifest/incident diagnostics for a failed registration."""
+    manifest = target / "trace_status.json"
+    if manifest.exists():
+        try:
+            detail = manifest.read_text(errors="replace").strip()
+            if detail:
+                return f"\n\n--- trace_status.json ---\n{detail[-4000:]}"
+        except OSError:
+            pass
+    incident = target / "trace_incident.txt"
+    if incident.exists():
+        try:
+            detail = incident.read_text(errors="replace").strip()
+            if detail:
+                return f"\n\n--- trace_incident.txt ---\n{detail[-4000:]}"
+        except OSError:
+            pass
+    return ""
+
+
+_STRAY_VCDS_SHOWN = 5
+
+
+def _stray_vcd_hint(directory: Path) -> str:
+    """Name top-level VCD dumps discovery skipped (it reads only trace.vcd), or ""."""
+    stray = sorted(p.name for p in directory.glob("*.vcd") if p.is_file())
+    if not stray:
+        return ""
+    more = len(stray) - _STRAY_VCDS_SHOWN
+    names = ", ".join(stray[:_STRAY_VCDS_SHOWN]) + (f" and {more} more" if more > 0 else "")
+    example = quote_arg(str(directory / stray[0]))
+    return (
+        f"\nVCD dumps here that are not named trace.vcd: {names}\n"
+        "Declare the dump in [flows.sim].trace_files and re-run the sim, "
+        "or pass the file directly (a raw VCD needs --build to register):\n"
+        f"  bwave register {example} --as ALIAS --build"
+    )
+
+
+def no_trace_found_message(directory: str | Path, note: str = "") -> str:
+    """The `register DIR` / `gui DIR` error when trace discovery finds nothing."""
+    path = Path(directory)
+    return (
+        f"ERROR: No trace file found in {directory}"
+        + _stray_vcd_hint(path)
+        + note
+        + _trace_diagnostics(path)
+    )
+
+
+def resolve_session_trace(alias: str | None = None) -> str:
+    """Resolve trace path from session alias, or exit with helpful error."""
+    # A bare `@` would fall through to the default session: almost certainly a
+    # typo, so refuse rather than silently resolve `_last`. `None` is the default.
+    if alias == "":
+        sys.exit(
+            "ERROR: Empty alias '@'. Use @ALIAS, or omit the alias "
+            "to use the last registered trace."
+        )
+    store = current_session_store()
+    sessions = _load_sessions(store)
+    key = alias or DEFAULT_ALIAS
+    session = sessions.get(key)
+    if not session:
+        if alias:
+            sys.exit(
+                f"ERROR: No registered alias '@{alias}'.\n"
+                f"Available: {', '.join(f'@{k}' for k in sessions if k != DEFAULT_ALIAS) or '(none)'}"
+            )
+        sys.exit(
+            "ERROR: No trace path given and no registered session.\n"
+            "Either pass a trace path or register one:\n"
+            "  bwave register SIM_DIR --as ALIAS\n"
+            "Or rerun the simulation with tracing; it registers each Target's waveform:\n"
+            "  booley flow sim --target TARGET --trace   (MCP: sim with trace: true)"
+        )
+    # session comes from the on-disk JSON session file (external input): it may
+    # be a non-object or lack the "trace" key if hand-edited or corrupted.
+    trace = session.get("trace") if isinstance(session, dict) else None
+    if not isinstance(trace, str) or not trace:
+        sys.exit(
+            f"ERROR: Session for @{key} is malformed (no trace path).\n"
+            f"Re-register with: bwave register SIM_DIR --as {key}"
+        )
+    # A trace inside the checkout is stored relative to it, so a moved checkout still resolves.
+    trace = str(store.trace_path(trace))
+    if not Path(trace).exists():
+        sys.exit(
+            f"ERROR: Trace for @{key} no longer exists: {trace}\n"
+            f"Re-register with: bwave register SIM_DIR --as {key}"
+        )
+    _warn_if_trace_stale(trace, session.get("registered_at"))
+    return trace
+
+
+def _warn_if_trace_stale(trace: str | Path, registered_at: object = None) -> None:
+    """Warn on stderr if the trace *data* is >24h old.
+
+    Staleness is keyed on the trace file's own mtime, not on when the alias
+    was registered: re-simulating in place refreshes the data (no warning
+    due), while registering an ancient file five minutes ago does not make
+    its data any younger. ``registered_at`` (untrusted session-file JSON) is
+    only the fallback when the file cannot be stat'ed — and either way a
+    broken input silently skips the (non-critical) cosmetic check rather
+    than crashing trace resolution.
+    """
+    age_s: float | None = None
+    try:
+        age_s = max(0.0, time.time() - Path(trace).stat().st_mtime)
+    except (OSError, TypeError):
+        if isinstance(registered_at, str):
+            try:
+                registered = parse_timestamp(registered_at)
+            except ValueError:
+                return
+            age_s = (datetime.now(UTC) - registered).total_seconds()
+    if age_s is not None and age_s > 86400:
+        print(
+            "WARNING: registered trace data is older than 24h -- re-run the sim "
+            "(and re-register) before trusting it",
+            file=sys.stderr,
+        )
+
+
 def cmd_register(args: argparse.Namespace) -> None:
     """Find trace in a sim directory (or register a file directly) under an alias."""
-    from booley.bwave import cli as bwave  # lazy: trace-discovery helpers live in bwave
-
     target = Path(args.sim_dir)
     if target.is_file() and target.suffix in (".fst", ".vcd"):
         # Direct-file registration used to accept anything with the right
@@ -421,21 +584,21 @@ def cmd_register(args: argparse.Namespace) -> None:
                 "A header-only trace.fst is what a Verilator sim traced "
                 "via the auto-generated --main writes — re-run the sim "
                 "with a custom C++ --exe main that drives tracing."
-                + bwave._trace_diagnostics(target.parent)
+                + _trace_diagnostics(target.parent)
             )
         trace = target
         diagnostics = ""
     elif target.is_dir():
-        trace = bwave.find_trace(target)
+        trace = find_trace(target)
         if not trace:
-            sys.exit(bwave._no_trace_found_message(target, _headeronly_store_note(target)))
+            sys.exit(no_trace_found_message(target, _headeronly_store_note(target)))
         # Only read if the search lands on a raw VCD (below) — that means the
         # directory's own VCD→FST conversion failed, and the manifest says why.
         # A header-only .fst find_trace skipped is part of that story too:
         # without it, the refusal diagnoses "raw VCD" when the actual problem
         # is an unqueryable store sitting right next to it.
         diagnostics = (
-            _headeronly_store_note(target) + bwave._trace_diagnostics(target)
+            _headeronly_store_note(target) + _trace_diagnostics(target)
             if trace.suffix == ".vcd"
             else ""
         )
@@ -454,7 +617,7 @@ def cmd_register(args: argparse.Namespace) -> None:
         # Keep the historical contract: a store that cannot be written warns
         # and the command still reports the trace it found.
         print(f"[bwave] WARNING: {exc}", file=sys.stderr)
-        alias = args.alias or _DEFAULT_ALIAS
+        alias = args.alias or DEFAULT_ALIAS
     print(f"@{alias} -> {trace}")
     # Identity + age, so binding the wrong design (or a trace from a sim you
     # already superseded) is visible in the register output instead of being
@@ -515,13 +678,11 @@ def _validate_marker_name(name: str) -> bool:
     whitespace or ':' (it separates the ends of a -t range), no leading dash
     (else they'd parse as a CLI flag downstream), must not be a time token, and
     must not collide with a known subcommand name."""
-    from booley.bwave import cli as bwave  # lazy: CLI subcommand tables live in bwave
-
     if not name or name.isdigit() or is_time_token(name) or ":" in name:
         return False
     if name.startswith("-") or any(c.isspace() for c in name):
         return False
-    return name not in bwave._V02_SUBCOMMANDS and name not in bwave._KNOWN_COMMANDS
+    return name not in native_query.NATIVE_SUBCOMMANDS and name not in WRAPPER_COMMANDS
 
 
 def _marker_name_hint(name: str) -> str:
@@ -658,7 +819,7 @@ def cmd_markers(args: argparse.Namespace) -> None:
     overwrite an alias a registration is adding.
     """
     store = current_session_store()
-    alias = _DEFAULT_ALIAS
+    alias = DEFAULT_ALIAS
     extra = list(args.extra)
     if extra and extra[0].startswith("@"):
         alias = extra.pop(0)[1:]

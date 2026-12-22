@@ -3964,7 +3964,7 @@ def _real_issued_project(
         (project / ".booley" / "config" / "booley.toml").write_bytes(toml.encode("utf-8"))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    image = sandbox_image("sha256:image")
+    image = sandbox_image("sha256:" + "f" * 64)  # an immutable ID, as Docker reports one
     images = {SANDBOX_IMAGE: image, project_image.project_image_name(project): image}
     docker = install_fake_docker(tmp_path / "docker-bin", monkeypatch, {}, images=images)
     docker.networks[sandbox_spec.EGRESS_NETWORK] = {}
@@ -4254,6 +4254,7 @@ def test_runtime_creation_and_resume_admission_parity(
             _assert_resume_refused(project, stamp.image_id, docker, name)
     else:
         _check_wrong_container_id_case(project, stamp.image_id, docker, name)
+    assert len([call for call in docker.calls if call[:2] == ["container", "cp"]]) == 1
 
 
 def _start_as_before_both_clis(

@@ -67,7 +67,7 @@ def _run_suite(
             "_fallback = Path(__file__).parent / 'fallback-bwave'\n"
             "_fallback.write_bytes(b'controlled native fallback')\n"
             "paths._native_bwave_candidates = lambda: [_fallback]\n"
-            "from booley.bwave import cli\n"
+            "from booley.bwave import native_query\n"
         )
     (suite / "conftest.py").write_text(source)
     (suite / "test_sample.py").write_text(
@@ -118,9 +118,9 @@ def test_native_test_fixture_refuses_runtime_fallback(tmp_path: Path, consumer: 
     bodies = {
         "runtime": "from booley.runtime import paths\nassert paths.native_bwave_binary() is None",
         "cached_cli": (
-            "from booley.bwave import cli\n"
+            "from booley.bwave import native_query\n"
             "with pytest.raises(FileNotFoundError, match='native B-Wave debug binary is missing'):\n"
-            "    cli.native_bwave_binary()"
+            "    native_query.native_bwave_binary()"
         ),
         "child_cli": (
             "import os, subprocess, sys\nfrom pathlib import Path\n"

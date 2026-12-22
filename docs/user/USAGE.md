@@ -280,11 +280,15 @@ Inside the Waveform Viewer:
 - **Shortcuts:** press `?` or click **?** in the header to list the viewer's
   keys and mouse gestures.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
-  `-`, `0`, and `f` keys.
+  `-`, `0`, and `f` keys. To zoom to a time interval, drag across the time
+  ruler, or hold `Shift` and drag across the waveform; `Escape` cancels the
+  drag.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
+- **Resize columns:** drag the borders between the signal names, the Value
+  column, and the waveform. The viewer remembers the widths in this browser.
 - **Add or remove signals:** click a signal in the **Signals** panel.
 - **Share the view:** after any zoom, pan, cursor, or signal change, **View
   changed** in the header opens the view as it is now; the copy button beside
@@ -340,7 +344,10 @@ main checkout.
 
 Deleting the last thread that uses a worktree in Booley UI deletes the
 worktree. To remove one made with Git, run `git worktree remove <worktree>`
-from the main checkout or another worktree.
+from the main checkout or another worktree. On Linux and macOS, run
+`chmod -R u+w <worktree>` first if the worktree holds a build a Simulation
+Record kept: that build is read-only, and the removal stops halfway with
+"Permission denied".
 
 Nothing copies anything out first. Deleting a worktree deletes the Flow reports
 and build trees kept in it, and uncommitted edits in its Booley Directory. Its

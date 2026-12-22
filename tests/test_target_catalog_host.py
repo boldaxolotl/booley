@@ -7,8 +7,8 @@ from pathlib import Path
 
 import pytest
 
+from booley.audit.diagnostic_results import Severity
 from booley.fusesoc import core_discovery
-from booley.harness import doctor
 from booley.targets.catalog import TargetCatalog
 from tests.conftest import require_symlinks, symlink_or_skip
 
@@ -88,11 +88,12 @@ def test_catalog_restores_tb_tags_across_symlinks(
     assert inspection.inputs[1].tags == (("other", "tb") if strip_tags else ("tb",))
     assert inspection.inputs[1].attributes["copyto"] == "copied/tb.sv"
     assert all(item.file_type == "systemVerilogSource" for item in inspection.inputs)
-    passed, failed = [], []
-    # private: Doctor runs this check only inside a whole run_doctor_result, whose
-    # host checks need the Doctor tests' environment patches (tests/harness).
-    doctor._check_sim_target_tb_staging(  # pyright: ignore[reportPrivateUsage]
-        "sim_dut", inspection.sources, passed.append, lambda *args: failed.append(args)
+    # Imported here so a missing owner fails the test body, not collection.
+    from booley.flows.sim import setup_inspection
+
+    report = setup_inspection.inspect_sim_target_setup(
+        setup_inspection.SimTargetSetupRequest(root, (catalog.select("sim_dut"),))
     )
-    assert passed == ["sim Target 'sim_dut' TB fileset tagged"]
-    assert failed == []
+    assert [(finding.severity, finding.message) for finding in report.findings] == [
+        (Severity.PASS, "sim Target 'sim_dut' TB fileset tagged")
+    ]

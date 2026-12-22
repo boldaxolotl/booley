@@ -19,7 +19,8 @@ The module definition is stable.
   and FPGA Flows. Waivers are a list in `booley.toml`, approved by merging.
 - **Each Flow judges its own design.** The synth Flow judges the RTL as
   written: a structure that optimization later removes still counts. The FPGA
-  Flow judges what Vivado builds.
+  Flow judges what its EDA tools build: Vivado, or Yosys for `nextpnr`
+  ([ADR 0115](0115-run-the-fpga-flow-on-yosys-and-nextpnr.md)).
 - **The synth Flow** checks the elaborated design before optimization. It
   looks for loops on the flattened design and traces each loop's cells back to
   the module instance they came from.

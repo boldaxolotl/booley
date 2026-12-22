@@ -11,7 +11,7 @@ from time import monotonic
 
 import pytest
 
-from booley.bwave import cli
+from booley.bwave import sessions
 from booley.bwave import waveform_store as stores
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
@@ -649,7 +649,7 @@ def test_cli_find_trace_converts_and_publishes(
     if outcome == "copy-fails":
         monkeypatch.setattr(shutil, "copy2", _fail_copy)
 
-    found = cli.find_trace(work)
+    found = sessions.find_trace(work)
 
     if outcome == "copy-fails":  # the cached store, in its bucket under the temporary directory
         cache_root = (tmp_path / "session-tmp" / "bwave").resolve()
