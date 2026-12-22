@@ -1356,7 +1356,9 @@ def test_gui_view_refuses_append_lone_time_or_cursor_and_outside_project(
     with pytest.raises(SystemExit) as append_exc:
         bwave.main()
     assert append_exc.value.code == 2
-    assert "unrecognized arguments: --append" in capsys.readouterr().err
+    append_err = capsys.readouterr().err
+    assert "unrecognized arguments: --append" in append_err
+    assert bwave._build_parser().format_usage().replace("usage: ", "", 1) in append_err
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
     trace = _make_trace(proj)

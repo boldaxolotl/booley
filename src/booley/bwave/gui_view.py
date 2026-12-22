@@ -19,6 +19,7 @@ from booley.bwave import gui_selection, native_query, view_records, view_url, wa
 from booley.bwave.contract import exit_usage
 from booley.bwave.sessions import (
     DEFAULT_ALIAS,
+    WRAPPER_COMMANDS,
     alias_markers,
     find_trace,
     is_time_token,
@@ -353,7 +354,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 # The wrapper's top-level usage, kept while the wrapper exists (#7860 removes it): a `gui`
 # argument the `gui` parser does not recognize is reported the way the wrapper's parser did.
-_WRAPPER_USAGE = "%(prog)s [-h] [--version] {register,markers,gui,query} ..."
+_WRAPPER_USAGE = f"%(prog)s [-h] [--version] {{{','.join((*WRAPPER_COMMANDS, 'query'))}}} ..."
 
 
 def cmd_gui(args: argparse.Namespace) -> None:

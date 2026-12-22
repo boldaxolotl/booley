@@ -279,7 +279,7 @@ def test_native_open_ended_range_includes_tail_clock_events(
 ) -> None:
     from booley.bwave import gui_selection, native_query, sessions
 
-    # Private: `_TickResolver` converts the `--time` viewport of scoped `bwave gui`, which
+    # Private: `gui_selection.TickResolver` converts the `--time` viewport of scoped `bwave gui`, which
     # #4757 replaces; no public entry stops before the viewer bridge. `_load_sessions` is
     # stubbed so the resolver takes no Markers from the host's session file.
     monkeypatch.setattr(sessions, "_load_sessions", lambda *_args: {})
