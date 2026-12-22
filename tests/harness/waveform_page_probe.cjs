@@ -122,7 +122,13 @@ function makeEl(tag, hidden, id = '') {
     tagName: String(tag || 'DIV').toUpperCase(),
     hidden: Boolean(hidden), disabled: false, textContent: '', className: '', title: '',
     value: '', href: '', type: '', placeholder: '', parentNode: null,
-    style: {}, dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
+    style: {
+      vars: {},
+      setProperty(k, v) { this.vars[k] = String(v); if (el.onStyleVar) el.onStyleVar(); },
+      getPropertyValue(k) { return this.vars[k] || ''; },
+      removeProperty(k) { delete this.vars[k]; },
+    },
+    dataset: {}, attributes: {}, children: [], clientWidth: 0, width: 0, height: 0, offsetWidth: 0, offsetHeight: 0,
     get id() { return elId; },
     set id(v) { elId = String(v || ''); if (elId) els[elId] = el; },
     setAttribute(k, v) { el.attributes[k] = String(v); if (k === 'id') el.id = v; },
@@ -161,6 +167,7 @@ const staticIds = new Set([
   'wave-zoom-in', 'wave-zoom-out', 'wave-fit', 'wave-status',
   'wave-error', 'wave-notice', 'wave-view', 'wave-corner',
   'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas',
+  'wave-names-splitter', 'wave-values-splitter',
 ]);
 const hiddenDefaults = new Set(['wave-header', 'wave-error', 'wave-notice']);
 const disabledDefaults = new Set(['wave-zoom-in', 'wave-zoom-out', 'wave-fit']);
@@ -183,6 +190,27 @@ for (const id of ['wave-range', 'wave-cursor']) byId('wave-view').appendChild(by
 byId('wave-header').appendChild(controlsEl);
 const plot = byId('wave-plot');
 plot.clientWidth = scenario.width || 600;
+// The names and Value panes hold their splitters, as in waveform.html.
+const panes = {};
+for (const col of ['names', 'values']) {
+  panes[col] = makeEl('div', false);
+  panes[col].className = col === 'names' ? 'wave-labels' : 'wave-values';
+  panes[col].appendChild(byId(`wave-${col}-splitter`));
+  byId('wave-view').appendChild(panes[col]);
+}
+if (scenario.layout) {
+  // One-line grid model: a pane is its CSS variable (else its default); the plot gets the rest.
+  const view = byId('wave-view');
+  view.clientWidth = scenario.layout.view;
+  const width = (col, dflt) => parseFloat(view.style.getPropertyValue(`--wave-${col}-width`)) || dflt;
+  const relayout = () => {
+    panes.names.offsetWidth = width('names', scenario.layout.names);
+    panes.values.offsetWidth = width('values', 128);
+    plot.clientWidth = view.clientWidth - panes.names.offsetWidth - panes.values.offsetWidth;
+  };
+  relayout();
+  view.onStyleVar = relayout;
+}
 if (scenario.shrinkPlotOnValues !== undefined) {
   const valuesNode = byId('wave-values');
   const origReplace = valuesNode.replaceChildren;
@@ -283,7 +311,14 @@ const mediaQuery = {
   get matches() { return theme === 'dark'; },
   addEventListener: (t, fn) => { if (t === 'change') mediaListeners.push(fn); },
 };
+const STORE_KEY = 'booley-waveform-columns';
+const store = new Map();
+if (scenario.storage && scenario.storage !== 'throws') store.set(STORE_KEY, JSON.stringify(scenario.storage));
+const blocked = () => { throw new Error('storage blocked'); };
 const winObj = {
+  localStorage: scenario.storage === 'throws'
+    ? { getItem: blocked, setItem: blocked }
+    : { getItem: (k) => (store.has(k) ? store.get(k) : null), setItem: (k, v) => { store.set(k, String(v)); } },
   innerWidth: 1280,
   devicePixelRatio: scenario.dpr || 2,
   innerHeight: scenario.innerHeight || 800,
@@ -395,6 +430,8 @@ const snap = () => ({
   linkStatus: els['wave-link-status'] ? els['wave-link-status'].textContent : '',
   linkCopyDisabled: els['wave-link-copy'] ? Boolean(els['wave-link-copy'].disabled) : true,
   copied: [...copied],
+  columns: { names: byId('wave-view').style.getPropertyValue('--wave-names-width'), values: byId('wave-view').style.getPropertyValue('--wave-values-width') },
+  storage: store.has(STORE_KEY) ? JSON.parse(store.get(STORE_KEY)) : null,
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
 });
 
@@ -451,6 +488,12 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
         emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.splitter !== undefined) {
+      byId(s.splitter.id)._emit('pointerdown', { button: 0, pointerId: 1, clientX: 0, preventDefault() {} });
+      for (const x of s.splitter.moves) emitWin('pointermove', { pointerId: 1, clientX: x });
+      if (s.splitter.release !== false) emitWin('pointerup', { pointerId: 1, clientX: 0 });
+    } else if (s.splitterUp !== undefined) {
+      emitWin('pointerup', { pointerId: 1, clientX: 0 });
     } else if (s.key !== undefined) {
       emitWin('keydown', {
         key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
