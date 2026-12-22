@@ -280,7 +280,9 @@ Inside the Waveform Viewer:
 - **Shortcuts:** press `?` or click **?** in the header to list the viewer's
   keys and mouse gestures.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
-  `-`, `0`, and `f` keys.
+  `-`, `0`, and `f` keys. To zoom to a time interval, drag across the time
+  ruler, or hold `Shift` and drag across the waveform; `Escape` cancels the
+  drag.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
