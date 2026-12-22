@@ -1,12 +1,14 @@
 # Booley: Synth Waiver structural trace, run after synth_design (ADR 0109).
 set booley_top [get_property TOP [current_design]]
 array set booley_module {}
+array set booley_parent {}
 foreach booley_cell [get_cells -quiet -hierarchical -filter {IS_PRIMITIVE == 0}] {
     set booley_name [get_property ORIG_REF_NAME $booley_cell]
     if {$booley_name eq ""} {
         set booley_name [get_property REF_NAME $booley_cell]
     }
     set booley_module([get_property NAME $booley_cell]) $booley_name
+    set booley_parent([get_property NAME $booley_cell]) [get_property PARENT $booley_cell]
 }
 proc booley_owner {cell} {
     global booley_top booley_module
@@ -20,6 +22,11 @@ proc booley_owner {cell} {
     return [list $parent ""]
 }
 set booley_out [open booley_structural_findings.txt w]
+puts $booley_out [join [list BOOLEY_STRUCTURAL scope "" "" $booley_top] "\t"]
+foreach booley_name [lsort [array names booley_module]] {
+    set booley_row [list BOOLEY_STRUCTURAL scope $booley_name $booley_parent($booley_name)]
+    puts $booley_out [join [concat $booley_row [list $booley_module($booley_name)]] "\t"]
+}
 foreach booley_cell [get_cells -quiet -hierarchical -filter {PRIMITIVE_SUBGROUP == LATCH}] {
     set booley_row [list BOOLEY_STRUCTURAL latch [get_property NAME $booley_cell]]
     puts $booley_out [join [concat $booley_row [booley_owner $booley_cell]] "\t"]
