@@ -90,7 +90,8 @@ def yosys_identity() -> tuple[tuple[str, str], ...] | None:
     if identity is None or found is None:
         return None
     binary_dir = Path(found).resolve().parent
-    # ``-s`` skips ABC's startup files, as Yosys's own call does.
+    # ``-s`` keeps a user ``.abc.rc`` out of this probe; Yosys's ``read_lib`` call reads
+    # startup files, which ``_abc_file_reason`` declines on.
     abc = openroad_reuse.tool_identity(str(binary_dir / "yosys-abc"), "-s", "-c", "quit")
     share = _share_record(binary_dir)
     if abc is None or share is None:
