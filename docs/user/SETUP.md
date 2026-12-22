@@ -220,6 +220,37 @@ you'd rather write it by hand.
 Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
 
+### Inspecting the repository (`booley setup scan`)
+
+`booley setup scan` reads a Git repository's files read-only, writes nothing,
+and prints Project Setup candidates with their file and line evidence as JSON.
+It reads only tracked or untracked non-ignored files outside `.booley/`, skips
+symlinks, and records files over 1 MiB or unreadable under `skipped`.
+
+Run it from inside the repository, on the host or in the Sandbox, before or
+after `booley init`:
+
+```bash
+booley setup scan
+```
+
+It opens filelists (`.f`, `.vc`, `.flist`), Makefiles and build or flow
+scripts, `.core` files, Verilog and SystemVerilog sources, Python dependency
+files (`*requirements*.txt` and `pyproject.toml`), and `.gitmodules`, and
+reports:
+
+- `cores` (with targets and filesets) and `unreadable_cores`
+- `filelists` and `include_dirs`
+- `hdl_sources` counts by file extension
+- `eda_tools`, `native_synthesis`, and `toplevels`
+- `testbenches` (`cocotb`, `pytest`, or `hdl`), `sentinels`, `python_requirements`, `submodules`, and `firmware`
+- `skipped` files that could not be read or exceeded the size limit
+
+Run `booley setup scan` when you want to preview what setup sees in an existing
+RTL repository or check its build layout after files change. The `booley-setup`
+skill uses it during Step 0 (`Plan`) on the host to gather repository evidence
+before drafting `.booley/common/SETUP-PLAN.md`.
+
 ### A new IP: greenfield mode
 
 After `booley init`, run `/booley-setup new` on the host, in your Claude

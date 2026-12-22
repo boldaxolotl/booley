@@ -29,6 +29,7 @@ requires the Sandbox.
 | `booley help` | either | Show top-level help, same as `booley --help` |
 | `booley init` | either | Initialize the Project; scaffold, reseed, and image work are host-only |
 | `booley resources` | either | Show measured peak memory and run time per Target and Job phase |
+| `booley setup` | either | Inspect a Git repository for Project Setup (`booley setup scan`) |
 | `booley targets` | either | List or filter Targets; full detail resolution requires the Sandbox |
 
 #### Host-only commands

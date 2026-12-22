@@ -27,6 +27,7 @@ in the wrong place stops and prints how to run it in the right one.
 | [`booley help`](#booley-help) | Host or Sandbox | Show top-level help and exit (same as --help) |
 | [`booley init`](#booley-init) | Host or Sandbox | Set up a Booley project (in a Sandbox: Project files only) |
 | [`booley resources`](#booley-resources) | Host or Sandbox | Show measured peak memory and run time per Target and Job phase |
+| [`booley setup`](#booley-setup) | Host or Sandbox | Inspect a repository for Project Setup |
 | [`booley targets`](#booley-targets) | Host or Sandbox | List or filter .core Targets; full detail resolution requires the Sandbox |
 | [`booley auth`](#booley-auth) | Host | Store an API key for Codex or report agent auth status |
 | [`booley bootstrap`](#booley-bootstrap) | Host | Prepare reusable Booley host resources |
@@ -132,14 +133,17 @@ booley cheat                      # list the cheatsheet sections
 booley cheat --all                # the whole cheatsheet
 booley cheat --metrics            # the measuring rules, then each Target's metrics as metrics.toml text (needs a Project)
 booley coverage uncovered <coverage.json>   # uncovered points of a coverage run
+booley setup scan                 # print Project Setup candidates from this Git repository as JSON
 booley targets                    # list Targets
 booley targets <name>             # one Target in detail (Sandbox)
 booley resources                  # peak memory and run time per Target and Job phase
 ```
 
 Targets are explained in [TARGETS.md](TARGETS.md), resource history in
-[Job resource history](CONFIG.md#job-resource-history), and the coverage
-listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
+[Job resource history](CONFIG.md#job-resource-history), repository scanning in
+[Inspecting the repository](SETUP.md#inspecting-the-repository-booley-setup-scan),
+and the coverage listing in
+[Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 
 ### Projects on this machine · host
 
@@ -194,9 +198,9 @@ booley session -C ../other status
 
 Give it once, before or after the command name. Every command that works on a
 Project accepts it except `coverage` (run `coverage uncovered --waiver-entries`
-from inside the Project Root) and `worktree prepare` (pass the path
-positionally); `bootstrap`, `projects`, and `eda` don't, because they work on
-the whole machine. The directory must exist; only `booley init` accepts one
+from inside the Project Root), `setup` (run `booley setup scan` from inside
+the Git repository), and `worktree prepare` (pass the path positionally);
+`bootstrap`, `projects`, and `eda` don't, because they work on the whole machine. The directory must exist; only `booley init` accepts one
 that Booley hasn't set up yet.
 
 ## Options
@@ -450,6 +454,14 @@ Show top-level help and exit (same as --help)
 | Option | Description |
 |---|---|
 | `--json` | Machine-readable statistics |
+
+### `booley setup`
+
+Inspect a repository for Project Setup
+
+### `booley setup scan`
+
+Print Project Setup candidates from this Git repository's files as JSON
 
 ### `booley targets`
 

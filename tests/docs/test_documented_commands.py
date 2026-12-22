@@ -191,6 +191,7 @@ CLASSIFIED=$(python -m booley.specialists.coverage_analyst --help)
         "booley cleanup preview",
         "booley upgrade status",
         "booley session status",
+        "booley setup scan",
     ],
 )
 def test_registered_documented_commands_pass(command: str) -> None:
