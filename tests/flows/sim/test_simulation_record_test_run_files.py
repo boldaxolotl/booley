@@ -407,7 +407,7 @@ def test_non_passing_run_without_a_log_renders_without_a_log_line(tmp_path: Path
 
 
 def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
-    """The outcome of the record under *tmp_path*, as checkpoint acceptance facts carry it."""
+    """The parts of the outcome of the record under *tmp_path* that name its files."""
     target_root = _target_directory(tmp_path)
     simulation = json.loads((target_root / "simulation.json").read_text("utf-8"))
     consumed = [
@@ -423,8 +423,16 @@ def _simulation_record_stand_in(tmp_path: Path) -> SimpleNamespace:
     ]
     return SimpleNamespace(
         target_root=target_root,
-        observations=tuple({"work_item_id": item["work_item_id"]} for item in consumed),
-        acceptance_facts=SimpleNamespace(document={"consumed_results": consumed}),
+        observations=tuple(
+            SimpleNamespace(work_item_id=item["work_item_id"]) for item in consumed
+        ),
+        consumed_results=consumed,
+    )
+
+
+def _files_of(outcome: SimpleNamespace) -> tuple[TestRunFiles, ...]:
+    return simulation_record_test_run_files(
+        outcome.target_root, outcome.observations, outcome.consumed_results
     )
 
 
@@ -441,95 +449,65 @@ def test_paths_name_the_attempt_the_simulation_record_accepted(
     first.rename(accepted)
     first.joinpath("evidence").mkdir(parents=True)
     first.joinpath("evidence", "0001-run.log").write_bytes(b"interrupted attempt")
-    entry = outcome.acceptance_facts.document["consumed_results"][0]
-    entry["attempt_ordinal"] = 2
+    outcome.consumed_results[0]["attempt_ordinal"] = 2
 
-    (files,) = simulation_record_test_run_files(outcome)  # type: ignore[arg-type]
+    (files,) = _files_of(outcome)
     assert files.log is not None and files.log.parents[1] == accepted
     assert files.trace is not None and files.trace.parents[1] == accepted
     assert files.trace_warnings == (_CUT,)
+
+
+def _consumed(outcome: SimpleNamespace, **members: object) -> SimpleNamespace:
+    """*outcome* whose one consumed result has *members* replaced."""
+    return SimpleNamespace(
+        target_root=outcome.target_root,
+        observations=outcome.observations,
+        consumed_results=[dict(outcome.consumed_results[0], **members)],
+    )
 
 
 def _stranger(outcome: SimpleNamespace) -> SimpleNamespace:
     """No consumed result for the observation's work item."""
     return SimpleNamespace(
         target_root=outcome.target_root,
-        observations=({"work_item_id": "item:0099:0000000000000000"},),
-        acceptance_facts=outcome.acceptance_facts,
-    )
-
-
-def _without_acceptance_facts(outcome: SimpleNamespace) -> SimpleNamespace:
-    return SimpleNamespace(target_root=outcome.target_root, observations=outcome.observations)
-
-
-def _without_target_root(outcome: SimpleNamespace) -> SimpleNamespace:
-    return SimpleNamespace(
-        target_root=None,
-        observations=outcome.observations,
-        acceptance_facts=outcome.acceptance_facts,
+        observations=(SimpleNamespace(work_item_id="item:0099:0000000000000000"),),
+        consumed_results=outcome.consumed_results,
     )
 
 
 def _unhashable_work_item_id(outcome: SimpleNamespace) -> SimpleNamespace:
-    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], work_item_id=["bad"])
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=({"work_item_id": ["bad"]},),
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
-    )
+    return _consumed(outcome, work_item_id=["bad"])
 
 
 def _bad_work_item_id(outcome: SimpleNamespace) -> SimpleNamespace:
-    entry = dict(
-        outcome.acceptance_facts.document["consumed_results"][0], work_item_id="../escape"
-    )
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=({"work_item_id": "../escape"},),
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
-    )
+    damaged = _consumed(outcome, work_item_id="../escape")
+    damaged.observations = (SimpleNamespace(work_item_id="../escape"),)
+    return damaged
 
 
 def _bad_attempt_id(outcome: SimpleNamespace) -> SimpleNamespace:
-    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], attempt_id="../escape")
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=outcome.observations,
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
-    )
+    return _consumed(outcome, attempt_id="../escape")
 
 
 def _bool_attempt_ordinal(outcome: SimpleNamespace) -> SimpleNamespace:
-    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], attempt_ordinal=True)
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=outcome.observations,
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
-    )
+    return _consumed(outcome, attempt_ordinal=True)
 
 
 def _wrong_shape(outcome: SimpleNamespace) -> SimpleNamespace:
-    entry = dict(outcome.acceptance_facts.document["consumed_results"][0], evidence=[{}])
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=outcome.observations,
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
-    )
+    return _consumed(outcome, evidence=[{}])
 
 
 def _escaping_reference(outcome: SimpleNamespace) -> SimpleNamespace:
     """The live log reference climbs out of its attempt to a file that exists."""
-    entry = dict(outcome.acceptance_facts.document["consumed_results"][0])
-    entry["evidence"] = [
-        dict(ref, path="../../../../../simulation.json") if ref["kind"] == "live_run_log" else ref
-        for ref in entry["evidence"]
-    ]
     assert (outcome.target_root / "simulation.json").is_file()
-    return SimpleNamespace(
-        target_root=outcome.target_root,
-        observations=outcome.observations,
-        acceptance_facts=SimpleNamespace(document={"consumed_results": [entry]}),
+    return _consumed(
+        outcome,
+        evidence=[
+            dict(ref, path="../../../../../simulation.json")
+            if ref["kind"] == "live_run_log"
+            else ref
+            for ref in outcome.consumed_results[0]["evidence"]
+        ],
     )
 
 
@@ -537,8 +515,6 @@ def _escaping_reference(outcome: SimpleNamespace) -> SimpleNamespace:
     "damage",
     [
         _stranger,
-        _without_acceptance_facts,
-        _without_target_root,
         _unhashable_work_item_id,
         _bad_work_item_id,
         _bad_attempt_id,
@@ -553,9 +529,7 @@ def test_lookup_yields_no_files_for_unreadable_or_missing_records(
     _run(tmp_path, monkeypatch, ["bad"], failing=("bad",))
     outcome = _simulation_record_stand_in(tmp_path)
 
-    assert simulation_record_test_run_files(damage(outcome)) == (  # type: ignore[arg-type]
-        TestRunFiles(None, None),
-    )
+    assert _files_of(damage(outcome)) == (TestRunFiles(None, None),)
 
 
 def test_path_lines_are_capped(tmp_path: Path):

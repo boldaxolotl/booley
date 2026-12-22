@@ -16,7 +16,8 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from booley.bwave.sessions import register_trace, session_store
-from booley.flows.sim.record import SimulationRecordOutcome, SimulationRecordOutcomeView
+from booley.flows.sim.record import SimulationRecordOutcome
+from booley.flows.sim.record.test_run_files import simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import (
     simulation_record_test_run_files_by_row,
     simulation_record_test_run_rows,
@@ -36,18 +37,21 @@ def session_traces(outcomes: Sequence[SimulationRecordOutcome]) -> list[tuple[st
     """
     chosen: list[tuple[str, Path]] = []
     for outcome in outcomes:
-        rows = simulation_record_test_run_rows(outcome)
+        files = simulation_record_test_run_files(
+            outcome.target_root, outcome.observations, outcome.consumed_results
+        )
+        rows = simulation_record_test_run_rows(outcome.manifest, outcome.observations)
+        by_row = simulation_record_test_run_files_by_row(
+            outcome.manifest, outcome.observations, files
+        )
         traces = [
-            (row["grade"], files.trace)
-            for row, files in zip(
-                rows, simulation_record_test_run_files_by_row(outcome), strict=True
-            )
-            if files.trace is not None
+            (row["grade"], found.trace)
+            for row, found in zip(rows, by_row, strict=True)
+            if found.trace is not None
         ]
         failing = [trace for grade, trace in traces if grade != _PASS_GRADE]
         if traces:
-            view = SimulationRecordOutcomeView(outcome)
-            chosen.append((view.target.name, (failing or [t for _, t in traces])[-1]))
+            chosen.append((outcome.target.name, (failing or [t for _, t in traces])[-1]))
     return chosen
 
 

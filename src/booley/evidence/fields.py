@@ -8,7 +8,3 @@ BASELINE_RECIPE_FINGERPRINT_DETAIL = "_baseline_recipe_fingerprint"
 BASELINE_RECIPE_SNAPSHOT_DETAIL = "_baseline_recipe_snapshot"
 BASELINE_REF_PARAM = "_baseline_ref"
 BASELINE_REF_DETAIL = "_baseline_ref"
-
-# Simulation acceptance facts schema. v2 names the Test Run of every observation
-# and of every baseline Cycle Count observation (ADR 0072).
-ACCEPTANCE_FACTS_SCHEMA_V2 = "booley.simulation-acceptance-facts/v2"
