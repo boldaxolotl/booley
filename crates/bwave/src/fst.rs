@@ -1015,7 +1015,7 @@ impl VcdIdLookup {
 /// small traces stay single-section, which keeps windowed reads cheap.
 const FST_FLUSH_THRESHOLD: usize = 256 << 20;
 /// Header version suffix of stores whose later sections list only ticks after
-/// their start, which upstream `fst-reader` needs to read their frames.
+/// their start, which `fst-reader` needs to read their frames.
 const UPSTREAM_SECTIONS_MARKER: &str = "upstream-sections";
 const SERIAL_VCD_CHUNK_TARGET: usize = 4 << 20;
 pub const PARALLEL_VCD_CHUNK_TARGET: usize = 4 << 20;
