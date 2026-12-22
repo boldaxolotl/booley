@@ -343,12 +343,15 @@ def _write(root: Path, files: dict[str, str]) -> None:
         target.write_bytes(text.encode())
 
 
-def _enabled_repository(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, feature_flags, files: dict[str, str | None]
+def _project_repository(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, files: dict[str, str | None]
 ) -> Path:
+    """A repository holding a Project whose booley.toml has no ``[features]`` table."""
     repo = repository(tmp_path / "repo")
     commit_files(repo, files)
-    feature_flags.enable(repo / ".booley", "setup-command")
+    config = repo / ".booley" / "config" / "booley.toml"
+    config.parent.mkdir(parents=True)
+    config.write_bytes(b'[project]\nname = "unit"\n')
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(repo)
     return repo
@@ -371,38 +374,21 @@ def _snapshot(root: Path) -> dict[str, bytes]:
     }
 
 
-def test_setup_scan_exists_only_while_its_flag_is_on(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+def test_help_lists_setup_without_a_features_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = repository(tmp_path / "repo")
-    commit_files(repo, _MAKEFILE_SV)
-    monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    monkeypatch.chdir(repo)
+    _project_repository(tmp_path, monkeypatch, _MAKEFILE_SV)
 
-    assert run_booley(monkeypatch, "setup", "scan") == 2
-    assert "invalid choice: 'setup'" in capsys.readouterr().err
-    assert run_booley(monkeypatch, "--help") == 0
-    assert not re.search(r"^  setup\s", capsys.readouterr().out, re.M)
-
-    feature_flags.enable(repo / ".booley", "setup-command")
-    assert _scan(monkeypatch, capsys)
     assert run_booley(monkeypatch, "--help") == 0
     assert re.search(r"^  setup\s", capsys.readouterr().out, re.M)
 
 
 @pytest.mark.parametrize("case", list(_CASES))
 def test_setup_scan_reports_candidates_with_evidence(
-    case: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    case: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     files, expected = _CASES[case]
-    repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, files)
+    repo = _project_repository(tmp_path, monkeypatch, files)
     _write(repo, _UNCOMMITTED[case])
     if case == "submodules-firmware":
         # A gitlink, as Git records a submodule that is not checked out.
@@ -419,10 +405,7 @@ def test_setup_scan_reports_candidates_with_evidence(
 
 
 def test_setup_scan_reads_inherited_and_malformed_content(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     files: dict[str, str | None] = {
         "inherit.core": (
@@ -437,7 +420,7 @@ def test_setup_scan_reads_inherited_and_malformed_content(
         "Makefile": "TOPLEVEL ?= $(DUT) # default\nx:\n\tvcs +incdir+a+b -top\n",
         "old.f": "# only options\n-sverilog\n",
     }
-    repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, files)
+    repo = _project_repository(tmp_path, monkeypatch, files)
     (repo / "latin.sh").write_bytes(b"# caf\xe9\nverilator --top=dut\n")
     (repo / "gone.mk").write_bytes(b"yosys\n")
     git(repo, "add", "gone.mk")
@@ -467,12 +450,9 @@ def test_setup_scan_reads_inherited_and_malformed_content(
 
 
 def test_setup_scan_lists_an_unreadable_file_as_skipped(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, {"a.mk": "yosys\n"})
+    repo = _project_repository(tmp_path, monkeypatch, {"a.mk": "yosys\n"})
     (repo / "a.mk").chmod(0)
     try:
         (repo / "a.mk").read_bytes()
@@ -488,13 +468,10 @@ def test_setup_scan_lists_an_unreadable_file_as_skipped(
 
 
 def test_setup_scan_survives_files_changing_while_it_reads(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     files: dict[str, str | None] = {"gone.mk": "yosys\n", "grown.mk": "yosys\n"}
-    _enabled_repository(tmp_path, monkeypatch, feature_flags, files)
+    _project_repository(tmp_path, monkeypatch, files)
     real_open = Path.open
 
     def changing_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
@@ -514,12 +491,9 @@ def test_setup_scan_survives_files_changing_while_it_reads(
 
 
 def test_setup_scan_does_not_follow_symlinks(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, {"keep": ""})
+    repo = _project_repository(tmp_path, monkeypatch, {"keep": ""})
     outside = tmp_path / "outside.mk"
     outside.write_bytes(b"yosys\n")
     try:
@@ -531,12 +505,9 @@ def test_setup_scan_does_not_follow_symlinks(
 
 
 def test_setup_scan_reports_a_repository_git_cannot_list(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    repo = _enabled_repository(tmp_path, monkeypatch, feature_flags, {"a.mk": "yosys\n"})
+    repo = _project_repository(tmp_path, monkeypatch, {"a.mk": "yosys\n"})
     (repo / ".git" / "index").write_bytes(b"not an index")
     capsys.readouterr()
 
@@ -547,12 +518,8 @@ def test_setup_scan_reports_a_repository_git_cannot_list(
 
 
 def test_setup_scan_outside_a_git_repository_fails_clearly(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    feature_flags,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    feature_flags.enable(tmp_path / ".booley", "setup-command")
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
     monkeypatch.chdir(tmp_path)
 
