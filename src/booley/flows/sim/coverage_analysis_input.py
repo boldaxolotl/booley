@@ -21,12 +21,7 @@ from booley.flows.sim.coverage_reference_owner import (
     AuthenticatedCoverageOwner,
     authenticate_coverage_record_owner,
 )
-from booley.flows.sim.record import (
-    SimulationProjection,
-    SimulationRecordManifestView,
-    decode_simulation_projection,
-    resolve_artifact_reference,
-)
+from booley.flows.sim.record import decode_simulation_projection, resolve_artifact_reference
 from booley.flows.sim.record_reports import report_link_ancestor, target_report_directory
 
 if TYPE_CHECKING:
@@ -99,7 +94,7 @@ def _safe_path(path: Path) -> None:
         raise CoverageAnalysisError(f"Expected a retained regular file: {path}")
 
 
-def _projection(path: Path, coverage_record: CoverageRecordMetadata) -> SimulationProjection:
+def _projection(path: Path, coverage_record: CoverageRecordMetadata) -> Mapping[str, object]:
     _safe_path(path)
     projection = decode_simulation_projection(
         require_dict(json.loads(path.read_text(encoding="utf-8"))), coverage_expected=True
@@ -111,8 +106,8 @@ def _projection(path: Path, coverage_record: CoverageRecordMetadata) -> Simulati
         "collection": coverage_record.collection["status"],
         "evaluation": coverage_record.evaluation["status"],
     }
-    if projection.document.get("complete") is not True or any(
-        projection.document.get(key) != value for key, value in expected.items()
+    if projection.get("complete") is not True or any(
+        projection.get(key) != value for key, value in expected.items()
     ):
         raise CoverageAnalysisError(
             "Coverage Record lacks a matching completed Simulation projection"
@@ -122,12 +117,12 @@ def _projection(path: Path, coverage_record: CoverageRecordMetadata) -> Simulati
 
 def _reference_projection(
     public_path: Path,
-    projection: SimulationProjection,
+    projection: Mapping[str, object],
     resolved: ResolvedCoverageQuery,
     authenticated: AuthenticatedCoverageOwner,
 ) -> None:
     """Authenticate a Simulation projection through the completed sibling ``simulation.json``."""
-    document = projection.document
+    document = projection
     owner = str(resolved.reference.document["simulation_record_id"])
     if document.get("simulation_record_id") != owner:
         raise CoverageAnalysisError("Simulation Record projection owner disagrees")
@@ -141,13 +136,13 @@ def _reference_projection(
     if coverage_artifact.path != public_path:
         raise CoverageAnalysisError("Simulation Record projection pointers disagree")
     reference = resolved.reference.document
-    view = SimulationRecordManifestView(authenticated.manifest)
+    manifest = authenticated.manifest
     meta = resolved.query.metadata
     if (
-        view.simulation_record_id != reference["simulation_record_id"]
+        manifest.simulation_record_id != reference["simulation_record_id"]
         or authenticated.recovery.manifest_sha256 != reference["simulation_manifest_sha256"]
-        or view.target.selector != meta.target.selector
-        or view.target.identity != meta.target.identity
+        or manifest.target.selector != meta.target.selector
+        or manifest.target.identity != meta.target.identity
         or authenticated.recovery.coverage_reference != document.get("coverage_record")
     ):
         raise CoverageAnalysisError("Simulation Record manifest disagrees with reference")

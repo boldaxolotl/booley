@@ -20,6 +20,7 @@ from booley.flows.mutation.flow import MutationFlow
 from booley.flows.plan import FlowPlan
 from booley.flows.sim.execution import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.mcp import _endpoint_dispatch, _job_dispatch, _protocol_handlers, server
@@ -272,8 +273,8 @@ def test_omitted_target_with_resume_is_accepted(entry, project, monkeypatch):
     write_targets(project, "sim")
     handle = TargetCatalog.build(project).select("chosen", for_flow="sim")
     target = dict.fromkeys(("vlnv", "name", "role", "revision"), "") | {"selector": "chosen"}
-    manifest = SimpleNamespace(
-        document={
+    manifest = SimulationRecordManifest(
+        {
             "target": target,
             "workload": {"trace": False, "run_cwd": {"configured": "."}},
             "work_items": (),

@@ -95,7 +95,6 @@ from .flow_resume import SimulationRecordResumeMixin
 from .mode import SimulationMode
 from .pre_sim_presentation import pre_sim_integrity_failure, published_pre_sim_outcome
 from .record import (
-    ManifestTarget,
     NewSimulationRecordPreview,
     NewSimulationRecordPreviewRequest,
     NewSimulationRecordRunRequest,
@@ -104,7 +103,6 @@ from .record import (
     SimulationRecordCancellationError,
     SimulationRecordIntegrityError,
     SimulationRecordManifest,
-    SimulationRecordManifestView,
     SimulationRecordOutcome,
     SimulationRecordOutcomeView,
     SimulationRecordPlan,
@@ -136,14 +134,8 @@ from .watchdog_sizing import simulation_job_time_budget_s
 logger = logging.getLogger(__name__)
 
 
-def _coverage_request_target(request: NewSimulationRecordPreviewRequest) -> ManifestTarget:
-    """Expose the typed Target projection from one immutable record request."""
-    manifest_view = SimulationRecordManifestView(request.plan.manifest)
-    return manifest_view.target
-
-
 def _coverage_request_selector(request: NewSimulationRecordPreviewRequest) -> str:
-    return _coverage_request_target(request).selector
+    return request.plan.manifest.target.selector
 
 
 def _coverage_preflight_findings_outcome(findings: Sequence[Any]) -> EndpointOutcome:
@@ -536,10 +528,7 @@ class SimulateFlow(
             return refusal
         selected, test_names_map = self._replay_simulation_record(resume)
         self._validate_simulation_knobs()
-        if (
-            SimulationRecordManifestView(resume.manifest).is_coverage
-            and (refusal := self._prepare_coverage()) is not None
-        ):
+        if resume.manifest.is_coverage and (refusal := self._prepare_coverage()) is not None:
             return refusal
         return PreparedSimulationEndpoint(resume.target_handles, resume, selected, test_names_map)
 
@@ -1120,7 +1109,7 @@ class SimulateFlow(
         """Preserve nested evaluation or derive policy before an outcome exists."""
         if isinstance(error, CoverageAggregateError):
             return cast(str, error.detail["evaluation"])
-        identity = _coverage_request_target(request).identity
+        identity = request.plan.manifest.target.identity
         matches = [
             plan for plan in self._coverage_prepared.targets if plan.handle.identity == identity
         ]
@@ -1613,8 +1602,7 @@ class SimulateFlow(
 
     def _record_simulation_record_tool(self, manifest: SimulationRecordManifest) -> None:
         """Use the frozen execution recipe, including when execution later fails."""
-        view = SimulationRecordManifestView(manifest)
-        self._record_eda_tool(view.target.selector, view.eda_tool_kind)
+        self._record_eda_tool(manifest.target.selector, manifest.eda_tool_kind)
 
     def _simulation_record_policy(self) -> SimulationRecordPolicy:
         return SimulationRecordPolicy(

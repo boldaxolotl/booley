@@ -1,6 +1,7 @@
 """Immutable in-memory values for a Simulation Record.
 
-The model has no filesystem, process, CLI, persistence, or validation imports.
+The model has no filesystem, process, CLI, or persistence imports; a manifest
+decodes its own typed members on first read.
 Untrusted JSON becomes one of these values only through :mod:`.codec`.
 """
 
@@ -9,11 +10,20 @@ from __future__ import annotations
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from enum import StrEnum
+from functools import cached_property
 from types import MappingProxyType
 from typing import cast
 
 from booley.flows.job_estimates import sim_resource_flags
 from booley.flows.sim.coverage_json import FrozenJson
+from booley.flows.test_runs import TestRun, test_run_from_document
+
+# Keep "coverage_aggregate" so pre-cutover single-work-item records are recognized and refused on --resume-from.
+_COVERAGE_KINDS = frozenset({"coverage_aggregate", "coverage_test_run"})
+
+
+class SimulationRecordIntegrityError(ValueError):
+    """An authoritative record value violates its exact contract."""
 
 
 def simulation_status_from_observations(observations: tuple[Mapping[str, object], ...]) -> str:
@@ -125,9 +135,134 @@ class SimulationRecordDocument:
         object.__setattr__(self, "document", frozen)
 
 
+@dataclass(frozen=True, slots=True)
+class SimulationRecordTarget:
+    """The Target a Simulation Record froze."""
+
+    selector: str
+    vlnv: str
+    name: str
+    role: str
+    revision: str
+
+    @property
+    def identity(self) -> str:
+        """The ``vlnv#name`` form of the Target's identity."""
+        return f"{self.vlnv}#{self.name}"
+
+    @classmethod
+    def from_document(cls, document: Mapping[str, object]) -> SimulationRecordTarget:
+        """The typed form of a decoded ``target`` document; extra members are ignored."""
+        target = cast(Mapping[str, str], document)
+        return cls(
+            selector=target["selector"],
+            vlnv=target["vlnv"],
+            name=target["name"],
+            role=target["role"],
+            revision=target["revision"],
+        )
+
+
+def _mapping(value: object) -> Mapping[str, object]:
+    return cast(Mapping[str, object], value)
+
+
 @dataclass(frozen=True)
 class SimulationRecordManifest(SimulationRecordDocument):
-    pass
+    """A frozen manifest document with typed members decoded on first read."""
+
+    @cached_property
+    def _workload(self) -> Mapping[str, object]:
+        return _mapping(self.document["workload"])
+
+    @cached_property
+    def _items(self) -> tuple[Mapping[str, object], ...]:
+        return cast(tuple[Mapping[str, object], ...], self.document["work_items"])
+
+    @cached_property
+    def simulation_record_id(self) -> str:
+        value = self.document["simulation_record_id"]
+        if not isinstance(value, str):
+            raise SimulationRecordIntegrityError("simulation_record_id must be a UUID")
+        return value
+
+    @cached_property
+    def origin_invocation_id(self) -> int:
+        return cast(int, _mapping(self.document["origin"])["invocation_id"])
+
+    @cached_property
+    def target(self) -> SimulationRecordTarget:
+        return SimulationRecordTarget.from_document(_mapping(self.document["target"]))
+
+    @cached_property
+    def work_item_ids(self) -> tuple[str, ...]:
+        """The work-item ids in manifest order."""
+        return tuple(cast(str, item["work_item_id"]) for item in self._items)
+
+    @cached_property
+    def build_variant_ids(self) -> Mapping[str, str]:
+        """Each work item's build variant id, by work-item id, in manifest order."""
+        return MappingProxyType(
+            {
+                cast(str, item["work_item_id"]): cast(str, item["build_variant_id"])
+                for item in self._items
+            }
+        )
+
+    @cached_property
+    def coverage_merge_work_item_ids(self) -> tuple[str, ...]:
+        """The ``coverage_merge`` work-item ids in manifest order."""
+        return tuple(
+            cast(str, item["work_item_id"])
+            for item in self._items
+            if item["kind"] == "coverage_merge"
+        )
+
+    @cached_property
+    def work_item_kind(self) -> str | None:
+        """The first work item's kind; ``None`` when the manifest has no work items."""
+        items = self._items
+        return cast(str, items[0]["kind"]) if items else None
+
+    @cached_property
+    def is_coverage(self) -> bool:
+        """The one coverage rule: the first work item collects coverage."""
+        return self.work_item_kind in _COVERAGE_KINDS
+
+    @cached_property
+    def test_run_groups(self) -> tuple[tuple[TestRun, ...], ...]:
+        """Each work item's Test Runs exactly as the manifest froze them."""
+        try:
+            return tuple(
+                tuple(
+                    test_run_from_document(entry)
+                    for entry in cast(tuple[object, ...], item["test_runs"])
+                )
+                for item in self._items
+            )
+        except ValueError as exc:
+            raise SimulationRecordIntegrityError(str(exc)) from exc
+
+    @cached_property
+    def trace(self) -> bool:
+        return cast(bool, self._workload["trace"])
+
+    @cached_property
+    def run_cwd(self) -> Mapping[str, object]:
+        """The workload's frozen ``run_cwd`` setting: ``configured`` and its ``kind``."""
+        return _mapping(self._workload["run_cwd"])
+
+    @cached_property
+    def no_waivers(self) -> bool:
+        """Whether the workload asked for raw coverage; absent means waivers apply."""
+        value = self._workload.get("no_waivers", False)
+        if not isinstance(value, bool):
+            raise SimulationRecordIntegrityError("workload.no_waivers must be a boolean")
+        return value
+
+    @cached_property
+    def eda_tool_kind(self) -> str:
+        return cast(str, _mapping(self._workload["eda"])["kind"])
 
 
 def frozen_pre_sim_commands(manifest: SimulationRecordManifest) -> tuple[str, ...]:
@@ -186,12 +321,9 @@ class SimulationRecordPlan:
     def _from_validated_manifest(
         cls, manifest: SimulationRecordManifest, diagnostics: tuple[str, ...] = ()
     ) -> SimulationRecordPlan:
-        items = cast(tuple[Mapping[str, FrozenJson], ...], manifest.document["work_items"])
         instance = object.__new__(cls)
         object.__setattr__(instance, "manifest", manifest)
-        object.__setattr__(
-            instance, "work_item_ids", tuple(cast(str, item["work_item_id"]) for item in items)
-        )
+        object.__setattr__(instance, "work_item_ids", manifest.work_item_ids)
         object.__setattr__(instance, "diagnostics", tuple(diagnostics))
         return instance
 

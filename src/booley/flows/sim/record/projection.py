@@ -4,8 +4,6 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Mapping
-from dataclasses import dataclass
-from enum import StrEnum
 
 from booley.core.boundary import BoundaryError, as_dict, require_list
 from booley.flows.test_runs import test_run_from_document
@@ -18,23 +16,9 @@ SIMULATION_PROJECTION_SCHEMA = "booley.simulation-projection/v5"
 SIMULATION_CHECKPOINT_SCHEMA = "booley.simulation-checkpoint/v2"
 
 
-class ProjectionTrust(StrEnum):
-    """Authority available from one decoded projection profile."""
-
-    AUTHENTICATED = "authenticated"
-
-
-@dataclass(frozen=True, slots=True)
-class SimulationProjection:
-    """Decoded projection plus its explicit provenance grade."""
-
-    document: Mapping[str, object]
-    trust: ProjectionTrust
-
-
 def decode_simulation_projection(
     value: object, *, coverage_expected: bool
-) -> SimulationProjection:
+) -> Mapping[str, object]:
     """Decode one versioned Simulation projection."""
     if not isinstance(value, dict):
         raise ValueError("Simulation projection must be an object")
@@ -75,7 +59,7 @@ def decode_simulation_projection(
         raise ValueError("Simulation projection Simulation Record identity is invalid") from exc
     if record_id.version != 4 or str(record_id) != value["simulation_record_id"]:
         raise ValueError("Simulation projection Simulation Record identity is invalid")
-    return SimulationProjection(value, ProjectionTrust.AUTHENTICATED)
+    return value
 
 
 def _validate_common(value: Mapping[str, object]) -> None:
@@ -109,7 +93,5 @@ def _validate_test_runs(value: object) -> None:
 __all__ = [
     "SIMULATION_CHECKPOINT_SCHEMA",
     "SIMULATION_PROJECTION_SCHEMA",
-    "ProjectionTrust",
-    "SimulationProjection",
     "decode_simulation_projection",
 ]

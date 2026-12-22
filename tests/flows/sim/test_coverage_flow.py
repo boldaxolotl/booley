@@ -1379,6 +1379,7 @@ def test_resume_refuses_every_coverage_record(tmp_path, monkeypatch, state, dry_
     assert "one whole-Target coverage work item" in text
     assert "start a new run" in text
     assert "never resumes" not in text
+    assert (f"work item {items[0]} is {state};" in text) is (state != "completed")
     assert factory_calls == []
     assert set(reports.rglob("*")) == tree_before
     assert _simulation_record_bytes(simulation_record) == bytes_before

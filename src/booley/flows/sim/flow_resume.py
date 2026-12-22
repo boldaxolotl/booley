@@ -17,7 +17,6 @@ from typing import TYPE_CHECKING, Any
 
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.endpoint_session import default_report_root
-from booley.flows.test_runs import TestRun
 from booley.runtime.endpoint_execution import EXIT_ERROR, EXIT_SUCCESS, EndpointOutcome
 from booley.targets.domain import FuseSocError
 
@@ -28,7 +27,6 @@ from .record import (
     SimulationRecord,
     SimulationRecordCancellationError,
     SimulationRecordManifest,
-    SimulationRecordManifestView,
     SimulationRecordPlan,
     SimulationRecordRecoveryStatus,
     ValidatedResumeManifest,
@@ -68,11 +66,6 @@ if TYPE_CHECKING:
     from .record.coordinator import ResumedBuildCheck
     from .record.store_records import SharedBuildRecoveryStore
     from .test_run_invocation import TestRunInvocation
-
-
-def _manifest_run_groups(manifest: SimulationRecordManifest) -> tuple[tuple[TestRun, ...], ...]:
-    """The Test Runs of each work item, exactly as the manifest froze them."""
-    return SimulationRecordManifestView(manifest).test_run_groups
 
 
 def _simulation_record_recovery_detail(
@@ -161,8 +154,7 @@ class SimulationRecordResumeMixin:
     ) -> EndpointOutcome | None:
         """Refuse unsupported coverage Simulation Records, naming the fresh run command."""
         manifest = validated.manifest
-        view = SimulationRecordManifestView(manifest)
-        if not view.is_coverage:
+        if not manifest.is_coverage:
             return None
         try:
             status = SimulationRecord().inspect_resume(validated)
@@ -170,10 +162,10 @@ class SimulationRecordResumeMixin:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
-        reason = _coverage_resume_refusal_reason(view, status)
+        reason = _coverage_resume_refusal_reason(manifest, status)
         if reason is None:
             return None
-        command, note = self._new_run_command(validated, view)
+        command, note = self._new_run_command(validated)
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
             report_text=(
@@ -187,19 +179,17 @@ class SimulationRecordResumeMixin:
         self, validated: ValidatedResumeManifest, diagnostic: WorkloadDiagnostic
     ) -> str:
         """What changed since the original run, and the command for a new run."""
-        view = SimulationRecordManifestView(validated.manifest)
-        command, note = self._new_run_command(validated, view)
+        command, note = self._new_run_command(validated)
         return f"{diagnostic.report()}\nStart a new run instead:\n  {command}\n{note}"
 
-    def _new_run_command(
-        self, validated: ValidatedResumeManifest, view: SimulationRecordManifestView
-    ) -> tuple[str, str]:
+    def _new_run_command(self, validated: ValidatedResumeManifest) -> tuple[str, str]:
         """The command for a new run that repeats the record, and the line after it."""
-        selector = view.target.selector
-        coverage = " --coverage" if view.is_coverage else ""
-        trace = " --trace" if view.trace else ""
-        no_waivers = " --no-waivers" if view.no_waivers else ""
-        tests = self._frozen_test_run_options(validated.manifest, selector)
+        manifest = validated.manifest
+        selector = manifest.target.selector
+        coverage = " --coverage" if manifest.is_coverage else ""
+        trace = " --trace" if manifest.trace else ""
+        no_waivers = " --no-waivers" if manifest.no_waivers else ""
+        tests = self._frozen_test_run_options(manifest, selector)
         command = (
             f"booley flow sim --target {shlex.quote(selector)}{tests or ''}{coverage}"
             f"{trace}{no_waivers}{self._recorded_report_dir_option(validated)}"
@@ -243,7 +233,7 @@ class SimulationRecordResumeMixin:
         ``--test`` cannot name that run, so no command repeats it while they exist.
         """
         try:
-            runs = [run for group in _manifest_run_groups(manifest) for run in group]
+            runs = [run for group in manifest.test_run_groups for run in group]
             return [run.test for run in runs] == [None] and bool(
                 self._target_test_plan(selector).tests
             )
@@ -265,12 +255,12 @@ class SimulationRecordResumeMixin:
         without a seed.
         """
         try:
-            runs = [run for group in _manifest_run_groups(manifest) for run in group]
+            runs = [run for group in manifest.test_run_groups for run in group]
         except ValueError:
             return None
         try:
             defaults = self._target_test_plan(selector).default_runs()
-            if SimulationRecordManifestView(manifest).is_coverage:
+            if manifest.is_coverage:
                 whole_suite = sorted(runs, key=lambda run: run.name) == sorted(
                     defaults, key=lambda run: run.name
                 )
@@ -294,18 +284,18 @@ class SimulationRecordResumeMixin:
         self, validated: ValidatedResumeManifest
     ) -> tuple[tuple[str, ...], dict[str, list[str]]]:
         """Replace this resume's request with the new-run request the record froze."""
-        view = SimulationRecordManifestView(validated.manifest)
-        selector = view.target.selector
-        runs = tuple(run for group in view.test_run_groups for run in group)
+        manifest = validated.manifest
+        selector = manifest.target.selector
+        runs = tuple(run for group in manifest.test_run_groups for run in group)
         request = replace(
             self.args,
             resume_from=None,
             target=selector,
             test=tuple(run.name for run in runs if run.test is not None) or None,
             seed=next((run.seed for run in runs if run.test is None), None),
-            trace=view.trace,
-            coverage=view.is_coverage,
-            no_waivers=view.no_waivers,
+            trace=manifest.trace,
+            coverage=manifest.is_coverage,
+            no_waivers=manifest.no_waivers,
         )
         request.slug = self.args.slug  # init=False, so replace() dropped it
         self._args = request
@@ -313,7 +303,7 @@ class SimulationRecordResumeMixin:
         # frozen Test is a changed workload, not a selection error.
         self._test_runs.resolved[(str(Path(request.work_dir)), selector)] = runs
         self._target_handles = {selector: validated.target_handles[0]}
-        self._resumed_run_cwd = view.run_cwd
+        self._resumed_run_cwd = manifest.run_cwd
         return (selector,), get_test_names(request.work_dir)
 
     def _resume_simulation_record(
@@ -328,10 +318,9 @@ class SimulationRecordResumeMixin:
             return EndpointOutcome(
                 exit_code=EXIT_ERROR, report_text=f"Simulation Record integrity failure: {exc}"
             )
-        view = SimulationRecordManifestView(validated.manifest)
         planning = (
             self._coverage_simulation_record_planning()
-            if view.is_coverage
+            if validated.manifest.is_coverage
             else self._plan_ordinary_simulation_records(
                 list(prepared.selected_targets), prepared.test_names_map
             )
@@ -349,11 +338,10 @@ class SimulationRecordResumeMixin:
         planning: OrdinarySimulationRecordPlanning,
     ) -> EndpointOutcome:
         status = _simulation_record_recovery_detail(observed)
-        view = SimulationRecordManifestView(validated.manifest)
         try:
             plan = (
                 self._coverage_resume_plan(planning)
-                if view.is_coverage
+                if validated.manifest.is_coverage
                 else self._ordinary_simulation_record_plan(
                     planning.candidates[0],
                     planning.test_names_map,
@@ -370,9 +358,7 @@ class SimulationRecordResumeMixin:
             )
         status.update(diagnostic.detail)
         if not diagnostic.areas and (
-            refusal := self._preview_resume_preflight_refusal(
-                validated, observed, plan, view, status
-            )
+            refusal := self._preview_resume_preflight_refusal(validated, observed, plan, status)
         ):
             return refusal
         lines = _resume_preview_lines(validated, observed, diagnostic.areas)
@@ -389,9 +375,9 @@ class SimulationRecordResumeMixin:
         validated: ValidatedResumeManifest,
         observed: SimulationRecordRecoveryStatus,
         plan: SimulationRecordPlan,
-        view: SimulationRecordManifestView,
         status: dict[str, object],
     ) -> EndpointOutcome | None:
+        manifest = validated.manifest
         request = NewSimulationRecordPreviewRequest(
             plan,
             Path(self.args.work_dir),
@@ -400,8 +386,8 @@ class SimulationRecordResumeMixin:
             record_directory=validated.record_directory,
             resumed_build_check=(
                 None
-                if view.is_coverage
-                else self._resumed_build_check(self._target_handle(view.target.selector))
+                if manifest.is_coverage
+                else self._resumed_build_check(self._target_handle(manifest.target.selector))
             ),
         )
         try:
@@ -410,8 +396,8 @@ class SimulationRecordResumeMixin:
             return self._simulation_record_resume_failure(validated, observed, exc)
         except (OSError, ValueError) as exc:
             return _resume_run_cwd_refusal(exc, status)
-        if view.is_coverage:
-            return self._verify_coverage_resume_bundle(validated, observed, view)
+        if manifest.is_coverage:
+            return self._verify_coverage_resume_bundle(validated, observed)
         return None
 
     def _resumed_build_check(self, handle: TargetHandle) -> ResumedBuildCheck:
@@ -423,7 +409,7 @@ class SimulationRecordResumeMixin:
             manifest: SimulationRecordManifest,
             recovery: CheckpointRecovery,
         ) -> None:
-            trace = SimulationRecordManifestView(manifest).trace
+            trace = manifest.trace
             verify_resumed_builds(
                 store,
                 manifest,
@@ -436,16 +422,14 @@ class SimulationRecordResumeMixin:
         return check
 
     def _verify_coverage_resume_bundle(
-        self,
-        validated: ValidatedResumeManifest,
-        observed: SimulationRecordRecoveryStatus,
-        view: SimulationRecordManifestView,
+        self, validated: ValidatedResumeManifest, observed: SimulationRecordRecoveryStatus
     ) -> EndpointOutcome | None:
+        manifest = validated.manifest
         plans = {plan.handle.identity: plan for plan in self._coverage_prepared.targets}
-        target_plan = plans.get(view.target.identity)
+        target_plan = plans.get(manifest.target.identity)
         assert target_plan is not None, "prepared coverage resume has a target plan"
-        trace = view.trace
-        commands = frozen_pre_sim_commands(validated.manifest)
+        trace = manifest.trace
+        commands = frozen_pre_sim_commands(manifest)
 
         def execution() -> AuthenticatedSimulationExecutionPort:
             return self._coverage_simulation_record_execution(
@@ -480,12 +464,11 @@ class SimulationRecordResumeMixin:
         planning: OrdinarySimulationRecordPlanning,
     ) -> SimulationRecordRun:
         """The resumed run into the record's own directory, behind its origin lock."""
-        view = SimulationRecordManifestView(validated.manifest)
         record_run = (
             self._coverage_simulation_record_run(
                 planning, record_directory=validated.record_directory
             )
-            if view.is_coverage
+            if validated.manifest.is_coverage
             else self._ordinary_simulation_record_run(
                 planning, record_directory=validated.record_directory
             )
@@ -499,8 +482,8 @@ class SimulationRecordResumeMixin:
             lock_error = self._lock_simulation_record_resume_origin(validated, observed)
             if lock_error is not None:
                 return lock_error
-            if view.is_coverage:
-                bundle_error = self._verify_coverage_resume_bundle(validated, observed, view)
+            if validated.manifest.is_coverage:
+                bundle_error = self._verify_coverage_resume_bundle(validated, observed)
                 if bundle_error is not None:
                     return bundle_error
             steps = record_run.start(admission, invocation, manifest_published)
@@ -558,9 +541,7 @@ class SimulationRecordResumeMixin:
             detail.update(error.diagnostic.detail)
             message = self._workload_mismatch_report(validated, error.diagnostic)
         elif isinstance(error, ResumedBuildVerificationError):
-            command, note = self._new_run_command(
-                validated, SimulationRecordManifestView(validated.manifest)
-            )
+            command, note = self._new_run_command(validated)
             message = f"{error}\nStart a new run instead:\n  {command}\n{note}"
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
@@ -570,11 +551,12 @@ class SimulationRecordResumeMixin:
 
 
 def _coverage_resume_refusal_reason(
-    view: SimulationRecordManifestView, status: SimulationRecordRecoveryStatus
+    manifest: SimulationRecordManifest, status: SimulationRecordRecoveryStatus
 ) -> str | None:
-    if view.work_item_kind == "coverage_test_run" and view.coverage_merge_work_item_ids:
+    if manifest.work_item_kind == "coverage_test_run" and manifest.coverage_merge_work_item_ids:
         return None
-    unfinished = view.unfinished_work_item_ids(status)
+    waiting = set(status.pending) | set(status.interrupted)
+    unfinished = [item_id for item_id in manifest.work_item_ids if item_id in waiting]
     if unfinished:
         item_id = unfinished[0]
         state = "interrupted" if item_id in status.interrupted else "pending"
@@ -609,10 +591,9 @@ def _unfinished_test_run_lines(
     manifest: SimulationRecordManifest, work_item_ids: tuple[str, ...]
 ) -> list[str]:
     """One line per Test Run of the named work items, in manifest order."""
-    view = SimulationRecordManifestView(manifest)
     return [
         f"  {run.name}"
-        for item_id, group in zip(view.work_item_ids, view.test_run_groups, strict=True)
+        for item_id, group in zip(manifest.work_item_ids, manifest.test_run_groups, strict=True)
         if item_id in work_item_ids
         for run in group
     ]
