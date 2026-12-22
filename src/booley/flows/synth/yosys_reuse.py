@@ -186,8 +186,10 @@ def _decline_reason(plan: pipeline.SynthPlan, sv2v_output: Path) -> str | None:
 def _abc_file_reason(build_dir: Path) -> str | None:
     """Why a file ABC reads on its own exists, or ``None``."""
     home = os.environ.get("HOME")
-    if home is not None and not Path(home).is_absolute():
-        return f"HOME {home!r} is not absolute (ABC resolves it from the build dir)"
+    if home is not None and (not Path(home).is_absolute() or ":" in home):
+        # ABC searches "<HOME>/.abc.rc" as a ``:``-separated path list, from the
+        # build dir when an entry is relative, and from ``/`` when HOME is empty.
+        return f"HOME {home!r} is empty, relative or a path list, so ABC may look outside the key"
     candidates = [*build_dir.glob("*.skip")]
     for folder in (build_dir, *((Path(home),) if home else ())):
         candidates += [folder / ".abc.rc", folder / "abc.rc"]

@@ -1708,7 +1708,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _prepare_execution_recipe(self, target: str) -> _PlannedSynthRecipe:
         """Reuse planned candidate staging when available; otherwise resolve freshly."""
-        if self._execution_role == "candidate":
+        if getattr(self, "_execution_role", "candidate") == "candidate":
             prepared = getattr(self, "_prepared_candidates", {}).pop(target, None)
             if prepared is not None:
                 return self._consume_prepared_candidate(target, prepared)
@@ -1723,7 +1723,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         # test drives this method directly without going through _run).
         # The builtin flow is fixed: Yosys drives synthesis (plus the configured
         # STA timing engine). Recorded for run/report observability.
-        if self._execution_role == "candidate":
+        if getattr(self, "_execution_role", "candidate") == "candidate":
             self.record_eda_tool(target, "yosys")
 
         if getattr(self, "_recipe_evidence", None) is not None:
@@ -1929,7 +1929,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         child (every Measurement Run starts from a fresh export).
         """
         return (
-            self._execution_role == "candidate"
+            getattr(self, "_execution_role", "candidate") == "candidate"
             and measurement_git_refusal_marker() is None
             and feature_enabled(yosys_reuse.FLAG, readable_features(Path(self.args.work_dir)))
         )
@@ -2034,7 +2034,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         that fails, times out or is interrupted leaves no slot that can hit.
         """
         key = identity = None
-        if self._execution_role == "candidate":
+        if getattr(self, "_execution_role", "candidate") == "candidate":
             identity = openroad_reuse.sandbox_identity("openroad", "-version")
             key = openroad_reuse.openroad_reuse_key(
                 openroad_reuse.collect_openroad_inputs(plan, identity)
@@ -2265,7 +2265,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         log_path = self._target_work_root(target) / RUN_LOG_NAME
         persist_run_log(log_path, output, root=self.args.work_dir)
         metrics.log_path = ""
-        if self._execution_role == "candidate":
+        if getattr(self, "_execution_role", "candidate") == "candidate":
             invocation_dir = self.reserve_invocation_dir()
             if invocation_dir is not None:
                 try:

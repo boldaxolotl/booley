@@ -217,6 +217,7 @@ _UNKEYABLE: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
     "abc_rc_in_build": lambda b, _: b.build_extras.update({".abc.rc": "x"}),
     "abc_rc_in_home": _home_abc_rc,
     "relative_home": lambda _, mp: mp.setenv("HOME", "home"),
+    "path_list_home": lambda b, mp: mp.setenv("HOME", f"{b.root}:{b.root / 'x'}"),
     "empty_home": lambda _, mp: mp.setenv("HOME", ""),
     "linked_share_directory": _linked_share_directory,
     "relative_path_entry": lambda b, mp: mp.setenv("PATH", f".:{b.root / 'bin'}:/usr/bin:/bin"),
