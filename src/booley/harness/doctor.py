@@ -21,7 +21,6 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path, PurePath
 from typing import TYPE_CHECKING, Any
-from urllib.parse import SplitResult, urlsplit
 
 import booley
 from booley.audit import (
@@ -76,6 +75,7 @@ from booley.harness import (
     sandbox_git_identity,
     upgrade_cli,
     upgrade_review,
+    web_isolation,
 )
 from booley.harness import terminal_status as ts
 from booley.harness.doctor_agent_credentials import HIDDEN_GATEWAY_NOTE
@@ -110,7 +110,6 @@ from booley.runtime import (
     session,
 )
 from booley.runtime import handles as handle_maps
-from booley.runtime import host_docker as idk
 from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
@@ -274,7 +273,7 @@ def run_doctor_result(
         else None
     )
     try:
-        _run_runtime_phase(project, verbose, reporter, report_progress)
+        _run_runtime_phase(project, reporter, report_progress)
         _run_flow_and_core_phase(project, folders, reporter, report_progress)
         summary = _run_deep_phase(project, folders, reporter) if deep else None
         result = reporter.result(reporter.finish())
@@ -457,9 +456,7 @@ def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
     )
 
 
-def _run_runtime_phase(
-    project: ProjectAudit | None, verbose: bool, reporter: Reporter, progress: Check
-) -> None:
+def _run_runtime_phase(project: ProjectAudit | None, reporter: Reporter, progress: Check) -> None:
     """Run runtime-location, container, MCP, and Project checks."""
     progress("Sandbox/auth checks")
     checkout = None if project is None else project.project_root
@@ -478,7 +475,7 @@ def _run_runtime_phase(
             )
         )
     )
-    _run_container_checks(sandbox, sandbox_image, verbose, reporter, checkout=project)
+    _run_container_checks(sandbox, sandbox_image, reporter, checkout=project)
     _run_mcp_checks(project, sandbox, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
     _run_t3_code_checks(sandbox, reporter, checkout=checkout)
@@ -1015,319 +1012,39 @@ def _probe_model_list(
     return True
 
 
-def _check_sandbox_uid(
-    project: ProjectAudit | None, image: str, _pass: Check, _warn: Check, _fail: Fail
-) -> None:
-    """Compare this Sandbox user's uid with the .booley owner, in place.
-
-    A VM-backed host (Docker Desktop, Podman machine) shares the Booley Directory
-    through a filesystem that remaps ownership, so a mismatch there means nothing
-    and prints no line. On a native bind mount every mismatch FAILs. The fix names
-    the owner's uid: here ``os.getuid()`` is the container user, not the host user.
-    """
-    _warn = warning_sink(_warn, "sandbox.uid-probe", subject=image)
-    if project is None or not hasattr(os, "getuid"):
-        return
-    uid = os.getuid()
-    try:
-        owner_uid = project.booley_dir.stat().st_uid
-    except OSError as exc:
-        _warn(f"could not stat {project.booley_dir}: {exc}")
-        return
-    if uid == owner_uid:
-        _pass(f"container agent uid {uid} matches .booley owner")
-        return
-    remapped = runtime_context.remaps_ownership(project.booley_dir)
-    if remapped is None:
-        _warn(
-            "could not read this Sandbox's mount table to tell whether the host remaps "
-            "bind-mount ownership"
-        )
-        return
-    if remapped:
-        return
-    _fail(
-        f"container agent uid {uid} != .booley owner uid "
-        f"{owner_uid}; bind-mounted files are unwritable in the sandbox",
-        f"rebuild the sandbox image with the agent user pinned to host uid {owner_uid}",
-    )
-
-
-def _project_declares_verible_lint(project: ProjectAudit | None) -> bool:
-    """True when some ``.core`` lint Target selects the Verible EDA tool.
-
-    A cheap ``.core`` YAML read (no subprocess) — the same enumeration the
-    Booley Flows' ``--target`` validation drives off. Gates the container check for
-    ``verible-verilog-lint`` so projects without a Verible Target are never
-    nagged about a binary they don't use.
-    """
-    if project is None:
-        return False
-    try:
-        handles = TargetCatalog.build(project.project_root).list(include_rejected=True)
-    except Exception:  # noqa: BLE001 — unreadable .core files are their own doctor findings
-        return False
-    return any(
-        "lint" in handle.drivable_by
-        and LINT_EDA_TOOL_FAMILIES.get(handle.eda_tool or "") == "verible"
-        for handle in handles
-    )
-
-
-def _check_current_runtime_web_isolation(_pass: Check, _fail: Fail) -> None:
-    """Validate provider-side web policy from inside the Sandbox."""
-    from booley.harness.web_isolation import policy_error
-
-    error = policy_error()
-    if error:
-        _fail(
-            f"agent provider-side web access is not disabled: {error}",
-            "rebuild the sandbox image, then rebuild/reopen the Sandbox",
-        )
-        return
-    _pass("agent provider-side web access disabled")
-
-
-def _check_current_runtime_git_identity(
-    project: ProjectAudit | None,
-    checkout: ProjectAudit | None,
-    _pass: Check,
-    _warn: Warn,
-    _skip: Check,
-) -> None:
-    """Check Git would commit as ``[agent.git]`` and no gitconfig competes with it
-    or installs a credential helper.
-
-    ``[agent.git]`` is the Sandbox *project*'s; Git is asked in *checkout*, whose
-    branch can select conditional configuration."""
-    if project is None or checkout is None:
-        _skip("Sandbox Git identity checks skipped - project config invalid")
-        return
-    for result in (
-        sandbox_git_identity.inspect_override(checkout.project_root, project.booley_dir),
-        sandbox_git_identity.inspect_gitconfig_identity(checkout.project_root),
-        *sandbox_git_identity.inspect_credential_helpers(checkout.project_root),
-    ):
-        if result.warning is not None:
-            _warn(result.warning, result.fix)
-        else:
-            _pass(result.passed)
-
-
-def _effective_proxy_url() -> str:
-    """The first proxy variable set, else Booley's own.
-
-    Doctor runs after the entry point forced the proxy variables, so the first
-    one set is Booley's unless one was delivered."""
-    proxy_urls = (
-        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
-    )
-    return next((url for url in proxy_urls if url), idk.PROXY_URL)
-
-
-def _check_current_runtime_egress(_pass: Check, _warn: Check, _fail: FailWithId) -> None:
-    """Report the declared Sandbox egress mode and probe a `proxy` Sandbox's egress."""
-    from booley.runtime import runtime_context
-
-    if os.environ.get("BOOLEY_CONTAINER") != "1":
-        return  # Booley forces no egress setting outside a Booley-marked Sandbox.
-    try:
-        mode = runtime_context.egress_mode()
-    except runtime_context.EgressModeError as exc:
-        _fail(
-            str(exc),
-            "set BOOLEY_EGRESS to `proxy` or `unproxied` in the Sandbox spec's containerEnv, then rebuild the Sandbox",
-        )
-        return
-    if mode == "unproxied":
-        warning_sink(_warn, "sandbox.unproxied")(
-            "Unproxied Sandbox (BOOLEY_EGRESS=unproxied): Booley does not force its "
-            "egress proxy, so egress is not mediated by Booley"
-        )
-        return
-    _check_egress_probes(_effective_proxy_url(), _pass, _fail)
-
-
-_DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
-
-
-def _proxy_port(parts: SplitResult) -> int | None:
-    """The port the proxy URL names, else its scheme's default; None when neither is valid."""
-    try:
-        port = parts.port
-    except ValueError:
-        return None
-    return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
-
-
-def _check_egress_probes(proxy_url: str, _pass: Check, _fail: FailWithId) -> None:
-    """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
-
-    Neither FAIL is waivable: `_fail` never consults the Project's waivers."""
-    # A scheme-less value such as `corp:3128` parses with no hostname unless
-    # given the netloc marker.
-    parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
-    host = parts.hostname or idk.PROXY_HOST
-    port = _proxy_port(parts)
-    failed = port is None
-    if port is None:
-        _fail(
-            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
-            "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
-            check_id="sandbox.egress-proxy",
-        )
-    result = egress_probes.probe_egress(None if port is None else (host, port))
-    target = egress_probes.label(host, port or 0)
-    if result.proxy_error is not None:
-        failed = True
-        _fail(
-            f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
-            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
-            check_id="sandbox.egress-proxy",
-        )
-    seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
-    if seen:
-        failed = True
-        _fail(
-            f"direct egress is open, bypassing the egress proxy ({seen})",
-            "restore the Sandbox's block on direct egress (Booley's internal network, or the spec's own rules), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied, which Doctor reports as the waivable WARN `sandbox.unproxied`",
-            check_id="sandbox.direct-egress",
-        )
-    if not failed:
-        tried = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct)
-        _pass(f"egress proxy {target} accepts connections; direct connects blocked ({tried})")
-
-
-def _check_container_runtime_payload(
-    check: Callable[[str, list[str], str], None], web_policy: Callable[[], None]
-) -> None:
-    """Check Booley, bwave, and (through *web_policy*) provider-web policy baked into the image."""
-    check(
-        "bwave binary (native)",
-        [
-            "python3",
-            "-c",
-            "from booley.runtime.paths import native_bwave_binary as n; raise SystemExit(0 if n() else 1)",
-        ],
-        "rebuild sandbox image",
-    )
-    check(
-        "`bwave gui` runs from PATH",
-        ["bwave", "gui", "--help"],
-        "rebuild the sandbox image — its bwave on PATH has no `gui` command",
-    )
-    check(
-        "booley package in container", ["python3", "-c", "import booley"], "rebuild sandbox image"
-    )
-    web_policy()
-
-
 def _run_container_checks(
-    project: ProjectAudit | None,
-    image: str,
-    verbose: bool,
-    reporter: Reporter,
-    *,
-    checkout: ProjectAudit | None,
+    project: ProjectAudit | None, image: str, reporter: Reporter, *, checkout: ProjectAudit | None
 ) -> None:
-    """Run container EDA tool and runtime checks.
+    """Render the Sandbox's own container checks, each from the owner of its rule.
 
     *project* owns the Sandbox; *checkout*'s Git state and Targets are what runs in it.
     """
     doctor_shared.section("Container checks")
-    _check_current_runtime_git_identity(
-        project, checkout, reporter.pass_, reporter.warn_, reporter.skip_
+    booley_dir = None if project is None else project.booley_dir
+    checkout_root = None if checkout is None else checkout.project_root
+    reporter.diagnostics(
+        sandbox_git_identity.inspect_sandbox_git_identity(
+            sandbox_git_identity.SandboxGitIdentityRequest(booley_dir, checkout_root)
+        )
     )
-    _check_current_runtime_egress(reporter.pass_, reporter.warn_, reporter.fail_)
-    _run_sandbox_payload_checks(project, checkout, image, verbose, reporter)
-
-
-def _run_sandbox_payload_checks(
-    project: ProjectAudit | None,
-    checkout: ProjectAudit | None,
-    image: str,
-    verbose: bool,
-    reporter: Reporter,
-) -> None:
-    """Check this Sandbox's own uid, EDA tools, runtime payload and RISC-V promises in place.
-
-    The commands run as an agent shell here runs them.
-    """
-    _check_sandbox_uid(project, image, reporter.pass_, reporter.warn_, reporter.fail_)
-    _run_container_tool_checks(
-        checkout,
-        _command_check(verbose, reporter.pass_, reporter.fail_),
-        lambda: _check_current_runtime_web_isolation(reporter.pass_, reporter.fail_),
+    reporter.diagnostics(egress_probes.inspect_sandbox_egress())
+    reporter.diagnostics(
+        session.inspect_sandbox_payload(
+            session.SandboxPayloadRequest(booley_dir, image, checkout_root)
+        )
+    )
+    reporter.diagnostics(web_isolation.inspect_web_isolation())
+    cocotb_target = checkout_root is not None and cocotb_target_checks.project_has_cocotb_target(
+        checkout_root
+    )
+    reporter.diagnostics(
+        session.inspect_sandbox_cocotb(session.SandboxCocotbRequest(cocotb_target))
     )
     # The RISC-V flavor bakes its marker into the image's environment, so it is ours too.
     flavor = os.environ.get("BOOLEY_SANDBOX_FLAVOR")
     reporter.diagnostics(
         eda_environment.audit_riscv_toolchain_in_place(flavor, run=run_captured_bounded)
     )
-
-
-ContainerCheck = Callable[..., None]
-
-
-def _command_check(verbose: bool, _pass: Check, _fail: Fail) -> ContainerCheck:
-    """Return a check that passes when *cmd* exits zero."""
-
-    def _container_check(description: str, cmd: list[str], fix: str = "") -> None:
-        try:
-            result = run_captured_bounded(cmd, timeout=30)
-            if result.returncode == 0:
-                _pass(description)
-                if verbose and result.stdout.strip():
-                    info(f"    {result.stdout.strip().splitlines()[0]}")
-            else:
-                _fail(description, fix)
-        except (subprocess.SubprocessError, OSError):
-            _fail(f"{description} (timeout/error)", fix)
-
-    return _container_check
-
-
-def _run_container_tool_checks(
-    project: ProjectAudit | None, _container_check: ContainerCheck, web_policy: Callable[[], None]
-) -> None:
-    """Check the EDA tools and Booley runtime payload baked into the sandbox image.
-
-    *web_policy* reports the provider-side web policy row, after the Booley package row.
-    """
-    _container_check("verilator", ["verilator", "--version"], "rebuild sandbox image")
-    _container_check("yosys", ["yosys", "-V"], "rebuild sandbox image")
-    _container_check("iverilog", ["iverilog", "-V"], "rebuild sandbox image")
-    _container_check("sv2v", ["sv2v", "--version"], "rebuild sandbox image")
-    # Conditional: only a project whose .core declares a
-    # Verible lint Target needs the binary — an unconditional check would nag
-    # every project that doesn't use it, so absent that Target there is no
-    # check and no output at all.
-    if _project_declares_verible_lint(project):
-        _container_check(
-            "verible-verilog-lint (a .core lint Target selects verible)",
-            ["verible-verilog-lint", "--version"],
-            "rebuild the sandbox image — it predates Verible support",
-        )
-    _container_check("ripgrep", ["rg", "--version"], "rebuild sandbox image")
-    # Two distinct things, and an image can have one without the other:
-    #   - the native binary, off PATH, which every query/FIFO caller runs;
-    #   - the `bwave` on PATH, wrapper or native binary, which must answer `gui`.
-    #     Images built before the binary gained `gui` have a `bwave` on PATH
-    #     without it, so `bwave gui` fails for a human at a shell while the MCP
-    #     tool (which calls the wrapper directly) keeps working: exactly the
-    #     asymmetry this check makes visible.
-    _check_container_runtime_payload(_container_check, web_policy)
-
-    # Conditional: only a project with a Cocotb Target needs
-    # cocotb in the image — the vanilla SV project is never faulted for it.
-    if project is not None and cocotb_target_checks.project_has_cocotb_target(
-        project.project_root
-    ):
-        _container_check(
-            "cocotb in container (a Cocotb Target exists)",
-            ["cocotb-config", "--version"],
-            "sandbox image predates cocotb support — rebuild the sandbox image",
-        )
 
 
 def _inspect_sandbox_runtime_inside(
