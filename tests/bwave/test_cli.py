@@ -907,6 +907,7 @@ def test_gui_subprocess_smoke(tmp_path, monkeypatch):
     Namespace tests bypass. A stub `code` on PATH proves no editor is started.
     """
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("inspect", stdout="viable\n")  # the child process has no verdict stand-in
     fake.answer(
         "list",
         stdout=json.dumps(

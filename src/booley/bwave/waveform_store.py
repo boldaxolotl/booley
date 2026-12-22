@@ -1,7 +1,7 @@
 """B-Wave-owned waveform-store inspection, conversion, and discovery.
 
 This module is the reusable boundary between waveform mechanics and callers'
-policy.  It knows FST and the native B-Wave process; it does not know
+policy.  It knows the native B-Wave process, which classifies FST bytes; it does not know
 Simulation attempts, manifests, freshness, or Trace Artifact publication.
 """
 
@@ -39,11 +39,6 @@ from booley.core.boundary import (
 )
 from booley.core.directories import make_directories
 
-_FST_HEADER_BLOCK = 0
-_FST_HEADER_LENGTH = 329
-_BWAVE_MIN_SIZE = 16
-_FST_VCDATA_BLOCKS = frozenset({1, 5, 8})
-_FST_MAX_BLOCK_SCAN = 4096
 _DIAGNOSTIC_LIMIT = 4000
 _BWAVE_BUILD_TIMEOUT_SECONDS = 900
 _BUDGET_EXHAUSTED = "conversion budget exhausted"
@@ -62,6 +57,8 @@ class StoreStructure(Enum):
     MALFORMED = "malformed"
     NO_VALUE_CHANGES = "no_value_changes"
     VIABLE = "viable"
+    #: No verdict could be obtained from the native binary.
+    UNCHECKED = "unchecked"
 
 
 @dataclass(frozen=True)
@@ -248,10 +245,13 @@ def inspect_store(
     path: Path, *, expected_scope: str | None = None, probe_reader: bool = True
 ) -> StoreInspection:
     """Inspect one store without conflating structure and native readability."""
-    structure = _inspect_structure(path)
+    structure, failure = _native_structure(path)
     if structure is not StoreStructure.VIABLE:
         return StoreInspection(
-            path, structure, failure_kind="structure", detail=_structure_detail(structure)
+            path,
+            structure,
+            failure_kind="structure",
+            detail=failure or _structure_detail(structure),
         )
     if not probe_reader:
         return StoreInspection(path, structure)
@@ -382,6 +382,17 @@ def _apply_existing_store_policy(
             inspection=inspection,
             failure_kind="existing_store",
             detail=f"refusing to overwrite existing store: {store_path}",
+        )
+    if (
+        store_path.exists()
+        and inspection.structure is StoreStructure.UNCHECKED
+        and policy is ExistingStorePolicy.REUSE_STRUCTURALLY_VALID
+    ):
+        return ConversionResult(
+            store_path,
+            inspection=inspection,
+            failure_kind="unchecked_store",
+            detail=inspection.detail,
         )
     if inspection.structurally_usable and (policy is ExistingStorePolicy.REUSE_STRUCTURALLY_VALID):
         return ConversionResult(
@@ -686,44 +697,31 @@ def start_streaming_conversion(
     )
 
 
-def _inspect_structure(path: Path) -> StoreStructure:
+def _native_structure(path: Path) -> tuple[StoreStructure, str]:
+    """Ask the native binary for *path*'s structural verdict, with a failure text."""
+    binary = native_bwave_binary()
+    if not binary:
+        return (
+            StoreStructure.UNCHECKED,
+            "native B-Wave binary is unavailable for trace validation",
+        )
     try:
-        status = path.stat()
-        if not stat.S_ISREG(status.st_mode):
-            return StoreStructure.NOT_REGULAR
-        if status.st_size < _BWAVE_MIN_SIZE:
-            return StoreStructure.TOO_SMALL
-        with path.open("rb") as stream:
-            header = stream.read(9)
-            if (
-                len(header) != 9
-                or header[0] != _FST_HEADER_BLOCK
-                or int.from_bytes(header[1:9], "big") != _FST_HEADER_LENGTH
-            ):
-                return StoreStructure.MALFORMED
-            return _scan_blocks(stream, status.st_size)
-    except FileNotFoundError:
-        return StoreStructure.MISSING
-    except OSError:
-        return StoreStructure.NOT_REGULAR
-
-
-def _scan_blocks(stream: IO[bytes], size: int) -> StoreStructure:
-    offset = 1 + _FST_HEADER_LENGTH
-    for _ in range(_FST_MAX_BLOCK_SCAN):
-        if offset >= size:
-            return StoreStructure.NO_VALUE_CHANGES
-        stream.seek(offset)
-        block = stream.read(9)
-        if len(block) != 9:
-            return StoreStructure.MALFORMED
-        if block[0] in _FST_VCDATA_BLOCKS:
-            return StoreStructure.VIABLE
-        length = int.from_bytes(block[1:9], "big")
-        if length <= 0 or offset + 1 + length > size:
-            return StoreStructure.MALFORMED
-        offset += 1 + length
-    return StoreStructure.MALFORMED
+        result = subprocess.run(
+            [binary, "inspect", "--", str(path)],
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+    except (subprocess.TimeoutExpired, OSError) as exc:
+        return StoreStructure.UNCHECKED, f"B-Wave store check failed: {exc}"
+    verdicts = {member.value: member for member in StoreStructure if member.value != "unchecked"}
+    verdict = verdicts.get(result.stdout.strip())
+    if result.returncode == 0 and verdict is not None:
+        return verdict, ""
+    lines = (result.stderr or result.stdout).strip().splitlines()
+    suffix = f": {lines[-1]}" if lines else ""
+    return StoreStructure.UNCHECKED, f"B-Wave store check failed (rc={result.returncode}){suffix}"
 
 
 def _read_metadata(path: Path) -> tuple[BWaveListMetadata | None, str, str]:
@@ -892,6 +890,7 @@ def _structure_detail(structure: StoreStructure) -> str:
         StoreStructure.MALFORMED: "FST header or block chain is malformed",
         StoreStructure.NO_VALUE_CHANGES: "FST contains no value-change data",
         StoreStructure.VIABLE: "",
+        StoreStructure.UNCHECKED: "",
     }[structure]
 
 
