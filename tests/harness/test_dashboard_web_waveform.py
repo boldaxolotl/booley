@@ -419,6 +419,24 @@ def test_waveform_routes_refuse_a_trace_no_session_or_job_of_the_worktree_names(
         assert not trace.exists()
 
 
+def test_unchecked_store_is_refused_with_the_check_failure(
+    tmp_path, monkeypatch, real_store_check
+):
+    from booley.harness.dashboard import web_waveform
+
+    fake = fake_native_binary(tmp_path / "native", monkeypatch)
+    fake.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    store = tmp_path / "trace.fst"
+    store.write_bytes(MINIMAL_FST_BYTES)
+
+    with pytest.raises(web_waveform.WaveformRefusedError) as refused:
+        web_waveform._require_usable_store(store)
+
+    assert refused.value.status == 409
+    assert "could not be checked" in str(refused.value)
+    assert "unrecognized subcommand" in str(refused.value)
+
+
 def test_trace_info_reads_a_job_that_finished_after_a_refusal(world, tmp_path, monkeypatch):
     _engine(tmp_path, monkeypatch)
     reports = world.booley / "common" / "job_logs" / "sess1" / ".runtime" / "flow-reports"

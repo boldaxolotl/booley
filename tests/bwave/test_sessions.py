@@ -997,6 +997,24 @@ def test_register_sim_dir_selects_the_store(
     assert not (sim / "trace.fst").exists()
 
 
+def test_register_names_a_store_check_that_could_not_run(
+    tmp_path, capsys, session_file, monkeypatch, real_store_check
+):
+    """No verdict is not a verdict: a good store is not called header-only."""
+    fake = fake_native_binary(tmp_path / "native", monkeypatch)
+    fake.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    trace = tmp_path / "trace.fst"
+    trace.write_bytes(MINIMAL_FST_BYTES)
+
+    code, _out, msg = _register_file(capsys, "wrapper", trace)
+
+    assert code == 2
+    assert "could not be checked" in msg
+    assert "unrecognized subcommand" in msg
+    assert "header-only" not in msg
+    assert not session_file.exists()
+
+
 @pytest.mark.parametrize("registrar", RESOLVERS)
 def test_register_rejects_header_only_fst(tmp_path, capsys, session_file, registrar):
     """Direct-file register must refuse a header-only (zero-signal) store.

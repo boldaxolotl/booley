@@ -26,7 +26,7 @@ from starlette.datastructures import QueryParams
 
 from booley.bwave import view_records, view_url, waveform_store
 from booley.bwave.sessions import session_store
-from booley.bwave.waveform_store import inspect_store
+from booley.bwave.waveform_store import StoreStructure, inspect_store
 from booley.core.boundary import (
     BoundaryError,
     require_dict,
@@ -138,14 +138,21 @@ def _resolve_trace_path(trace: str) -> Path | None:
         return None
 
 
+def _require_usable_store(real: Path) -> None:
+    inspection = inspect_store(real, probe_reader=False)
+    if inspection.structure is StoreStructure.UNCHECKED:
+        raise WaveformRefusedError(409, f"{real} could not be checked: {inspection.detail}")
+    if not inspection.structurally_usable:
+        raise WaveformRefusedError(
+            409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
+        )
+
+
 def _usable_store(trace: str) -> Path:
     real = _resolve_trace_path(trace)
     if real is None or not Path(trace).is_absolute():
         raise WaveformRefusedError(404, "view record not found")
-    if not inspect_store(real, probe_reader=False).structurally_usable:
-        raise WaveformRefusedError(
-            409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
-        )
+    _require_usable_store(real)
     return real
 
 
@@ -165,10 +172,7 @@ def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) ->
         raise WaveformRefusedError(
             404, "trace is not named by a B-Wave session, view record, or Job of this worktree"
         )
-    if not inspect_store(real, probe_reader=False).structurally_usable:
-        raise WaveformRefusedError(
-            409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
-        )
+    _require_usable_store(real)
     return real
 
 

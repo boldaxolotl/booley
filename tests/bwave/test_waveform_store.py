@@ -109,12 +109,12 @@ def test_unrecognized_verdict_is_unchecked(
 def test_store_check_that_cannot_run_is_unchecked(
     tmp_path: Path, monkeypatch, real_store_check, failure: Exception
 ) -> None:
-    monkeypatch.setattr(stores, "native_bwave_binary", lambda: "bwave")
+    monkeypatch.setattr(stores, "native_bwave_binary", lambda: "bwave")  # boundary: no real binary
 
     def run(*_args, **_kwargs):
         raise failure
 
-    monkeypatch.setattr(stores.subprocess, "run", run)
+    monkeypatch.setattr(stores.subprocess, "run", run)  # boundary: the check cannot run
 
     inspection = stores.inspect_store(tmp_path / "trace.fst", probe_reader=False)
 
@@ -230,6 +230,47 @@ def test_conversion_deadline_bounds_every_build_attempt(tmp_path: Path, monkeypa
     assert timeouts == [100.0]  # an already-spent budget starts no build at all
     assert result.attempts == ()
     assert result.detail.startswith("conversion budget exhausted")
+
+
+def test_conversion_store_check_spends_the_budget_before_the_build(
+    tmp_path: Path, monkeypatch, real_store_check
+) -> None:
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text(_VCD, encoding="utf-8")
+    monkeypatch.setattr(stores, "native_bwave_binary", lambda: "bwave")  # boundary: no real binary
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(stores, "monotonic", lambda: clock["now"])
+    commands: list[str] = []
+
+    def run(command, **_kwargs):
+        commands.append(command[1])
+        if commands.count("inspect") == 2:
+            clock["now"] += 100  # the destination check hangs through the whole budget
+        return subprocess.CompletedProcess(command, 0, stdout="missing\n", stderr="")
+
+    monkeypatch.setattr(stores.subprocess, "run", run)  # boundary: native process runner
+
+    result = stores.convert_vcd(vcd, tmp_path / "trace.fst", deadline=1050.0)
+
+    assert "build" not in commands
+    assert result.detail.startswith("conversion budget exhausted")
+
+
+def test_unchecked_store_after_a_build_is_kept_for_the_fallback_policy(
+    tmp_path: Path, fake_native, real_store_check
+) -> None:
+    answer_vcd_build(fake_native)
+    fake_native.answer("inspect", stderr="unrecognized subcommand\n", returncode=2)
+    vcd = tmp_path / "trace.vcd"
+    vcd.write_text(_VCD + "$enddefinitions $end\n", encoding="utf-8")
+    destination = tmp_path / "trace.fst"
+
+    result = stores.convert_vcd(vcd, destination, scope="tb", allow_unscoped_fallback=True)
+
+    assert [call.args[0] for call in fake_native.calls()].count("build") == 1
+    assert destination.read_bytes() == MINIMAL_FST_BYTES
+    assert result.success is False
+    assert result.failure_kind == "conversion_failed"
 
 
 def test_refuse_policy_never_overwrites_even_an_invalid_destination(

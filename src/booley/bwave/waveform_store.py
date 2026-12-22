@@ -313,12 +313,19 @@ def convert_vcd(
             events.append(_BUDGET_EXHAUSTED)
             break
         _prepare_conversion_destination(store_path, existing_store)
+        # The store check above runs a subprocess: re-read what the budget has left.
+        build_timeout_s = _build_timeout_s(deadline)
+        if build_timeout_s <= 0:
+            events.append(_BUDGET_EXHAUSTED)
+            break
         if attempt_scope is None and scope is not None:
             events.append("scoped post-process produced no queryable store; retrying whole trace")
         completed = _run_build(binary, vcd_path, store_path, attempt_scope, build_timeout_s)
         stderr = _bounded(_decode_output(completed.stderr))
         attempts.append(ConversionAttempt(attempt_scope, completed.returncode, stderr))
         inspection = inspect_store(store_path, probe_reader=False)
+        if completed.returncode == 0 and inspection.structure is StoreStructure.UNCHECKED:
+            break  # the build may have succeeded: never delete its store for a fallback build
         if completed.returncode == 0 and inspection.structurally_usable:
             size_mb = store_path.stat().st_size / (1024 * 1024)
             events.append(f"wrote {store_path.name} ({size_mb:.1f} MB)")
@@ -697,6 +704,11 @@ def start_streaming_conversion(
     )
 
 
+_NATIVE_VERDICTS = {
+    member.value: member for member in StoreStructure if member is not StoreStructure.UNCHECKED
+}
+
+
 def _native_structure(path: Path) -> tuple[StoreStructure, str]:
     """Ask the native binary for *path*'s structural verdict, with a failure text."""
     binary = native_bwave_binary()
@@ -715,8 +727,7 @@ def _native_structure(path: Path) -> tuple[StoreStructure, str]:
         )
     except (subprocess.TimeoutExpired, OSError) as exc:
         return StoreStructure.UNCHECKED, f"B-Wave store check failed: {exc}"
-    verdicts = {member.value: member for member in StoreStructure if member.value != "unchecked"}
-    verdict = verdicts.get(result.stdout.strip())
+    verdict = _NATIVE_VERDICTS.get(result.stdout.strip())
     if result.returncode == 0 and verdict is not None:
         return verdict, ""
     lines = (result.stderr or result.stdout).strip().splitlines()
