@@ -1030,10 +1030,11 @@ function boot() {
     const [x0, x1] = [edge(start), edge(end)], bandW = Math.max(1, x1 - x0);
     const scale = timeScale(latestInfo.time_unit, we - ws), f = (t) => scale.format(t, scale.readout);
     Object.assign(bandEl.style, { left: `${x0}px`, width: `${bandW}px`, height: `${shown.height}px` });
+    // Measured shown and at the left edge, so its width is neither zero nor squeezed by the right edge.
     readoutEl.textContent = `${f(start)} – ${f(end)} (length ${f(end - start)})`;
+    readoutEl.style.left = '0px'; readoutEl.hidden = false; bandEl.hidden = false;
     readoutEl.style.left = `${Math.max(0, Math.min(x0, w - (Number(readoutEl.offsetWidth) || 0)))}px`;
     readoutEl.style.top = `${shown.headerHeight + 2}px`;
-    bandEl.hidden = false; readoutEl.hidden = false;
   }
   const canvasPoint = (e) => {
     const box = canvasEl.getBoundingClientRect ? canvasEl.getBoundingClientRect() : { left: 0, top: 0 };

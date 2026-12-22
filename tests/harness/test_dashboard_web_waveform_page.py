@@ -1117,8 +1117,11 @@ def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world
         {"hidden": False, "left": "0px", "width": "400px"},
         "118 ns \u2013 119 ns (length 1 ns)",
     )
-    assert views[19]["zoomBand"]["width"] == "1px" and views[19]["zoomBand"]["left"] != "0px"
-    assert views[19]["zoomReadout"]["text"] == "0.118 µs \u2013 0.119 µs (length 0.001 µs)"
+    assert views[19]["zoomBand"] == {"hidden": False, "left": "47.19921875px", "width": "1px"}
+    assert (
+        views[19]["zoomReadout"]["text"]
+        == "0.118 \u00b5s \u2013 0.119 \u00b5s (length 0.001 \u00b5s)"
+    )
     assert _window_ticks(out) == [
         "0:400",
         "100:150",
