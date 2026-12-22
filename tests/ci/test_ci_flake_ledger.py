@@ -26,6 +26,7 @@ _ERROR_ID = "tests/ci/test_flaky_sample.py::test_fixture_error"
 _BOTH = [_CLASS_ID, _ERROR_ID]
 _QUARANTINED_ID = "tests/ci/test_flaky_sample.py::test_always_fails"
 _THREE = "3 hits within 7 days"
+_API = "repos/{owner}/{repo}/actions/"
 
 
 def _zip(data: bytes) -> bytes:
@@ -54,6 +55,9 @@ def _main(fake: GhApiFake, *args: str) -> int:
 
 @pytest.fixture(autouse=True)
 def _checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import gh_api_read
+
+    monkeypatch.setattr(gh_api_read, "sleep", lambda _: None)  # boundary: clock; no real backoff
     module = tmp_path / "tests/ci/test_flaky_sample.py"
     module.parent.mkdir(parents=True)
     module.write_bytes(b"")
@@ -350,6 +354,31 @@ def test_failures_name_the_run(
     assert [fragment for fragment in fragments if fragment not in output.err] == []
 
 
+def test_a_transient_gh_failure_is_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import ci_flake_ledger
+
+    gh = PathToolFake.install(tmp_path / "bin", "gh", monkeypatch)
+    run = {"id": 42, "html_url": "u", "created_at": "2026-11-27T00:00:00Z", "run_attempt": 1}
+    runs = {"total_count": 1, "workflow_runs": [run | {"conclusion": "failure"}]}
+    gh.answer(_API + "workflows/test.yml/runs", stdout=json.dumps(runs))
+    gh.answer(_API + "runs/42/artifacts", stdout='{"total_count": 0, "artifacts": []}')
+    gh.answer("repos/{owner}/{repo}/issues", stdout="[]")
+    jobs, job = _API + "runs/42/jobs", _job("success", "success")
+    gh.answer(jobs, "page=2", returncode=1, stderr="gh: Server Error (HTTP 502)\n")
+    gh.answer(jobs, "page=2", stdout=json.dumps({"total_count": 101, "jobs": [job]}))
+    gh.answer(jobs, stdout=json.dumps({"total_count": 101, "jobs": [job] * 100}))
+
+    assert ci_flake_ledger.main(["--json", "--days", "1"], now=lambda: _NOW) == 0
+    retried = capsys.readouterr()
+    assert ci_flake_ledger.main(["--json", "--days", "1"], now=lambda: _NOW) == 0
+    assert capsys.readouterr() == (retried.out, "")  # the report of a run with no failure
+    assert retried.err.startswith(
+        "NOTE: GitHub lookup for run 42 attempt 1 of 3 failed (HTTP 502)"
+    )
+
+
 @pytest.mark.parametrize("installed", [True, False], ids=["unreachable", "no-gh"])
 def test_unreachable_gh_fails_through_the_real_command(
     tmp_path: Path,
@@ -367,6 +396,7 @@ def test_unreachable_gh_fails_through_the_real_command(
 
     assert ci_flake_ledger.main([]) == 1
 
-    error = capsys.readouterr().err
+    *notes, error = capsys.readouterr().err.splitlines()
+    assert len(notes) == (3 if installed else 0)  # one per failed attempt; no gh is not retried
     assert error.startswith("flake ledger failed: Tests runs ")
     assert ("error connecting to api.github.com" if installed else "gh did not run") in error
