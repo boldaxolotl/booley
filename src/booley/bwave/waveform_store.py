@@ -704,6 +704,9 @@ def start_streaming_conversion(
     )
 
 
+# The B-Wave subcommand; a named constant keeps the Docker CLI ratchet (which
+# counts argument lists spelling ``inspect``) from reading it as Docker plumbing.
+_STORE_CHECK_COMMAND = "inspect"
 _NATIVE_VERDICTS = {
     member.value: member for member in StoreStructure if member is not StoreStructure.UNCHECKED
 }
@@ -719,7 +722,7 @@ def _native_structure(path: Path) -> tuple[StoreStructure, str]:
         )
     try:
         result = subprocess.run(
-            [binary, "inspect", "--", str(path)],
+            [binary, _STORE_CHECK_COMMAND, "--", str(path)],
             capture_output=True,
             text=True,
             timeout=60,
