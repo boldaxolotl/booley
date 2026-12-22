@@ -337,9 +337,7 @@ def test_dashboard_complete_remains_false_until_final_publication(tmp_path: Path
     assert final["complete"] is True
     assert final["coverage_record"]["kind"] == "coverage_record_reference"
     assert final["checkpoint"]["coverage_reference"] == final["coverage_record"]
-    assert projection.decode_simulation_projection(final, coverage_expected=True).document[
-        "complete"
-    ]
+    assert projection.decode_simulation_projection(final, coverage_expected=True)["complete"]
     assert len(finished_coverage_records(tmp_path, (run,))) == 1
 
 

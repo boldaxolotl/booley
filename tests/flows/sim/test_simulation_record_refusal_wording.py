@@ -22,7 +22,7 @@ from booley.flows.sim.record.flow_planning import (
     plan_coarse_simulation_record,
     plan_ordinary_hdl_simulation_record,
 )
-from booley.flows.sim.record.model import SimulationRecordDocument
+from booley.flows.sim.record.model import SimulationRecordDocument, SimulationRecordManifest
 from booley.flows.test_runs import build_test_run
 from booley.runtime.job_slots import SlotStore
 from tests.flows.sim.simulation_record_test_support import _capacity, _managed, _outer_claim
@@ -162,21 +162,19 @@ def test_reference_projection_refusals(tmp_path: Path, monkeypatch: pytest.Monke
             )
         ),
     )
-    projection_doc = SimpleNamespace(document={"simulation_record_id": "owner"})
 
     def refusal(
         document: dict[str, object], manifest_document: dict[str, object], **kwargs: Any
     ) -> str:
         authenticated = SimpleNamespace(
-            manifest=SimpleNamespace(document=manifest_document),
+            manifest=SimulationRecordManifest(manifest_document),
             recovery=SimpleNamespace(manifest_sha256="sha", coverage_reference=None),
             **kwargs,
         )
-        projection_doc.document = document
         with pytest.raises(CoverageAnalysisError) as caught:
             coverage_analysis_input._reference_projection(
                 public,
-                projection_doc,  # type: ignore[arg-type]
+                document,
                 resolved,  # type: ignore[arg-type]
                 authenticated,  # type: ignore[arg-type]
             )

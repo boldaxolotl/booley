@@ -19,6 +19,7 @@ from booley.flows.sim.execution.record_executor import SimulationRecordExecutor
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
 from booley.flows.sim.record.bundle_store import SimulatorBundleStore
+from booley.flows.sim.record.model import SimulationRecordManifest
 from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.adapter_call_support import adapter_call
@@ -1408,7 +1409,7 @@ def test_coverage_failure_without_a_prepared_target_reports_the_unmatched_target
     }
     document = {"target": target}
     request = SimpleNamespace(
-        plan=SimpleNamespace(manifest=SimpleNamespace(document=document)), record_directory=None
+        plan=SimpleNamespace(manifest=SimulationRecordManifest(document)), record_directory=None
     )
     progress = SimpleNamespace(invocation_dir=tmp_path, checkpoint=lambda **_kwargs: None)
 
