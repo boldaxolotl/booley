@@ -1032,6 +1032,105 @@ def test_hovering_a_dense_stretch_shows_its_change_count_and_drag_still_pans(
     assert windows == ["0:100", "25:125"]
 
 
+def _window_ticks(out: dict[str, Any]) -> list[str]:
+    return [
+        parse_qs(urlsplit(f["url"]).query)["ticks"][0]
+        for f in out["fetches"]
+        if urlsplit(f["url"]).path == "/api/waveform/window"
+    ]
+
+
+def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world, tmp_path):
+    with wf._client(world) as client:
+        assets = _waveform_assets(client)
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
+    win, pt = "/api/waveform/window", "/api/waveform/point"
+
+    def pointer(kind: str, x: int, y: int | None = None) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": y}}
+
+    steps: list[dict[str, Any]] = [
+        pointer("down", 100, 10),  # 1
+        pointer("move", 150),  # 2
+        pointer("up", 150),  # 3
+        {"drag": {"fromX": 0, "toX": 200, "y": 44, "shiftKey": True}},  # 4
+        {"drag": {"fromX": 200, "toX": 0, "y": 44}},  # 5
+        pointer("down", 100, 10),  # 6
+        pointer("move", 300),  # 7
+        {"key": "Escape"},  # 8
+        pointer("up", 300),  # 9
+        pointer("down", 96, 10),  # 10
+        pointer("move", 100),  # 11
+        pointer("up", 100),  # 12
+        {"clickCanvas": {"x": 50, "y": 44, "shiftKey": True}},  # 13
+        {"clickCanvas": {"x": 200, "y": 10}},  # 14
+        {"holdNext": win},  # 15
+        {"key": "0"},  # 16
+        pointer("down", 0, 10),  # 17
+        pointer("move", 400),  # 18
+        {"release": win},  # 19
+        pointer("up", 400),  # 20
+    ]
+    out = _run_probe(
+        assets,
+        {
+            "mode": "page",
+            "url": "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=0:400",
+            "width": 400,
+            "steps": steps,
+            "routes": {
+                "/api/waveform/info": [_ok(info)],
+                win: [_ok(_win_range(0, 1), echoTicks=True)],
+                pt: [_ok(_picker_point([("tb.clk", 1, "1")], tick=119))],
+            },
+        },
+        tmp_path / "zoom",
+    )
+    views = out["views"]
+
+    def band(i: int) -> tuple[dict[str, Any], str]:
+        return views[i]["zoomBand"], (views[i]["zoomReadout"] or {}).get("text", "")
+
+    # AC3: the band and readout follow the drag, in the ruler's unit.
+    assert band(2) == (
+        {"hidden": False, "left": "100px", "width": "50px"},
+        "100 ns \u2013 150 ns (length 50 ns)",
+    )
+    assert views[2]["fetchCount"] == views[1]["fetchCount"] and views[2]["dragging"] == "zoom"
+    assert views[3]["zoomBand"]["hidden"] and views[3]["zoomReadout"]["hidden"]  # AC1
+    assert views[3]["range"].startswith("100 ns")
+    assert views[4]["range"].startswith("100 ns") and views[4]["range"].endswith("125 ns")  # AC2
+    assert views[5]["range"].startswith("112 ns")  # AC5: a plain drag pans
+    # AC4: Escape hides the band and the release then changes nothing.
+    assert views[7]["zoomBand"]["hidden"] is False and views[8]["zoomBand"]["hidden"] is True
+    assert (
+        views[9]["fetchCount"] == views[8]["fetchCount"] and views[9]["range"] == views[5]["range"]
+    )
+    # A sub-tick interval still zooms to one tick.
+    assert views[11]["zoomReadout"]["text"] == "118 ns \u2013 119 ns (length 1 ns)"
+    # AC5: Shift-click changes neither the window nor the cursor; a ruler click places the cursor.
+    assert views[13]["fetchCount"] == views[12]["fetchCount"] and views[13]["cursorText"] == ""
+    ticks = [f["url"] for f in out["fetches"] if urlsplit(f["url"]).path == pt]
+    assert [parse_qs(urlsplit(u).query)["tick"] for u in ticks] == [["119"]]
+    # The selection is held in ticks: a window that lands mid-drag moves the band and unit.
+    assert band(18) == (
+        {"hidden": False, "left": "0px", "width": "400px"},
+        "118 ns \u2013 119 ns (length 1 ns)",
+    )
+    assert views[19]["zoomBand"]["width"] == "1px" and views[19]["zoomBand"]["left"] != "0px"
+    assert views[19]["zoomReadout"]["text"] == "0.118 µs \u2013 0.119 µs (length 0.001 µs)"
+    assert _window_ticks(out) == [
+        "0:400",
+        "100:150",
+        "100:125",
+        "112:137",
+        "118:119",
+        "0:1000",
+        "118:119",
+    ]
+    assert out["dragging"] == ""
+
+
 def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
@@ -1043,6 +1142,9 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"fn": "fitWindow", "args": [_big(0)]},
         {"fn": "fitWindow", "args": [_big(big_end)]},
         {"fn": "xToTick", "args": [200, _big(mid), _big(big_end), 400]},
+        {"fn": "intervalWindow", "args": [_big(150), _big(100), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(1000), _big(1000), _big(1000)]},
+        {"fn": "intervalWindow", "args": [_big(900), _big(1200), _big(1000)]},
     ]
     nav = _run_probe(assets, {"mode": "nav", "calls": calls}, tmp_path / "nav")["results"]
     assert all(r["ok"] for r in nav), nav
@@ -1054,6 +1156,11 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         {"start": "0", "end": big_end},
     ]
     assert int(nav[5]["value"]) == (1 << 63) + ((1 << 63) // 2)
+    assert [r["value"] for r in nav[6:]] == [
+        {"start": "100", "end": "150"},  # dragged right to left
+        {"start": "999", "end": "1000"},  # sub-tick at the trace end
+        {"start": "900", "end": "1000"},  # clamped to the trace
+    ]
 
     url = "/waveform?worktree=/w&trace=/w/t.fst&row=tb.clk%25b&ticks=200:400"
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1442,6 +1549,9 @@ def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
         pytest.param({"clickButton": "wave-zoom-in"}, "250:350", None, id="zoom-in"),
         pytest.param({"key": "-"}, "100:500", None, id="zoom-out-key"),
         pytest.param({"drag": {"fromX": 200, "toX": 0}}, "300:500", None, id="drag-pan"),
+        pytest.param(
+            {"drag": {"fromX": 100, "toX": 300, "y": 10}}, "250:350", None, id="ruler-drag-zoom"
+        ),
         pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
         pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
         pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),

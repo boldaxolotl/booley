@@ -115,6 +115,9 @@
 .wave-tip[hidden] { display: none; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
+#wave-canvas[data-dragging="zoom"] { cursor: col-resize; }
+.wave-zoom-band { position: absolute; top: 0; pointer-events: none; background: color-mix(in srgb, var(--wave-cursor) 18%, transparent); }
+.wave-zoom-band[hidden], .wave-zoom-readout[hidden] { display: none; }
 .wave-readout { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 0.1rem 0.75rem; padding: 0.15rem 0.6rem; border-top: 1px solid var(--border); background: var(--card); color: var(--muted-foreground); font: 12px/1.2 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: nowrap; }
 
 .wave-main[data-picker-open="true"] { display: grid; grid-template-columns: minmax(13rem, 17rem) minmax(0, 1fr); gap: 0.6rem; align-items: start; }

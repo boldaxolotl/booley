@@ -365,6 +365,8 @@ const snap = () => ({
   headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  zoomBand: els['wave-zoom-band'] ? { hidden: els['wave-zoom-band'].hidden, left: els['wave-zoom-band'].style.left, width: els['wave-zoom-band'].style.width } : null,
+  zoomReadout: els['wave-zoom-readout'] ? { hidden: els['wave-zoom-readout'].hidden, text: els['wave-zoom-readout'].textContent } : null,
   tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
   canvas: { width: canvas.width, height: canvas.height, styleWidth: canvas.style.width, styleHeight: canvas.style.height },
   opCount: ops.length,
@@ -451,20 +453,24 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     } else if (s.leave !== undefined) {
       canvas._emit('pointerleave', { pointerId: 1 });
     } else if (s.clickCanvas !== undefined) {
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: s.clickCanvas.x, preventDefault() {} });
-      emitWin('pointerup', { button: 0, pointerId: 1, clientX: s.clickCanvas.x });
+      const at = { clientX: s.clickCanvas.x, clientY: s.clickCanvas.y, shiftKey: Boolean(s.clickCanvas.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, ...at, preventDefault() {} });
+      emitWin('pointerup', { button: 0, pointerId: 1, ...at });
       emitDoc('click', { target: canvas });
     } else if (s.drag !== undefined) {
-      const d = s.drag;
-      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, preventDefault() {} });
-      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x });
+      const d = s.drag, keys = { clientY: d.y, shiftKey: Boolean(d.shiftKey) };
+      canvas._emit('pointerdown', { button: 0, pointerId: 1, clientX: d.fromX, ...keys, preventDefault() {} });
+      for (const x of d.moves || [d.toX]) emitWin('pointermove', { pointerId: 1, clientX: x, ...keys });
       if (d.loseCapture) {
         canvas._emit('lostpointercapture', { pointerId: 1 });
       } else {
         const upX = d.releaseOutside ? d.toX + 200 : d.toX;
-        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX });
+        emitWin('pointerup', { button: 0, pointerId: 1, clientX: upX, ...keys });
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
+    } else if (s.pointer !== undefined) {
+      const { type, x, y, shiftKey } = s.pointer, evt = { button: 0, pointerId: 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
+      if (type === 'down') canvas._emit('pointerdown', evt); else emitWin(type === 'up' ? 'pointerup' : 'pointermove', evt);
     } else if (s.clickIn !== undefined) {
       const inside = byId(s.clickIn)?.children[0];
       if (inside) emitDoc('click', { target: inside });
