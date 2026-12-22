@@ -13,12 +13,16 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
+import time
 from pathlib import Path
 
 import pytest
 
 import booley
 from booley.bwave.sessions import session_store
+from booley.core.file_lock import release_file_lock, wait_for_file_lock
 from tests.booley_checkouts_support import RUNTIMES, isolate_git, linked_worktree, main_project
 from tests.bwave.native_binary import require_native_binary
 from tests.subprocess_budget import run_bounded_child
@@ -32,6 +36,10 @@ _REGISTER = (
 _REGISTER_AFTER_TMPDIR_CHANGE = (
     "import sys, tempfile; from pathlib import Path; from booley.bwave import cli; "
     "tempfile.tempdir = sys.argv[3]; cli.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
+)
+_MARKERS = (
+    "import argparse, sys; from booley.bwave import cli; "
+    "cli.cmd_markers(argparse.Namespace(extra=sys.argv[1:]))"
 )
 _RESOLVE = "import sys; from booley.bwave import cli; print(cli._resolve_trace(sys.argv[1:]))"
 # Both resolvers: the wrapper's `_resolve_trace` and the native binary, which loads the
@@ -287,3 +295,67 @@ def test_concurrent_registrations_keep_every_alias(tmp_path: Path, registrar: st
 
     aliases = set(json.loads(_store(project).read_text(encoding="utf-8")))
     assert {f"{prefix}{index}" for prefix in "ab" for index in range(20)} <= aliases
+
+
+def _holds_open(pid: int, path: Path) -> bool:
+    """Whether process *pid* has *path* open (Linux ``/proc``)."""
+    target = path.resolve()
+    for descriptor in Path(f"/proc/{pid}/fd").iterdir():
+        try:
+            if descriptor.readlink().resolve() == target:
+                return True
+        except OSError:
+            continue  # the descriptor closed meanwhile
+    return False
+
+
+@pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc/<pid>/fd")
+@pytest.mark.parametrize("writer", RESOLVERS)
+def test_marker_write_waits_for_a_registration(tmp_path: Path, writer: str) -> None:
+    """A Marker write loads the sessions only once a registration in progress has published."""
+    project = _plain_project(tmp_path / "project")
+    env = _env(tmp_path / "shared-tmp")
+    _register(project, env, _trace(project, "dut.fst"), "dut")
+    store = _store(project)
+    lock_path = store.with_name(f"{store.name}.lock")
+    command = [str(require_native_binary()), "markers"]
+    if writer == "wrapper":
+        command = [sys.executable, "-c", _MARKERS]
+    command += ["@dut", "set", "start", "10"]
+
+    # This test plays the registration: it holds the lock and has loaded the sessions.
+    with lock_path.open("a+") as lock:
+        wait_for_file_lock(lock, timeout_s=hang_guard_s())
+        try:
+            loaded = json.loads(store.read_text(encoding="utf-8"))
+            child = subprocess.Popen(
+                command,
+                cwd=project,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            deadline = time.monotonic() + hang_guard_s()
+            # The writer either finishes (it ignored the lock) or reaches the lock file.
+            while child.poll() is None and not _holds_open(child.pid, lock_path):
+                if time.monotonic() >= deadline:
+                    child.kill()
+                    child.communicate()
+                    pytest.fail("the Marker writer never reached the lock")
+                time.sleep(0.02)
+            loaded["late"] = loaded["dut"]
+            store.write_text(json.dumps(loaded, indent=2) + "\n", encoding="utf-8", newline="\n")
+        finally:
+            release_file_lock(lock)
+    try:
+        _, stderr = child.communicate(timeout=hang_guard_s())
+    except subprocess.TimeoutExpired:
+        child.kill()
+        child.communicate()
+        raise
+
+    assert child.returncode == 0, stderr
+    stored = json.loads(store.read_text(encoding="utf-8"))
+    assert "late" in stored
+    assert stored["dut"].get("markers") == {"start": 10}

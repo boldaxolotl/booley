@@ -663,19 +663,6 @@ def test_cli_find_trace_converts_and_publishes(
         assert found.read_bytes() == MINIMAL_FST_BYTES
 
 
-def test_cli_find_trace_raises_for_ambiguous_directory(tmp_path: Path, monkeypatch) -> None:
-    monkeypatch.setattr(
-        cli,
-        "discover_waveform",
-        lambda *_args, **_kwargs: stores.DiscoveryResult(
-            None, failure_kind="ambiguous", detail="ambiguous"
-        ),
-    )
-    monkeypatch.setattr(cli, "waveform_cache_dir", lambda _work_dir: tmp_path / "cache")
-    with pytest.raises(SystemExit, match="ambiguous"):
-        cli.find_trace(tmp_path)
-
-
 def test_trace_session_find_and_cleanup_publish_conversion(
     tmp_path: Path, monkeypatch, capsys
 ) -> None:

@@ -17,7 +17,7 @@ import pytest
 
 from booley.core.host_shell import quote_arg
 from booley.runtime.runtime_context import RuntimeLocation
-from tests.bwave.native_binary import fake_native_binary
+from tests.bwave.native_binary import fake_native_binary, require_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
 from tests.conftest import MINIMAL_FST_BYTES
 from tests.sandbox_venue_fake import place
@@ -550,11 +550,22 @@ def test_physical_time_range_is_not_shifted_by_sync_origin(tmp_path, fake_rust):
     assert all("--async" in call for call in fake_rust["calls"] if call[1] == "value")
 
 
-def test_marker_names_resolve_in_time_range(tmp_path, fake_rust, capsys):
-    from booley.bwave import gui_view
+@pytest.mark.parametrize(
+    "writer", ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
+)
+def test_marker_names_resolve_in_time_range(tmp_path, fake_rust, capsys, writer):
+    from booley.bwave import cli, gui_view
 
     trace = _make_trace(tmp_path)
-    _write_sessions({"dut": _make_entry(str(trace), markers={"overflow": 1200, "1400c": 7})})
+    # `set` refuses the time-token name `1400c`; a session written before it did holds one.
+    _write_sessions({"dut": _make_entry(str(trace), markers={"1400c": 7})})
+    extra = ["@dut", "set", "overflow", "1200"]
+    if writer == "native":
+        child = run_bounded_child([str(require_native_binary()), "markers", *extra])
+        assert child.returncode == 0, child.stderr
+    else:
+        cli.cmd_markers(argparse.Namespace(extra=extra))
+    capsys.readouterr()
 
     sel = gui_view.build_view_selection(
         Path.cwd(),

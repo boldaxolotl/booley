@@ -220,6 +220,28 @@ you'd rather write it by hand.
 Once Step 4 passes, you're set up: start
 [your first task](#your-first-task).
 
+### See what Booley finds in a repository
+
+`booley setup scan` lists what Project Setup can start from in an existing
+repository, so you can check what Booley finds before you port it. Run it in a
+host or container terminal from anywhere inside the Git repository, before or
+after `booley init`:
+
+```bash
+booley setup scan
+```
+
+It prints one JSON object of candidates: `.core` files with their Targets and
+filesets, filelists and include directories, the EDA tools and synthesis
+commands your build scripts name, top-level modules, testbenches with their
+pass and fail strings, Python requirement files, submodules, and firmware.
+Each candidate names the file and line it came from. The scan reports what the
+files say and does not pick among candidates. It reads only the files Git
+tracks or does not ignore, and writes nothing.
+
+The `booley-setup` skill does not run the scan: Step 0 reads your repository
+itself.
+
 ### A new IP: greenfield mode
 
 After `booley init`, run `/booley-setup new` on the host, in your Claude

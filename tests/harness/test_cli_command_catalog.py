@@ -29,6 +29,7 @@ PUBLIC_COMMANDS: list[str] = [
     "help",
     "init",
     "resources",
+    "setup",
     "targets",
     "auth",
     "bootstrap",
@@ -40,8 +41,8 @@ PUBLIC_COMMANDS: list[str] = [
 
 GROUPS = {
     "Sandbox": PUBLIC_COMMANDS[:6],
-    "Host or Sandbox": PUBLIC_COMMANDS[6:12],
-    "Host": PUBLIC_COMMANDS[12:],
+    "Host or Sandbox": PUBLIC_COMMANDS[6:13],
+    "Host": PUBLIC_COMMANDS[13:],
 }
 
 
