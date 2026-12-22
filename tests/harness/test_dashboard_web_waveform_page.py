@@ -1929,6 +1929,7 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
 
 
 def _titles(layout: str) -> list[str]:
+    """Row names of a layout: a lowercase letter is row tb.<letter>, a [G] word is a group name."""
     return [
         f"tb.{x}" if x.isalpha() and len(x) == 1 and x.islower() else x[1:-1]
         for x in layout.split()
@@ -1936,9 +1937,12 @@ def _titles(layout: str) -> list[str]:
 
 
 def test_picked_rows_move_one_step_across_group_edges_and_stay_picked(world, tmp_path):
-    win, down, up = "/api/waveform/window", {"key": "ArrowDown"}, {"key": "ArrowUp"}
-    down, up = {**down, "altKey": True}, {**up, "altKey": True}
-    click = lambda i, **k: {"clickRow": {"index": i, **k}}  # noqa: E731
+    win = "/api/waveform/window"
+    down, up = {"key": "ArrowDown", "altKey": True}, {"key": "ArrowUp", "altKey": True}
+
+    def click(i: int, **keys: bool) -> dict[str, Any]:
+        return {"clickRow": {"index": i, **keys}}
+
     # (step, layout shown after it, picks after it); a [G] word is a group's name line.
     table: list[tuple[dict[str, Any], str, str]] = [
         (click(3), "a b [G] c d [H] e", "00010"),
