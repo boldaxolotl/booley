@@ -116,7 +116,7 @@ def test_shareable_variant_compiles_once_and_isolates_attempt_runtime_inputs(
     _assert_shared_simulation_record(
         outcome, compile_count[0], launches, bindings, invocation, handed
     )
-    assert [item["cycle_count"] for item in outcome.observations] == [1234, 1234]
+    assert [item.cycle_count for item in outcome.observations] == [1234, 1234]
     assert recorded_manifest(store).document["$schema"] == SIMULATION_CHECKPOINT_SCHEMA
     results = _completed_result_documents(store)
     assert all(result.document["$schema"] == RESULT_SCHEMA for result in handed)

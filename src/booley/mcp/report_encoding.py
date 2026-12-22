@@ -2,12 +2,14 @@
 
 The encoder preserves the historical character-based text tails and JSON byte
 budget. Oversized structured reports fall back to scalar verdict metadata and
-bounded recovery pointers under the 64 KB UTF-8 cap. Input reports are never
-modified.
+bounded recovery pointers under the 64 KB UTF-8 cap. ``mirror_text`` puts the
+result's text blocks first in the payload and trims the report, never the text,
+to make room. Input reports are never modified.
 """
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import os
@@ -19,6 +21,9 @@ _DEFAULT_MAX_STDERR_BYTES = 4_000
 # Over this, `_structured_from_report` returns `reports: []` and `truncated: true`, keeping the
 # verdict and artifact pointers so the agent can still open the durable report.
 _MAX_STRUCTURED_REPORT_BYTES = 64 * 1024
+# The report part keeps at least this much when the mirrored text takes the budget, so the
+# verdict scalars and ``run_id`` always survive; artifact pointers are trimmed last, with a tally.
+_MIN_RECOVERY_BYTES = 4 * 1024
 
 
 def _env_positive_int(name: str, default: int) -> int:
@@ -129,36 +134,34 @@ def _payload_size(payload: dict[str, Any]) -> int:
     return len(json.dumps(payload).encode("utf-8"))
 
 
-def _enforce_structured_budget(payload: dict[str, Any]) -> None:
+def _enforce_structured_budget(
+    payload: dict[str, Any], budget: int = _MAX_STRUCTURED_REPORT_BYTES
+) -> None:
     """Apply a deterministic final guard after all fallback fields are attached."""
-    if _payload_size(payload) <= _MAX_STRUCTURED_REPORT_BYTES:
+    if _payload_size(payload) <= budget:
         return
     artifacts = payload.get("artifacts")
-    omitted_count = 0
-    omitted_sample: list[str] = []
-    while (
-        isinstance(artifacts, dict)
-        and artifacts
-        and _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES
-    ):
+    omission = payload.get("omitted_artifact_entries")
+    # A second pass (after the text is mirrored) adds to the first pass's tally.
+    omitted_count = omission["count"] if isinstance(omission, dict) else 0
+    omitted_sample: list[str] = list(omission["sample"]) if isinstance(omission, dict) else []
+    while isinstance(artifacts, dict) and artifacts and _payload_size(payload) > budget:
         key = next(reversed(artifacts))
         artifacts.pop(key)
         omitted_count += 1
         if len(omitted_sample) < 10:
             omitted_sample.insert(0, key)
         payload["omitted_artifact_entries"] = {"count": omitted_count, "sample": omitted_sample}
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
+    if _payload_size(payload) > budget:
         payload.pop("artifacts", None)
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
+    if _payload_size(payload) > budget:
         omission = payload.get("omitted_artifact_entries")
         if isinstance(omission, dict):
             omission["sample"] = []
-    if _payload_size(payload) > _MAX_STRUCTURED_REPORT_BYTES:
-        passed = payload.get("passed")
+    if _payload_size(payload) > budget:
+        kept = {key: payload[key] for key in ("run_id", "passed") if key in payload}
         payload.clear()
-        payload.update({"reports": [], "truncated": True})
-        if isinstance(passed, bool):
-            payload["passed"] = passed
+        payload.update({"reports": [], "truncated": True, **kept})
 
 
 # A passing Target's record shrinks to these keys; the full record stays in ``report.json``.
@@ -206,7 +209,9 @@ def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-def _live_checkpoint_summary(report: dict[str, Any]) -> dict[str, Any] | None:
+def _live_checkpoint_summary(
+    report: dict[str, Any], budget: int = _MAX_STRUCTURED_REPORT_BYTES
+) -> dict[str, Any] | None:
     """Keep current owned log pointers when completed Target detail exceeds the cap."""
     active = report.get("active")
     if report.get("complete") is not False or not isinstance(active, list):
@@ -222,7 +227,7 @@ def _live_checkpoint_summary(report: dict[str, Any]) -> dict[str, Any] | None:
         if isinstance(item, dict)
     ]
     omitted = 0
-    while summary["active"] and _payload_size(summary) > _MAX_STRUCTURED_REPORT_BYTES // 2:
+    while summary["active"] and _payload_size(summary) > budget // 2:
         summary["active"].pop()
         omitted += 1
     if omitted:
@@ -230,7 +235,25 @@ def _live_checkpoint_summary(report: dict[str, Any]) -> dict[str, Any] | None:
     return summary
 
 
-def _structured_from_report(report: dict[str, Any] | None) -> dict[str, Any] | None:
+def _shrink_active(payload: dict[str, Any], budget: int) -> None:
+    """Drop live-checkpoint entries from an already-truncated *payload* until it fits.
+
+    Runs before ``_enforce_structured_budget`` so a second trim keeps the artifact pointers
+    and the checkpoint's other fields instead of clearing everything but the verdict.
+    """
+    active = payload.get("active")
+    if not isinstance(active, list):
+        return
+    omitted = payload.get("omitted_active_entries", 0)
+    while active and _payload_size(payload) > budget:
+        active.pop()
+        omitted += 1
+        payload["omitted_active_entries"] = omitted
+
+
+def _structured_from_report(
+    report: dict[str, Any] | None, budget: int = _MAX_STRUCTURED_REPORT_BYTES
+) -> dict[str, Any] | None:
     """Bounded ``structuredContent`` payload for a run report, or None.
 
     Never raises: structured attachment is a best-effort enrichment of the
@@ -244,13 +267,13 @@ def _structured_from_report(report: dict[str, Any] | None) -> dict[str, Any] | N
         payload: dict[str, Any] = {"reports": [report]}
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
-        if len(json.dumps(payload).encode("utf-8")) > _MAX_STRUCTURED_REPORT_BYTES:
+        if _payload_size(payload) > budget:
             # Oversized: keep the cheap scalar verdict, drop the heavy body.
             payload = {"reports": [], "truncated": True}
-            live = _live_checkpoint_summary(report)
+            live = _live_checkpoint_summary(report, budget)
             if live is not None:
                 payload.update(live)
-            for key in ("flow", "mcp_tool", "target", "exit_code"):
+            for key in ("flow", "mcp_tool", "target", "exit_code", "run_id"):
                 if report.get(key) is not None:
                     payload[key] = report[key]
             # ...but never drop the artifact pointers. They are a few hundred
@@ -263,7 +286,7 @@ def _structured_from_report(report: dict[str, Any] | None) -> dict[str, Any] | N
                 payload["artifacts"] = artifacts
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
-        _enforce_structured_budget(payload)
+        _enforce_structured_budget(payload, budget)
         return payload
     except Exception:  # best-effort enrichment degrades to text-only
         logger.debug("structuredContent attach failed; returning text-only", exc_info=True)
@@ -373,3 +396,26 @@ class ReportEncoder:
     def structured_report(report: dict[str, Any] | None) -> dict[str, Any] | None:
         """Return a budgeted JSON payload, or None for text-only fallback."""
         return _structured_from_report(report)
+
+    @staticmethod
+    def mirror_text(texts: list[str], payload: dict[str, Any]) -> dict[str, Any]:
+        """Return *payload* led by a ``text`` field holding every text block of the result.
+
+        Some clients show the model only ``structuredContent``, so the text must ride in
+        it. Over the 64 KB cap the report part is rebuilt smaller (never below
+        ``_MIN_RECOVERY_BYTES``); the text is never trimmed, so the payload exceeds the cap
+        by at most the text's excess plus that floor. *payload* is not modified.
+        """
+        mirrored = {"text": texts, **payload}
+        if _payload_size(mirrored) <= _MAX_STRUCTURED_REPORT_BYTES:
+            return mirrored
+        budget = max(
+            _MAX_STRUCTURED_REPORT_BYTES - _payload_size({"text": texts}), _MIN_RECOVERY_BYTES
+        )
+        reports = payload.get("reports")
+        rebuilt = _structured_from_report(reports[0], budget) if reports else None
+        if rebuilt is None:
+            rebuilt = copy.deepcopy(payload)
+            _shrink_active(rebuilt, budget)
+            _enforce_structured_budget(rebuilt, budget)
+        return {"text": texts, **rebuilt}

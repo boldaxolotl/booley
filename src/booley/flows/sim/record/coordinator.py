@@ -1,11 +1,7 @@
-"""Serial durable coordinator behind the small Simulation Record seam.
-
-It also owns the immutable acceptance facts it builds from Simulation Records.
-"""
+"""Serial durable coordinator behind the small Simulation Record seam."""
 
 from __future__ import annotations
 
-import json
 import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager, contextmanager
@@ -15,7 +11,6 @@ from typing import Literal, Protocol, cast
 
 from booley.core import boundary
 from booley.core.booley_dir import BooleyPaths
-from booley.evidence.fields import ACCEPTANCE_FACTS_SCHEMA_V2
 from booley.flows.endpoint_admission import AdmissionContext
 from booley.flows.job_estimates import JobRequest
 from booley.flows.sim import faults
@@ -27,12 +22,10 @@ from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     CoverageRecordReferenceError,
     build_coverage_record_reference,
-    encode_coverage_record_reference,
     publish_coverage_record_reference,
 )
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
-from booley.flows.sim.record_files import document_digest
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     report_link_ancestor,
@@ -72,12 +65,15 @@ from .model import (
     SimulationAttempt,
     SimulationRecordManifest,
     SimulationRecordPlan,
+    SimulationRecordTarget,
     SimulationResult,
     StrictGrade,
     aggregate_grade,
     freeze_json,
     grade_observations,
+    simulation_status_from_observations,
 )
+from .observation import SimulationRecordObservation
 from .planning import manifest_digest, verify_workload
 from .pre_sim_evidence import (
     PreSimFiring,
@@ -98,35 +94,6 @@ from .run_directory import (
 from .scheduler import BoundedSimulationRecordScheduler, ScheduledAttempt, work_item_label
 from .start_order import longest_first
 from .test_run_binding import observation_test_runs
-
-# v2 names the Test Run and its fingerprint of every observation and of every
-# prerequisite's baseline ``cycle_observation`` (ADR 0072). It is the only
-# version written.
-ACCEPTANCE_FACTS_SCHEMA = ACCEPTANCE_FACTS_SCHEMA_V2
-
-
-@dataclass(frozen=True, slots=True)
-class AcceptanceFacts:
-    """Facts built from records checked at their read boundaries and use sites.
-
-    The document is deep-frozen once; nothing re-validates or decodes it.
-    """
-
-    document: Mapping[str, object]
-
-    def __post_init__(self) -> None:
-        object.__setattr__(
-            self, "document", cast(Mapping[str, object], freeze_json(self.document))
-        )
-
-    @property
-    def sha256(self) -> str:
-        """``sha256:`` digest of the canonical bytes without their trailing newline."""
-        return document_digest(self.document)
-
-    def canonical_bytes(self) -> bytes:
-        """Sorted, compact UTF-8 JSON with one trailing newline."""
-        return canonical_json_bytes(self.document)
 
 
 @dataclass(frozen=True, slots=True)
@@ -300,20 +267,55 @@ class SerialWorkExecutor(Protocol):
 
 @dataclass(frozen=True, slots=True)
 class SimulationRecordOutcome:
-    target: Mapping[str, object]
-    observations: tuple[Mapping[str, object], ...]
+    """One Target's Simulation Record, as its results and manifest left it.
+
+    The members are decoded once, when the outcome is built; readers do not
+    touch storage.
+    """
+
+    observations: tuple[SimulationRecordObservation, ...]
     aggregate_grade: str
     complete: bool
-    coverage_reference: Mapping[str, object] | None
-    acceptance_facts: AcceptanceFacts
+    coverage_reference: CoverageRecordReference | None
+    consumed_results: tuple[Mapping[str, object], ...]
     acceptance_ready: bool
     recovery: SimulationRecordRecoveryStatus
     manifest: SimulationRecordManifest
+    #: The Target's report directory, which holds the record directory.
+    target_root: Path
     diagnostics: tuple[str, ...] = ()
     pre_sim_firings: tuple[PreSimFiring, ...] = ()
     current_pre_sim_keys: frozenset[tuple[str, str, str, int]] = frozenset()
     producer_invocation_directory: Path | None = None
-    target_root: Path | None = None
+
+    @property
+    def target(self) -> SimulationRecordTarget:
+        return self.manifest.target
+
+    @property
+    def simulation_record_id(self) -> str:
+        return self.manifest.simulation_record_id
+
+    @property
+    def origin_invocation_id(self) -> int:
+        return self.manifest.origin_invocation_id
+
+    @property
+    def manifest_sha256(self) -> str:
+        return self.recovery.manifest_sha256
+
+    @property
+    def simulation_status(self) -> str:
+        """The record's one reduction of the observations to a simulation status."""
+        return simulation_status_from_observations(tuple(o.document for o in self.observations))
+
+    @property
+    def simulation_report_path(self) -> Path:
+        return self.target_root / "simulation.json"
+
+    @property
+    def coverage_report_path(self) -> Path:
+        return self.target_root / "coverage.json"
 
 
 def coverage_attempt_directory(
@@ -1216,21 +1218,23 @@ def _outcome(
     coverage_reference: CoverageRecordReference | None = None,
     warnings: tuple[str, ...] = (),
 ) -> SimulationRecordOutcome:
-    facts, observations = _acceptance_facts(store, manifest, recovery, coverage_reference)
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    by_id = {item["work_item_id"]: item for item in items}
+    consumed, facts = collected_result_facts(store, recovery, by_id)
+    frozen = tuple(cast(Mapping[str, object], freeze_json(fact)) for fact in facts)
     complete, grade = verdict
     return SimulationRecordOutcome(
-        cast(Mapping[str, object], manifest.document["target"]),
-        observations,
+        tuple(SimulationRecordObservation.from_fact(fact) for fact in frozen),
         grade,
         complete,
-        coverage_reference.document if coverage_reference is not None else None,
-        facts,
-        _acceptance_ready(manifest, observations, complete, grade),
+        coverage_reference,
+        cast(tuple[Mapping[str, object], ...], freeze_json(consumed)),
+        _acceptance_ready(manifest, frozen, complete, grade),
         _recovery_status(_checkpoint_path(store), manifest_digest(manifest), recovery),
-        diagnostics=warnings,
-        pre_sim_firings=collect_pre_sim_firings(_checkpoint_path(store)),
         manifest=manifest,
         target_root=store.root.parent,
+        diagnostics=warnings,
+        pre_sim_firings=collect_pre_sim_firings(_checkpoint_path(store)),
     )
 
 
@@ -1280,62 +1284,6 @@ def _acceptance_ready(
     if suite["default_invocation"] is True:
         return len(observations) == 1 and bool(passing)
     return set(cast(tuple[str, ...], suite["names"])).issubset(passing)
-
-
-def _acceptance_facts(
-    store: SimulatorBundleStore,
-    manifest: SimulationRecordManifest,
-    recovery: CheckpointRecovery,
-    coverage_reference: CoverageRecordReference | None = None,
-) -> tuple[AcceptanceFacts, tuple[Mapping[str, object], ...]]:
-    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
-    by_id = {item["work_item_id"]: item for item in items}
-    consumed, observations = collected_result_facts(store, recovery, by_id)
-    suite = cast(Mapping[str, object], manifest.document["required_suite"])
-    facts = AcceptanceFacts(
-        {
-            "$schema": ACCEPTANCE_FACTS_SCHEMA,
-            "campaign_id": manifest.document["simulation_record_id"],
-            "manifest_sha256": manifest_digest(manifest),
-            "origin": manifest.document["origin"],
-            "target": manifest.document["target"],
-            "required_suite": {
-                "names": suite["names"],
-                "default_invocation": suite["default_invocation"],
-                "source_sha256": suite["source_sha256"],
-            },
-            "prerequisites": [],
-            "consumed_results": consumed,
-            "observations": observations,
-            "coverage_reference": _coverage_acceptance_reference(
-                store, manifest, coverage_reference
-            ),
-        }
-    )
-    return facts, tuple(observations)
-
-
-def _coverage_acceptance_reference(
-    store: SimulatorBundleStore,
-    manifest: SimulationRecordManifest,
-    reference: CoverageRecordReference | None,
-) -> Mapping[str, object] | None:
-    if reference is None:
-        return None
-    raw = encode_coverage_record_reference(reference)
-    path = store.root.parent / "coverage.json"
-    invocation = store.root.parents[2]
-    return {
-        "reference": {
-            "path_base": "origin_invocation",
-            "path": path.relative_to(invocation).as_posix(),
-            "bytes": len(raw),
-            "sha256": content_digest(raw),
-            "kind": "coverage_campaign_reference",
-            "owner": manifest.document["simulation_record_id"],
-        },
-        "document": json.loads(raw),
-    }
 
 
 @reads_simulation_record_documents
@@ -1470,7 +1418,6 @@ def _new_uuid() -> str:
 
 
 __all__ = [
-    "AcceptanceFacts",
     "NewSimulationRecordPreview",
     "NewSimulationRecordPreviewRequest",
     "NewSimulationRecordRunRequest",

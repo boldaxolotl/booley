@@ -34,8 +34,21 @@ The `QUEUED` or `RUNNING` handoff, the attached handoff, and a `booley_poll`
 of a running Job carry text only, never `structuredContent`. Claude Code shows
 the model only `structuredContent` when it is present, which would hide the next
 action. The `booley_poll` card for one `run_id` also says when the poll ran, so
-unchanged progress does not read as a stalled Job. Only a finished result, and
-`booley_report`, attach the report as `structuredContent`.
+unchanged progress does not read as a stalled Job.
+
+## Structured results
+
+A finished result, an inline endpoint result, and `booley_report` attach the
+report as `structuredContent`. Claude Code shows the model only that payload
+when it is present, so a result that carries it also carries every text block,
+in order, in its leading `text` field: the health warning, the poll head, the
+card, the still-running list, and the unread-Job notice. The report fields
+follow it. `booley.mcp._bootstrap.call_registered_tool` copies the blocks once
+the response is final, so a new endpoint or text step needs nothing more.
+Past the 64 KB budget, Booley trims the report first: live-checkpoint entries,
+then artifact pointers (counted in `omitted_artifact_entries`). The text and the
+`run_id` stay, so the payload can exceed the budget by the text's excess plus
+4 KB.
 
 ## Discovery and visibility
 
