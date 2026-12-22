@@ -105,7 +105,7 @@
 .wave-label[data-selected="true"] { background: var(--info-surface); color: var(--info-foreground); }
 .wave-row-menu { position: fixed; z-index: 10; padding: 0.2rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
 .wave-row-menu[hidden] { display: none; }
-.wave-row-menu button { padding: 0.25rem 0.8rem; border: 0; background: transparent; color: var(--foreground); font: 12px/1.2 var(--font-mono); cursor: pointer; }
+.wave-row-menu button { display: block; width: 100%; text-align: left; padding: 0.25rem 0.8rem; border: 0; background: transparent; color: var(--foreground); font: 12px/1.2 var(--font-mono); cursor: pointer; }
 .wave-row-menu button:hover { background: var(--accent-surface); }
 .wave-value { height: 32px; line-height: 31px; color: var(--foreground); box-sizing: border-box; }
 .wave-value[data-state="x"] { color: var(--wave-x-text); }
