@@ -13,7 +13,6 @@ import functools
 import hashlib
 import itertools
 import json
-import mmap
 import os
 import subprocess
 import sys
@@ -29,7 +28,6 @@ from booley.audit import (
     core_tree_inspection,
     design_size,
     eda_environment,
-    resource_policy,
     target_matrix,
     target_metadata_inspection,
 )
@@ -39,7 +37,6 @@ from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
-from booley.config.jobs import SeatCapError, parse_seat_caps, seat_cap_fix
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
 from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
@@ -108,6 +105,7 @@ from booley.runtime import (
     doctor_stamp,
     health,
     runtime_context,
+    sandbox_resources,
     session,
 )
 from booley.runtime import handles as handle_maps
@@ -116,7 +114,6 @@ from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError, TargetHandle
@@ -471,10 +468,14 @@ def _run_runtime_phase(
             project=project, docker_exe=None, sandbox_image=sandbox_image, inside_runtime=True
         )
         reporter.diagnostics(readiness.inspect_worktree_portability(request))
-    _check_runtime_location(reporter)
-    _check_sandbox_memory(sandbox, reporter.pass_, reporter.warn_, reporter.skip_, reporter.note_)
-    _check_sandbox_swap(sandbox, reporter.pass_, reporter.warn_, reporter.skip_)
-    _check_seat_caps(sandbox, reporter.pass_, reporter.fail_)
+    reporter.diagnostics(
+        sandbox_resources.inspect_sandbox_resources(
+            sandbox_resources.SandboxResourcesRequest(
+                booley_toml=None if sandbox is None else sandbox.booley_toml,
+                fpga_covered=sandbox is not None and _fpga_doctor_applicable(sandbox),
+            )
+        )
+    )
     _run_container_checks(sandbox, sandbox_image, verbose, reporter, checkout=project)
     _run_mcp_checks(project, sandbox, sandbox_image, reporter)
     # Before the Flow phase, which can start a stopped Sandbox.
@@ -719,246 +720,6 @@ def _check_worktree_core_shadow_guard(
             ".core could shadow the source at the Project Root in FuseSoC runs "
             f"started by hand — run {init}"
         )
-
-
-# ---------------------------------------------------------------------------
-# Sandbox memory (ADR 0087) + runtime detection health
-# ---------------------------------------------------------------------------
-
-
-_HAND_WRITTEN_MARKER_FIX = (
-    "set BOOLEY_CONTAINER=1 in this Sandbox's devcontainer spec (containerEnv), "
-    "then rebuild the Sandbox"
-)
-
-
-def _licensed_tools_in_use(project: ProjectAudit) -> tuple[str, ...]:
-    """The licensed EDA tools Booley would run for *project*: Vivado, when it provisions it.
-
-    Booley provisions Vivado when the FPGA Flow is enabled and ``[eda.vivado]``
-    is declared; a Project that asks Doctor to cover the FPGA axis also uses it.
-    """
-    eda = project.booley_toml.get("eda")
-    declared = isinstance(eda, dict) and "vivado" in eda
-    if _flow_enabled(project, "fpga") and (declared or _fpga_doctor_applicable(project)):
-        return ("vivado",)
-    return ()
-
-
-def _check_seat_caps(project: ProjectAudit | None, _pass: Check, _fail: Fail) -> None:
-    """ADR 0087: every licensed EDA tool in use needs a Seat Cap.
-
-    Only the user knows how many licence seats they own, so this never writes a
-    value: a missing Seat Cap FAILs with the entry to add. A malformed
-    ``[jobs.seats]`` is the schema audit's finding, not a second one here.
-    """
-    if project is None:
-        return
-    try:
-        caps = parse_seat_caps(project.booley_toml)
-    except SeatCapError:
-        return
-    for tool in _licensed_tools_in_use(project):
-        if tool in caps:
-            _pass(f"Seat Cap: {tool} = {caps[tool]}")
-        else:
-            _fail(
-                f"{tool} has no Seat Cap: every licensed EDA tool the Project uses needs one",
-                f"add {seat_cap_fix(tool)} to booley.toml; only you know how many seats you own",
-            )
-
-
-def _check_sandbox_memory(
-    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check, _note: Warn
-) -> None:
-    """ADR 0087: ``[sandbox].memory`` sizes the Memory Budget Jobs are admitted against.
-
-    Unset, the budget falls back to the installed memory, which an agent and the
-    Jobs then share. Doctor WARNs when ASIC synthesis or FPGA implementation is
-    enabled (Project Setup sizes the value from their peaks) and NOTEs otherwise.
-    Set, Doctor compares it with the live limit the Memory Budget reads.
-    """
-    if project is None:
-        _skip("sandbox memory skipped - no valid project config")
-        return
-    mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
-    if not mem_str:
-        report = (
-            warning_sink(_warn, "sandbox.memory-unset")
-            if _implementation_flow_enabled(project)
-            else _note
-        )
-        report(
-            "[sandbox].memory is unset: the Memory Budget falls back to installed memory",
-            'set [sandbox] memory = "<size>" (booley resources shows Job peaks)',
-        )
-        return
-    limit = resource_policy.parse_memory_limit(mem_str)
-    assert limit is not None
-    _check_live_sandbox_memory(
-        mem_str, limit, _pass, warning_sink(_warn, "sandbox.memory-drift"), _note
-    )
-
-
-def _implementation_flow_enabled(project: ProjectAudit) -> bool:
-    """Whether ``booley.toml`` has a ``[flows.synth]`` or ``[flows.fpga]`` table not set ``enabled = false``."""
-    from booley.core.boundary import as_dict
-
-    flows = as_dict(project.booley_toml.get("flows"), default={}) or {}
-    return any(name in flows and _flow_enabled(project, name) for name in ("synth", "fpga"))
-
-
-_MEMORY_DRIFT_FIX = f"recreate the Sandbox: {UNKNOWN_SANDBOX_STEPS}"
-
-
-def _check_live_sandbox_memory(
-    mem_str: str, configured: int, _pass: Check, _warn: Warn, _note: Warn
-) -> None:
-    """Compare ``[sandbox].memory`` with the limit the running Sandbox has.
-
-    The kernel stores the limit in whole pages, so the comparison is in pages. A
-    Sandbox Booley did not create never gets the setting applied, so there a
-    difference is a NOTE with no recreate advice.
-    """
-    live = resource_policy.cgroup_memory_limit_bytes()
-    if live is not None and live // mmap.PAGESIZE == configured // mmap.PAGESIZE:
-        _pass(
-            f"[sandbox].memory = {resource_policy.format_memory(live)}: "
-            "the Sandbox's memory limit, which sizes the Memory Budget"
-        )
-    elif runtime_context.in_hand_written_sandbox():
-        own = (
-            "uses installed memory"
-            if live is None
-            else f"uses this Sandbox's own memory limit of {resource_policy.format_memory(live)}, set by its devcontainer spec"
-        )
-        _note(
-            f"[sandbox] memory = {mem_str!r} cannot be applied in this Sandbox, which Booley "
-            f"did not create: the Memory Budget {own}"
-        )
-    elif live is None:
-        _warn(
-            f"[sandbox] memory = {mem_str!r} is not in effect: the Sandbox has no readable "
-            "memory limit, so the Memory Budget falls back to installed memory",
-            _MEMORY_DRIFT_FIX,
-        )
-    else:
-        _warn(
-            f"[sandbox] memory = {mem_str!r} is not in effect: the Sandbox's memory limit is "
-            f"still {resource_policy.format_memory(live)}, and the Memory Budget comes from it",
-            _MEMORY_DRIFT_FIX,
-        )
-
-
-_PROC_MEMINFO = Path("/proc/meminfo")
-
-
-def _read_host_memory() -> tuple[resource_policy.HostMemory | None, str]:
-    """The Docker host's memory and swap, or ``None`` and why it cannot be read.
-
-    Inside the Sandbox ``/proc/meminfo`` is the Docker host's already.
-    """
-    try:
-        text = _PROC_MEMINFO.read_text(encoding="utf-8")
-        return resource_policy.parse_meminfo(text), ""
-    except (OSError, ValueError) as exc:
-        return None, f"cannot read /proc/meminfo: {exc}"
-
-
-def _check_sandbox_swap(
-    project: ProjectAudit | None, _pass: Check, _warn: Warn, _skip: Check
-) -> None:
-    """ADR 0087: warn when ``[sandbox].swap`` asks for swap the Docker host cannot back.
-
-    Checks the allowance issuance writes (``memory_swap_limit``), so a current
-    Sandbox specification and this check agree; a stale one is the drift WARN.
-    """
-    _warn = warning_sink(_warn, "sandbox.swap-unbacked")
-    if project is None:
-        _skip("sandbox swap skipped - no valid project config")
-        return
-    mem_str = resource_policy.configured_sandbox_memory(project.booley_toml)
-    if not mem_str:
-        _skip("sandbox swap skipped - no swap limit without a parseable [sandbox].memory")
-        return
-    memory = resource_policy.parse_memory_limit(mem_str)
-    assert memory is not None
-    if runtime_context.in_hand_written_sandbox():
-        _skip(
-            "sandbox swap skipped - Booley did not create this Sandbox, so [sandbox].swap is not applied here"
-        )
-        return
-    swap_str = resource_policy.configured_sandbox_swap(project.booley_toml)
-    host, why = _read_host_memory()
-    if host is None:
-        _skip(f"sandbox swap skipped - the Docker host's swap is unknown: {why}")
-        return
-    swap = resource_policy.sandbox_swap_bytes(mem_str, swap_str, host.swap_bytes)
-    assert swap is not None
-    fmt = resource_policy.format_memory
-    if swap > host.swap_bytes:
-        _warn(
-            f"[sandbox].swap = {fmt(swap)} is more than the {fmt(host.swap_bytes)} of swap "
-            "the Docker host has",
-            'lower [sandbox].swap ("0" disables swap) or add host swap, '
-            "then run `booley session refresh`",
-        )
-    elif memory + swap > host.memory_bytes + host.swap_bytes:
-        _warn(
-            f"[sandbox].memory + swap = {fmt(memory + swap)} is more than the "
-            f"{fmt(host.memory_bytes + host.swap_bytes)} of memory plus swap the Docker host has",
-            "lower [sandbox].memory or [sandbox].swap, then run `booley session refresh`",
-        )
-    else:
-        _pass(f"[sandbox].swap: the Sandbox may swap up to {fmt(swap)} beyond its memory")
-
-
-def _check_runtime_location(reporter: Reporter) -> None:
-    """Runtime detection inside the Sandbox must be authoritative."""
-    if os.environ.get("BOOLEY_CONTAINER") == "1":
-        reporter.pass_("BOOLEY_CONTAINER=1 set (authoritative runtime detection)")
-    else:
-        fix = (
-            _HAND_WRITTEN_MARKER_FIX
-            if runtime_context.in_hand_written_sandbox()
-            else host_doctor.RUNTIME_MARKER_FIX
-        )
-        reporter.warn_(
-            warning(
-                "sandbox.runtime-marker",
-                f"container detected only via the /.dockerenv fallback — "
-                f"BOOLEY_CONTAINER=1 is missing; {fix}",
-            )
-        )
-    _check_slot_store_writable(reporter.pass_, reporter.fail_)
-
-
-def _check_slot_store_writable(_pass: Check, _fail: Fail) -> None:
-    """The shared admission store must accept claims."""
-    from booley.runtime import job_slots
-
-    root = job_slots.slots_dir()
-    if root is None:
-        _fail(
-            "Memory Reservation store root unresolvable (no Booley Directory) — Job admission cannot arbitrate",
-            "run doctor from the project workspace or set BOOLEY_DIR",
-        )
-        return
-    try:
-        job_slots.SlotStore(root).probe_writable()
-    except ValueError as exc:
-        _fail(
-            f"Memory Reservation store database invalid: {root} ({exc})",
-            f"inspect or remove the corrupt admission database under {root} once no Jobs are running",
-        )
-        return
-    except OSError as exc:
-        _fail(
-            f"Memory Reservation store root not writable: {root} ({exc})",
-            f"fix ownership/permissions on {root}",
-        )
-        return
-    _pass(f"Memory Reservation store root writable: {root}")
 
 
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:

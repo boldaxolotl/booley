@@ -5,6 +5,7 @@ Git is answered by ``GitCommandFake`` rules; every command no rule matches is an
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shutil
@@ -302,7 +303,8 @@ def _answer_sandbox_limits(monkeypatch, root: Path, config: dict[str, object]) -
     )  # boundary: host cgroup memory.events file
     meminfo = cgroup.parent / "meminfo"
     meminfo.write_bytes(b"MemTotal:       67108864 kB\nSwapTotal:      16777216 kB\n")
-    monkeypatch.setattr(doctor, "_PROC_MEMINFO", meminfo)
+    owner = importlib.import_module("booley.runtime.sandbox_resources")
+    monkeypatch.setattr(owner, "_PROC_MEMINFO", meminfo)  # boundary: the host's /proc/meminfo
 
 
 def _issued_git_identity(booley_dir: Path) -> incontainer_git_identity.GitIdentity | None:
