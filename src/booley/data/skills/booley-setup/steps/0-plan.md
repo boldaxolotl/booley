@@ -378,8 +378,8 @@ row as not applicable. The triggers:
   names `vivado`, `synth_design`, or `synth_ip`; a `.core` Target's `tool` is
   `vivado`; Part A finds another commercial-EDA flow by hand; or row 1 enables
   `fpga` (a user request or a hand-set `[flows.fpga]` table).
-- *Built inputs* (row 8): Part A finds a test input built from source or staged
-  data (vectors, a Pre-Sim Commands build).
+- *Built inputs* (row 8): Part A finds a test input built from source, staged
+  data (vectors, a Pre-Sim Commands build), or firmware the testbench loads.
 
 Turn the evidence into decisions. Every row carries: **decision · proposed
 value · resolution mode · confidence (high/medium/low) · evidence (file paths /

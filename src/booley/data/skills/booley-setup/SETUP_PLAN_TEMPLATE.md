@@ -140,8 +140,8 @@
 | 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
 -->
 
-<!-- Triggered by: built inputs (a test input is built from source or staged
-     data). Add this row to the decision
+<!-- Triggered by: built inputs (a test input is built from source, staged
+     data, or firmware the testbench loads). Add this row to the decision
      table.
 
 | 8 | Which data files or prebuilt artifacts do tests need? | Make vectors and firmware available reproducibly so missing inputs cannot masquerade as a design failure. | Data files / built artifacts |  |  |  |  |  |
