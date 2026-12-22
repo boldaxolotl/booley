@@ -124,13 +124,13 @@ record the error line in §1 and work the determinants by hand.
 | `python_requirements` | Sandbox image Python pins (row 7) |
 
 `skipped` and `unreadable_cores` list files the scan could not read: read the
-ones a determinant needs by hand. Still by hand, because the scan does not
-cover them: symlinks (`find . -type l`), `provider:` blocks and YAML-anchor
-filesets in a `.core`, sentinel categories 3 and 4 and how often the pass
-sentinel prints, the port shapes of the chosen toplevel, submodule state
-(`git submodule status`), LOC, encrypted or PDK-locked IP, license
-reachability, and sorting `eda_tools` hits into flow scripts, inert content,
-and source-mutating helpers.
+ones a determinant needs by hand. Still by hand, because the scan does not cover
+them: symlinks (`find . -type l`), `provider:` blocks and YAML-anchor filesets
+in a `.core`, the exception wording of sentinel category 3, category 4, and how
+often the pass sentinel prints, the port shapes of the chosen toplevel,
+submodule state (`git submodule status`), LOC, encrypted or PDK-locked IP,
+license reachability, and sorting `eda_tools` hits into flow scripts, inert
+content, and source-mutating helpers.
 
 **Which `refs/` to load.** The scan's candidates decide, per the `SKILL.md`
 table: `../refs/cocotb.md` when `testbenches` has a `cocotb` item;
@@ -144,7 +144,7 @@ hand reading finds (a CI job the scan does not open) and the user's answers
 
 ### Prior Booley footprint (check this next)
 
-Before gathering anything else, find out whether someone has already pointed
+Before the determinants, find out whether someone has already pointed
 Booley at this repo — a second setup that assumes a blank slate silently
 overwrites the first one's decisions.
 
@@ -247,26 +247,26 @@ script lines) as you go.
   flows; a later opt-in reruns them. Its physical-library Red rule still shapes
   the verdict.
 - **Testbench style.** Start from `testbenches` and `sentinels`; the scan lists
-  string literals naming pass, fail, or timeout, so categories 3 and 4 and the
-  repeat count still come from the TB source. Booley scores a simulation by
-  matching a stdout sentinel. A self-checking SV/Verilog testbench that prints a
-  clear pass/fail line is green: its wording becomes config in Step 2. UVM is
-  fine as long as it prints a pass/fail line. A **cocotb** (Python) testbench is
-  also green: read `../refs/cocotb.md` → Step 0 (verdicts come from
-  `results.xml`, not sentinels). A *Makefile-orchestrated* sim usually reduces
-  to a `.core` (the RTL/TB filelists) plus `pre_run_commands` (the per-test
-  firmware/vector build the Makefile did before the sim). A directed testbench
-  with no self-check has nothing to score until a sentinel is added. **Sentinel
-  archaeology applies to SV/UVM testbenches only** (a Cocotb Target scores from
-  `results.xml`; see `../refs/cocotb.md`). For an SV TB, work the source
-  **now**: every wrinkle below reads as INCONCLUSIVE, or worse as a false PASS,
-  at the first real run. Booley scans **stdout**, so a TB that writes its
-  verdict only to a log file via `$fwrite` (Ibex does) needs a project-owned
-  adapter, wrapper, or monitor that relays the verdict; treat vendored and
-  upstream sources as preserved inputs, and edit one only with the user's
-  explicit approval. Don't assume a tidy `PASSED` exists (biRISC-V signals
-  success with a final `10. Comparision` line). Enumerate **four** categories
-  from the TB source, never by grepping for "pass":
+  string literals naming pass, fail, or timeout, so the exception wording of
+  category 3, category 4, and the repeat count still come from the TB source.
+  Booley scores a simulation by matching a stdout sentinel. A self-checking
+  SV/Verilog testbench that prints a clear pass/fail line is green: its wording
+  becomes config in Step 2. UVM is fine as long as it prints a pass/fail line. A
+  **cocotb** (Python) testbench is also green: read `../refs/cocotb.md` → Step 0
+  (verdicts come from `results.xml`, not sentinels). A *Makefile-orchestrated*
+  sim usually reduces to a `.core` (the RTL/TB filelists) plus
+  `pre_run_commands` (the per-test firmware/vector build the Makefile did before
+  the sim). A directed testbench with no self-check has nothing to score until a
+  sentinel is added. **Sentinel archaeology applies to SV/UVM testbenches only**
+  (a Cocotb Target scores from `results.xml`; see `../refs/cocotb.md`). For an
+  SV TB, work the source **now**: every wrinkle below reads as INCONCLUSIVE, or
+  worse as a false PASS, at the first real run. Booley scans **stdout**, so a TB
+  that writes its verdict only to a log file via `$fwrite` (Ibex does) needs a
+  project-owned adapter, wrapper, or monitor that relays the verdict; treat
+  vendored and upstream sources as preserved inputs, and edit one only with the
+  user's explicit approval. Don't assume a tidy `PASSED` exists (biRISC-V
+  signals success with a final `10. Comparision` line). Enumerate **four**
+  categories from the TB source, never by grepping for "pass":
   1. **pass** wording;
   2. **fail** wording (assertion/mismatch/error);
   3. **exception / timeout** wording (watchdog fired, `$fatal`, max-cycles);
@@ -405,8 +405,8 @@ row as not applicable. The triggers:
   calibration): row 1 enables `synth` or `fpga`.
 - *Commercial EDA* (row 14): the scan's `eda_tools` names `vivado`,
   `synth_design`, or `synth_ip`; a `cores[].targets[]` item's `tool` is
-  `vivado`; Part A finds another commercial-EDA flow by hand; or the user asks
-  for `fpga`.
+  `vivado`; Part A finds another commercial-EDA flow by hand; or row 1 enables
+  `fpga` (a user request or a hand-set `[flows.fpga]` table).
 - *Built inputs* (row 8): the scan's `firmware` is non-empty, or Part A finds a
   test input built from source or staged data (vectors, a Pre-Sim Commands
   build).
@@ -636,14 +636,15 @@ Fill `../SETUP_PLAN_TEMPLATE.md` and write it to
 - **§2 Decision sheet** — plain label first, with each Booley term explained
   in plain English on first use. Core rows (1-7 without 6a, and 19)
   and any triggered rows are table rows with the nine columns, split into
-  **Decisions you made** (`user-confirmed`, and unattended `review` rows) and
-  **Settled by your repo or existing config** (`evidence-forced`, `pre-set`).
-  The defaults-block rows (6a, 9, 11, 12, 13, 15, 17, 18) go under **Defaults
-  accepted** as one line each: row number, plain label, value, resolution,
-  confidence, and one-line evidence. A defaults row the user changed in the
-  grill moves to **Decisions you made** as a table row. Use those three `###`
-  headings and global numbering; repo-specific rows also need a plain label,
-  explanation, and internal key.
+  **Decisions you made** (`user-confirmed`, `inferred`, and unattended `review`
+  rows) and **Settled by your repo or existing config** (`evidence-forced`,
+  `pre-set`). The defaults-block rows (6a, 9, 11, 12, 13, 15, 17, 18) go under
+  **Defaults accepted** as one line each (row number, plain label, value,
+  resolution, confidence, one-line evidence) while `inferred` without a star.
+  A defaults row with any other resolution moves to the table group its
+  resolution names. Put each group under its own `###` heading (the template
+  already has **Defaults accepted**) with global numbering; repo-specific rows
+  also need a plain label, explanation, and internal key.
   Include the execution-time checks list.
 - **§3 Approval & deviations** — the approval record; the deviation log starts
   empty and is appended by execution steps.

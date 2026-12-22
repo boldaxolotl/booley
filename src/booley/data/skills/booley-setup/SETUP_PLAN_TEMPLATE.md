@@ -69,7 +69,8 @@
   else `none`): <value> · <resolution> · <confidence> · <evidence>
 
 <!-- Triggered by: synthesis (row 1 enables `synth` or `fpga`). Add these
-     rows to the table above; they also carry row 13's synthesis calibration.
+     rows to the decision table (rows 1-7 and 19); row 13's synthesis
+     calibration stays in its "Defaults accepted" line.
 
 | 10 | Where do your timing constraints (SDC/XDC) come from? | Reuse an upstream or user-supplied constraint file; a missing file blocks the affected build. | Constraints (SDC/XDC): upstream path or user-supplied file; never authored by a Developer Agent (a missing file blocks the Target) |  |  |  |  |  |
 | 10a | How should memories be handled in synthesis? | Classify every reachable memory and its implementation, replacement seam, timing behavior, and evidence before synthesis. | Memory implementation: every synthesis-reachable candidate, evidence, disposition, replacement seam, timing shape, and confidence |  |  |  |  |  |
@@ -132,15 +133,15 @@
 
 <!-- Triggered by: commercial EDA (the scan's `eda_tools` names `vivado`,
      `synth_design` or `synth_ip`, a `.core` Target's `tool` is `vivado`, Part A
-     finds another commercial-EDA flow by hand, or the user asks for `fpga`).
-     Add this row to the table above.
+     finds another commercial-EDA flow by hand, or row 1 enables `fpga`).
+     Add this row to the decision table.
 
 | 14 | Which licensed commercial EDA tools may Booley use, and with whose license approval? | Record the approved installation, License Profile, and Project Grant so licensed EDA use has explicit authority. | Commercial EDA provisioning and grant |  |  |  |  |  |
 -->
 
 <!-- Triggered by: built inputs (the scan's `firmware` is non-empty, or a test
-     input is built from source or staged data). Add this row to the table
-     above.
+     input is built from source or staged data). Add this row to the decision
+     table.
 
 | 8 | Which data files or prebuilt artifacts do tests need? | Make vectors and firmware available reproducibly so missing inputs cannot masquerade as a design failure. | Data files / built artifacts |  |  |  |  |  |
 -->
