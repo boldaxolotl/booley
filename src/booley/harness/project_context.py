@@ -46,7 +46,6 @@ COMMAND_PROJECT_BINDINGS = {
     "review": ProjectBinding.REQUIRED,
     "cleanup": ProjectBinding.REQUIRED,
     "shell": ProjectBinding.REQUIRED,
-    "setup": ProjectBinding.INDEPENDENT,
 }
 
 
