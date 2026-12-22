@@ -4111,6 +4111,14 @@ def test_config_change_since_issuance_refuses_start_until_reissued(
 
 
 _MISMATCH = "does not match the current host issuance"
+# One case per setting: run together, they outlast one test's time budget.
+_ELEVATED_HOST_CONFIG = {
+    "elevated-init-off": {"Init": False},
+    "elevated-uts-host": {"UTSMode": "host"},
+    "elevated-network-host": {"NetworkMode": "host"},
+    "elevated-privileged": {"Privileged": True},
+    "elevated-cap-add": {"CapAdd": ["SYS_PTRACE"]},
+}
 
 
 def _refuse(match: str, *calls: Callable[[], object]) -> None:
@@ -4203,7 +4211,7 @@ def _check_wrong_container_id_case(
         "mismatched-exported-env",
         "missing-gateway-on-resume",
         "unexpected-writable-mount",
-        "elevated-host-settings",
+        *_ELEVATED_HOST_CONFIG,
         "wrong-container-id",
     ],
 )
@@ -4241,17 +4249,11 @@ def test_runtime_creation_and_resume_admission_parity(
         for mounts in (rw, [*orig, extra]):
             docker.containers[name] = rec | {"Mounts": mounts}
             _assert_resume_refused(project, stamp.image_id, docker, name)
-    elif case == "elevated-host-settings":
-        rec, base = docker.containers[name], copy.deepcopy(docker.containers[name]["HostConfig"])
-        for key, val in (
-            ("Init", False),
-            ("UTSMode", "host"),
-            ("NetworkMode", "host"),
-            ("Privileged", True),
-            ("CapAdd", ["SYS_PTRACE"]),
-        ):
-            docker.containers[name] = rec | {"HostConfig": base | {key: val}}
-            _assert_resume_refused(project, stamp.image_id, docker, name)
+    elif case in _ELEVATED_HOST_CONFIG:
+        rec = docker.containers[name]
+        host_config = rec["HostConfig"] | _ELEVATED_HOST_CONFIG[case]
+        docker.containers[name] = rec | {"HostConfig": host_config}
+        _assert_resume_refused(project, stamp.image_id, docker, name)
     else:
         _check_wrong_container_id_case(project, stamp.image_id, docker, name)
     assert len([call for call in docker.calls if call[:2] == ["container", "cp"]]) == 1
