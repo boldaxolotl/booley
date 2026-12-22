@@ -1,15 +1,12 @@
 """The Sandbox payload owner returns complete reports; its rules need no Doctor.
 
-Every assertion reads the returned ``DiagnosticReport``. The owner module is
-imported inside helpers so this file collects, and each test fails on its own,
-before the owner exists. Nothing here patches Doctor: the inputs are the uid,
+Every assertion reads the returned ``DiagnosticReport``. Nothing here patches Doctor: the inputs are the uid,
 the mount table, the checkout's ``.core`` files, and the answers of the
 commands the owner runs, which one fake answers without starting a tool.
 """
 
 from __future__ import annotations
 
-import importlib
 import os
 import subprocess
 from pathlib import Path
@@ -22,6 +19,7 @@ from tests.git_command_fake import GitCommandFake
 from tests.sandbox_venue_fake import mount_booley_dir
 
 from booley.audit.diagnostic_results import DiagnosticDetail, DiagnosticReport, Severity
+from booley.runtime.session import sandbox_payload
 
 _ROW = tuple[Severity, str, str, str | None, str | None]
 _IMAGE = "booley-sandbox:test"
@@ -31,10 +29,6 @@ _LINT_CORE = (
     "  lint_style:\n    flow: lint\n    flow_options: {tool: %s}\n"
     "    filesets: [rtl]\n    toplevel: dut\n"
 )
-
-
-def _owner() -> ModuleType:
-    return importlib.import_module("booley.runtime.session.sandbox_payload")
 
 
 class _Commands:
@@ -49,7 +43,7 @@ class _Commands:
 
     def owner(self) -> ModuleType:
         """The owner module, with its bounded captures routed to the fake."""
-        owner = _owner()
+        owner = sandbox_payload
         route_bounded_capture_through_subprocess_run(self._monkeypatch, owner)
         return owner
 
@@ -104,7 +98,8 @@ def test_sandbox_uid_rows(row, tmp_path, monkeypatch, commands):
         r for r in _rows(report) if "agent uid" in r[1] or "could not" in r[1] or r[3] is not None
     ]
     stat_failure = uid_rows[0][1] if row == "unstatable" else ""
-    assert stat_failure.startswith(f"could not stat {booley_dir}: " if stat_failure else "")
+    if row == "unstatable":
+        assert stat_failure.startswith(f"could not stat {booley_dir}: ")
     unwritable = "bind-mounted files are unwritable in the sandbox"
     assert (
         uid_rows
@@ -255,7 +250,7 @@ def test_doctor_defines_no_moved_container_check():
         "ContainerCheck",
     )
     owners = (
-        (_owner(), ("inspect_sandbox_payload", "inspect_sandbox_cocotb")),
+        (sandbox_payload, ("inspect_sandbox_payload", "inspect_sandbox_cocotb")),
         (sandbox_git_identity, ("inspect_sandbox_git_identity",)),
         (egress_probes, ("inspect_sandbox_egress",)),
         (web_isolation, ("inspect_web_isolation",)),

@@ -240,7 +240,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     """Place the run in an issued Sandbox and answer what a healthy one gives Doctor."""
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     # The next line stands in for a file the Sandbox Image installs, which a test host lacks.
-    monkeypatch.setattr(web_isolation, "policy_error", lambda _root=None: None)
+    monkeypatch.setattr(
+        web_isolation, "policy_error", lambda _root=None: None
+    )  # boundary: policy files the Sandbox Image installs
     # The suite itself may run under an agent CLI (CLAUDECODE, CODEX_HOME, ...);
     # a plain Sandbox shell is the baseline these fixtures model.
     monkeypatch.setattr(runtime_context, "agent_session_app", lambda: None)

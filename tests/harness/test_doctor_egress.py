@@ -59,8 +59,6 @@ def sandbox(monkeypatch):
 def sandbox_doctor(monkeypatch, tmp_path, sandbox):
     """A Project whose whole Doctor runs inside that Sandbox."""
     patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
-    for var in ("BOOLEY_EGRESS", "HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
-        monkeypatch.delenv(var, raising=False)
     return tmp_path
 
 
@@ -118,6 +116,22 @@ def test_unproxied_warning_is_waivable(sandbox_doctor, monkeypatch, network):
     rows = [f for f in run_doctor(sandbox_doctor).findings if "Unproxied Sandbox" in f.message]
 
     assert [row.severity for row in rows] == [Severity.WAIVED]
+
+
+def test_egress_probe_failures_are_not_waivable(sandbox_doctor, monkeypatch, network):
+    monkeypatch.setenv("HTTPS_PROXY", "http://proxy.corp:3128")
+    network.resolve = {"proxy.corp": ["10.0.0.5"]}
+    network.answers = {**_direct("accept"), _PROXY: ConnectionRefusedError()}
+    waivers = "".join(f'[[waiver]]\ncheck="{i}"\nreason="x"\npermanent=true\n' for i in _IDS)
+    (sandbox_doctor / ".booley" / "config" / "doctor-waivers.toml").write_bytes(
+        f"version=1\n{waivers}".encode()
+    )
+
+    result = run_doctor(sandbox_doctor)
+
+    for check_id in ("sandbox.egress-proxy", "sandbox.direct-egress"):
+        rows = [f for f in result.findings if f.check_id == check_id]
+        assert [f.severity for f in rows] == [Severity.FAIL]
 
 
 @pytest.mark.parametrize(

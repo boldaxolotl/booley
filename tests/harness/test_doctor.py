@@ -1754,7 +1754,9 @@ def test_sandbox_swap_fails_on_a_non_string_setting(tmp_path, monkeypatch):
 def _prepare_row(monkeypatch, row):
     if row == "inside-marker":
         # The Sandbox owns these probes; answer them healthy.
-        monkeypatch.setattr(web_isolation, "policy_error", lambda _root=None: None)
+        monkeypatch.setattr(
+            web_isolation, "policy_error", lambda _root=None: None
+        )  # boundary: policy files the Sandbox Image installs
 
 
 @pytest.mark.parametrize("row", ["inside-marker", "inside-no-project"])
