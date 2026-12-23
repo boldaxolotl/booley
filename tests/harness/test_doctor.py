@@ -461,10 +461,6 @@ def test_doctor_mcp_server_rows_and_exit_are_pinned(tmp_path, monkeypatch, capsy
     assert "[sandbox].memory" in rows[1]
 
 
-def _history_git(repo: Path, *args: str) -> None:
-    run_bounded_child(["git", *args], cwd=repo, check=True)
-
-
 _COMPLETE_LOGICAL_SYNTH_REPORT = {
     "synth_mode": "logical",
     "termination": "completed",
@@ -2765,14 +2761,7 @@ def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_pat
     (project / "config" / "mcp_tools" / "lint.py").write_bytes(
         b"class Lint(McpTool):\n    name = 'lint'\n    description = 'x'\n"
     )
-    for name in (
-        "_check_handle_map_size",
-        "_check_project_trackability",
-        "_check_git_state",
-        "_check_repo_footprint",
-        "_check_disabled_endpoints",
-        "_check_agent_backend_health",
-    ):
+    for name in ("_check_disabled_endpoints", "_check_agent_backend_health"):
         monkeypatch.setattr(doctor, name, lambda *args, **kwargs: None)
     reporter = doctor_shared.Reporter.create()
     doctor._run_project_checks(doctor.ProjectAudit(tmp_path, project, {}, None), reporter)
@@ -2995,32 +2984,6 @@ class TestDoctorCommonStateFromWorktree:
 
         assert warns and "predates" in warns[0]
 
-    def test_handle_maps_are_read_from_main(self, worktree_project, monkeypatch):
-        common, project = worktree_project
-        stores: list[Path] = []
-        real_store = doctor.handle_maps.HandleStore
-        monkeypatch.setattr(
-            doctor.handle_maps,
-            "HandleStore",
-            lambda directory, **kwargs: (
-                stores.append(directory) or real_store(directory, **kwargs)
-            ),
-        )
-        for name in (
-            # Private: a linked-worktree Project needs the four Project checks below stubbed out; the whole run does not model that layout (not yet moved onto the public run).
-            "_check_project_trackability",
-            "_check_git_state",
-            "_check_repo_footprint",
-            "_check_custom_endpoints",
-        ):
-            monkeypatch.setattr(doctor, name, lambda *_args, **_kwargs: None)
-        reporter = doctor_shared.Reporter.create()
-        reporter.agent_check_enabled = lambda _name: False  # type: ignore[method-assign]
-
-        doctor._run_project_checks(project, reporter)
-
-        assert stores and set(stores) == {common}
-
 
 @pytest.mark.parametrize("spelling", ["relative", "absolute"])
 def test_doctor_refuses_project_dir_key(tmp_path: Path, capsys, spelling: str) -> None:
@@ -3097,58 +3060,6 @@ def test_init_fix_hints_name_where_to_run_init(
 
     (missing,) = _warnings(result, "fusesoc.worktree-core-shadow").values()
     assert where in missing
-
-
-def test_doctor_notes_retired_gitignore_patterns_without_project_gitignore_warning(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Doctor drops `project.gitignore` and notes only when `.booley/.gitignore` has old rules."""
-    absent = tmp_path / "absent"
-    absent.mkdir()
-    absent_booley = _core_project(absent, monkeypatch, {})
-    (absent_booley / ".gitignore").unlink(missing_ok=True)
-    absent_result = run_doctor(absent)
-    assert _warnings(absent_result, "project.gitignore") == {}
-    assert not [m for m in finding_messages(absent_result, Severity.NOTE) if ".gitignore" in m]
-
-    legacy = tmp_path / "legacy"
-    legacy.mkdir()
-    legacy_content = "flow-reports/\n/measurements/\n# custom\nmy_scratch/\n"
-    legacy_booley = _core_project(legacy, monkeypatch, {".booley/.gitignore": legacy_content})
-    legacy_result = run_doctor(legacy)
-    assert legacy_result.exit_code == 0
-    assert _warnings(legacy_result, "project.gitignore") == {}
-    notes = [
-        m for m in finding_messages(legacy_result, Severity.NOTE) if "still lists Booley" in m
-    ]
-    assert len(notes) == 1
-    assert any(
-        "__pycache__" in fix and "delete" in fix and ".gitignore" in fix
-        for fix in _fixes(legacy_result, notes[0])
-    )
-    assert (legacy_booley / ".gitignore").read_text(encoding="utf-8") == legacy_content
-
-    container = tmp_path / "container"
-    container.mkdir()
-    _core_project(container, monkeypatch, {".booley/.gitignore": "tmp/\n"})
-    container_result = run_doctor(container)
-    assert container_result.exit_code == 0
-    assert _warnings(container_result, "project.gitignore") == {}
-    assert [
-        m for m in finding_messages(container_result, Severity.NOTE) if "still lists Booley" in m
-    ]
-
-    custom = tmp_path / "custom"
-    custom.mkdir()
-    _core_project(
-        custom,
-        monkeypatch,
-        {".booley/.gitignore": "# project only\nmy_scratch/\nconfig/local.toml\n!flow-reports/\n"},
-    )
-    custom_result = run_doctor(custom)
-    assert custom_result.exit_code == 0
-    assert _warnings(custom_result, "project.gitignore") == {}
-    assert not [m for m in finding_messages(custom_result, Severity.NOTE) if ".gitignore" in m]
 
 
 _VERIBLE_CONTAINER_ROW = "verible-verilog-lint (a .core lint Target selects verible)"
@@ -3258,21 +3169,6 @@ def test_misplaced_booley_key_yields_one_fail_and_skips_sibling_dry_runs(tmp_pat
     assert _rows(
         result, Severity.SKIP, "fpga has no Doctor Target - FuseSoC rejects picorv32_impl.core"
     )
-
-
-def test_repo_footprint_scaffolding_warns(tmp_path, monkeypatch):
-    # A Booley-branded note committed at depth must be caught: the glob crosses `/`.
-    _history_git(tmp_path, "init", "-q")
-    (tmp_path / "firmware").mkdir()
-    (tmp_path / "firmware" / "README.booley.md").write_text("notes\n", encoding="utf-8")
-    _history_git(tmp_path, "add", "firmware")
-    _core_project(tmp_path, monkeypatch, {})
-    forward_to_git(monkeypatch, "*.booley.md")
-
-    result = run_doctor(tmp_path)
-
-    (message,) = _warnings(result, "project.scaffolding-tracked").values()
-    assert "firmware/README.booley.md" in message
 
 
 _FPGA_CORE_TEXT = (
@@ -3701,26 +3597,6 @@ def test_sim_run_cwd_check_is_gated_by_the_enabled_flow(tmp_path, monkeypatch):
         for f in result.findings
         if (f.check_id or "").startswith("sim.run-cwd") or f.message.startswith("sim run_cwd")
     ]
-
-
-def test_nonstealth_doctor_reports_selectively_ignored_config(tmp_path, monkeypatch):
-    _history_git(tmp_path, "init", "-q")
-    excludes = tmp_path / "global ignores"
-    excludes.write_bytes(b"# local policy\n.booley/config/booley.toml\n")
-    _history_git(tmp_path, "config", "core.excludesFile", str(excludes))
-    # The fixture's `/.booley` exclude would hide every input and mask the selective rule.
-    _core_project(tmp_path, monkeypatch, {".git/info/exclude": "/.devcontainer\n"})
-    forward_to_git(monkeypatch, "check-ignore")
-
-    result = run_doctor(tmp_path)
-
-    warned = _warnings(result, "project.inputs-ignored")
-    (message,) = warned.values()
-    assert ".booley/config/booley.toml (1 path(s))" in message
-    assert f"{excludes}:2:" in message
-    (fix,) = _fixes(result, ".booley/config/booley.toml (1 path(s))")
-    assert "edit the reported" in fix
-    assert excludes.read_text() == "# local policy\n.booley/config/booley.toml\n"
 
 
 @pytest.mark.parametrize(
