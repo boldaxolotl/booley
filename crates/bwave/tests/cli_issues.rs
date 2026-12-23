@@ -3355,7 +3355,13 @@ fn issue_1108_case(case: &str) {
             };
             let (out, err, code) = run(&args);
             assert_eq!(code, 2, "{err}");
-            assert!(out.is_empty(), "{out}");
+            if case.starts_with("value") {
+                // A past-the-end time publishes the marked, empty envelope.
+                let json: serde_json::Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(json["data"]["past_end"], true, "{out}");
+            } else {
+                assert!(out.is_empty(), "{out}");
+            }
         }
         "zero_limit" => {
             let (_, err, code) = run(&["wave", p, "--limit", "0"]);

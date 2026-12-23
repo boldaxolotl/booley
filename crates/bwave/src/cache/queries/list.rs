@@ -29,9 +29,9 @@ pub(in crate::cache) struct ListResult {
     /// `--tree`: text shows every match as a scope tree.
     tree: bool,
     empty_store: bool,
-    /// The total-miss warning and its anchored suggestion.
+    /// The total-miss warning and the anchored patterns it suggests.
     miss: Option<String>,
-    suggestion: Option<String>,
+    suggestions: Vec<String>,
     meta: EnvelopeMeta,
 }
 
@@ -56,7 +56,7 @@ impl ListResult {
             ));
         } else if let Some(miss) = &self.miss {
             lines.push(format!("# WARNING: {miss}"));
-            lines.extend(self.suggestion.iter().map(|text| format!("# {text}")));
+            lines.extend(did_you_mean(&self.suggestions).map(|text| format!("# {text}")));
         } else {
             lines.push(format!(
                 "# {} signals — narrow with -s PATTERN or use --tree",
@@ -120,6 +120,7 @@ impl QueryResult for ListResult {
             clock: self.clock,
             total_ticks: self.total_ticks,
             time_unit: self.time_unit,
+            suggestions: self.suggestions,
             signals,
         };
         (data, self.meta)
@@ -151,7 +152,8 @@ fn list_warnings(
         .collect();
     let matched = result.rows.len();
     warnings.extend(unmatched_pattern_warnings(patterns, &hits, matched == 0));
-    warnings.extend(result.miss.iter().chain(&result.suggestion).cloned());
+    warnings.extend(result.miss.iter().cloned());
+    warnings.extend(did_you_mean(&result.suggestions));
     if matched > result.limit {
         warnings.push(limit_warning(result.limit));
     }
@@ -212,9 +214,11 @@ pub(in crate::cache) fn list_result(
         tree,
         empty_store: cache.signals.is_empty(),
         miss: total_miss.then(|| list_miss_message(patterns)),
-        suggestion: total_miss
-            .then(|| did_you_mean(&cache.anchored_suggestions(patterns)))
-            .flatten(),
+        suggestions: if total_miss {
+            cache.anchored_suggestions(patterns)
+        } else {
+            Vec::new()
+        },
         // Not `query_meta`: `list` reports no stopped ranges and no reset.
         meta: EnvelopeMeta {
             warnings: Vec::new(),

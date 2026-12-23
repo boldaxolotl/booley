@@ -48,6 +48,10 @@ Verilog-literal prefix, no padding. Text mode renders it in
 the pattern's radix, also without a prefix. `bwave schema`
 has the full grammar.
 
+A time past the end of the trace exits 2. In JSON mode it
+first writes a `valueData` envelope with `"past_end": true`
+and no signals.
+
 ## Examples
 
 ```bash

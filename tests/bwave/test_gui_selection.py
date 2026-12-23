@@ -32,3 +32,40 @@ def test_split_bit_range(name, width, expected):
 
     assert sig.bwave_name == name  # the user-facing name is never rewritten
     assert (sig.instance_path, sig.msb, sig.lsb, sig.fallback) == expected
+
+
+def test_a_display_suffix_without_a_glob_is_a_usage_error(capsys):
+    from booley.bwave import gui_selection
+    from booley.bwave.waveform_store import EXIT_USAGE
+
+    with pytest.raises(SystemExit) as raised:
+        gui_selection._parse_display_selector("%h", option="--signal")
+    assert raised.value.code == EXIT_USAGE
+    assert "non-empty signal glob" in capsys.readouterr().err
+
+
+def test_a_nonpositive_signal_cap_is_a_usage_error(capsys):
+    import argparse
+
+    from booley.bwave import gui_selection
+    from booley.bwave.waveform_store import EXIT_USAGE
+
+    with pytest.raises(SystemExit) as raised:
+        gui_selection.resolve_gui_selection_parts("t.vcd", argparse.Namespace(max_signals=0))
+    assert raised.value.code == EXIT_USAGE
+    assert "--max-signals must be greater than zero" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("stdout", "expected"),
+    [
+        ('{"data": {"past_end": true}}', True),
+        ('{"data": {"past_end": false}}', False),
+        ("not json", False),
+        ("[]", False),
+    ],
+)
+def test_reports_past_end_reads_only_the_value_envelope(stdout, expected):
+    from booley.bwave import gui_selection
+
+    assert gui_selection._reports_past_end(stdout) is expected
