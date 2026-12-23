@@ -28,7 +28,7 @@ from booley.audit.doctor_waivers import (
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, old_layout_errors
 from booley.core.booley_layout import OldBooleyLayoutError
-from booley.core.host_shell import quote_arg
+from booley.core.host_shell import quote_arg, writable_first
 from booley.harness import layout_core_paths, layout_preconditions
 from booley.harness import terminal_status as ts
 from booley.harness.setup import readiness
@@ -856,7 +856,7 @@ def _worktree_steps(errors: list[OldBooleyLayoutError]) -> list[str]:
             steps.append(
                 f"Doctor could not list the Git worktrees of {error.booley_dir} ({exc}): remove "
                 "each one inside a path a step below moves or merges with "
-                f"{layout_preconditions.writable_first('<path>')}`git worktree remove <path>` "
+                f"{writable_first('<path>')}`git worktree remove <path>` "
                 "before that step."
             )
             continue

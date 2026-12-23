@@ -14,7 +14,7 @@ from typing import Any, cast
 
 from booley.config.flow_enablement import FlowConfigError, flow_enabled_from_config
 from booley.core.boundary import is_str_list
-from booley.harness.setup.git_repo_policy import worktree_policy_repositories
+from booley.runtime.worktrees import worktree_policy_repositories
 from release_validation.host_doctor import doctor_reports_no_failures
 
 _GOOD = re.compile(r"sim self-test good case .* passes")

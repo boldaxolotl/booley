@@ -4,17 +4,18 @@ from __future__ import annotations
 
 import os
 import shutil
-import subprocess
 from pathlib import Path
 
 import pytest
 
-from booley.harness import doctor, doctor_shared
-from booley.runtime import worktrees
+from booley.harness import doctor
+from tests.docker_cli_guard import route_bounded_captures_through_subprocess_run
+from tests.git_command_fake import GitCommandFake
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import findings, hide_booley_dir, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
 from tests.project_repository_support import inspect_repository
+from tests.worktree_inspection_support import inspect_worktrees
 
 
 def _repositories(
@@ -128,46 +129,56 @@ def test_unprintable_unclassified_name_is_escaped(tmp_path, monkeypatch, name, s
     assert subject.strip("'") in warning.message.encode("utf-8").decode("utf-8")
 
 
-def _git_failure(stderr):
-    return subprocess.CalledProcessError(128, ["git"], stderr=stderr)
-
-
 @pytest.mark.parametrize(
-    ("outcome", "skip_text"),
+    ("fault", "skip_text"),
     [
-        (_git_failure("fatal: bad index\n"), "bad index"),
-        (_git_failure(""), "git exited 128"),
-        (OSError("permission denied"), "permission denied"),
-        (ValueError("bad utf-8"), "bad utf-8"),
+        (b"fatal: bad index\n", "fatal: bad index"),
+        (b"", "git exited 128"),
+        (PermissionError("access denied"), "access denied"),
+        (UnicodeDecodeError("utf-8", b"\xff", 0, 1, "bad name"), "bad name"),
         (FileNotFoundError(), None),  # a linked worktree removed while scanning
-        ([f"common{index}" for index in range(7)], None),
     ],
-    ids=["git-stderr", "git-exit-code", "os-error", "value-error", "removed", "many-paths"],
+    ids=["git-stderr", "git-exit-code", "os-error", "value-error", "removed"],
 )
-def test_common_state_scan_outcomes(tmp_path, monkeypatch, outcome, skip_text):
-    worktree = _linked_worktree(tmp_path, versioned=False, paired=False)
-
-    def scan(_worktree, _booley_dir):
-        if isinstance(outcome, Exception):
-            raise outcome
-        return outcome
-
-    # No real collaborator: Git cannot be made to print non-UTF-8 paths, to fail after listing
-    # a worktree, or to drop a worktree while Doctor scans it.
-    monkeypatch.setattr(doctor, "untracked_common_paths", scan)
-
-    result = _doctor(monkeypatch, tmp_path / "project")
-
-    skipped = _messages(result, "skip", f"Common Booley State in {worktree / '.booley'}")
-    warned = _warnings(result, "project-data.common-state-in-worktree")
-    if skip_text:
-        assert [skip_text in message for message in skipped] == [True]
-    elif isinstance(outcome, list):
-        assert "common4, and 2 more" in warned[0].message
-        assert "common5" not in warned[0].message
+def test_unreadable_worktree_booley_directory_is_skipped(tmp_path, monkeypatch, fault, skip_text):
+    booley_dir = _linked_worktree(tmp_path, versioned=False, paired=False) / ".booley"
+    _plant(booley_dir / "common" / "plans" / "p.md")
+    route_bounded_captures_through_subprocess_run(monkeypatch)
+    fake = GitCommandFake.install(monkeypatch)
+    if isinstance(fault, bytes):
+        fake.answer("ls-files", stderr=fault)
+    elif isinstance(fault, UnicodeDecodeError):
+        fake.crash("ls-files", error=fault)
     else:
-        assert not skipped
-    assert bool(_messages(result, "pass", "Common Booley State")) == (not warned)
+        scandir = os.scandir
+
+        def denied(path="."):
+            if not isinstance(path, int) and Path(path) == booley_dir:
+                raise fault
+            return scandir(path)
+
+        monkeypatch.setattr(os, "scandir", denied)
+
+    result = inspect_worktrees(tmp_path / "project")
+
+    skipped = _messages(result, "skip", f"Common Booley State in {booley_dir} skipped - ")
+    assert [skip_text in message for message in skipped] == ([True] if skip_text else [])
+    assert _warnings(result, "project-data.common-state-in-worktree") == []
+    assert _messages(result, "pass", "Common Booley State") == [
+        "no Common Booley State in 0 worktree Booley Directories"
+    ]
+
+
+def test_common_state_warning_names_five_paths_and_counts_the_rest(tmp_path, monkeypatch):
+    booley_dir = _linked_worktree(tmp_path, versioned=False, paired=False) / ".booley"
+    for name in ("common", "docker", "handoffs", "logs", "measurements", "parity", "plans"):
+        _plant(booley_dir / name / "f")
+
+    [warning] = _warnings(
+        inspect_worktrees(tmp_path / "project"), "project-data.common-state-in-worktree"
+    )
+
+    assert "(common, docker, handoffs, logs, measurements, and 2 more)" in warning.message
 
 
 def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path, monkeypatch):
@@ -175,33 +186,25 @@ def test_common_state_check_skips_when_the_project_is_the_booley_source(tmp_path
         "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
     )
     monkeypatch.delenv("BOOLEY_DIR", raising=False)
-    # private: a whole run resolves the main Booley Directory unguarded in
-    # `_run_project_phase` before this check, so this fault never reaches it there.
-    reporter = doctor_shared.Reporter.create()
 
-    doctor._check_common_state_in_worktrees(tmp_path, reporter)
+    [skipped] = _messages(inspect_worktrees(tmp_path), "skip", "Common Booley State")
 
-    [skipped] = reporter.findings or ()
-    assert skipped.severity == "skip"
-    assert "Booley's own Source Checkout" in skipped.message
+    assert "Booley's own Source Checkout" in skipped
 
 
 @pytest.mark.parametrize(
     ("stderr", "expected"),
-    [("fatal: not a git repository\n", "not a git repository"), ("", "git exited 128")],
+    [(b"fatal: not a git repository\n", "not a git repository"), (b"", "git exited 128")],
     ids=["git-stderr", "git-exit-code"],
 )
 def test_common_state_check_skips_when_listing_worktrees_fails(
-    tmp_path, monkeypatch, stderr: str, expected: str
+    tmp_path, monkeypatch, stderr: bytes, expected: str
 ):
     _linked_worktree(tmp_path, versioned=False, paired=False)
+    route_bounded_captures_through_subprocess_run(monkeypatch)
+    GitCommandFake.install(monkeypatch).answer("worktree", "list", stderr=stderr)
 
-    def fail(_root: Path) -> Path:
-        raise _git_failure(stderr)
-
-    monkeypatch.setattr(worktrees, "primary_checkout", fail)
-
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = inspect_worktrees(tmp_path / "project")
 
     [skipped] = _messages(result, "skip", "Common Booley State in worktrees")
     assert expected in skipped

@@ -14,12 +14,7 @@ from booley.core.booley_dir import BooleyPaths, init_booley_dir_scope
 from booley.harness import init_cmd
 from booley.harness.setup import git_repo_policy, line_endings
 from booley.harness.setup.common import InitContext, StepResult
-from booley.harness.setup.git_repo_policy import (
-    WORKTREE_PRUNE_KEY,
-    WORKTREE_PRUNE_VALUE,
-    WORKTREE_RELATIVE_KEY,
-    read_worktree_prune_expire,
-)
+from booley.harness.setup.git_repo_policy import WORKTREE_RELATIVE_KEY
 from booley.harness.setup.line_endings import (
     AutocrlfSetting,
     LineEndingMode,
@@ -37,7 +32,15 @@ from booley.harness.setup.line_endings import LineEndingActionResult as ActionRe
 from booley.harness.setup.line_endings import LineEndingActionState as ActionState
 from booley.harness.setup.line_endings import LineEndingObservation as Observation
 from booley.harness.setup.line_endings import LineEndingObservationCode as ObservationCode
+from booley.runtime.worktrees import (
+    WORKTREE_PRUNE_KEY,
+    WORKTREE_PRUNE_VALUE,
+    read_worktree_prune_expire,
+    worktree_policy_repositories,
+)
 from tests.conftest import symlink_or_skip
+from tests.docker_cli_guard import route_bounded_captures_through_subprocess_run
+from tests.git_command_fake import GitCommandFake
 from tests.subprocess_budget import run_bounded_child
 
 pytestmark = pytest.mark.usefixtures("isolated_git_attributes")
@@ -115,6 +118,18 @@ def test_prune_guard_disables_pruning_only_in_the_project_repository(
     assert results["worktree_prune_guard"].status == status
     assert read_worktree_prune_expire(tmp_path) == WORKTREE_PRUNE_VALUE
     assert read_worktree_prune_expire(data) is None
+
+
+def test_prune_value_with_undecodable_bytes_is_read_as_a_wrong_value(tmp_path: Path):
+    """A corrupt config value is reported as wrong, not raised as a decode error."""
+    _policy_project(tmp_path)
+    config = tmp_path / ".git" / "config"
+    config.write_bytes(config.read_bytes() + b"[gc]\n\tworktreePruneExpire = caf\xe9\n")
+
+    value = read_worktree_prune_expire(tmp_path)
+
+    assert value is not None
+    assert value != WORKTREE_PRUNE_VALUE
 
 
 def test_check_only_reports_worktree_policies_without_writing(
@@ -213,7 +228,7 @@ def test_policy_repositories_follow_the_resolved_booley_directory(
         monkeypatch.delenv("BOOLEY_DIR", raising=False)
         monkeypatch.chdir(tmp_path)
 
-    repositories = git_repo_policy.worktree_policy_repositories(tmp_path)
+    repositories = worktree_policy_repositories(tmp_path)
 
     assert repositories == ((tmp_path, custom) if project_data == "custom" else (tmp_path,))
 
@@ -492,7 +507,7 @@ def test_inherited_main_booley_dir_with_leftover_metadata_is_not_a_repository(
     if layout == "tracked":
         expected.append(("project-data", main.resolve()))
     assert [(repo.role, repo.root) for repo in discovery.repositories] == expected
-    assert git_repo_policy.worktree_policy_repositories(linked) == (linked,)
+    assert worktree_policy_repositories(linked) == (linked,)
 
 
 @pytest.mark.parametrize(
@@ -912,12 +927,8 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
     _git_init(root)
     _git_init(data)
     if failure == "empty":
-        monkeypatch.chdir(data)
-        monkeypatch.setattr(
-            git_repo_policy.subprocess,
-            "run",
-            lambda *_args, **_kwargs: subprocess.CompletedProcess([], 0, "", ""),
-        )
+        route_bounded_captures_through_subprocess_run(monkeypatch)
+        GitCommandFake.install(monkeypatch).answer("--show-toplevel", returncode=0)
     else:
         real_resolve = Path.resolve
 
@@ -927,7 +938,7 @@ def test_policy_discovery_rejects_missing_repository_identity(tmp_path, monkeypa
             return real_resolve(path, *args, **kwargs)
 
         monkeypatch.setattr(Path, "resolve", resolve)
-    assert git_repo_policy.worktree_policy_repositories(root, booley_dir=data) == (root,)
+    assert worktree_policy_repositories(root, booley_dir=data) == (root,)
 
 
 @pytest.mark.parametrize("stealth", [False, True])
