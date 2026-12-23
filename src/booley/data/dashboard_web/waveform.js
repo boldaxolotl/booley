@@ -192,6 +192,16 @@ function removeRowsFromSelection(sel, picked) {
   const groups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter(stays) })).filter((g) => g.rows.length > 0);
   return { ok: true, reason, selection: { ...sel, rows, groups } };
 }
+// Sets `field` (radix or color) on the rows at the flat indexes in `picked`; order and groups stay.
+function setRowsField(sel, picked, field, value) {
+  let i = 0;
+  const set = (r) => (picked.has(i++) ? { ...r, [field]: value } : r);
+  return { ...sel, rows: (sel.rows || []).map(set), groups: (sel.groups || []).map((g) => ({ ...g, rows: g.rows.map(set) })) };
+}
+const ROW_CHOICES = [
+  ['radix', [['h', 'Hex'], ['d', 'Decimal'], ['b', 'Binary']]],
+  ['color', [[null, 'Default'], ['red', 'Red'], ['blue', 'Blue'], ['green', 'Green']]],
+];
 // Moves each picked row one line up (dir -1) or down (+1) in the view's lines: top-level rows, then each
 // group's name line and rows. A row that swaps with a name line crosses that group's edge. Returns null at an edge.
 function moveRowsInSelection(sel, picked, dir) {
@@ -633,7 +643,7 @@ const SHORTCUTS = [
   { gesture: 'Click a row name', does: 'Select the row' },
   { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
   { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name', does: 'Open the row menu' },
+  { gesture: 'Right-click a row name', does: 'Open the row menu: radix, color, move, Remove' },
   { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Cancel a zoom drag, close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
@@ -837,6 +847,19 @@ function boot() {
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
+  const choiceBtns = [];
+  for (const [field, choices] of ROW_CHOICES) {
+    const head = Object.assign(document.createElement('div'), { className: 'wave-row-menu-head', textContent: field === 'radix' ? 'Radix' : 'Color' });
+    head.setAttribute('role', 'presentation');
+    menuEl.appendChild(head);
+    for (const [value, label] of choices) {
+      const btn = Object.assign(document.createElement('button'), { id: `wave-row-${field}-${value ?? 'default'}`, type: 'button', textContent: label });
+      btn.setAttribute('role', 'menuitemradio');
+      btn.addEventListener('click', () => setPickedRows(field, value));
+      menuEl.appendChild(btn);
+      choiceBtns.push({ btn, field, value });
+    }
+  }
   const menuItem = (id, text, onClick) => {
     const btn = Object.assign(document.createElement('button'), { id, type: 'button', textContent: text });
     btn.setAttribute('role', 'menuitem');
@@ -878,6 +901,20 @@ function boot() {
     picker.showMsg('');
     applySelection(res.selection);
     rowNotice = res.reason; // after applySelection, which clears the previous notice
+  }
+  // The value every picked row has for `field`, or undefined when they differ.
+  function sharedValue(field) {
+    const flat = allRows(selection), values = new Set([...pickedRows()].map((i) => flat[i][field] ?? null));
+    return values.size === 1 ? [...values][0] : undefined;
+  }
+  function setPickedRows(field, value) {
+    const picked = pickedRows();
+    if (!picked.size) return;
+    const same = sharedValue(field) === value;
+    clearRows();
+    if (same) return;
+    picker.showMsg('');
+    applySelection(setRowsField(selection, picked, field, value));
   }
   function movePickedRows(dir) {
     const picked = pickedRows();
@@ -1380,6 +1417,7 @@ function boot() {
     e.preventDefault();
     const idx = Number(label.dataset.row);
     if (!pickedRows().has(idx)) pickRow(idx, {});
+    for (const { btn, field, value } of choiceBtns) btn.setAttribute('aria-checked', String(sharedValue(field) === value));
     menuEl.hidden = false;
     menuEl.style.left = `${Math.max(0, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth))}px`;
     menuEl.style.top = `${Math.max(0, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight))}px`;
