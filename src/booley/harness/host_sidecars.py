@@ -169,11 +169,23 @@ class _Drift:
 class _DockerPort(Protocol):
     def run(self, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]: ...
 
+    def query(self, args: list[str], timeout: int) -> subprocess.CompletedProcess[str]: ...
+
 
 class _DockerCli:
     def run(self, args: list[str], *, timeout: int = 30) -> subprocess.CompletedProcess[str]:
+        return self._checked(legacy.relay_docker, args, timeout)
+
+    def query(self, args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        """Run one read-only query as a ``Runner``, which retries one timeout."""
+        return self._checked(legacy.query_runner(), args, timeout)
+
+    @staticmethod
+    def _checked(
+        run: docker_cli.Runner, args: list[str], timeout: int
+    ) -> subprocess.CompletedProcess[str]:
         try:
-            return legacy.run_docker(args, timeout=timeout)
+            return run(args, timeout)
         except (OSError, subprocess.SubprocessError) as exc:
             raise SidecarError(f"Docker command failed: {exc}") from exc
 
@@ -439,14 +451,10 @@ def _reaper_spec(policy: SandboxHostPolicy, docker: _DockerPort) -> _ContainerSp
     )
 
 
-def _runner(docker: _DockerPort) -> docker_cli.Runner:
-    return lambda args, timeout: docker.run(args, timeout=timeout)
-
-
 def _inspect(kind: str, name: str, docker: _DockerPort) -> dict[str, Any] | None:
     """Return one object's inspection document, or ``None`` when Docker has no such object."""
     try:
-        return docker_cli.inspect(_runner(docker), kind, name, timeout=15)
+        return docker_cli.inspect(docker.query, kind, name, timeout=15)
     except docker_cli.InspectError as exc:
         result = exc.result
         if result is None:
@@ -458,7 +466,7 @@ def _inspect(kind: str, name: str, docker: _DockerPort) -> dict[str, Any] | None
 
 def _docker_text(docker: _DockerPort, args: list[str], description: str) -> str:
     """Run one read-only Docker query and return its stripped output."""
-    result = docker.run(args, timeout=15)
+    result = docker.query(args, 15)
     if result.returncode:
         raise SidecarError(f"cannot read {description}: {_failure_detail(result)}")
     return result.stdout.strip()
@@ -468,7 +476,7 @@ def _docker_endpoint(docker: _DockerPort) -> str:
     """Return the endpoint of the active Docker context."""
     try:
         return docker_cli.inspect_value(
-            _runner(docker),
+            docker.query,
             "context",
             None,
             timeout=15,
@@ -509,7 +517,7 @@ def _verify_reaper_daemon(docker: _DockerPort) -> None:
     """Fail unless the reaper reaches the same Docker daemon as Booley's CLI."""
     expected = _docker_text(docker, ["info", "--format", "{{.ID}}"], "the Docker daemon ID")
     try:
-        result = docker.run(
+        result = docker.query(
             [
                 "exec",
                 legacy.REAPER_CONTAINER,
@@ -520,7 +528,7 @@ def _verify_reaper_daemon(docker: _DockerPort) -> None:
                 "--format",
                 "{{.ID}}",
             ],
-            timeout=15,
+            15,
         )
     except SidecarError as exc:
         result = subprocess.CompletedProcess([], 1, "", str(exc))
@@ -989,7 +997,7 @@ def _shell_command(argv: list[str]) -> str:
 
 
 def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
-    result = docker.run(
+    result = docker.query(
         [
             "ps",
             "--filter",
@@ -997,7 +1005,7 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
             "--format",
             "{{.ID}}\t{{.Names}}",
         ],
-        timeout=30,
+        30,
     )
     if result.returncode:
         raise SidecarError(
@@ -1025,7 +1033,7 @@ def _active_sessions(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
 
 def _parked_refresh_predecessors(docker: _DockerPort) -> tuple[_ActiveSession, ...]:
     """Return stopped Sandboxes parked by `session up --rebuild`; restore needs their network."""
-    result = docker.run(
+    result = docker.query(
         [
             "ps",
             "-a",
@@ -1034,7 +1042,7 @@ def _parked_refresh_predecessors(docker: _DockerPort) -> tuple[_ActiveSession, .
             "--format",
             "{{.ID}}\t{{.Names}}\t{{.State}}",
         ],
-        timeout=30,
+        30,
     )
     if result.returncode:
         raise SidecarError(

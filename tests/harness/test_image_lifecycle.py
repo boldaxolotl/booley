@@ -2168,6 +2168,23 @@ def test_host_check_reads_the_container_inventory(docker_cli, digest_only_alias,
     assert result.cleanup.pending == ()
 
 
+@pytest.mark.parametrize(
+    "query", ["image inspect", "image ls", "container ls", "container inspect"]
+)
+@pytest.mark.parametrize("times", [1, 2])
+def test_image_query_timeout_is_retried_once(docker_cli, monkeypatch, query, times) -> None:
+    docker_cli.images[_RELEASE] = _ID
+    docker_cli.containers = {"one": _ID}
+    docker_cli.route_run_docker(monkeypatch, lifecycle)
+    docker_cli.time_out(query, times=times)
+
+    if times == 1:
+        assert _host_release_check().cleanup.retained_required == (_RELEASE,)
+        return
+    with pytest.raises(lifecycle.ImageLifecycleError, match="timed out after 60 seconds"):
+        _host_release_check()
+
+
 def test_docker_tag_removal_is_exact_non_forced_and_does_not_prune_parents(docker_cli) -> None:
     docker_cli.images.update({_RELEASE: _ID, "booley-sandbox:latest": _ID})
     # Private seam: a tag goes by name only after an ENSURE that needs a whole labelled chain.

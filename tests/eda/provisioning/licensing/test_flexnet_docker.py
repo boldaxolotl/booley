@@ -193,6 +193,7 @@ def test_ensure_image_skips_present_or_builds_when_forced(docker: FakeDocker) ->
 
 
 def test_relay_image_resolution_requires_immutable_docker_id(docker: FakeDocker) -> None:
+    docker.time_out("image", "inspect", times=1)  # one timeout is retried
     assert resolve_relay_image_id(runner=docker.runner) == IMAGE_ID
     docker.answer("image", "inspect", stdout="relay:latest")
     with pytest.raises(RelayDockerError, match="invalid relay image ID"):
@@ -488,6 +489,8 @@ def test_project_cleanup_removes_all_sessions_before_owned_networks(
 ) -> None:
     docker.answer("container", "ls", stdout="headless\nvscode\nrelay\n")
     docker.answer("network", "ls", stdout="private\noutbound\n")
+    for kind in ("container", "network"):
+        docker.time_out(kind, "ls", times=1)  # one timeout is retried
 
     assert cleanup_project_resources(tmp_path, runner=docker.runner) == ()
     assert [command[:3] for command in docker.calls] == [

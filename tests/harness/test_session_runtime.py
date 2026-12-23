@@ -430,9 +430,17 @@ class TestInitReconciliation:
         )
         assert _changes(fake_docker) == []
 
+    @pytest.mark.parametrize("query", [None, "ps", "container inspect vscode-session"])
     def test_other_project_session_blocks_relay_mutation(
-        self, workspace: Path, fake_docker: FakeDocker
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        query: str | None,
     ) -> None:
+        if query:
+            fake_docker.route_run_docker(monkeypatch, _session_ops)
+            fake_docker.time_out(query, times=1)  # one timeout is retried
         relay = _relay(workspace)
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, running=False, image=_OLD_IMAGE))
@@ -457,12 +465,20 @@ class TestInitReconciliation:
         ids=["only-networks-left", "current", "older-labels", "other-image"],
     )
     def test_retry_finishes_stale_relay_cleanup_after_container_is_gone(
-        self, workspace: Path, fake_docker: FakeDocker, relay_state: dict | None, stale: bool
+        self,
+        workspace: Path,
+        fake_docker: FakeDocker,
+        monkeypatch: pytest.MonkeyPatch,
+        relay_state: dict | None,
+        stale: bool,
     ) -> None:
         relay = _relay(workspace)
         fake_docker.networks[relay.private_network] = {}
         if relay_state is not None:
             _place(fake_docker, relay.relay_container, _relay_state(workspace, **relay_state))
+        fake_docker.route_run_docker(monkeypatch)
+        # `exists` reads the relay's running state too; only the ownership check needs the answer.
+        fake_docker.time_out("container inspect", relay.relay_container, "{{json .}}", times=1)
 
         assert sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace)) is stale
         assert (relay.private_network in fake_docker.networks) is not stale

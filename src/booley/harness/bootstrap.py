@@ -371,12 +371,19 @@ def parse_git_version(line: str) -> tuple[int, int, int] | None:
     return major, minor, patch
 
 
+def _host_command(executable: str) -> docker_cli.Runner:
+    return lambda args, timeout: run_captured_bounded([executable, *args], timeout=timeout)
+
+
 def _tool_finding(name: str, version_arg: str) -> BootstrapFinding:
     executable = shutil.which(name)
     if executable is None:
         return BootstrapFinding(name, BootstrapState.ERROR, f"{name} is required but not on PATH")
+    run = _host_command(executable)
+    if name == "docker":
+        run = docker_cli.query_runner(run)
     try:
-        result = run_captured_bounded([executable, version_arg], timeout=5)
+        result = run([version_arg], 5)
     except (OSError, subprocess.SubprocessError) as exc:
         return BootstrapFinding(name, BootstrapState.ERROR, f"cannot run {name}: {exc}")
     if result.returncode:
@@ -390,9 +397,9 @@ def _docker_daemon_error() -> str | None:
     executable = shutil.which("docker")
     assert executable is not None
     try:
-        result = run_captured_bounded([executable, "info"], timeout=10)
-    except subprocess.TimeoutExpired:
-        return "Docker daemon did not respond within 10 seconds"
+        result = docker_cli.query_runner(_host_command(executable))(["info"], 10)
+    except subprocess.TimeoutExpired as exc:
+        return f"Docker daemon did not respond within {exc.timeout:g} seconds"
     except (OSError, subprocess.SubprocessError) as exc:
         return f"cannot contact Docker daemon: {exc}"
     if result.returncode == 0:
