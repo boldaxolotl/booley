@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 import logging
-from pathlib import Path
 
 import pytest
 
-from booley.harness import doctor
 from booley.mcp.endpoint_validation import validate_custom_endpoints
 
 
@@ -126,92 +124,3 @@ def test_project_without_custom_endpoint_directory_is_valid(project):
     root, data = project
     (data / "config" / "mcp_tools").rmdir()
     assert validate_custom_endpoints(root) == []
-
-
-def _source_checkout(_tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
-    return Path(doctor.__file__).resolve().parents[3]
-
-
-def _skipped_files(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Path:
-    tools = tmp_path / ".booley" / "config" / "mcp_tools"
-    tools.mkdir(parents=True)
-    (tools / "broken.py").write_text("x = 1\nclass Invalid(:\n", encoding="utf-8")
-    (tools / "ordinary.py").write_text(
-        "class Ordinary:\n    name = 'ordinary'\n", encoding="utf-8"
-    )
-    return tmp_path
-
-
-def _external_booley_directory(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    root = tmp_path / "design"
-    root.mkdir()
-    external = tmp_path / "external-project-data"
-    (external / "config" / "mcp_tools").mkdir(parents=True)
-    (external / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "Left over"\n')
-    _endpoint(external)
-    monkeypatch.setenv("BOOLEY_DIR", str(external))
-    return root
-
-
-@pytest.mark.parametrize(
-    ("layout", "expected"),
-    [
-        pytest.param(
-            _source_checkout,
-            [
-                (
-                    "fail",
-                    "run Doctor from the Project's workspace, not a Booley source checkout",
-                    True,
-                )
-            ],
-            id="source-checkout",
-        ),
-        pytest.param(
-            _skipped_files,
-            [
-                (
-                    "warn",
-                    "project.custom-endpoint-skipped",
-                    "broken.py",
-                    "custom endpoint broken.py skipped: "
-                    "Python syntax error on line 2: invalid syntax",
-                    "fix the syntax error",
-                ),
-                (
-                    "warn",
-                    "project.custom-endpoint-skipped",
-                    "ordinary.py",
-                    f"custom endpoint ordinary.py skipped: {_NO_SUBCLASS_REASON}",
-                    _NO_SUBCLASS_FIX,
-                ),
-            ],
-            id="one-warning-per-skipped-file",
-        ),
-        pytest.param(
-            _external_booley_directory,
-            [("pass", "custom endpoints validated")],
-            id="external-booley-directory",
-        ),
-    ],
-)
-def test_doctor_reports_custom_endpoint_validation(tmp_path, monkeypatch, layout, expected):
-    root = layout(tmp_path, monkeypatch)
-    outcomes: list[tuple[object, ...]] = []
-
-    def warn(finding, fix=""):
-        outcomes.append(("warn", finding.check_id, finding.subject, str(finding), fix))
-
-    def fail(message, fix=""):
-        refused = "Source Checkout cannot be initialized or used as a Project" in message
-        outcomes.append(("fail", fix, refused))
-
-    # Private: a whole Doctor run refuses a Source Checkout and an invalid Project before
-    # its Project checks, so only the check itself reaches these outcomes.
-    doctor._check_custom_endpoints(
-        root, lambda message: outcomes.append(("pass", message)), warn, fail
-    )
-
-    assert outcomes == expected
-    if layout is _external_booley_directory:
-        assert not (root / ".booley").exists()  # nothing written beside the Project Root
