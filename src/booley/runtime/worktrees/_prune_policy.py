@@ -67,8 +67,6 @@ def read_worktree_prune_expire(project_root: Path) -> str | None:
         subprocess.TimeoutExpired: Git did not answer.
     """
     result = platform_paths.run_captured_bounded(
-        ["git", "-C", str(project_root), "config", "--get", WORKTREE_PRUNE_KEY],
-        timeout=10,
-        errors="strict",
+        ["git", "-C", str(project_root), "config", "--get", WORKTREE_PRUNE_KEY], timeout=10
     )
     return (result.stdout.strip() or None) if result.returncode == 0 else None

@@ -120,6 +120,18 @@ def test_prune_guard_disables_pruning_only_in_the_project_repository(
     assert read_worktree_prune_expire(data) is None
 
 
+def test_prune_value_with_undecodable_bytes_is_read_as_a_wrong_value(tmp_path: Path):
+    """A corrupt config value is reported as wrong, not raised as a decode error."""
+    _policy_project(tmp_path)
+    config = tmp_path / ".git" / "config"
+    config.write_bytes(config.read_bytes() + b"[gc]\n\tworktreePruneExpire = caf\xe9\n")
+
+    value = read_worktree_prune_expire(tmp_path)
+
+    assert value is not None
+    assert value != WORKTREE_PRUNE_VALUE
+
+
 def test_check_only_reports_worktree_policies_without_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
