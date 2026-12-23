@@ -50,9 +50,11 @@ have, and run the skill that fits:
    small working project around a counter, which you replace with your design
    later.
 2. **Sign in when it asks.** The agent starts the Sandbox and gives you a link
-   to Booley UI, Booley's web interface. Open it within 5 minutes, run **Sign in
-   to Claude** or **Sign in to Codex**, and tell the agent you're done. The
-   Sandbox doesn't use the login from your machine.
+   to Booley UI, Booley's web interface. Open it within 5 minutes. Click the
+   thread details icon at the top right, then the arrow next to **Booley
+   Dashboard**, and pick **Sign in to Claude** or **Sign in to Codex**. Then
+   tell the agent you're done. The Sandbox doesn't use the login from your
+   machine.
 3. **Let it finish.** The agent fills in the configuration files, adds an
    [`AGENTS.md`](USAGE.md#editing-project-instructions) with project
    instructions for future agents, then runs [Doctor](DOCTOR.md), Booley's
