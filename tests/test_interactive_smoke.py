@@ -34,6 +34,7 @@ from booley.runtime.endpoint_execution import ExecutionResult
 from booley.runtime.platform_paths import docker_mount_path
 from booley.runtime.sandbox_spec import SandboxSpec
 from booley.runtime.session import session_issuance, session_runtime
+from booley.runtime.session.session_issuance import labels as issuance_labels
 from booley.targets.catalog import TargetCatalog
 from tests.adapter_call_support import adapter_call
 from tests.docker_cli_guard import docker_cli_absent
@@ -460,6 +461,67 @@ def test_rerun_reports_pending_work_and_check_only_does_none_of_it(
     assert _tree(tmp_path) == before
     assert dict(host.containers) == containers
     assert _mutations(host.calls) == []
+
+
+_NEW_IMAGE_ID = "sha256:" + "b" * 64
+
+
+def _running_sandbox(project: Path, docker: FakeDocker, *, foreign: bool = False) -> None:
+    """Leave this Project's Sandbox running on its issuance, or another Project's container."""
+    issuance = session_issuance.load_issued_record(project).issuance
+    labels = dict(label.split("=", 1) for label in issuance_labels(issuance))
+    labels["booley.role"] = "interactive"
+    if foreign:
+        labels["booley.project-id"] = "another-project"
+    mount = {"Type": "bind", "Source": str(project.resolve()), "Destination": "/work"}
+    record = {"Image": issuance.image_id, "Running": True, "Labels": labels, "Mounts": [mount]}
+    docker.containers[session_runtime.session_container_name(project)] = record
+
+
+def _init_sandbox(project: Path, *, check_only: bool, force: bool = False, image: str) -> int:
+    """Run ``booley init``'s Sandbox step and summary; return the exit code."""
+    ctx = init_cmd.InitContext(
+        project_root=project, check_only=check_only, force=force, interactive=False
+    )
+    # private: `run_init` reaches this step only behind Host Bootstrap and the image chain.
+    init_cmd._step_sandbox(ctx, runtime_image_id=image)
+    return init_cmd._print_summary(ctx)
+
+
+@pytest.mark.parametrize("scenario", ["force-new-image", "changed-settings"])
+def test_init_leaves_a_running_sandbox_for_session_refresh(host, project, capsys, scenario):
+    """Init reissues the spec, keeps the running Sandbox and names the refresh."""
+    config = project / ".booley" / "config" / "booley.toml"
+    host.images[_NEW_IMAGE_ID] = sandbox_image(_NEW_IMAGE_ID)
+    _init_sandbox(project, check_only=False, image=SANDBOX_IMAGE_ID)
+    _running_sandbox(project, host)
+    capsys.readouterr()
+    if scenario == "changed-settings":
+        config.write_bytes(b'[sandbox]\nmask_paths = ["secret"]\n')
+    image = _NEW_IMAGE_ID if scenario == "force-new-image" else SANDBOX_IMAGE_ID
+    name = session_runtime.session_container_name(project)
+    host.forget_calls()
+
+    forced = scenario == "force-new-image"
+
+    assert _init_sandbox(project, check_only=False, force=forced, image=image) == 0
+
+    out = capsys.readouterr().out
+    assert name in host.containers and host.containers[name]["Running"]
+    assert _mutations(host.calls) == []
+    assert "booley session refresh" in out
+    assert _init_sandbox(project, check_only=True, image=image) == 1
+    assert "booley session refresh" in capsys.readouterr().out
+
+    issuance = session_issuance.load_issued_record(project).issuance
+    _running_sandbox(project, host)  # what `booley session refresh` leaves behind
+    assert host.containers[name]["Image"] == issuance.image_id
+    assert _init_sandbox(project, check_only=True, image=image) == 0
+    assert "booley session refresh" not in capsys.readouterr().out
+
+    _running_sandbox(project, host, foreign=True)
+    assert _init_sandbox(project, check_only=False, image=image) == 2
+    assert name in host.containers and _mutations(host.calls) == []
 
 
 def _current_image(project: Path) -> init_cmd.LifecycleResult:

@@ -60,6 +60,12 @@ booley auth --status              # show auth status (run in Sandbox for subscri
 booley host doctor                # check the host's readiness; change nothing
 ```
 
+`booley init --force` also rebuilds the Project's Sandbox Image, unless you
+manage that image yourself, and reissues the Sandbox settings. A running
+Sandbox keeps running on the old ones until you run `booley session refresh`;
+for an image you manage, follow
+[Applying Sandbox changes](SANDBOX.md#applying-sandbox-changes).
+
 Inside a Project, `booley host doctor` also runs before Host Bootstrap
 ([Check the host only](DOCTOR.md#check-the-host-only)).
 

@@ -45,7 +45,7 @@ from booley.runtime.session._session_ops import (
     requested_issued_license,  # noqa: F401 - public re-export for runtime callers and tests
     resolve_running_sandbox,
     run_argv,
-    sandbox_remedy,
+    sandbox_remedy,  # noqa: F401 - public re-export for runtime callers and tests
     sessions_on_stale_image,  # noqa: F401 - public re-export for runtime callers and tests
     stale_image_advice,  # noqa: F401 - public re-export for runtime callers and tests
     verify_refreshed_session,
@@ -416,6 +416,8 @@ class StoppedHeadlessRuntimePlan:
 
     container_name: str | None = None
     relay: RelayResources | None = None
+    # The running Sandbox of an older issuance: ``session refresh`` replaces it.
+    refresh_name: str | None = None
 
     @property
     def pending(self) -> bool:
@@ -439,10 +441,7 @@ def plan_stopped_headless_runtime_reconciliation(
         if _refresh_candidate_matches(found, issuance):
             return StoppedHeadlessRuntimePlan()
         if found.state["State"]["Running"]:
-            raise SessionError(
-                f"running Sandbox {name!r} uses an older host issuance; "
-                f"{sandbox_remedy(workspace)}"
-            )
+            return StoppedHeadlessRuntimePlan(refresh_name=name)
         _assert_no_other_project_sessions(project_id, excluding=name)
         container = name
     relay = license_relay.resources(workspace)
@@ -453,13 +452,16 @@ def plan_stopped_headless_runtime_reconciliation(
     return StoppedHeadlessRuntimePlan(container_name=container, relay=relay)
 
 
-def reconcile_stopped_headless_runtime(workspace: Path, issuance: Issuance) -> bool:
+def reconcile_stopped_headless_runtime(
+    workspace: Path, issuance: Issuance
+) -> StoppedHeadlessRuntimePlan:
     """Remove a stopped headless Runtime that predates *issuance*.
 
     ``booley init`` regenerates and reissues the Sandbox spec. A stopped
     canonical container cannot adopt that new issuance, so preserving it would
     make the next ``session up`` fail. Active containers are left alone, and the
     canonical name is never modified until its Project ownership is proven.
+    Returns the plan it applied.
     """
     plan = plan_stopped_headless_runtime_reconciliation(workspace, issuance)
     if plan.container_name is not None:
@@ -467,7 +469,7 @@ def reconcile_stopped_headless_runtime(workspace: Path, issuance: Issuance) -> b
         logger.info("reconciled stopped headless Sandbox %r", plan.container_name)
     if plan.relay is not None:
         license_relay.remove(plan.relay)
-    return plan.pending
+    return plan
 
 
 def _assert_no_other_project_sessions(project_id: str, *, excluding: str = "") -> None:
