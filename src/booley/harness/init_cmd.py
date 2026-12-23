@@ -866,14 +866,25 @@ def current_interactive_spec(project_root: Path, image_id: str | None) -> sandbo
     return spec
 
 
+def _report_pending_refresh(ctx: InitContext, name: str | None) -> None:
+    """Warn that the running Sandbox *name* keeps its old issuance until refreshed."""
+    if name is None:
+        return
+    remedy = session.sandbox_remedy(ctx.project_root)
+    detail = f"running Sandbox {name!r} uses an older host issuance; {remedy}"
+    warn(detail)
+    ctx.record("sandbox_refresh", "warn", detail)
+
+
 def _report_sandbox_state(ctx: InitContext, plan: interactive_init.InteractiveInitPlan) -> None:
     if plan.pending_details:
         detail = "would reconcile " + ", ".join(plan.pending_details)
         warn(detail)
         ctx.record("interactive", "warn", detail)
-        return
-    current("Sandbox specification, issuance, and exclusions are current")
-    ctx.record("interactive", "current", "current")
+    else:
+        current("Sandbox specification, issuance, and exclusions are current")
+        ctx.record("interactive", "current", "current")
+    _report_pending_refresh(ctx, plan.refresh_name)
 
 
 def _report_sandbox_changes(
@@ -882,6 +893,7 @@ def _report_sandbox_changes(
     if not changes.changed:
         current("Sandbox specification, issuance, and exclusions are current")
         ctx.record("interactive", "current", "current")
+        _report_pending_refresh(ctx, changes.refresh_name)
         return
     mounts = changes.mounts
     if changes.issued:
@@ -897,6 +909,7 @@ def _report_sandbox_changes(
     if changes.issuance.license_profile is not None:
         notes.append("license-relay-image:present")
     ctx.record("interactive", "ok", ", ".join(notes))
+    _report_pending_refresh(ctx, changes.refresh_name)
 
 
 def _sandbox_precondition_failed(

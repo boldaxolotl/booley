@@ -385,7 +385,7 @@ class TestInitReconciliation:
 
         assert sr.plan_stopped_headless_runtime_reconciliation(workspace, issuance).pending
         assert _changes(fake_docker) == []
-        assert sr.reconcile_stopped_headless_runtime(workspace, issuance)
+        assert sr.reconcile_stopped_headless_runtime(workspace, issuance).pending
         assert [call[-1] for call in fake_docker.calls if call[0] == "rm"] == [name]
         assert name not in fake_docker.containers
 
@@ -396,38 +396,23 @@ class TestInitReconciliation:
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, running=running))
 
-        assert not sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+        plan = sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+
+        assert not plan.pending
         assert _changes(fake_docker) == []
 
-    @pytest.mark.parametrize("withdrawn", [True, False], ids=["grant-change", "issuance-stands"])
-    def test_stale_running_runtime_names_session_refresh(
-        self,
-        workspace: Path,
-        fake_docker: FakeDocker,
-        monkeypatch: pytest.MonkeyPatch,
-        withdrawn: bool,
+    def test_stale_running_runtime_waits_for_session_refresh(
+        self, workspace: Path, fake_docker: FakeDocker
     ) -> None:
-        """The refusal names the workflow Sandbox validation prints, also after a Grant change."""
-
-        def snapshot(_root: Path) -> SimpleNamespace:
-            if withdrawn:
-                raise runtime_spec.IssuanceUnavailableError("withdrawn")
-            return SimpleNamespace(license_profile=None)
-
-        # These select the remedy text, above the Docker boundary.
-        place(monkeypatch, RuntimeLocation.HOST)
-        monkeypatch.setattr(runtime_spec, "load_issued_snapshot", snapshot)
-        monkeypatch.setattr(project_image, "project_sandbox_image", lambda _root: "selected")
-        monkeypatch.setattr(project_image, "is_managed_sandbox_image", lambda *_args: True)
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, image=_OLD_IMAGE))
+        issuance = _test_issuance(workspace)
 
-        with pytest.raises(sr.SessionError) as refusal:
-            sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+        plan = sr.plan_stopped_headless_runtime_reconciliation(workspace, issuance)
 
-        assert str(refusal.value).endswith(
-            "uses an older host issuance; run `booley session refresh` on the host"
-        )
+        assert plan.refresh_name == name
+        assert not plan.pending
+        assert sr.reconcile_stopped_headless_runtime(workspace, issuance) == plan
         assert _changes(fake_docker) == []
 
     def test_other_project_session_blocks_relay_mutation(
@@ -464,7 +449,9 @@ class TestInitReconciliation:
         if relay_state is not None:
             _place(fake_docker, relay.relay_container, _relay_state(workspace, **relay_state))
 
-        assert sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace)) is stale
+        plan = sr.reconcile_stopped_headless_runtime(workspace, _test_issuance(workspace))
+
+        assert plan.pending is stale
         assert (relay.private_network in fake_docker.networks) is not stale
         assert (relay.relay_container in fake_docker.containers) is (
             relay_state is not None and not stale

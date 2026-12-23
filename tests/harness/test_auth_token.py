@@ -621,9 +621,13 @@ def _auth_sandbox_ports(project, monkeypatch):
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",
-        lambda *a: SimpleNamespace(pending=False),
+        lambda *a: session_runtime.StoppedHeadlessRuntimePlan(),
     )
-    monkeypatch.setattr(session_runtime, "reconcile_stopped_headless_runtime", lambda *a: False)
+    monkeypatch.setattr(
+        session_runtime,
+        "reconcile_stopped_headless_runtime",
+        lambda *a: session_runtime.StoppedHeadlessRuntimePlan(),
+    )
     monkeypatch.setattr(interactive, "git_excludes_pending", lambda *a: False)
     monkeypatch.setattr(interactive, "add_git_excludes", lambda *a: False)
 

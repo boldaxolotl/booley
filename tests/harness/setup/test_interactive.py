@@ -45,7 +45,9 @@ def test_inspect_returns_one_complete_pending_plan(
     preview = _preview(mismatch="spec drifted")
     monkeypatch.setattr(session_issuance, "preview_issuance", lambda _request: preview)
     # Stopped-Sandbox planning reads Docker state; `session_runtime`'s tests own it.
-    runtime_plan = Mock(return_value=SimpleNamespace(pending=True))
+    runtime_plan = Mock(
+        return_value=session_runtime.StoppedHeadlessRuntimePlan(container_name="stopped")
+    )
     monkeypatch.setattr(
         session_runtime, "plan_stopped_headless_runtime_reconciliation", runtime_plan
     )
@@ -74,8 +76,14 @@ def test_apply_issues_only_a_missing_plan_and_excludes_the_history_policy_names(
     preview = _preview(issuance if current else None)
     persist = Mock(return_value=session_issuance.IssuedSandbox(issuance, preview.mounts))
     monkeypatch.setattr(session_issuance, "issue", persist)
-    # Stopped-Sandbox removal drives Docker; `session_runtime`'s tests own it.
-    monkeypatch.setattr(session_runtime, "reconcile_stopped_headless_runtime", lambda *_a: False)
+    # Stopped-Sandbox planning and removal drive Docker; `session_runtime`'s tests own them.
+    for name in (
+        "plan_stopped_headless_runtime_reconciliation",
+        "reconcile_stopped_headless_runtime",
+    ):
+        monkeypatch.setattr(
+            session_runtime, name, lambda *_a: session_runtime.StoppedHeadlessRuntimePlan()
+        )
     request = session_issuance.IssuanceRequest(project, None)
     plan = interactive.InteractiveInitPlan(request, preview)
 
