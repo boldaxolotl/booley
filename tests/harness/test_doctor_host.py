@@ -93,41 +93,6 @@ def test_linked_worktree_runs_the_main_sandbox_with_its_own_git_state_and_target
     assert {_option(c, "--work-dir") for c in flows} == {str(root)}
 
 
-_SHADOW_CORE = "CAPI=2:\nname: ::demo:0\n"
-
-
-@pytest.mark.parametrize("row", ["marker", "no-worktree", "stale-core", "left-in-cores"])
-def test_worktree_core_shadow_guard(row, tmp_path, monkeypatch):
-    """A .core under .booley/ can shadow the root source unless FUSESOC_IGNORE is set."""
-    booley_dir = write_project(tmp_path)
-    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    core_dirs = {"stale-core": "common/worktrees/scalar_1bfe1733", "left-in-cores": "config/cores"}
-    if row == "marker":
-        (booley_dir / "FUSESOC_IGNORE").write_text("", encoding="utf-8")
-    if row in core_dirs:
-        core_dir = booley_dir / core_dirs[row]
-        core_dir.mkdir(parents=True)
-        (core_dir / "design.core").write_text(_SHADOW_CORE, encoding="utf-8")
-
-    result = run_doctor(tmp_path)
-
-    if row == "marker":
-        assert any(
-            m.startswith("FUSESOC_IGNORE present") and "FuseSoC runs started by hand" in m
-            for m in finding_messages(result, Severity.PASS)
-        )
-        assert (
-            finding_messages(result, Severity.WARN, check_id="fusesoc.worktree-core-shadow") == []
-        )
-    else:
-        (warning,) = finding_messages(
-            result, Severity.WARN, check_id="fusesoc.worktree-core-shadow"
-        )
-        assert ("can shadow the source at the Project Root" in warning) is (row in core_dirs)
-        assert ("future worktree" in warning) is (row not in core_dirs)
-        assert "FuseSoC runs started by hand" in warning
-
-
 @pytest.fixture
 def git_versions(monkeypatch):
     """Set the Git versions the host and the Sandbox Image report.

@@ -158,6 +158,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
             "booley.harness.doctor",
             "seed.py",
         ),
+        ("D26", "booley.runtime.worktree_inspection", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.sandbox_git_identity", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.egress_probes", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.web_isolation", "booley.harness.doctor", "seed.py"),

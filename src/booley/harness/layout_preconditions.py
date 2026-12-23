@@ -24,7 +24,7 @@ from typing import NamedTuple
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import resolve_main_checkout_root
 from booley.core.boundary import as_dict
-from booley.core.host_shell import quote_arg
+from booley.core.host_shell import quote_arg, writable_first
 from booley.core.process_identity import ProcessIdentity
 from booley.runtime import runtime_context, session
 from booley.runtime.job_slots import JobLabel, job_name
@@ -142,20 +142,6 @@ def moving_worktrees(booley_dir: Path, olds: Iterable[str]) -> tuple[WorktreeEnt
         entry
         for entry in entries
         if any(entry.path.resolve().is_relative_to(folder) for folder in inside)
-    )
-
-
-def writable_first(target: str) -> str:
-    """The `chmod` to run before removing worktree *target* on POSIX, or "" on Windows.
-
-    A build a Simulation Record kept is read-only, its folders too on POSIX
-    (``build_session._seal_generation``), so ``git worktree remove`` stops there with
-    "Permission denied". *target* is already quoted, or a placeholder.
-    """
-    if os.name == "nt":
-        return ""
-    return (
-        f"`chmod -R u+w {target}` (if it holds a read-only build a Simulation Record kept), then "
     )
 
 

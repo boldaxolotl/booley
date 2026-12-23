@@ -15,7 +15,6 @@ from tests.conftest import symlink_or_skip
 from tests.harness.doctor_run_support import findings
 from tests.harness.git_support import git_stdout as _git
 from tests.harness.test_doctor_project_data_branch import (
-    _doctor,
     _identify,
     _linked_worktree,
     _messages,
@@ -24,6 +23,7 @@ from tests.harness.test_doctor_project_data_branch import (
     _warnings,
 )
 from tests.project_repository_support import inspect_repository
+from tests.worktree_inspection_support import inspect_worktrees
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["real", "symlinked-worktree-booley"])
@@ -48,7 +48,7 @@ def test_common_state_in_worktree_warns_on_planted_path(tmp_path, monkeypatch, l
     _plant(root / ".booley" / "common" / "runtime" / "job-handles" / "main")
     _plant(root / ".booley" / "findings.jsonl")
 
-    result = _doctor(monkeypatch, root)
+    result = inspect_worktrees(root)
 
     [warning] = _warnings(result, "project-data.common-state-in-worktree")
     assert warning.subject == str(worktree / ".booley")
@@ -87,7 +87,7 @@ def test_common_state_in_worktree_passes_without_stale_copies(
     else:
         shutil.rmtree(worktree / ".booley")
 
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = inspect_worktrees(tmp_path / "project")
 
     assert _messages(result, "pass", "Common Booley State") == [
         f"no Common Booley State in {int(real_directory)} worktree Booley Directories"
@@ -104,7 +104,7 @@ def test_common_state_in_worktree_reports_state_only_a_leftover_tracks(tmp_path,
     _git(paired, "add", "-f", "plans", "docker")
     _git(paired, "commit", "-m", "common files")
 
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = inspect_worktrees(tmp_path / "project")
 
     warnings = _warnings(result, "project-data.common-state-in-worktree")
     assert len(warnings) == 1, _messages(result, "pass", "Common Booley State")
@@ -118,7 +118,7 @@ def test_common_state_the_project_repository_tracks_is_not_reported(tmp_path, mo
     _git(worktree, "commit", "-m", "tracked plan")
     _git(worktree / ".booley", "init")  # Leftover metadata made after the Project tracked it.
 
-    result = _doctor(monkeypatch, tmp_path / "project")
+    result = inspect_worktrees(tmp_path / "project")
 
     assert _warnings(result, "project-data.common-state-in-worktree") == []
 

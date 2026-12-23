@@ -1220,3 +1220,75 @@ def test_project_repository_rows_render_unchanged(tmp_path, monkeypatch, capsys,
     end = next(i for i, line in enumerate(lines) if "custom endpoints validated" in line)
     assert lines[start:end] == rows
     assert result.exit_code == exit_code
+
+
+_WORKTREE_ROWS: dict[str, tuple[int, list[str]]] = {
+    "faults": (
+        1,
+        [
+            "!  <worktree>/.booley holds Common Booley State (common); Booley reads it from the "
+            "Main Booley Directory, so these copies are stale  "
+            "project-data.common-state-in-worktree:<worktree>/.booley",
+            "→ save anything you still need from these paths, then delete them from "
+            "<worktree>/.booley; to remove this worktree, run `chmod -R u+w <worktree>` (if it "
+            "holds a read-only build a Simulation Record kept), then `git worktree remove "
+            "<worktree>`, not delete its directory",
+            "✗  gc.worktreePruneExpire is unset — a host-side `git gc` can prune legacy or "
+            "fallback worktree registrations in <root>",
+            "→ git -C <root> config gc.worktreePruneExpire never",
+            "✓  Project Root (<root>): working tree is container-safe (no CRLF checkouts, "
+            "autocrlf off)",
+            "!  .booley/FUSESOC_IGNORE missing and 1 .core file(s) under .booley/ can shadow the "
+            "source at the Project Root in FuseSoC runs started by hand; Booley's own setup "
+            "skips them; run `booley init` on the host to add the marker  "
+            "fusesoc.worktree-core-shadow",
+        ],
+    ),
+    "clean": (
+        0,
+        [
+            "✓  no Common Booley State in 1 worktree Booley Directories",
+            "✓  gc.worktreePruneExpire=never in 1 worktree repository/repositories",
+            "✓  Project Root (<root>): working tree is container-safe (no CRLF checkouts, "
+            "autocrlf off)",
+            "✓  FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
+            "Project Root in FuseSoC runs started by hand)",
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", _WORKTREE_ROWS)
+def test_worktree_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario):
+    """The worktree rows keep their text, order, check IDs and exit code.
+
+    They follow the guidance rows, with the line-ending row between them. ``faults`` has a
+    linked worktree that holds untracked Common Booley State and a copy of the Project's
+    ``.core`` file, no prune guard and no ``FUSESOC_IGNORE``.
+    """
+    exit_code, rows = _WORKTREE_ROWS[scenario]
+    root = tmp_path / "project"
+    root.mkdir()
+    booley_dir = write_project(root)
+    if scenario == "clean":
+        (booley_dir / "FUSESOC_IGNORE").touch()
+    init_repo(root)
+    git_stdout(root, "config", "core.autocrlf", "false")
+    if scenario == "clean":
+        git_stdout(root, "config", "gc.worktreePruneExpire", "never")
+    commit_all(root)
+    worktree = booley_dir / "t3-worktrees" / "t1"
+    git_stdout(root, "worktree", "add", "-q", "--detach", str(worktree))
+    if scenario == "faults":
+        (worktree / ".booley" / "common" / "plans").mkdir(parents=True)
+        (worktree / ".booley" / "common" / "plans" / "p.md").write_bytes(b"plan\n")
+    serve_healthy_doctor_host(monkeypatch, root)
+
+    result = run_doctor(root)
+
+    out = colors.strip_ansi(capsys.readouterr().out).replace(str(worktree), "<worktree>")
+    lines = [line.strip() for line in out.replace(str(root), "<root>").splitlines()]
+    start = next(i for i, line in enumerate(lines) if "project guidance file missing" in line)
+    end = next(i for i, line in enumerate(lines) if "no authored .core stranded" in line)
+    assert lines[start + 1 : end] == rows
+    assert result.exit_code == exit_code
