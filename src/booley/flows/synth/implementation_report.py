@@ -6,7 +6,9 @@ import re
 from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any
 
+from booley.core.boundary import BoundaryError
 from booley.evidence.timing import CLOCK_TIMING_FIELDS, ClockTiming
+from booley.flows import synth_waivers
 from booley.flows.implementation_report import (
     ImplementationContext,
     ImplementationReport,
@@ -81,8 +83,7 @@ def _run(metrics: SynthMetrics, *, fatal_timing: bool) -> ImplementationRun:
         **metrics.structural_detail(),
         "process_count": metrics.process_count,
         "io_bound_critical": _io_bound(metrics),
-        # A stored baseline keeps only the counts, which cannot reproduce this verdict.
-        **({"synth_waivers_judged": True} if metrics.judged else {}),
+        **synth_waivers.stored_judgement(metrics.synth_waivers, metrics.structural_findings),
     }
     return ImplementationRun(
         passed=metrics.passed,
@@ -171,7 +172,8 @@ def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetr
         c["warning_summary"],
         actionable_unique_warnings=_actionable_unique_from_reasons(st["warning_reasons"]),
     )
-    return SynthMetrics(
+    waivers, findings = synth_waivers.read_stored_judgement(c)
+    metrics = SynthMetrics(
         area_um2=_opt_float(m, "area_um2"),
         area_source=m.get("area_source", ""),
         area_kge=float(m["area_kge"]),
@@ -201,4 +203,11 @@ def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetr
         recipe_fingerprint=str(recipe["fingerprint"]),
         recipe_snapshot=dict(recipe["snapshot"]),
         run_evidence=dict(prov["producer"]) if prov.get("producer") else {},
+        failure_output=st["diagnostic_excerpt"] or "",
+        structural_findings=findings,
+        synth_waivers=waivers,
     )
+    # The payload does not keep everything a failure reason can name, such as latch cell types.
+    if not metrics.passed and metrics.failure_reason() not in st["failure_reasons"]:
+        raise BoundaryError("the stored evidence does not give the run's failure reason")
+    return metrics

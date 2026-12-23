@@ -150,8 +150,7 @@ class FpgaMetrics:
     #: ``None`` means no complete trace (synthesis wrote no fresh trace file);
     #: ``()`` means a trace that found nothing.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The checkout's Synth Waivers; None for metrics rebuilt from a stored baseline
-    #: (raw counts judge it) or for an infrastructure error.
+    #: The checkout's Synth Waivers; None for an infrastructure error, which leaves the run unjudged.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
 
     def flow_metrics(self) -> FlowMetricValues:
@@ -186,12 +185,12 @@ class FpgaMetrics:
 
     @property
     def unexpected_latches(self) -> int:
-        """Latches no Synth Waiver accepts; every latch of an unjudged stored baseline."""
+        """Latches no Synth Waiver accepts; every latch of an unjudged run."""
         return self._unexpected(synth_waivers.StructuralFindingKind.LATCH, self.latches)
 
     @property
     def unexpected_comb_loops(self) -> int:
-        """Combinational loops no Synth Waiver accepts; every loop of an unjudged baseline."""
+        """Combinational loops no Synth Waiver accepts; every loop of an unjudged run."""
         return self._unexpected(synth_waivers.StructuralFindingKind.COMB_LOOP, self.comb_loops)
 
     def _unexpected(self, kind: synth_waivers.StructuralFindingKind, raw: int) -> int:
@@ -203,7 +202,7 @@ class FpgaMetrics:
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers judge latches and loops; false for a stored baseline or an infrastructure error."""
+        """Whether Synth Waivers judge latches and loops; false for an infrastructure error."""
         return self.synth_waivers is not None
 
     @property
@@ -230,7 +229,7 @@ class FpgaMetrics:
         )
 
     def critical_summary(self) -> str:
-        """Name each unwaived finding, or each critical count of an unjudged stored baseline."""
+        """Name each unwaived finding, or each critical count of an unjudged run."""
         if self.judged:
             return self._judged_critical_summary()
         parts = []

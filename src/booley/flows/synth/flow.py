@@ -558,8 +558,7 @@ class SynthMetrics:
     #: Latches, loops and multi-driven nets per module definition, before
     #: optimization; None without a complete structure check.
     structural_findings: tuple[synth_waivers.StructuralFinding, ...] | None = None
-    #: The Project's Synth Waivers; None for metrics rebuilt from a stored baseline
-    #: (raw counts judge it) or for an infrastructure error.
+    #: The Project's Synth Waivers; None for an infrastructure error, which leaves the run unjudged.
     synth_waivers: tuple[waiver_config.SynthWaiver, ...] | None = None
     #: Pre-placement Yosys mapped area per definition of a kept-hierarchy run,
     #: largest first. Text only: the JSON report does not carry it.
@@ -668,7 +667,7 @@ class SynthMetrics:
 
     @property
     def judged(self) -> bool:
-        """Whether Synth Waivers judge latches and loops; false for a stored baseline or an infrastructure error."""
+        """Whether Synth Waivers judge latches and loops; false for an infrastructure error."""
         return self.synth_waivers is not None
 
     @property
@@ -839,7 +838,7 @@ def _comb_loop_diagnostic(metrics: SynthMetrics) -> str:
 
 
 def _critical_diagnostic(metrics: SynthMetrics) -> str:
-    """Name each unwaived finding, or each raw count of an unjudged stored baseline."""
+    """Name each unwaived finding, or each raw count of an unjudged run."""
     match = metrics.synth_waiver_match
     if match is not None and match.unwaived:
         return synth_waivers.unwaived_summary(match.unwaived)

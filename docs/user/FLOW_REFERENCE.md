@@ -112,10 +112,14 @@ cost in area or timing. When `<git-ref>` already has a matching stored
 and inputs match what a fresh baseline run would use, and you did not pass
 `--no-cache` or an option that overrides Target settings (such as
 `--ppa-profile`), Booley reuses its results instead of running the Flow at that
-commit again; otherwise the baseline runs fresh from an exported copy of that
-commit with no `.git` directory (so generators or post-setup hooks that call
-`git` fail there). The `baseline:` header states whether the baseline was reused
-(naming the Measurement Run ID) or run fresh.
+commit again. It judges the latches, loops and multi-driven nets that run
+recorded by that commit's own [Synth Waivers](FLOW-SYNTH.md#synth-waivers),
+which never accept a multi-driven net, so the baseline gets the verdict a fresh
+run would give. A stored run without that record, such as one from an older
+Booley version, is not reused. Otherwise the baseline runs fresh from an
+exported copy of that commit with no `.git` directory (so generators or
+post-setup hooks that call `git` fail there). The `baseline:` header states
+whether the baseline was reused (naming the Measurement Run ID) or run fresh.
 
 ### Live progress and logs
 
