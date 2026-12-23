@@ -24,6 +24,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # the program imports the standard library only
+    from types import ModuleType
+
     import pytest
 
 _State = dict[str, Any]
@@ -783,6 +785,7 @@ class FakeDocker:
         self.state_path = path.parent / "fake_docker_state.json"
         self.replies = _Section(self.replies_path)
         self._errors: list[tuple[str, Exception]] = []
+        self._timeouts: dict[str, int] = {}
 
     @property
     def calls(self) -> list[list[str]]:
@@ -818,6 +821,10 @@ class FakeDocker:
     def raise_on(self, *words: str, error: Exception) -> None:
         """Make ``runner`` raise *error* for a call holding all *words*, as a timeout does."""
         self._errors.append((" ".join(words), error))
+
+    def time_out(self, *words: str, times: int) -> None:
+        """Make ``runner`` time out, without waiting, on the next *times* calls holding *words*."""
+        self._timeouts[" ".join(words)] = times
 
     @contextmanager
     def absent(self) -> Iterator[None]:
@@ -869,9 +876,10 @@ class FakeDocker:
         }
         return name
 
-    def route_run_docker(self, monkeypatch: pytest.MonkeyPatch) -> None:
+    def route_run_docker(self, monkeypatch: pytest.MonkeyPatch, *modules: ModuleType) -> None:
         """Serve the host Docker helpers from :meth:`runner`, so ``raise_on`` reaches them.
 
+        *modules* are those that call ``run_captured_bounded`` for Docker themselves.
         Only for a failure no program can show in time.
         """
         from booley.runtime import host_docker
@@ -881,6 +889,17 @@ class FakeDocker:
             "run_docker",
             lambda args, *, timeout=30, executable="docker": self.runner(args, timeout),
         )
+        real = host_docker.run_captured_bounded
+
+        def captured(argv: list[str], *, timeout: float, **options: Any) -> Any:
+            if Path(argv[0]).stem == "docker":
+                return self.runner(argv[1:], timeout)
+            return real(argv, timeout=timeout, **options)
+
+        for module in modules:
+            monkeypatch.setattr(  # boundary: runs the Docker CLI; its deadline cannot elapse here
+                module, "run_captured_bounded", captured
+            )
 
     def runner(self, args: list[str], timeout: float) -> subprocess.CompletedProcess[str]:
         """The injected-runner front end, for production code that takes a Docker runner."""
@@ -889,6 +908,10 @@ class FakeDocker:
         for words, error in self._errors:
             if _holds(words, args):
                 raise error
+        for words, left in self._timeouts.items():
+            if left and _holds(words, args):
+                self._timeouts[words] = left - 1
+                raise subprocess.TimeoutExpired(["docker", *args], timeout)
         argv = [*_program(self.path.parent), *args]
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 

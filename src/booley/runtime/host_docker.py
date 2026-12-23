@@ -91,6 +91,11 @@ def runner(executable: str) -> docker_cli.Runner:
     return lambda args, timeout: run_docker(args, timeout=timeout, executable=executable)
 
 
+def query_runner(executable: str = "docker") -> docker_cli.Runner:
+    """:func:`runner` for read-only queries, which retries one timeout."""
+    return docker_cli.query_runner(runner(executable))
+
+
 # ---------------------------------------------------------------------------
 # Existence / status probes
 # ---------------------------------------------------------------------------
@@ -157,7 +162,7 @@ def inspect_image(
     failed = f"cannot inspect Docker image {reference!r}"
     try:
         return docker_cli.inspect_value(
-            runner(executable),
+            query_runner(executable),
             "image",
             reference,
             timeout=timeout,

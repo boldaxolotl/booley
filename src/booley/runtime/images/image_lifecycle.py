@@ -1409,9 +1409,7 @@ class _DockerCli:
 
     def image_references(self) -> tuple[ImageReference, ...]:
         try:
-            result = run_captured_bounded(
-                ["docker", "image", "ls", "--no-trunc", "--format", "{{json .}}"], timeout=30
-            )
+            result = _query(["image", "ls", "--no-trunc", "--format", "{{json .}}"], 30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ImageLifecycleError(
                 f"could not inventory Docker image references: {exc}"
@@ -1424,9 +1422,7 @@ class _DockerCli:
 
     def container_image_ids(self) -> frozenset[str]:
         try:
-            result = run_captured_bounded(
-                ["docker", "container", "ls", "--all", "--quiet", "--no-trunc"], timeout=30
-            )
+            result = _query(["container", "ls", "--all", "--quiet", "--no-trunc"], 30)
         except (OSError, subprocess.SubprocessError) as exc:
             raise ImageLifecycleError(f"could not inventory Docker containers: {exc}") from exc
         if result.returncode:
@@ -1465,6 +1461,9 @@ class _DockerCli:
 
 def _docker(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
     return run_captured_bounded(["docker", *args], timeout=timeout)
+
+
+_query = docker_cli.query_runner(_docker)
 
 
 def _failure_detail(result: subprocess.CompletedProcess[str]) -> str:
@@ -1514,7 +1513,7 @@ def _inspect_container_image_ids(container_ids: list[str]) -> frozenset[str]:
     for container_id in container_ids:
         try:
             image_id = docker_cli.inspect_value(
-                _docker,
+                _query,
                 "container",
                 container_id,
                 timeout=15,

@@ -791,6 +791,56 @@ def test_docker_failures_are_reported_on_their_row(docker: FakeDocker, failure: 
         assert result.findings[-1] is row, "no later resource is reconciled after the failure"
 
 
+@pytest.mark.parametrize(
+    ("command", "policy", "damage"),
+    [
+        ("image inspect", _POLICY, None),
+        ("network inspect", _POLICY, None),
+        ("container inspect", _POLICY, None),
+        ("context inspect", _POLICY, None),
+        ("version", _POLICY, None),
+        ("info", _POLICY, None),
+        ("exec", _POLICY, None),
+        ("ps", _POLICY, "stale-reaper"),
+        ("ps -a", _UNPROXIED, None),
+    ],
+)
+@pytest.mark.parametrize("times", [1, 2])
+def test_sidecar_query_timeout_is_retried_once(
+    docker: FakeDocker,
+    monkeypatch: pytest.MonkeyPatch,
+    command: str,
+    policy: SandboxHostPolicy,
+    damage: str | None,
+    times: int,
+) -> None:
+    _install(docker)
+    if damage is not None:
+        _damage(docker, damage)
+    docker.route_run_docker(monkeypatch)
+    docker.time_out(command, times=times)
+
+    result = sidecars.reconcile_sidecars(policy, Intent.ENSURE)
+
+    assert result.ready is (times == 1)
+    if times == 2:
+        assert any("timed out after 60 seconds" in row.detail for row in result.findings)
+
+
+def test_a_timed_out_docker_change_is_not_retried(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _install(docker)
+    _damage(docker, "stopped-proxy")
+    docker.route_run_docker(monkeypatch)
+    docker.time_out("start", times=1)
+
+    row = _row(sidecars.reconcile_sidecars(_POLICY, Intent.ENSURE), "proxy")
+
+    assert row.state is _ERROR
+    assert "timed out after 30 seconds" in row.detail
+
+
 def test_a_failed_reaper_probe_is_reported_with_the_remedy(docker: FakeDocker) -> None:
     docker.remove_after = "info --format {{.ID}}"  # gone before the probe inside the reaper
 

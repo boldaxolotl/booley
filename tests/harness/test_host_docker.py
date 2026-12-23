@@ -116,6 +116,19 @@ def test_image_lookups_refuse_to_answer_when_docker_cannot(
     assert "'sample:tag'" in str(caught.value)
 
 
+def test_image_lookup_retries_one_timeout(
+    docker: FakeDocker, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    docker.images["sample"] = _ID_A
+    docker.route_run_docker(monkeypatch)
+    docker.time_out("image inspect", times=1)
+    assert idk.image_id("sample") == _ID_A
+
+    docker.time_out("image inspect", times=2)
+    with pytest.raises(idk.ImageInspectError, match="timed out after 60 seconds"):
+        idk.image_id("sample")
+
+
 _LISTING = {"container ls": (0, "c" * 64, "")}
 
 

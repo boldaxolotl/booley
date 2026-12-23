@@ -51,6 +51,8 @@ class _Site:
     expected: dict[str, str]
     #: Stdout of earlier commands in the same call (the command under test is the last).
     prior_stdout: str = ""
+    #: Whether a timeout runs the query once more, for 60 seconds.
+    retried: bool = False
 
 
 def _same(shown: str) -> dict[str, str]:
@@ -72,6 +74,7 @@ def _sites() -> list[_Site]:
             "",
             {"ok": "returned:0", "nonzero": "returned:1"}
             | {"missing": "DockerCapacityError", "timeout": "DockerCapacityError"},
+            retried=True,
         ),
         _Site(
             "image_lifecycle image_references",
@@ -81,6 +84,7 @@ def _sites() -> list[_Site]:
             lambda _root: cli.image_references(),
             "",
             {"ok": "returned:()"} | _same("ImageLifecycleError"),
+            retried=True,
         ),
         _Site(
             "image_lifecycle container ls",
@@ -90,6 +94,7 @@ def _sites() -> list[_Site]:
             lambda _root: cli.container_image_ids(),
             "",
             {"ok": "returned:frozenset()"} | _same("ImageLifecycleError"),
+            retried=True,
         ),
         # Private drive: image upkeep lists containers and images around this inspect, so the public route cannot show this call alone.
         _Site(
@@ -100,6 +105,7 @@ def _sites() -> list[_Site]:
             lambda _root: image_lifecycle._inspect_container_image_ids(["c1"]),
             f'"{_IMAGE_ID}"',
             {"ok": f"returned:frozenset({{'{_IMAGE_ID}'}})"} | _same("ImageLifecycleError"),
+            retried=True,
         ),
         # Private drive: runtime inspection queries sessions and images around this list, so the public route cannot show this call alone.
         _Site(
@@ -169,10 +175,11 @@ def _check_site(
             f"{site.name} [{outcome}]: shows {shown!r}, expected {site.expected[outcome]!r}"
         )
     made = [call for call in calls if call[0][: len(site.target)] == site.target]
-    if len(made) != 1 or made[0][1] != site.timeout:
+    limits = [site.timeout, 60] if site.retried and outcome == "timeout" else [site.timeout]
+    if [call[1] for call in made] != limits:
         problems.append(
-            f"{site.name} [{outcome}]: bounded calls {calls!r}, expected one "
-            f"{site.target!r} with timeout {site.timeout}"
+            f"{site.name} [{outcome}]: bounded calls {calls!r}, expected "
+            f"{site.target!r} with timeouts {limits}"
         )
     return problems
 

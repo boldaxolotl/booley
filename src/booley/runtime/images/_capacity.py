@@ -43,9 +43,13 @@ def _is_docker_build(command: Sequence[str]) -> bool:
 def _run_docker_probe(
     command: Sequence[str], timeout: int = 15
 ) -> subprocess.CompletedProcess[str]:
-    """Run one bounded Docker inspection command or fail the preflight."""
+    """Run one bounded Docker query, retrying one timeout, or fail the preflight."""
+
+    def run(args: list[str], limit: int) -> subprocess.CompletedProcess[str]:
+        return run_captured_bounded([command[0], *args], timeout=limit)
+
     try:
-        return run_captured_bounded(list(command), timeout=timeout)
+        return docker_cli.query_runner(run)(list(command[1:]), timeout)
     except (FileNotFoundError, OSError, subprocess.SubprocessError) as exc:
         raise DockerCapacityError(
             f"could not run Docker capacity probe {' '.join(command[1:])}: {exc}. {_OVERRIDE_HINT}"

@@ -350,7 +350,6 @@ def _strict_all_sandbox_states(project_id: str) -> list[tuple[str, dict[str, Any
     """Inspect this Project's running or stopped Sandbox containers."""
     return _strict_sandbox_states(
         [
-            "docker",
             "ps",
             "-a",
             "--filter",
@@ -365,19 +364,24 @@ def _strict_all_sandbox_states(project_id: str) -> list[tuple[str, dict[str, Any
 
 
 def _strict_sandbox_states(
-    inventory_argv: list[str], *, inventory_error: str
+    inventory_args: list[str], *, inventory_error: str
 ) -> list[tuple[str, dict[str, Any]]]:
     """Inspect every container returned by a strict Sandbox inventory."""
-    names = _session_ops.docker_stdout(inventory_argv)
-    if names is None:
+    query, timeout = idk.query_runner(), session_admission.DOCKER_TIMEOUT_S
+    try:
+        listing = query(inventory_args, timeout)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise SessionError(inventory_error) from exc
+    if listing.returncode:
         raise SessionError(inventory_error)
     states: list[tuple[str, dict[str, Any]]] = []
-    for name in (line.strip() for line in names.splitlines()):
+    for name in (line.strip() for line in listing.stdout.splitlines()):
         if not name:
             continue
-        state = _session_ops.probe_container(name, docker_cli.inspect)
-        if state is None:
-            raise SessionError(f"cannot inspect Sandbox {name!r}")
+        try:
+            state = docker_cli.inspect(query, "container", name, timeout=timeout)
+        except (docker_cli.InspectError, OSError, subprocess.SubprocessError) as exc:
+            raise SessionError(f"cannot inspect Sandbox {name!r}") from exc
         states.append((name, state))
     return states
 
