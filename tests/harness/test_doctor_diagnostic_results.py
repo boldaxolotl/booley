@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -16,7 +17,7 @@ from booley.audit import host_environment
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.config.host_config import SandboxHostPolicy
 from booley.core.host_shell import quote_arg
-from booley.harness import auto_doctor, doctor, host_diagnostics
+from booley.harness import auto_doctor, doctor, egress_probes, host_diagnostics, web_isolation
 from booley.presentation import colors
 from booley.runtime import platform_paths
 from booley.targets.catalog import TargetCatalog
@@ -36,6 +37,8 @@ from tests.harness.doctor_run_support import (
     runtime_setup,
     write_project,
 )
+from tests.harness.network_fake import NetworkFake
+from tests.sandbox_venue_fake import mount_booley_dir
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -1001,4 +1004,128 @@ def test_sandbox_resource_rows_render_unchanged(tmp_path, monkeypatch, capsys, s
     start = next(i for i, line in enumerate(lines) if "BOOLEY_CONTAINER" in line)
     end = lines.index("Container checks")
     assert lines[start:end] == rows
+    assert result.exit_code == exit_code
+
+
+_DIRECT_BLOCKED = (
+    "1.1.1.1:443: timed out, 1.1.1.1:53: timed out, 198.41.0.4:53: timed out, "
+    "[2606:4700:4700::1111]:443: timed out, [2606:4700:4700::1111]:53: timed out, "
+    "[2001:503:ba3e::2:30]:53: timed out"
+)
+_REBUILD = "→ rebuild sandbox image"
+_CONTAINER_ROWS: dict[str, tuple[int, list[str]]] = {
+    "faults": (
+        1,
+        [
+            "!  Git commits in this Sandbox will not use the [agent.git] identity "
+            "Dev <dev@localhost>: user.name is not set by GIT_CONFIG_*; git has no value; "
+            "user.email is not set by GIT_CONFIG_*; git has no value  "
+            "sandbox.git-identity-override",
+            "→ in a Booley-issued Sandbox, recreate the Sandbox so it picks up the current "
+            "[agent.git] (run `booley session refresh` on the host; with your own image, "
+            "follow the steps in https://booley.dev/docs/sandbox/#applying-sandbox-changes); "
+            "in a hand-written Sandbox spec, set GIT_CONFIG_COUNT=2, GIT_CONFIG_KEY_0=user.name, "
+            "GIT_CONFIG_VALUE_0=<name>, GIT_CONFIG_KEY_1=user.email, "
+            "GIT_CONFIG_VALUE_1=<email> in both containerEnv and remoteEnv, then rebuild",
+            "✓  system and global gitconfig set no identity other than Dev <dev@localhost>",
+            "✓  system and global gitconfig set no Git credential helper",
+            "✗  egress proxy booley-proxy:8080 is not reachable (refused); agent and "
+            "model-service calls cannot leave this Sandbox  sandbox.egress-proxy",
+            "→ start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's "
+            "containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), "
+            "or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written "
+            "spec's containerEnv",
+            "✗  container agent uid <uid+1> != .booley owner uid <uid>; bind-mounted files are "
+            "unwritable in the sandbox",
+            "→ rebuild the sandbox image with the agent user pinned to host uid <uid>",
+            "✗  verilator (timeout/error)",
+            _REBUILD,
+            "✓  yosys",
+            "✓  iverilog",
+            "✓  sv2v",
+            "✓  ripgrep",
+            "✗  bwave binary (native)",
+            _REBUILD,
+            "✓  `bwave gui` runs from PATH",
+            "✓  booley package in container",
+            "✗  agent provider-side web access is not disabled: no policy file",
+            "→ rebuild the sandbox image, then rebuild/reopen the Sandbox",
+            "",
+        ],
+    ),
+    "healthy": (
+        0,
+        [
+            "✓  Git identity override matches [agent.git] (Dev <dev@localhost>)",
+            "✓  system and global gitconfig set no identity other than Dev <dev@localhost>",
+            "✓  system and global gitconfig set no Git credential helper",
+            "✓  egress proxy booley-proxy:8080 accepts connections; direct connects blocked "
+            f"({_DIRECT_BLOCKED})",
+            "✓  container agent uid <uid> matches .booley owner",
+            "✓  verilator",
+            "✓  yosys",
+            "✓  iverilog",
+            "✓  sv2v",
+            "✓  ripgrep",
+            "✓  bwave binary (native)",
+            "✓  `bwave gui` runs from PATH",
+            "✓  booley package in container",
+            "✓  agent provider-side web access disabled",
+            "",
+        ],
+    ),
+}
+
+
+@pytest.mark.skipif(not hasattr(os, "getuid"), reason="the uid check is POSIX-only")
+@pytest.mark.parametrize("scenario", _CONTAINER_ROWS)
+def test_container_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario):
+    """The ``Container checks`` rows keep their text, order, check IDs and exit code.
+
+    ``faults`` has a uid other than the Booley Directory's owner on a native mount, a
+    failing web policy, no command-scope Git identity, a proxy that refuses, a failing
+    native bwave check and a missing ``verilator``. ``healthy`` passes every row.
+    The uid lines depend on the test host's account, so they are formatted from the
+    owner read here; every other line is a literal.
+    """
+    exit_code, expected = _CONTAINER_ROWS[scenario]
+    faults = scenario == "faults"
+    runtime_setup(tmp_path, monkeypatch)
+    booley_dir = tmp_path / ".booley"
+    mount_booley_dir(monkeypatch, booley_dir, "ext4")
+    owner = booley_dir.stat().st_uid
+    monkeypatch.delenv("BOOLEY_EGRESS")
+    network = NetworkFake().install(monkeypatch)
+    network.resolve = {"booley-proxy": ["127.0.0.1"]}
+    network.answers = {
+        ("127.0.0.1", 8080): ConnectionRefusedError() if faults else "accept",
+        **dict.fromkeys(egress_probes.DIRECT_TARGETS, TimeoutError()),
+    }
+    if faults:
+        monkeypatch.setattr(os, "getuid", lambda: owner + 1)  # boundary: Sandbox user uid
+        monkeypatch.setattr(  # boundary: the policy files a Sandbox Image installs
+            web_isolation, "policy_error", lambda _root=None: "no policy file"
+        )
+
+        def answer(argv, _env):
+            if argv == ["verilator", "--version"]:
+                raise FileNotFoundError(2, "no verilator")
+            if argv[:1] == ["git"] and "--get" in argv and argv[-1].startswith("user."):
+                return subprocess.CompletedProcess(argv, 1, "", "")  # no command-scope identity
+            if argv[:2] == ["python3", "-c"] and "native_bwave_binary" in argv[2]:
+                return subprocess.CompletedProcess(argv, 1, "", "")
+            return None
+
+        answer_doctor_commands(monkeypatch, answer)
+
+    result = run_doctor(tmp_path, record_clean=True)
+
+    out = colors.strip_ansi(capsys.readouterr().out).replace(str(tmp_path), "<tmp>")
+    out = re.sub(r"\(\[(?:Errno|WinError) [^\n]*\)", "(<oserror>)", out.replace("\\", "/"))
+    lines = [line.strip() for line in out.splitlines()]
+    start = lines.index("Container checks")
+    end = lines.index("Sandbox setup checks")
+    assert lines[start + 1 : end] == [
+        line.replace("<uid>", str(owner)).replace("<uid+1>", str(owner + 1)) for line in expected
+    ]
     assert result.exit_code == exit_code

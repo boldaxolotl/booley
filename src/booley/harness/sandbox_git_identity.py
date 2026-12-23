@@ -10,7 +10,12 @@ environment.
 The module also audits system and global credential helpers, which the Sandbox
 Image does not set and which any process in the Sandbox could use.
 
-The functions return data and print nothing; Doctor owns the presentation.
+:func:`inspect_sandbox_git_identity` takes a typed request and returns a
+:class:`DiagnosticReport` and prints nothing; Doctor renders it.
+
+Permitted effects: runs ``git config`` in the checkout, which reads the system
+and global gitconfig and the process environment. No credential helper runs and
+nothing is written.
 """
 
 from __future__ import annotations
@@ -20,6 +25,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.audit.doctor_waivers import DoctorWarning, warning
 from booley.core.credential_mask import mask_credentials
 from booley.runtime.incontainer_git_identity import (
@@ -28,6 +34,14 @@ from booley.runtime.incontainer_git_identity import (
     load_git_identity,
 )
 from booley.runtime.sandbox_apply import APPLY_DOC_URL, OWN_IMAGE_STEPS, apply_steps
+
+__all__ = [
+    "CREDENTIAL_HELPER_CHECK",
+    "GITCONFIG_CHECK",
+    "OVERRIDE_CHECK",
+    "SandboxGitIdentityRequest",
+    "inspect_sandbox_git_identity",
+]
 
 OVERRIDE_CHECK = "sandbox.git-identity-override"
 GITCONFIG_CHECK = "sandbox.gitconfig-identity"
@@ -50,6 +64,18 @@ _GITCONFIG_FIX = (
     "entries from the gitconfig named above"
 )
 _NEUTRAL_VALUES = {"user.name": DEFAULT_IDENTITY.name, "user.email": DEFAULT_IDENTITY.email}
+
+
+@dataclass(frozen=True, slots=True)
+class SandboxGitIdentityRequest:
+    """Inputs of the Sandbox Git identity checks of one Doctor run."""
+
+    # The Sandbox Project's Booley Directory, which holds ``[agent.git]``; None when
+    # its project config is invalid.
+    booley_dir: Path | None
+    # The checkout Git is asked in, whose branch can select conditional configuration;
+    # None when its project config is invalid.
+    checkout: Path | None
 
 
 @dataclass(frozen=True)
@@ -121,7 +147,7 @@ def _override_problem(checkout: Path, key: str, want: str) -> str | None:
     return None
 
 
-def inspect_override(checkout: Path, booley_dir: Path) -> IdentityCheck:
+def _inspect_override(checkout: Path, booley_dir: Path) -> IdentityCheck:
     """Check that Git's effective identity is the ``[agent.git]`` command-scope override."""
     try:
         expected = load_git_identity(booley_dir)
@@ -148,7 +174,7 @@ def inspect_override(checkout: Path, booley_dir: Path) -> IdentityCheck:
     return IdentityCheck(warning=warning(OVERRIDE_CHECK, message), fix=_OVERRIDE_FIX)
 
 
-def inspect_gitconfig_identity(checkout: Path) -> IdentityCheck:
+def _inspect_gitconfig_identity(checkout: Path) -> IdentityCheck:
     """Check that no system or global gitconfig sets a foreign ``user.name`` / ``user.email``.
 
     The Sandbox Image's own neutral ``Dev <dev@localhost>`` is not foreign, per value.
@@ -189,7 +215,7 @@ def _redacted(text: str) -> str:
     return " ".join(mask_credentials(text).split())
 
 
-def inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:
+def _inspect_credential_helpers(checkout: Path) -> list[IdentityCheck]:
     """Check that no system or global gitconfig sets a Git credential helper.
 
     Returns one warning per helper, whose subject is the redacted ``<key>=<value>``
@@ -258,3 +284,31 @@ def _gitconfig_unreadable(check_id: str, what: str, detail: str) -> IdentityChec
         warning=warning(check_id, f"cannot list system/global Git {what}: {detail}"),
         fix="fix the Git configuration error above",
     )
+
+
+def inspect_sandbox_git_identity(request: SandboxGitIdentityRequest) -> DiagnosticReport:
+    """Check Git would commit as ``[agent.git]`` and no gitconfig competes with it
+    or installs a credential helper.
+
+    ``[agent.git]`` is the Sandbox project's; Git is asked in the checkout.
+    """
+    findings = Findings()
+    if request.booley_dir is None or request.checkout is None:
+        findings.skip("Sandbox Git identity checks skipped - project config invalid")
+        return findings.report()
+    for result in (
+        _inspect_override(request.checkout, request.booley_dir),
+        _inspect_gitconfig_identity(request.checkout),
+        *_inspect_credential_helpers(request.checkout),
+    ):
+        if result.warning is None:
+            findings.pass_(result.passed)
+        else:
+            findings.warn(
+                str(result.warning),
+                result.fix,
+                check_id=result.warning.check_id,
+                subject=result.warning.subject,
+                dedupe=result.warning.dedupe,
+            )
+    return findings.report()
