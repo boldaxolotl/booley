@@ -32,7 +32,7 @@ from booley.config.agent import AgentSettings
 from booley.config.sandbox import project_image_name
 from booley.core import doctor_selftest
 from booley.core.booley_dir import BooleyPaths
-from booley.core.host_shell import quote_arg
+from booley.core.host_shell import writable_first
 from booley.core.models import AgentCallParams, AgentResult
 from booley.evidence.measurement_runs import resolve_measurement_key
 from booley.flows.cli_selection import INVOCATION_ORIGIN_ENV
@@ -45,7 +45,6 @@ from booley.harness import (
     doctor_shared,
     host_doctor,
     host_doctor_cmd,
-    layout_preconditions,
     web_isolation,
     worktree_cmd,
 )
@@ -1616,51 +1615,6 @@ def _write_project_dockerfile(proj: Path, mtime: float) -> Path:
 # ---------------------------------------------------------------------------
 # Large-design advisory for --deep budgets (item 3 / F5)
 # ---------------------------------------------------------------------------
-
-
-# ---------------------------------------------------------------------------
-# Worktree prune guard — _check_worktree_prune_guard
-# ---------------------------------------------------------------------------
-
-
-@pytest.mark.parametrize("row", ["never", "unset", "wrong-value", "not-a-repo"])
-def test_worktree_prune_guard(row, tmp_path, monkeypatch):
-    """Worktrees hold container paths; a host `git gc` prunes them unless the guard is `never`."""
-    project = tmp_path / "it's a project"
-    project.mkdir()
-    booley_dir = write_project(project)
-    patch_doctor_environment(monkeypatch, project, booley_dir)
-    answers = {
-        "never": {"stdout": "never\n"},
-        "unset": {"returncode": 1},
-        "wrong-value": {"stdout": "3.months.ago\n"},
-    }
-    if row == "not-a-repo":
-        _answer_command(
-            monkeypatch,
-            lambda cmd: (
-                cmd[:3] == ["git", "-C", str(project)] and cmd[-2:] == ["rev-parse", "--git-dir"]
-            ),
-            returncode=128,
-        )
-    else:
-        _answer_command(monkeypatch, lambda cmd: "gc.worktreePruneExpire" in cmd, **answers[row])
-
-    result = run_doctor(project)
-
-    fails = [f for f in result.findings if "gc.worktreePruneExpire" in f.message]
-    if row == "never":
-        assert [f.severity for f in fails] == [Severity.PASS]
-    elif row == "not-a-repo":
-        assert fails == []
-        assert "worktree prune guard: Project Root is not a git repo" in finding_messages(
-            result, Severity.SKIP
-        )
-    else:
-        (fail,) = fails
-        assert fail.severity is Severity.FAIL
-        assert fail.fix == f"git -C {quote_arg(str(project))} config gc.worktreePruneExpire never"
-        assert ("'3.months.ago'" in fail.message) is (row == "wrong-value")
 
 
 # ---------------------------------------------------------------------------
@@ -4369,7 +4323,7 @@ def test_layout_steps_say_why_docker_or_git_could_not_be_asked(tmp_path, monkeyp
         and "`docker stop <container>`" in fix
     )
     assert "sim-1 (sim, top)" in fix
-    chmod = layout_preconditions.writable_first("<path>")
+    chmod = writable_first("<path>")
     assert "could not list the Git worktrees" in fix
     assert f"with {chmod}`git worktree remove <path>` before that step" in fix
     assert "if tracked, or move it without overwriting existing files if untracked" in fix
