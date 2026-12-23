@@ -88,7 +88,35 @@ pub(in crate::cache) fn value_result(
             "value time {requested} is outside simulation range"
         ))
     })?;
-    let target_tick = target_tick(cache, &cfg, &grid, sync_start, unsigned_time, &requested)?;
+    let (mode, at_unit) = mode_and_unit(&cfg, sync_mode);
+    // A time past the end of the trace still owes JSON consumers the envelope
+    // of the query that failed, marked `past_end`.
+    let past_end = |error: QueryError| Failed {
+        error,
+        json: Some(Box::new(ValueResult {
+            data: ValueData {
+                scope_prefix: scope_prefix.clone(),
+                mode: mode.to_string(),
+                at: at_time,
+                at_unit: at_unit.to_string(),
+                target_tick: 0,
+                sample_tick: None,
+                time_label: String::new(),
+                signals: Vec::new(),
+                past_end: true,
+            },
+            shown: Vec::new(),
+            meta: query_meta(&cfg, selection.warnings.clone()),
+        })),
+    };
+    let target_tick = target_tick(
+        cache,
+        &cfg,
+        &grid,
+        sync_start,
+        (unsigned_time, &requested),
+        &past_end,
+    )?;
 
     for r in &cfg.clock_stopped {
         diagnostics.push(
@@ -121,14 +149,6 @@ pub(in crate::cache) fn value_result(
         });
     }
 
-    let mode = if sync_mode { "sync" } else { "async" };
-    let at_unit = if sync_mode {
-        "cycle"
-    } else if cfg.async_mode || cfg.at_time_is_cycle {
-        "tick"
-    } else {
-        "ns"
-    };
     Ok(ValueResult {
         data: ValueData {
             scope_prefix,
@@ -139,10 +159,23 @@ pub(in crate::cache) fn value_result(
             sample_tick,
             time_label: time_label(at_time, sync_mode, sample_tick),
             signals,
+            past_end: false,
         },
         shown,
         meta: query_meta(&cfg, warnings),
     })
+}
+
+/// The `mode` and `at_unit` the envelope reports.
+fn mode_and_unit(cfg: &ExtractConfig, sync_mode: bool) -> (&'static str, &'static str) {
+    let at_unit = if sync_mode {
+        "cycle"
+    } else if cfg.async_mode || cfg.at_time_is_cycle {
+        "tick"
+    } else {
+        "ns"
+    };
+    (if sync_mode { "sync" } else { "async" }, at_unit)
 }
 
 /// Every pattern matched nothing: the empty envelope and the error.
@@ -158,6 +191,7 @@ fn total_miss(cache: &ColumnCache, cfg: &ExtractConfig, at_time: i64) -> Failed<
             sample_tick: None,
             time_label: String::new(),
             signals: Vec::new(),
+            past_end: false,
         },
         shown: Vec::new(),
         meta: query_meta(cfg, vec!["no signals match pattern".to_string()]),
@@ -175,31 +209,36 @@ fn out_of_range(message: String) -> QueryError {
     }
 }
 
-/// The tick `--at` selects, or why the trace cannot answer it.
+/// The tick `--at` selects, or why the trace cannot answer it. `past_end`
+/// builds the failure for a time beyond the end of the trace.
 fn target_tick(
     cache: &ColumnCache,
     cfg: &ExtractConfig,
     grid: &SyncGrid,
     sync_start: Option<u64>,
-    time: u64,
-    requested: &str,
-) -> Result<u64, QueryError> {
+    (time, requested): (u64, &str),
+    past_end: &dyn Fn(QueryError) -> Failed<ValueResult>,
+) -> Result<u64, Failed<ValueResult>> {
+    let beyond = |hint| {
+        past_end(QueryError::TimeOutOfRange {
+            message: beyond_range_message(requested),
+            hint,
+        })
+    };
     let tick = if sync_start.is_some() {
-        grid.edge(time)
-            .ok_or_else(|| out_of_range(beyond_range_message(requested)))?
+        grid.edge(time).ok_or_else(|| beyond(None))?
     } else if cfg.async_mode || cfg.at_time_is_cycle {
         time
     } else {
-        crate::format::nanoseconds_to_tick(time, cache.timescale_exponent).map_err(out_of_range)?
+        crate::format::nanoseconds_to_tick(time, cache.timescale_exponent)
+            .map_err(|message| Failed::from(out_of_range(message)))?
     };
     if tick <= cache.sim_end_tick {
         return Ok(tick);
     }
-    let hint = sync_start.map(|start| sync_range_hint(cache, requested, start));
-    Err(QueryError::TimeOutOfRange {
-        message: beyond_range_message(requested),
-        hint,
-    })
+    Err(beyond(
+        sync_start.map(|start| sync_range_hint(cache, requested, start)),
+    ))
 }
 
 fn time_label(at_time: i64, sync_mode: bool, sample_tick: Option<u64>) -> String {

@@ -203,6 +203,10 @@ pub struct ListData {
     /// One tick of the trace, such as `1ns` or `10ps`: the unit of
     /// `total_ticks`. Null when the trace records no time unit.
     pub time_unit: Option<String>,
+    /// On a total miss, the anchored full-path patterns the `did you mean`
+    /// warning names, in the same order. Left out when there are none.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub suggestions: Vec<String>,
     pub signals: Vec<SignalEntry>,
 }
 
@@ -237,6 +241,10 @@ pub struct ValueData {
     /// Human label matching text mode's `# Snapshot at <label>` line.
     pub time_label: String,
     pub signals: Vec<SignalValue>,
+    /// True when the time lies past the end of the trace: the query then
+    /// exits 2 with no signals. Left out otherwise.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub past_end: bool,
 }
 
 #[derive(Serialize, JsonSchema)]

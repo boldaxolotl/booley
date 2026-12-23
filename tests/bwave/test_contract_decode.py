@@ -1,4 +1,4 @@
-"""Unit tests for the typed Python side of the B-Wave JSON contract."""
+"""Unit tests for the typed Python side of the B-Wave JSON envelope."""
 
 from __future__ import annotations
 
@@ -6,8 +6,7 @@ import json
 
 import pytest
 
-from booley.bwave.contract import decode_list_metadata
-from booley.bwave.waveform_store import decode_trace_info
+from booley.bwave.waveform_store import decode_list_metadata, decode_trace_info
 from booley.core.boundary import BoundaryError
 
 

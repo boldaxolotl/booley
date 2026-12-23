@@ -40,7 +40,8 @@ remains usable to diagnose the store, unlike the query
 subcommands which exit 2 on it. When every `-s`
 pattern matches none of the store's signals, the footer
 becomes `# WARNING: no signals match pattern(s) ...`,
-still exit 0 (JSON: `warnings`).
+still exit 0 (JSON: `warnings`). `data.suggestions` lists
+the full-path patterns the suggestion names.
 
 JSON mode produces a `listData` envelope:
 

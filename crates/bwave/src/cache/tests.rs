@@ -465,21 +465,18 @@ fn test_minimal_xz() {
     assert_eq!(minimal_xz("0101".to_string()), "0101");
 }
 
-// -- Process-boundary contract pins ----------------------------------
+// -- Diagnostic wording pins -----------------------------------------
 //
-// These substrings are matched by Python consumers across the process
-// boundary (src/booley/bwave/contract.py). Rewording the
-// diagnostics is fine ONLY if the marker substring survives — otherwise
-// e.g. coverage_analyst's discovery fallback turns into a hard error.
-// Change these together with _bwave_contract.py and its tests.
+// These pin the wording of the native diagnostics themselves. Callers read
+// the exit code and the JSON envelope, not this text.
 
 #[test]
-fn no_match_message_carries_the_python_marker() {
+fn no_match_message_keeps_its_wording() {
     let cache = build_cache(SCOPED_VCD);
     let msg = no_match_message(&["nope".to_string()], &cache);
     assert!(
         msg.to_lowercase().contains("no signals match"),
-        "marker NO_MATCH_MARKER lost from: {msg}"
+        "wording lost from: {msg}"
     );
     // Nothing to suggest for a bare name: byte-identical to the old line.
     assert_eq!(
@@ -499,8 +496,6 @@ fn no_match_message_suggests_anchored_form_before_hint() {
         "no signals match pattern(s) 'u_core.*'; did you mean 'TOP.tb.dut.u_core.*'? \
          (4 signals in store; try `bwave list` or a broader -s glob)"
     );
-    // Python (contract.py DID_YOU_MEAN_MARKER) greps for this substring.
-    assert!(msg.contains("did you mean"), "marker lost from: {msg}");
 }
 
 /// Common scope `TOP.tb.`: `dut` appears under it and again under `other`.
@@ -569,23 +564,31 @@ fn list_total_miss_names_the_anchored_form() {
     assert!(cache
         .anchored_suggestions(&["nothing_here.*".to_string()])
         .is_empty());
+    // The JSON total miss lists them; a match leaves the field out.
+    let (json, _) = list_json(&cache, &["u_core.*"], 10);
+    assert_eq!(
+        json["data"]["suggestions"],
+        serde_json::json!(["TOP.tb.dut.u_core.*"])
+    );
+    let (json, _) = list_json(&cache, &["dut.*"], 10);
+    assert_eq!(json["data"].get("suggestions"), None);
 }
 
 #[test]
-fn beyond_range_message_carries_the_python_marker() {
+fn beyond_range_message_keeps_its_wording() {
     let msg = beyond_range_message("900");
     assert!(
         msg.to_lowercase().contains("beyond simulation range"),
-        "marker BEYOND_RANGE_MARKER lost from: {msg}"
+        "wording lost from: {msg}"
     );
 }
 
 #[test]
-fn empty_store_message_carries_the_python_marker() {
+fn empty_store_message_keeps_its_wording() {
     let msg = no_signals_in_store_message();
     assert!(
         msg.to_lowercase().contains("has no signals"),
-        "marker NO_SIGNALS_IN_STORE_MARKER lost from: {msg}"
+        "wording lost from: {msg}"
     );
 }
 #[test]
@@ -1451,8 +1454,18 @@ fn value_result_renders_text_and_json() {
     cfg.at_str = Some("9".to_string());
     let (diagnostics, result) = run(&cfg);
     assert_eq!(diagnostics.lines(false), [RESET_LINE, "# scope: tb"]);
+    let past_end = result.err().expect("past the end");
+    // The failed query's own envelope: marked, no signals, no total-miss text.
+    let (out, _) = rendered(*past_end.json.expect("past-end envelope"), true);
+    let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+    assert_eq!(json["data"]["past_end"], true);
+    assert_eq!(json["data"]["mode"], "sync");
+    assert_eq!(json["data"]["at_unit"], "cycle");
+    assert_eq!(json["data"]["scope_prefix"], "tb");
+    assert_eq!(json["data"]["signals"], serde_json::json!([]));
+    assert!(!json["warnings"].to_string().contains("no signals match"));
     assert_eq!(
-        result.err().expect("past the end").error.lines(),
+        past_end.error.lines(),
         [
             "ERROR: value time 9 is beyond simulation range",
             "HINT: did you mean --at 9t --async? In sync mode, --at selects a clock cycle \
@@ -1463,13 +1476,27 @@ fn value_result_renders_text_and_json() {
     cfg.async_mode = true;
     cfg.at_time_is_cycle = false;
     let error_lines = |cfg: &ExtractConfig| run(cfg).1.err().expect("query error").error.lines();
-    for (time, line) in [
-        (-1, "ERROR: value time -1 is outside simulation range"),
-        (99, "ERROR: value time 99 is beyond simulation range"),
+    for (time, line, past_end) in [
+        (
+            -1,
+            "ERROR: value time -1 is outside simulation range",
+            false,
+        ),
+        (99, "ERROR: value time 99 is beyond simulation range", true),
     ] {
         cfg.at_time = Some(time);
         cfg.at_str = Some(time.to_string());
         assert_eq!(error_lines(&cfg), [line]);
+        // Only a time past the end publishes the `past_end` envelope.
+        let failed = run(&cfg).1.err().expect("query error");
+        assert_eq!(failed.json.is_some(), past_end);
+        if let Some(envelope) = failed.json {
+            let (out, _) = rendered(*envelope, true);
+            let json: serde_json::Value = serde_json::from_str(&out).expect("JSON envelope");
+            assert_eq!(json["data"]["past_end"], true);
+            assert_eq!(json["data"]["mode"], "async");
+            assert_eq!(json["data"]["at_unit"], "tick");
+        }
     }
 
     cfg.virtual_defs = owned(&["v=nosuch"]);
