@@ -12,7 +12,7 @@ from booley.bwave import native_query, view_url
 from booley.bwave.native_query import exit_usage
 from booley.bwave.sessions import MarkerLookup, alias_markers
 from booley.bwave.waveform_store import EXIT_USAGE
-from booley.core.boundary import is_str_list
+from booley.core.boundary import as_dict, is_str_list
 
 # Cap on the glob expansion of `gui --signals`. A selection of hundreds of
 # signals is a query bug, so overflow is a hard error, not a silent truncation.
@@ -272,8 +272,9 @@ def _reports_past_end(stdout: str) -> bool:
         payload = json.loads(stdout)
     except ValueError:
         return False
-    data = payload.get("data") if isinstance(payload, dict) else None
-    return isinstance(data, dict) and data.get("past_end") is True
+    envelope = as_dict(payload) or {}
+    data = as_dict(envelope.get("data")) or {}
+    return data.get("past_end") is True
 
 
 class TickResolver:
