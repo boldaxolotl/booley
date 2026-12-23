@@ -24,9 +24,9 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.config.agent import SANDBOX_IMAGE
 from booley.core import doctor_selftest
 from booley.core.resources import package_data_dir
-from booley.harness import developer_probe, doctor, egress_probes, web_isolation
+from booley.harness import developer_probe, egress_probes, web_isolation
 from booley.harness import image_lifecycle as harness_lifecycle
-from booley.runtime import incontainer_git_identity, runtime_context, sandbox_spec
+from booley.runtime import host_docker, incontainer_git_identity, runtime_context, sandbox_spec
 from booley.runtime import sandbox_resources as owner
 from booley.runtime.images import image_identity, image_inspection
 from booley.runtime.images import image_lifecycle as lifecycle
@@ -88,8 +88,12 @@ def patch_doctor_environment(
     # whatever machine the suite itself runs on.
     if in_sandbox:
         _place_in_issued_sandbox(monkeypatch, root, booley_dir)
-    monkeypatch.setattr(doctor.idk, "image_exists", lambda *_a, **_kw: image_exists)
-    monkeypatch.setattr(doctor.idk, "image_id", lambda image: image)
+    monkeypatch.setattr(
+        host_docker, "image_exists", lambda *_a, **_kw: image_exists
+    )  # boundary: Docker image store
+    monkeypatch.setattr(
+        host_docker, "image_id", lambda image: image
+    )  # boundary: Docker image store
     # A whole run cannot supply a host Sandbox Image graph; the provenance tests override the CHECK.
     answer_image_check(monkeypatch, lifecycle.Status.CURRENT)
     # The rebuild of the spec `booley init` would issue has its own tests; here the
@@ -236,7 +240,9 @@ def _place_in_issued_sandbox(monkeypatch, root: Path, booley_dir: Path) -> None:
     """Place the run in an issued Sandbox and answer what a healthy one gives Doctor."""
     place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
     # The next line stands in for a file the Sandbox Image installs, which a test host lacks.
-    monkeypatch.setattr(web_isolation, "policy_error", lambda: None)
+    monkeypatch.setattr(
+        web_isolation, "policy_error", lambda _root=None: None
+    )  # boundary: policy files the Sandbox Image installs
     # The suite itself may run under an agent CLI (CLAUDECODE, CODEX_HOME, ...);
     # a plain Sandbox shell is the baseline these fixtures model.
     monkeypatch.setattr(runtime_context, "agent_session_app", lambda: None)
