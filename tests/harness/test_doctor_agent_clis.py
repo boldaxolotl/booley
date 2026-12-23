@@ -13,7 +13,12 @@ import tomlkit
 from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.runtime import auth_token
 from tests.gateway_command_support import write_token_command
-from tests.harness.agent_auth_support import install_agent_clis, pin_issued, pin_venue
+from tests.harness.agent_auth_support import (
+    credential_findings,
+    install_agent_clis,
+    pin_issued,
+    pin_venue,
+)
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import run_doctor, write_project
 from tests.signin_text import SIGN_IN
@@ -95,6 +100,14 @@ def _with_id(findings, check_id: str, subject: str) -> list[DiagnosticFinding]:
     return [f for f in findings if (f.check_id, f.subject) == (check_id, subject)]
 
 
+def _unusable_row(findings, cli: str) -> DiagnosticFinding:
+    """The one row on *cli*'s missing credential: a FAIL or WARN by its ID, or a NOTE by its text."""
+    note = f"{auth_token.AGENT_CLI_LABELS[cli]} is optional while"
+    notes = [f for f in findings if f.message.startswith(note)]
+    (row,) = _with_id(findings, "agent.credential-missing", cli) + notes
+    return row
+
+
 # A [models] list entry on Codex pins no CLI; a string pin does.
 _LISTED_CODEX = {"reviewer": ["claude-opus-5-5", "gpt-5"]}
 _PINNED_CODEX = {"reviewer": "gpt-5"}
@@ -103,17 +116,17 @@ _PINNED_CODEX = {"reviewer": "gpt-5"}
 @pytest.mark.parametrize(
     ("codex_auth", "models", "severity"),
     [
-        # With Claude usable, an unpinned Codex without a credential warns.
-        ("subscription", _LISTED_CODEX, Severity.WARN),
-        ("api_key", _LISTED_CODEX, Severity.WARN),
+        # With Claude usable, an unpinned Codex without a credential is a note.
+        ("subscription", _LISTED_CODEX, Severity.NOTE),
+        ("api_key", _LISTED_CODEX, Severity.NOTE),
         # A CLI a [models] string runs a Specialist on FAILs under every policy.
         ("subscription", _PINNED_CODEX, Severity.FAIL),
         ("api_key", _PINNED_CODEX, Severity.FAIL),
-        # Guard: a pin on Claude leaves an api_key Codex at its WARN.
+        # Guard: a pin on Claude leaves an api_key Codex at its NOTE.
         (
             "api_key",
             {"reviewer": "claude-sonnet-5-5", "coverage_analyst": ["claude-opus-5-5", "gpt-5"]},
-            Severity.WARN,
+            Severity.NOTE,
         ),
     ],
     ids=["subscription", "api-key", "pinned-subscription", "pinned-api-key", "pin-on-default"],
@@ -127,7 +140,7 @@ def test_other_allowed_cli_missing_credentials(
 
     findings = _without_pin(_findings(tmp_path, models=models, auth=auth))
 
-    (missing,) = _with_id(findings, "agent.credential-missing", "codex")
+    missing = _unusable_row(findings, "codex")
     assert missing.severity is severity
     # A FAIL names the [models] entry that runs on Codex.
     assert ("[models] reviewer runs on it" in missing.message) == (models is _PINNED_CODEX)
@@ -138,12 +151,12 @@ def test_other_allowed_cli_missing_credentials(
 
 
 @pytest.mark.parametrize(
-    ("models", "severity"), [(_PINNED_CODEX, Severity.FAIL), (_LISTED_CODEX, Severity.WARN)]
+    ("models", "severity"), [(_PINNED_CODEX, Severity.FAIL), (_LISTED_CODEX, Severity.NOTE)]
 )
 def test_specialist_pinned_gateway_codex_grades_like_default(
     home, tmp_path, monkeypatch, models, severity
 ):
-    """With Claude usable, a pinned Codex fails on a token-command error; unpinned it warns."""
+    """With Claude usable, a pinned Codex fails on a token-command error; unpinned it is a note."""
     command, _ = write_token_command(tmp_path, [], stderr="no token yet\n", exit_code=1)
     pin_issued(monkeypatch, "claude=subscription,codex=gateway")
     monkeypatch.setenv("BOOLEY_GATEWAY_URL", "https://gateway.example/v1")
@@ -152,7 +165,7 @@ def test_specialist_pinned_gateway_codex_grades_like_default(
 
     findings = _findings(tmp_path, models=models)
 
-    (missing,) = _with_id(findings, "agent.credential-missing", "codex")
+    missing = _unusable_row(findings, "codex")
     assert missing.severity is severity
     assert "BOOLEY_GATEWAY_TOKEN_COMMAND exited 1" in missing.message
 
@@ -386,15 +399,12 @@ def test_auto_choice_does_not_undo_a_refused_agent_table(tmp_path, monkeypatch):
     assert audit.policy("claude") == "subscription"
 
 
-_GW_ENV = {"BOOLEY_GATEWAY_URL": "https://gw.example/v1", "BOOLEY_GATEWAY_TOKEN": "SYNTHETIC_GW"}
-
-
 _SUBSCRIPTION = {"auth": "subscription"}
 _ISSUED = "claude=subscription,codex=subscription"
 _CODEX_GATEWAY_RECORD = "claude=subscription,codex=gateway"
 _SPLIT = {"auth": {"claude": "subscription", "codex": "api_key"}}
 _LABELS = {"claude": "Claude Code auth:", "codex": "Codex auth:"}
-_PASS, _WARN, _FAIL = Severity.PASS, Severity.WARN, Severity.FAIL
+_PASS, _NOTE, _FAIL = Severity.PASS, Severity.NOTE, Severity.FAIL
 
 
 @pytest.mark.parametrize(
@@ -406,8 +416,17 @@ _PASS, _WARN, _FAIL = Severity.PASS, Severity.WARN, Severity.FAIL
             None,
             ["claude"],
             {},
-            {"claude": _PASS, "codex": _WARN},
+            {"claude": _PASS, "codex": _NOTE},
             id="claude-signed-in-codex-not",
+        ),
+        pytest.param(
+            _ISSUED,
+            _SUBSCRIPTION,
+            None,
+            ["codex"],
+            {},
+            {"claude": _NOTE, "codex": _PASS},
+            id="codex-signed-in-claude-not",
         ),
         pytest.param(
             _ISSUED,
@@ -442,17 +461,8 @@ _PASS, _WARN, _FAIL = Severity.PASS, Severity.WARN, Severity.FAIL
             None,
             [],
             {"BOOLEY_HIDDEN_GATEWAY": "1"},
-            {"claude": _WARN, "codex": None},
+            {"claude": _NOTE, "codex": None},
             id="claude-session-codex-gateway",
-        ),
-        pytest.param(
-            _CODEX_GATEWAY_RECORD,
-            {"auth": {"claude": "subscription", "codex": "gateway"}},
-            None,
-            [],
-            _GW_ENV,
-            {"claude": _WARN, "codex": _PASS},
-            id="codex-gateway-visible",
         ),
         pytest.param(
             None,
@@ -487,10 +497,10 @@ def test_sandbox_grades_the_offered_cli_set(
     home, tmp_path, monkeypatch, record, agent, models, logins, env, expected
 ):
     """ADR 0110: inside the Sandbox Doctor fails when no offered Agent CLI is usable or a
-    [models] string's CLI is not, and warns for any other unusable CLI.
+    [models] string's CLI is not, and notes any other unusable CLI.
 
     *record* is the issued spec's Agent CLI record; ``None`` is a hand-written Claude
-    Sandbox. In *expected*, ``None`` means the CLI gets no credential-missing row.
+    Sandbox. In *expected*, ``None`` means the CLI gets no row.
     """
     if record is None:
         _record_visitor(monkeypatch, "claude")
@@ -510,16 +520,15 @@ def test_sandbox_grades_the_offered_cli_set(
     findings = _findings(tmp_path, models=models, **agent)
 
     for cli, severity in expected.items():
-        rows = _with_id(findings, "agent.credential-missing", cli)
         passed = [
             f for f in findings if f.severity is _PASS and f.message.startswith(_LABELS[cli])
         ]
         assert bool(passed) == (severity is _PASS)
-        if severity not in (_FAIL, _WARN):
-            assert rows == []
+        if severity not in (_FAIL, _NOTE):
+            assert _with_id(findings, "agent.credential-missing", cli) == []
             continue
-        assert [row.severity for row in rows] == [severity]
-        missing = rows[0]
+        missing = _unusable_row(findings, cli)
+        assert missing.severity is severity
         # The fix names how to sign in: T3 Code in an issued Sandbox, the CLI's own login by hand.
         assert ("Sign in to" if record else "/login") in missing.fix
         pinned = models is not None and cli == "codex"
@@ -528,6 +537,44 @@ def test_sandbox_grades_the_offered_cli_set(
         cli for cli, severity in expected.items() if severity is _FAIL
     )
     assert not [f for f in findings if f.check_id == "agent.rotation-risk"]
+
+
+def test_waiver_for_an_optional_cli_is_harmless(home, tmp_path, monkeypatch):
+    """A Project that waived the CLI it leaves out still passes, with the plain note."""
+    pin_issued(monkeypatch)
+    _login(home, "claude")
+    waivers = tmp_path / ".booley" / "config" / "doctor-waivers.toml"
+    waivers.write_text(
+        'version = 1\n[[waiver]]\ncheck = "agent.credential-missing"\nsubject = "codex"\n'
+        'reason = "Claude only"\npermanent = true\n',
+        encoding="utf-8",
+    )
+
+    result = run_doctor(tmp_path, verbose=True)
+    assert (result.exit_code, _unusable_row(result.findings, "codex").severity) == (0, _NOTE)
+
+
+@pytest.mark.parametrize(
+    ("inside", "auth", "env", "missing", "severity"),
+    [
+        (False, {"claude": "api_key", "codex": "api_key"}, "sk-ant-x", "codex", _NOTE),
+        (False, {"claude": "api_key", "codex": "gateway"}, "", "claude", Severity.WARN),
+        # A key no launch can forward is a policy FAIL, so Claude is not usable and Codex stays a WARN.
+        (True, {"claude": "api_key", "codex": "api_key"}, "sk ant x", "codex", Severity.WARN),
+    ],
+    ids=["host-key", "host-gateway", "malformed-key"],
+)
+def test_optional_cli_is_a_note_only_beside_a_known_usable_one(
+    home, tmp_path, monkeypatch, inside, auth, env, missing, severity
+):
+    """A CLI Doctor cannot judge here does not make the other one's gap a note."""
+    if inside:
+        pin_issued(monkeypatch, "claude=api_key,codex=api_key")
+    monkeypatch.setenv("ANTHROPIC_API_KEY", env)
+    _login(home, "codex")
+
+    findings = credential_findings(tmp_path, {"agent": {"auth": auth}}, host=not inside)
+    assert _unusable_row(findings, missing).severity is severity
 
 
 def test_sandbox_login_in_sandbox_mounted_booley_dir(home, tmp_path, monkeypatch):
@@ -654,8 +701,6 @@ def test_doctor_and_auth_status_report_linked_worktree_only_policy_drift(
 
 def test_doctor_in_sandbox_malformed_agent_keeps_issued_policy(home, tmp_path, monkeypatch):
     """Malformed [agent] in booley.toml still grades credentials under issued BOOLEY_AGENT_CLIS."""
-    from tests.harness.agent_auth_support import credential_findings
-
     pin_issued(monkeypatch, "claude=api_key,codex=api_key")
     monkeypatch.setenv("OPENAI_API_KEY", "SYNTHETIC_API_KEY")
 

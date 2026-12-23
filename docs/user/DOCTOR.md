@@ -18,7 +18,7 @@ Doctor has one command for each side of the Sandbox:
   the configuration, the tools, the MCP server, Booley UI, the
   [Dashboard](USAGE.md#the-dashboard), and agent setup inside the Sandbox.
   It fails when no Agent CLI is usable or a `[models]` entry's CLI is not,
-  and warns for the rest; see
+  and notes any other CLI that is not usable; see
   [Pinning what bills](CONFIG.md#pinning-what-bills-agent-auth).
 
 Run plain `booley doctor` in the Sandbox for everyday checks. It checks

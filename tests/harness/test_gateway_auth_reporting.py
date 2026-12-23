@@ -186,9 +186,10 @@ def test_gateway_handoff_grades_claude_under_its_own_policy(gateway_env, monkeyp
     code, captured = _auth_status(gateway_env, capsys, app=None)
 
     # Claude is graded under `subscription`: it is not signed in inside this Sandbox, and
-    # warns because Codex is usable on the gateway.
+    # a note because Codex is usable on the gateway.
     missing = [f for f in findings if f.severity.value != "pass"]
-    assert [(f.severity.value, f.subject) for f in missing] == [("warn", "claude")]
+    assert [(f.severity.value, f.subject) for f in missing] == [("note", None)]
+    assert missing[0].message.startswith("Claude Code is optional while Codex is usable")
     assert "not signed in inside the Sandbox" in missing[0].message
     assert any(f.message.startswith(f"Codex auth: the gateway at {_URL}") for f in findings)
     output = captured.out + captured.err

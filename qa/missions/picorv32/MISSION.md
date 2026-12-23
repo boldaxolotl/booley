@@ -134,7 +134,8 @@ Try:
   naming the `[models]` entry.
 - Doctor usability grading inside the Sandbox: `booley doctor` fails when no
   offered CLI is usable or when a `[models]` entry's CLI is unusable (naming
-  the entry), and warns for any other unusable CLI.
+  the entry). Any other unusable CLI is a note (`·`), not a warning, and
+  needs no waiver.
 - Retired `[agent]` keys (`clis`, `default`, `provider`) on a disposable copy:
   settings that would change Specialist CLI selection off Claude (such as
   `default = "codex"`, `provider = "codex"`, or `clis = ["codex"]`) fail
