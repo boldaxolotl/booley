@@ -681,7 +681,7 @@ fn seek_matches_literals() {
     let dir = tempfile::tempdir().unwrap();
     let basic = store(&dir, "test_basic.vcd");
     let data = "data[7:0]";
-    for literal in ["'hFF", "'d255", "'b11111111", "8'hff"] {
+    for literal in ["'hFF", "'d255", "'b11111111", "8'hff", "255"] {
         let hit = at(180, "11111111", "FF");
         assert_eq!(found(&basic, data, "0t", "next", literal), hit, "{literal}");
         assert_eq!(
