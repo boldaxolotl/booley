@@ -65,7 +65,6 @@ def test_session_up_waits_for_lifecycle_lock(
     workspace: Path,  # noqa: F811 -- shared fixture keeps its required name
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
     entry: Callable[[Path], object],
 ) -> None:
     lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
@@ -79,8 +78,6 @@ def test_session_up_waits_for_lifecycle_lock(
         holder.release()
         with pytest.raises(sr.SessionError, match="booley session refresh"):
             result.result(timeout=hang_guard_s())
-
-    assert "host Docker lifecycle is busy" in caplog.text
 
 
 class TestContainerName:

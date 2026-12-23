@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import ExitStack
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,11 +22,13 @@ import pytest
 from booley.flows import job_resources
 from booley.flows.sim import verilator_coverage_execution
 from booley.flows.sim.build_session import SimulationBuildSlotError, resolve_target_compile_surface
+from booley.flows.sim.execution import pre_sim
 from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
 from booley.flows.sim.execution.record_executor import compile_surface_guard
 from booley.flows.sim.record.codec import SimulationRecordIntegrityError
 from booley.targets.domain import TargetHandle
+from tests.file_lock_clock_fake import FileLockClock
 from tests.flows.sim.test_verilator_coverage_execution import (
     _built_coverage,
     _execution_fixture,
@@ -827,6 +830,24 @@ def test_firings_that_need_no_turn_overlap(
     assert not other.waiting(second_test, second_target)
     assert holder.result().status == "passed"
     assert control.result().status == "passed"
+
+
+@pytest.mark.parametrize(("locks", "announced"), [(3, False), (7, True)])
+def test_a_firing_announces_only_a_long_total_wait(tmp_path, monkeypatch, locks, announced):
+    root = _turn_project(tmp_path, monkeypatch, "per-test")
+    clock = FileLockClock(monkeypatch, pre_sim)
+    stream = Screen()
+    # One lock each, in ascending stripe order for the suite's stripe count (a change breaks this).
+    tests = ("t1", "t4", "t9", "t15", "t21", "t25", "t28")[:locks]
+    with ExitStack() as stack:
+        for index, test in enumerate(tests, start=1):
+            holder = stack.enter_context(ExitStack())
+            holder.enter_context(pre_sim.pre_sim_turn(_turn_handle(root), (test,)))
+            clock.steps[index * 0.4] = holder.close
+        with observer(root, stream=stream).installed():
+            stack.enter_context(pre_sim.pre_sim_turn(_turn_handle(root), tests))
+
+    assert ("waiting for another firing" in stream.getvalue()) is announced
 
 
 def test_a_waiting_firing_stops_with_its_scope_without_running(

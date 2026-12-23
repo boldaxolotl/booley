@@ -19,6 +19,9 @@ from contextlib import contextmanager
 from time import monotonic
 from typing import IO, Any
 
+# A wait shorter than this is routine between parallel commands, so nothing reports it.
+WAIT_REPORT_GRACE_S = 2.0
+
 _CHILD_LEASE_FD: contextvars.ContextVar[int | None] = contextvars.ContextVar(
     "booley_child_lease_fd", default=None
 )
@@ -120,11 +123,16 @@ def wait_for_file_lock(
     preserve_contents: bool = False,
     shared: bool = False,
 ) -> None:
-    """Acquire a lock within *timeout_s*, reporting contention periodically."""
+    """Acquire a lock within *timeout_s*.
+
+    ``on_wait`` is called once the wait has lasted :data:`WAIT_REPORT_GRACE_S`, then every
+    30 s. A caller that waits in rounds shorter than that must time its own report.
+    """
     if not math.isfinite(timeout_s) or timeout_s < 0:
         raise ValueError("file-lock timeout must be finite and non-negative")
-    deadline = monotonic() + timeout_s
-    next_report = 0.0
+    started = monotonic()
+    deadline = started + timeout_s
+    next_report = started + WAIT_REPORT_GRACE_S
     first_attempt = True
     while first_attempt or monotonic() <= deadline:
         first_attempt = False

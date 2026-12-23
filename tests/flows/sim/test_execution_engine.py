@@ -29,7 +29,7 @@ from booley.core.file_lock import LockContentionError, acquire_file_lock, releas
 from booley.flows.base import SubprocessResult
 from booley.flows.memory_admission import JOB_THREADS_ENV
 from booley.flows.observed_process import communicate_observed
-from booley.flows.sim import selftest_overlay
+from booley.flows.sim import build_session, selftest_overlay
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
     AdapterTestResult,
@@ -73,6 +73,7 @@ from booley.targets.domain import FuseSocError, TargetHandle
 from tests.bwave.native_binary import answer_vcd_build, fake_native_binary
 from tests.bwave.session_store_support import install_truncating_copy2, isolate_temporary_store
 from tests.canned_process_support import canned_command, measured_flow
+from tests.file_lock_clock_fake import FileLockClock
 from tests.flows.sim.launched_work import launched_work
 from tests.flows.sim.leased_session import canned_build_session, split_invoker
 from tests.flows.sim.prepared_group import run_prepared_group
@@ -3448,12 +3449,14 @@ def test_real_copyto_same_basename_uses_full_declared_paths(tmp_path, monkeypatc
         assert entries["first.hex"]["sha256"] != entries["second.hex"]["sha256"]
 
 
-def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path: Path) -> None:
+def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path, monkeypatch) -> None:
     """A busy Target slot shows that the run waits, for the build timeout, not 60 s (#4843)."""
     handle = _handle(tmp_path)
     execution = SimulationExecution(
-        invoke=MagicMock(), options=SimulationOptions(build_timeout_ms=1000)
+        invoke=MagicMock(), options=SimulationOptions(build_timeout_ms=3000)
     )
+    clock = FileLockClock(monkeypatch, build_session)
+    early: list[str | None] = []
     stream = io.StringIO()
     slot = simulation_build_slot(handle, "")
     slot.mkdir(parents=True)
@@ -3464,18 +3467,17 @@ def test_lease_wait_reports_and_is_bounded_by_the_build_timeout(tmp_path: Path) 
         patch("booley.flows.sim.execution.engine._source_declarations", return_value=()),
     ):
         acquire_file_lock(holder)
-        started = time.monotonic()
+        clock.steps[1.0] = lambda: early.append(progress.stage)
         with (
-            pytest.raises(SimulationBuildLeaseTimeoutError, match="busy for 1s"),
+            pytest.raises(SimulationBuildLeaseTimeoutError, match="busy for 3s"),
             execution.ordinary_group(handle, ()),
         ):
             pass
-        waited = time.monotonic() - started
         stage = progress.stage
 
+    assert "waiting for the Simulation build slot" not in str(early[0])
     assert "waiting for the Simulation build slot" in stage
-    # A loose upper bound on a real 1 s wait; the old fixed wait was 60 s.
-    assert waited < 30
+    assert clock.now < 4  # the old fixed wait was 60 s
 
 
 def _assert_launch_batching(

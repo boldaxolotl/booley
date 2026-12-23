@@ -80,10 +80,7 @@ def _host_setup_run(
 
 @pytest.mark.parametrize("operation", ["init", "bootstrap"])
 def test_host_setup_waits_for_lifecycle_lock(
-    operation: str,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
+    operation: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     lock_path = tmp_path / "host-config" / "locks" / "docker-lifecycle.lock"
     waiting = observe_lifecycle_contention(monkeypatch)
@@ -101,7 +98,6 @@ def test_host_setup_waits_for_lifecycle_lock(
         assert result.result(timeout=hang_guard_s()) == 0
 
     assert invoked == [operation]
-    assert "host Docker lifecycle is busy" in caplog.text
 
 
 @pytest.mark.parametrize("check_only", [True, False])
