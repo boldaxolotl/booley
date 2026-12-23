@@ -19,9 +19,10 @@ from booley.config.host_config import SandboxHostPolicy
 from booley.core.host_shell import quote_arg
 from booley.harness import auto_doctor, doctor, egress_probes, host_diagnostics, web_isolation
 from booley.presentation import colors
-from booley.runtime import platform_paths
+from booley.runtime import handles, platform_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import StaleTargetCatalogError
+from tests.booley_checkouts_support import commit_all, init_repo
 from tests.conftest import symlink_or_skip
 from tests.diagnostic_helpers import _Rec
 from tests.docker_cli_guard import (
@@ -29,7 +30,7 @@ from tests.docker_cli_guard import (
     route_docker_helper_through_subprocess_run,
 )
 from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_host_support import answer_doctor_commands
+from tests.harness.doctor_host_support import answer_doctor_commands, serve_healthy_doctor_host
 from tests.harness.doctor_run_support import (
     patch_host_doctor_environment,
     run_doctor,
@@ -37,6 +38,7 @@ from tests.harness.doctor_run_support import (
     runtime_setup,
     write_project,
 )
+from tests.harness.git_support import git_stdout
 from tests.harness.network_fake import NetworkFake
 from tests.sandbox_venue_fake import mount_booley_dir
 from tests.subprocess_budget import run_bounded_child
@@ -1128,4 +1130,93 @@ def test_container_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario
     assert lines[start + 1 : end] == [
         line.replace("<uid>", str(owner)).replace("<uid+1>", str(owner + 1)) for line in expected
     ]
+    assert result.exit_code == exit_code
+
+
+_PROJECT_REPOSITORY_ROWS: dict[str, tuple[int, list[str]]] = {
+    "faults": (
+        1,
+        [
+            "!  <root>/.booley/stray.txt has no Booley Directory classification: a "
+            "Snapshot does not copy it, and it is not protected as Common Booley State  "
+            "project-data.unclassified-path:stray.txt",
+            "→ move it out of the Booley Directory if you put it there, or commit it if "
+            "Git versions the Booley Directory and it belongs there; if Booley wrote it, "
+            "report it with the booley-feedback skill",
+            "!  job handle map <root>/.booley/common/runtime/job-handles/map.json is 16.0 "
+            "MiB of its 16 MiB cap  handles.map-size:job",
+            "→ restart the Sandbox so its MCP server prunes expired handles at start: "
+            "stop the Sandbox container with `docker stop`, then run `booley session up` "
+            "on the host",
+            "·  <root>/.booley/.gitignore still lists Booley state patterns; common/, "
+            "build/, and t3-worktrees/ now ignore themselves",
+            "→ remove any leftover __pycache__/ or *.pyc under <root>/.booley/config, "
+            "then delete Booley's old pattern list from <root>/.booley/.gitignore (or "
+            "remove the file if it has no project-specific rules)",
+            "!  Git exclusion hides new/untracked durable inputs in RTL repository: "
+            ".booley/.gitignore, .booley/FUSESOC_IGNORE, .booley/config/booley.toml, "
+            ".booley/config/tests.toml (4 path(s)). Exclusion: .gitignore:1:/.booley/  "
+            "project.inputs-ignored:RTL repository:.gitignore:/.booley/",
+            "→ edit the reported exclusion (including excluded ancestors) to allow the "
+            "named paths, then rerun booley init on the host or booley doctor",
+            "✓  git repository detected",
+            "·  git working tree has 1 modified file(s)",
+            "✗  git operation in progress: merge",
+            "→ resolve git state",
+            "!  1 Booley scaffolding file(s) committed into the repo (README.booley.md) — "
+            "Booley state belongs under the gitignored .booley/; move any notes there and "
+            "`git rm --cached` the strays (booley-setup SKILL.md: minimal-footprint rule) "
+            " project.scaffolding-tracked",
+        ],
+    ),
+    "clean": (
+        0,
+        [
+            "✓  every path in <root>/.booley has a Booley Directory classification",
+            "✓  git repository detected",
+            "✓  no git merge/rebase/cherry-pick in progress",
+            "✓  no Booley scaffolding files tracked in the repo",
+        ],
+    ),
+}
+
+
+@pytest.mark.parametrize("scenario", _PROJECT_REPOSITORY_ROWS)
+def test_project_repository_rows_render_unchanged(tmp_path, monkeypatch, capsys, scenario):
+    """The Project repository rows keep their text, order, check IDs and exit code.
+
+    They open ``Project checks``, before the custom endpoint row. ``faults`` has a path no
+    classification covers, a Job handle map above its warning size, a retired gitignore line,
+    a Booley Directory Git ignores, a modified file, an unfinished merge and a committed
+    Booley scaffolding file.
+    """
+    exit_code, rows = _PROJECT_REPOSITORY_ROWS[scenario]
+    root = tmp_path / "project"
+    root.mkdir()
+    booley_dir = write_project(root)
+    if scenario == "faults":
+        (root / ".gitignore").write_bytes(b"/.booley/\n")
+        (root / "README.booley.md").write_bytes(b"notes\n")
+        (booley_dir / ".gitignore").write_bytes(b"flow-reports/\n")
+        (booley_dir / "stray.txt").write_bytes(b"stray\n")
+        handle_map = handles.HandleStore(booley_dir).path
+        handle_map.parent.mkdir(parents=True)
+        with handle_map.open("wb") as stream:
+            stream.truncate(handles.MAX_MAP_BYTES)
+    init_repo(root)
+    # Set, so the exit code comes from the Project repository rows alone.
+    git_stdout(root, "config", "gc.worktreePruneExpire", "never")
+    commit_all(root)
+    if scenario == "faults":
+        (root / "rtl" / "dut.sv").write_bytes(b"module dut; wire w; endmodule\n")
+        (root / ".git" / "MERGE_HEAD").write_bytes(b"0" * 40 + b"\n")
+    serve_healthy_doctor_host(monkeypatch, root)
+
+    result = run_doctor(root)
+
+    out = colors.strip_ansi(capsys.readouterr().out).replace(str(root), "<root>")
+    lines = [line.strip() for line in out.replace("\\", "/").splitlines()]
+    start = lines.index("Project checks") + 1
+    end = next(i for i, line in enumerate(lines) if "custom endpoints validated" in line)
+    assert lines[start:end] == rows
     assert result.exit_code == exit_code

@@ -119,8 +119,8 @@ pub(super) fn limit_warnings(
     }
 }
 
-/// The `value --at` past-the-end diagnostic. Python's `bwave gui` clamps a
-/// `--time` end on this marker (BEYOND_RANGE_MARKER in contract.py).
+/// The `value --at` past-the-end diagnostic. `bwave gui` reads the envelope's
+/// `past_end`, not this text.
 pub(super) fn beyond_range_message(at_time: &str) -> String {
     format!("value time {at_time} is beyond simulation range")
 }

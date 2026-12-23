@@ -23,6 +23,7 @@ from tests.harness.test_doctor_project_data_branch import (
     _repositories,
     _warnings,
 )
+from tests.project_repository_support import inspect_repository
 
 
 @pytest.mark.parametrize("linked", [False, True], ids=["real", "symlinked-worktree-booley"])
@@ -142,7 +143,7 @@ def test_unclassified_path_in_worktree_booley_directory_warns(tmp_path, monkeypa
         # runtime/ is gitignored: Git's exclusions do not hide a missing row.
         _plant(booley_dir / stray)
 
-    result = _doctor(monkeypatch, worktree)
+    result = inspect_repository(worktree)
 
     warnings = _warnings(result, "project-data.unclassified-path")
     passed = _messages(result, "pass", "has a Booley Directory classification")
@@ -177,12 +178,12 @@ def test_unclassified_path_that_git_tracks_does_not_warn(tmp_path, monkeypatch, 
     _identify(repository)
     _git(repository, "add", "-f", *(str(booley_dir / name) for name in authored))
     _git(repository, "commit", "-m", "authored files")
-    clean = _warnings(_doctor(monkeypatch, checkout), "project-data.unclassified-path")
+    clean = _warnings(inspect_repository(checkout), "project-data.unclassified-path")
     # An untracked file beside a tracked one, and an ignored-only path, still warn.
     _plant(booley_dir / "sim" / "scratch.cc")
     _plant(booley_dir / "runtime" / "stray.json")
 
-    warnings = _warnings(_doctor(monkeypatch, checkout), "project-data.unclassified-path")
+    warnings = _warnings(inspect_repository(checkout), "project-data.unclassified-path")
 
     assert clean == []
     assert sorted(warning.subject for warning in warnings) == ["runtime/stray.json", "sim"]
@@ -202,7 +203,7 @@ def test_unlistable_booley_directory_skips_the_classification_check(tmp_path, mo
 
     monkeypatch.setattr(os, "scandir", denied)
 
-    result = _doctor(monkeypatch, root)
+    result = inspect_repository(root)
 
     [skipped] = _messages(result, "skip", "Booley Directory classification check")
     assert "access denied" in skipped

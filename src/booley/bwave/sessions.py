@@ -45,7 +45,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import IO
 
-from booley.bwave.contract import exit_usage as _exit_usage
+from booley.bwave.native_query import exit_usage
 from booley.bwave.waveform_store import (
     conversion_failure_messages,
     discover_waveform,
@@ -485,7 +485,7 @@ class MarkerLookup:
         """The stored cycle for *token*, or None for non-marker syntax; exits 2 on unknown markers."""
         if token not in self._markers:
             if _is_unresolved_marker_candidate(token):
-                _exit_usage(self._unknown_marker_message(token))
+                exit_usage(self._unknown_marker_message(token))
             return None
         if is_time_token(token):
             if token not in self._warned:

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import subprocess
 import sys
 
 import pytest
@@ -18,9 +17,6 @@ from booley.harness.setup.common import InitContext
 from booley.projects import inventory
 from booley.runtime.worktrees import prepare_worktree
 from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-from tests.harness.doctor_environment_support import patch_doctor_environment
-from tests.harness.doctor_host_support import answer_doctor_commands
-from tests.harness.doctor_run_support import run_doctor, write_project
 from tests.harness.init_agent_support import empty_host, seed_init, stub_host_images
 from tests.project_runtime_git_support import git
 
@@ -31,23 +27,6 @@ def test_authority_refuses_unavailable_project_root(tmp_path):
         grant_project_identity(missing)
     assert str(missing) in str(failure.value)
     assert not missing.exists()
-
-
-def test_doctor_outside_git_names_the_rtl_repository(tmp_path, monkeypatch):
-    patch_doctor_environment(monkeypatch, tmp_path, write_project(tmp_path))
-    outside_git = subprocess.CompletedProcess([], 128, "", "fatal: not a git repository")
-    answer_doctor_commands(
-        monkeypatch,
-        lambda argv, _env: (
-            outside_git if argv[1:3] == ["rev-parse", "--is-inside-work-tree"] else None
-        ),
-    )
-
-    findings = run_doctor(tmp_path).findings
-
-    git_rows = [(f.severity.value, f.message, f.fix) for f in findings if "git" in f.message]
-    assert ("fail", "not inside a git work tree", "run doctor from the RTL repository") in git_rows
-    assert "git repository detected" not in [message for _s, message, _f in git_rows]
 
 
 def test_missing_booley_directory_prevents_agent_selection_write(tmp_path, monkeypatch, capsys):
