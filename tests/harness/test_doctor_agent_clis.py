@@ -561,7 +561,7 @@ def test_waiver_for_an_optional_cli_is_harmless(home, tmp_path, monkeypatch):
         (False, {"claude": "api_key", "codex": "api_key"}, "sk-ant-x", "codex", _NOTE),
         # A host login does not show that the gateway works in the Sandbox.
         (False, {"claude": "api_key", "codex": "gateway"}, "", "claude", Severity.WARN),
-        # A key no launch can forward is a policy FAIL, not a usable CLI.
+        # A key no launch can forward is a policy FAIL, so Claude is not usable and Codex stays a WARN.
         (True, {"claude": "api_key", "codex": "api_key"}, "sk ant x", "codex", Severity.WARN),
     ],
     ids=["host-key", "host-gateway", "malformed-key"],
@@ -569,6 +569,7 @@ def test_waiver_for_an_optional_cli_is_harmless(home, tmp_path, monkeypatch):
 def test_optional_cli_is_a_note_only_beside_a_known_usable_one(
     home, tmp_path, monkeypatch, inside, auth, env, missing, severity
 ):
+    """A CLI Doctor cannot judge here does not make the other one's gap a note."""
     if inside:
         pin_issued(monkeypatch, "claude=api_key,codex=api_key")
     monkeypatch.setenv("ANTHROPIC_API_KEY", env)
