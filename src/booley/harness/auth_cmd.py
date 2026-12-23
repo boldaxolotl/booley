@@ -65,7 +65,7 @@ def _report_gateway_status(app: str | None, label: str | None = None) -> int:
         # A Claude session was deliberately kept from the gateway values: nothing to grade.
         note(
             "Codex gateway settings are hidden from Claude sessions; "
-            "run `booley auth --status` in a T3 Code thread's terminal to check them "
+            "run `booley auth --status` in a Booley UI thread's terminal to check them "
             "(from a host shell: `booley session enter -- booley auth --status`)"
         )
         return 0
@@ -260,7 +260,7 @@ def _report_subscription_status(apps: tuple[str, ...], *, label: str | None, ins
         prefix = f"{label}: " if label else ""
         note(
             f"{prefix}auth policy 'subscription'; sign-in is checked inside the Sandbox — "
-            "run `booley auth --status` in a T3 Code thread's terminal to check it "
+            "run `booley auth --status` in a Booley UI thread's terminal to check it "
             "(from a host shell: `booley session enter -- booley auth --status`)"
         )
         return len(apps)
@@ -405,7 +405,10 @@ def _refuse_claude_setup_token() -> int:
     err("storing a Claude setup-token with `booley auth` has been removed")
     info("Sign in to Claude inside the Sandbox instead:")
     hint("1. Start the Sandbox with `booley session up` and open Booley UI")
-    hint("2. Run 'Sign in to Claude' (or run `claude auth login` in a container terminal)")
+    hint(
+        f"2. Sign in: {auth_token.missing_credential_fix(APP_CLAUDE, 'subscription')}"
+        " (or run `claude auth login` in a container terminal)"
+    )
     hint(
         "For API-key billing, export `ANTHROPIC_API_KEY`; to store a Codex API key, run `booley auth --cli codex`"
     )
@@ -519,7 +522,7 @@ def _report_stored(credential: AppCredential, project_root: Path | None) -> None
     )
     info(
         "start the Sandbox with `booley session up`, open the pairing link it prints "
-        "and work in a T3 Code thread."
+        "and work in a Booley UI thread."
     )
     info("Existing containers: rebuild once to add the mount; after that a restart suffices.")
     info(f"Escape hatch: an exported {credential.env_var} still overrides the stored value.")

@@ -1130,7 +1130,9 @@ def _outstanding_setup_steps(project_root: Path, *, is_scaffold: bool) -> list[s
 def _print_configured_advisory(ctx: InitContext) -> None:
     """Send-off for a project whose .booley/ is already fully set up."""
     info("This project is already configured; every enabled Flow is wired.")
-    info("Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout.")
+    info(
+        "Verify with `booley doctor --deep` in a Booley UI thread's terminal on the main checkout."
+    )
     print()
     try:
         advisory = doctor_stamp.check_stamp_advisory(
@@ -1171,7 +1173,7 @@ def _print_success_advisory(ctx: InitContext, *, scaffolded: bool) -> str:
             info("Scaffolded starter project; finish greenfield setup with `/booley-setup new`.")
         info("Next: run `/booley-setup new` in your agent chat here on the host;")
         info("it tells you when to run `booley session up`, open its pairing link and")
-        info("continue in a T3 Code thread, and runs the Doctor gate there.")
+        info("continue in a Booley UI thread, and runs the Doctor gate there.")
         info("AGENTS.md is optional; commit the scaffolded files before verification.")
         return "scaffold"
     if not outstanding:
@@ -1206,7 +1208,7 @@ def _step_advisories(ctx: InitContext) -> None:
     if ctx.check_only and any(r.name == "scaffold" and r.status == "warn" for r in ctx.results):
         info("After applying the scaffold, the greenfield route would be:")
         info("  * Run `/booley-setup new` in your agent chat here on the host; it tells you when")
-        info("    to run `booley session up`, open its pairing link and continue in a T3 Code")
+        info("    to run `booley session up`, open its pairing link and continue in a Booley UI")
         info("    thread, and runs the Doctor gate there")
         info("No scaffold files were written by this check.")
         ctx.record("advisories", "ok", "planned scaffold")
@@ -1282,7 +1284,7 @@ _SUMMARY_STATUS = {
 
 _SESSION_UP_NEXT = (
     "Next: run `booley session up`, open the pairing link it prints and start a\n"
-    "T3 Code thread on the main checkout."
+    "Booley UI thread on the main checkout."
 )
 
 _SUMMARY_SEND_OFFS: dict[str | None, tuple[str, ...]] = {
@@ -1300,7 +1302,7 @@ _SUMMARY_SEND_OFFS: dict[str | None, tuple[str, ...]] = {
         "Booley base setup complete. Run the booley-setup skill from your agent",
         "chat here on the host — it plans setup with you first, then tells you",
         "when to run `booley session up`, open its pairing link and continue in a",
-        "T3 Code thread.",
+        "Booley UI thread.",
     ),
 }
 
