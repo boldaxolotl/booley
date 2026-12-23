@@ -161,7 +161,7 @@ def render_detail(payload: TargetDetailPayload, *, show_files: bool = False) -> 
 
 
 def _entry_lines(host_command: str) -> list[str]:
-    """How to resolve this Target in the Sandbox: T3 Code first, then a host shell."""
+    """How to resolve this Target in the Sandbox: Booley UI first, then a host shell."""
     return [
         "  Run `booley session up` on the host, open the pairing link it prints and run",
         "  `booley targets` for this Target in a Booley UI thread's terminal.",

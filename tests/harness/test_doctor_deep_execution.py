@@ -589,6 +589,15 @@ def test_deep_probes_each_model_list_entry(
             assert f"claude-opus-5-5 ({why})" in warning
 
 
+@pytest.mark.parametrize("auth", ["api_key", "gateway"])
+def test_fallback_advice_names_no_booley_ui_location_off_subscription(auth):
+    settings = agent_config.AgentSettings(auth={"claude": auth})
+
+    advice = doctor._first_entry_login_advice(settings, "claude-opus-5-5")
+
+    assert advice == "log in to the Agent CLI of the first entry"
+
+
 @pytest.mark.parametrize("early", ["scheduled", "changed", "quiet"])
 def test_session_up_reports_deep_once_through_all_health_branches(
     tmp_path, monkeypatch, capsys, early

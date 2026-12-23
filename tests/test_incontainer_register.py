@@ -1888,6 +1888,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
     assert code == 1
     assert "auth.json" in err
     assert SIGN_IN["codex"] in err
+    assert "`codex login --device-auth` in a container terminal" in err
     assert "recreate the Sandbox" not in err
     assert not reg.codex_config_path(first_run.home).exists()
 

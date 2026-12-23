@@ -1340,6 +1340,7 @@ def _validate_codex_persisted_policy(policy: str, home: Path | None) -> None:
             raise ValueError(
                 f"Codex credential state conflicts with subscription policy: remove {path}, "
                 f"then sign in: {auth_token.missing_credential_fix(auth_token.APP_CODEX, policy)}"
+                " (or run `codex login --device-auth` in a container terminal)"
             )
     elif policy == "api_key":
         try:

@@ -2134,7 +2134,7 @@ class TestT3CodeRelay:
 
         _, err = relay_cli.up(workspace)
 
-        assert "no Booley UI pairing link: t3 auth pairing create failed (exit 1)" in err
+        assert "no T3 Code pairing link: t3 auth pairing create failed (exit 1)" in err
         assert TOKEN not in err
 
     def test_status_and_pair_report_an_unobservable_relay(
