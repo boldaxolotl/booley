@@ -17,6 +17,12 @@ from booley.runtime.worktrees._prepare import (
     rollback_prepared_worktree,
 )
 from booley.runtime.worktrees._primary_checkout import primary_checkout
+from booley.runtime.worktrees._prune_policy import (
+    WORKTREE_PRUNE_KEY,
+    WORKTREE_PRUNE_VALUE,
+    read_worktree_prune_expire,
+    worktree_policy_repositories,
+)
 from booley.runtime.worktrees._setup import copy_root_fusesoc_ignore
 from booley.runtime.worktrees._snapshot import (
     SnapshotError,
@@ -26,6 +32,8 @@ from booley.runtime.worktrees._snapshot import (
 )
 
 __all__ = [
+    "WORKTREE_PRUNE_KEY",
+    "WORKTREE_PRUNE_VALUE",
     "PreparedWorktree",
     "SnapshotError",
     "WorktreeBooleyDir",
@@ -37,9 +45,11 @@ __all__ = [
     "parse_worktree_porcelain",
     "prepare_worktree",
     "primary_checkout",
+    "read_worktree_prune_expire",
     "rollback_prepared_worktree",
     "skipped_line",
     "unclassified_paths",
     "untracked_common_paths",
+    "worktree_policy_repositories",
     "worktree_state_dir",
 ]

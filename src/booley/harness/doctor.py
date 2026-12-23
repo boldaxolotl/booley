@@ -47,7 +47,6 @@ from booley.core.boundary import (
     require_str,
 )
 from booley.core.checkout_role import SourceCheckoutProjectError
-from booley.core.host_shell import quote_arg
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
     PROJECT_DATA_MOUNT_PATH,
@@ -71,7 +70,6 @@ from booley.harness import (
     doctor_shared,
     egress_probes,
     host_doctor,
-    layout_preconditions,
     sandbox_git_identity,
     upgrade_cli,
     upgrade_review,
@@ -109,12 +107,12 @@ from booley.runtime import (
     runtime_context,
     sandbox_resources,
     session,
+    worktree_inspection,
 )
 from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.worktrees import untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
@@ -351,94 +349,24 @@ def _run_project_phase(project_root: Path, reporter: Reporter) -> ProjectAudit |
         reporter.skip_("project setup audit skipped - no valid project config")
     else:
         reporter.diagnostics(readiness.check_guidance(project))
-    _check_common_state_in_worktrees(project_root, reporter)
-    _check_worktree_prune_guard(project_root, reporter.pass_, reporter.skip_, reporter.fail_)
+    reporter.diagnostics(
+        worktree_inspection.inspect_worktree_state(
+            worktree_inspection.WorktreeStateRequest(project_root, booley_dir)
+        )
+    )
     reporter.diagnostics(
         readiness.inspect_line_endings(
             readiness.LineEndingInspectionRequest(project_root, booley_dir)
         )
     )
     if project is not None:
-        _check_worktree_core_shadow_guard(
-            project.booley_dir, reporter.pass_, reporter.warn_, project_root=project.project_root
+        reporter.diagnostics(
+            worktree_inspection.inspect_core_shadow(
+                worktree_inspection.CoreShadowRequest(project.project_root, project.booley_dir)
+            )
         )
         reporter.diagnostics(readiness.check_booley_dir_cores(project))
     return project
-
-
-_COMMON_STATE_CHECK_ID = "project-data.common-state-in-worktree"
-_COMMON_STATE_PATHS_SHOWN = 5
-
-
-def _check_common_state_in_worktrees(project_root: Path, reporter: Reporter) -> None:
-    """Warn when a linked worktree's Booley Directory holds untracked Common Booley State.
-
-    Common Booley State lives once per Project, in the Main Booley Directory;
-    a copy in a worktree is never read and goes stale. Older Snapshots copied
-    it. Paths the Project repository tracks there arrive by checkout and are
-    not reported.
-    """
-    from booley.core.booley_layout import BooleyLayoutError
-    from booley.runtime.worktrees import list_worktrees, primary_checkout
-
-    try:
-        main_dir = BooleyPaths.from_ambient(project_root).common_dir.resolve()
-        # Git lists the primary checkout first; only linked worktrees can hold stale copies.
-        linked = list_worktrees(primary_checkout(project_root))[1:]
-    except subprocess.CalledProcessError as exc:
-        detail = (exc.stderr or "").strip() or f"git exited {exc.returncode}"
-        reporter.skip_(
-            f"Common Booley State in worktrees skipped - cannot list worktrees: {detail}"
-        )
-        return
-    except (
-        BooleyLayoutError,
-        OSError,
-        subprocess.TimeoutExpired,
-        SourceCheckoutProjectError,
-    ) as exc:
-        reporter.skip_(f"Common Booley State in worktrees skipped - cannot list worktrees: {exc}")
-        return
-    scanned = 0
-    warned = False
-    for entry in linked:
-        booley_dir = entry.path / BOOLEY_DIR_NAME
-        if not booley_dir.is_dir() or booley_dir.resolve() == main_dir:
-            continue
-        try:
-            untracked = untracked_common_paths(entry.path, booley_dir)
-        except FileNotFoundError:
-            continue  # A linked worktree removed while scanning.
-        except subprocess.CalledProcessError as exc:
-            detail = (exc.stderr or "").strip() or f"git exited {exc.returncode}"
-            reporter.skip_(f"Common Booley State in {booley_dir} skipped - {detail}")
-            continue
-        except (OSError, ValueError) as exc:
-            reporter.skip_(f"Common Booley State in {booley_dir} skipped - {exc}")
-            continue
-        scanned += 1
-        if untracked:
-            warned = True
-            _warn_common_state_in_worktree(booley_dir, untracked, reporter)
-    if not warned:
-        reporter.pass_(f"no Common Booley State in {scanned} worktree Booley Directories")
-
-
-def _warn_common_state_in_worktree(
-    booley_dir: Path, untracked: list[str], reporter: Reporter
-) -> None:
-    shown = ", ".join(untracked[:_COMMON_STATE_PATHS_SHOWN])
-    hidden = len(untracked) - _COMMON_STATE_PATHS_SHOWN
-    if hidden > 0:
-        shown += f", and {hidden} more"
-    worktree = quote_arg(str(booley_dir.parent))
-    warning_sink(reporter.warn_, _COMMON_STATE_CHECK_ID, subject=str(booley_dir))(
-        f"{booley_dir} holds Common Booley State ({shown}); Booley reads it from the Main "
-        "Booley Directory, so these copies are stale",
-        f"save anything you still need from these paths, then delete them from {booley_dir}; "
-        f"to remove this worktree, run {layout_preconditions.writable_first(worktree)}"
-        f"`git worktree remove {worktree}`, not delete its directory",
-    )
 
 
 def _check_upgrade_review(booley_dir: Path | None, reporter: Reporter) -> None:
@@ -613,112 +541,6 @@ def _deep_identity_reasons(image_id: str | None, sandbox_version: str | None) ->
     elif sandbox_version != booley.__version__:
         reasons.append("booley-version-mismatch")
     return tuple(reasons)
-
-
-def _check_worktree_prune_guard(
-    project_root: Path, _pass: Check, _skip: Check, _fail: Fail
-) -> None:
-    """Keep automatic pruning disabled for legacy and fallback worktrees."""
-    from booley.harness.setup.git_repo_policy import (
-        WORKTREE_PRUNE_KEY,
-        WORKTREE_PRUNE_VALUE,
-        worktree_policy_repositories,
-    )
-
-    try:
-        probe = subprocess.run(
-            ["git", "-C", str(project_root), "rev-parse", "--git-dir"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if probe.returncode != 0:
-            _skip("worktree prune guard: Project Root is not a git repo")
-            return
-    except (FileNotFoundError, subprocess.SubprocessError):
-        _skip("worktree prune guard: git unavailable")
-        return
-
-    repositories = worktree_policy_repositories(project_root)
-    wrong: list[tuple[Path, str | None]] = []
-    try:
-        for repository in repositories:
-            got = subprocess.run(
-                ["git", "-C", str(repository), "config", "--get", WORKTREE_PRUNE_KEY],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=10,
-            )
-            value = got.stdout.strip() if got.returncode == 0 else None
-            if value != WORKTREE_PRUNE_VALUE:
-                wrong.append((repository, value))
-    except (FileNotFoundError, subprocess.SubprocessError):
-        _skip("worktree prune guard: git unavailable")
-        return
-
-    if not wrong:
-        _pass(
-            f"{WORKTREE_PRUNE_KEY}={WORKTREE_PRUNE_VALUE} "
-            f"in {len(repositories)} worktree repository/repositories"
-        )
-        return
-    repository, value = wrong[0]
-    detail = f"set to {value!r}" if value else "unset"
-    _fail(
-        f"{WORKTREE_PRUNE_KEY} is {detail} — a host-side `git gc` can prune "
-        f"legacy or fallback worktree registrations in {repository}",
-        f"git -C {quote_arg(str(repository))} config {WORKTREE_PRUNE_KEY} {WORKTREE_PRUNE_VALUE}",
-    )
-
-
-def _check_worktree_core_shadow_guard(
-    booley_dir: Path, _pass: Check, _warn: Check, *, project_root: Path
-) -> None:
-    """Ensure ``.booley/FUSESOC_IGNORE`` keeps worktree cores out of FuseSoC runs started by hand.
-
-    Linked git worktrees under ``.booley/`` (``t3-worktrees/`` and
-    ``worktrees/``) are full checkouts carrying COPIES of the project's ``.core`` files (same VLNV). A
-    stale copy shadows the source at the Project Root in a FuseSoC run started by hand
-    (its recursive ``--cores-root`` scan) — silently building the worktree's RTL, not ``/work``'s.
-    Booley's own setup passes its ignored directories to the launcher and does not need the
-    marker. ``booley init`` and ``booley worktree prepare`` drop the marker that suppresses
-    this; catch a project that predates the fix (or whose marker was removed),
-    escalating the message when a live shadowing ``.core`` is already present.
-    """
-    from booley.runtime.worktrees import worktree_state_dir
-
-    _warn = warning_sink(_warn, "fusesoc.worktree-core-shadow")
-    marker = booley_dir_parts.FUSESOC_IGNORE.under(booley_dir)
-    if marker.is_file():
-        _pass(
-            "FUSESOC_IGNORE present (worktree .core copies can't shadow source at the "
-            "Project Root in FuseSoC runs started by hand)"
-        )
-        return
-    # Marker absent — is there a .core under .booley/ to shadow with right now?
-    init = runtime_context.booley_init_hint(
-        code=True, checkout=runtime_context.booley_dir_init_checkout(booley_dir, project_root)
-    )
-    worktrees = booley_dir_parts.WORKTREES.under(
-        worktree_state_dir(project_root, booley_dir=booley_dir)
-    )
-    shadow_cores = [
-        p for sub in (worktrees, booley_dir) if sub.is_dir() for p in sub.rglob("*.core")
-    ]
-    if shadow_cores:
-        _warn(
-            f".booley/FUSESOC_IGNORE missing and {len(shadow_cores)} "
-            ".core file(s) under .booley/ can shadow the source at the Project Root in "
-            f"FuseSoC runs started by hand; Booley's own setup skips them; run {init} to add the marker"
-        )
-    else:
-        _warn(
-            ".booley/FUSESOC_IGNORE missing; a future worktree's "
-            ".core could shadow the source at the Project Root in FuseSoC runs "
-            f"started by hand — run {init}"
-        )
 
 
 def _probe_runs_on_hidden_gateway(project: ProjectAudit) -> bool:

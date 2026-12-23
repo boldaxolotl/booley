@@ -32,11 +32,7 @@ from booley.core.booley_dir import BooleyPaths, linked_worktree_main, resolve_ma
 from booley.core.booley_dir_parts import in_linked_worktree
 from booley.core.host_shell import quote_arg
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
-from booley.harness.setup.git_repo_policy import (
-    WORKTREE_RELATIVE_KEY,
-    read_local_config,
-    worktree_policy_repositories,
-)
+from booley.harness.setup.git_repo_policy import WORKTREE_RELATIVE_KEY, read_local_config
 from booley.harness.setup.guidance_links import guidance_links_current
 from booley.harness.setup.line_endings import (
     LineEndingMode,
@@ -50,7 +46,7 @@ from booley.harness.setup.line_endings import (
 from booley.runtime import runtime_context
 from booley.runtime.images import ImageLifecycleError, is_externally_managed
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.runtime.worktrees import list_worktrees
+from booley.runtime.worktrees import list_worktrees, worktree_policy_repositories
 from booley.targets.catalog import TargetCatalog
 
 _REQUIRED_FLOW_TABLES = ("sim", "lint", "synth")

@@ -17,7 +17,6 @@ import subprocess
 from collections.abc import Mapping
 from pathlib import Path
 
-from booley.core.booley_dir import BooleyPaths, is_leftover_booley_dir_repository
 from booley.harness.bootstrap import RELATIVE_WORKTREE_MIN_GIT_VERSION, parse_git_version
 from booley.harness.setup.common import InitContext, current, info, note, ok, skip, warn
 from booley.harness.setup.line_endings import (
@@ -32,6 +31,12 @@ from booley.harness.setup.line_endings import (
     RepositoryLineEndingReport,
     line_ending_repository_display,
     reconcile_project_line_endings,
+)
+from booley.runtime.worktrees import (
+    WORKTREE_PRUNE_KEY,
+    WORKTREE_PRUNE_VALUE,
+    read_worktree_prune_expire,
+    worktree_policy_repositories,
 )
 
 _OBSERVATION_MESSAGES = {
@@ -280,32 +285,7 @@ def _record_line_ending_summary(
     ctx.record("line_endings", status, detail)
 
 
-WORKTREE_PRUNE_KEY = "gc.worktreePruneExpire"
-WORKTREE_PRUNE_VALUE = "never"
 WORKTREE_RELATIVE_KEY = "worktree.useRelativePaths"
-
-
-def worktree_policy_repositories(
-    project_root: Path, *, booley_dir: Path | None = None
-) -> tuple[Path, ...]:
-    """Return durable repositories that create worktrees.
-
-    An external Booley Directory with its own repository is one; a ``.git`` left
-    inside the Project's own Booley Directory is not (ADR 0108).
-    """
-    repositories = [project_root]
-    if booley_dir is None:
-        try:
-            booley_dir = BooleyPaths.for_checkout(project_root).checkout_dir
-        except FileNotFoundError:
-            return tuple(repositories)
-    if (
-        booley_dir != project_root
-        and not is_leftover_booley_dir_repository(project_root, booley_dir)
-        and _policy_standalone_repository(booley_dir)
-    ):
-        repositories.append(booley_dir)
-    return tuple(repositories)
 
 
 def _policy_git_environment() -> dict[str, str]:
@@ -313,28 +293,6 @@ def _policy_git_environment() -> dict[str, str]:
     for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR"):
         environment.pop(key, None)
     return environment
-
-
-def _policy_standalone_repository(repository: Path) -> bool:
-    if not (repository / ".git").is_dir():
-        return False
-    try:
-        result = subprocess.run(
-            ["git", "-C", str(repository), "rev-parse", "--show-toplevel"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-            env=_policy_git_environment(),
-        )
-    except (OSError, subprocess.SubprocessError):
-        return False
-    if result.returncode != 0 or not result.stdout.strip():
-        return False
-    try:
-        return Path(result.stdout.strip()).resolve() == repository.resolve()
-    except OSError:
-        return False
 
 
 def read_local_config(repository: Path, key: str) -> str | None:
@@ -494,25 +452,6 @@ def _report_worktree_link_policy(ctx: InitContext, *, capable: bool) -> None:
         )
         detail = "absolute-link fallback"
     ctx.record("worktree_link_policy", "ok" if capable else "warn", detail)
-
-
-def read_worktree_prune_expire(project_root: Path) -> str | None:
-    """Return the repo's ``gc.worktreePruneExpire`` value, or None if unset.
-
-    Also returns None when *project_root* is not a git repo or git itself is
-    unavailable — callers distinguish those cases themselves if they care.
-    """
-    proc = subprocess.run(
-        ["git", "-C", str(project_root), "config", "--get", WORKTREE_PRUNE_KEY],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
-    if proc.returncode != 0:
-        return None
-    value = proc.stdout.strip()
-    return value or None
 
 
 def _step_worktree_prune_guard(ctx: InitContext, *, booley_dir: Path | None = None) -> None:
