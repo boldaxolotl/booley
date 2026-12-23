@@ -46,7 +46,6 @@ from booley.core.boundary import (
     require_list,
     require_str,
 )
-from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.sandbox_layout import (
     CHROME_VERSION_RECORD,
     PROJECT_DATA_MOUNT_PATH,
@@ -90,13 +89,12 @@ from booley.harness.doctor_shared import (
     DoctorRunResult,
     Fail,
     Reporter,
-    Warn,
     warning_sink,
 )
 from booley.harness.setup import readiness
 from booley.harness.setup.common import info
 from booley.harness.setup.readiness import ProjectAudit
-from booley.mcp import server_inspection
+from booley.mcp import endpoint_inspection, server_inspection
 from booley.runtime import (
     auth_token,
     core_repository_hygiene,
@@ -959,8 +957,15 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
             )
         )
     )
-    _check_custom_endpoints(project.project_root, reporter.pass_, reporter.warn_, reporter.fail_)
-    _check_disabled_endpoints(project, reporter.note_)
+    reporter.diagnostics(
+        endpoint_inspection.inspect_endpoints(
+            endpoint_inspection.EndpointInspectionRequest(
+                project.project_root,
+                project.booley_dir,
+                booley_dir_parts.BOOLEY_TOML.under(project.booley_dir),
+            )
+        )
+    )
     if reporter.agent_check_enabled("worker backend health check"):
         _check_agent_backend_health(
             project.project_root,
@@ -969,62 +974,6 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
             _note=reporter.note_,
             deep=reporter.profile.deep,
         )
-
-
-def _check_custom_endpoints(project_root: Path, _pass: Check, _warn: Warn, _fail: Fail) -> None:
-    try:
-        from booley.mcp.endpoint_validation import validate_custom_endpoints
-
-        skipped = validate_custom_endpoints(project_root)
-    except SourceCheckoutProjectError as exc:
-        _fail(
-            f"custom endpoint validation failed: {exc}",
-            "run Doctor from the Project's workspace, not a Booley source checkout",
-        )
-        return
-    except (ImportError, OSError, ValueError) as exc:
-        _fail(
-            f"custom endpoint validation failed: {exc}",
-            "fix .booley/config/mcp_tools and the [flows]/[specialists] tables in booley.toml",
-        )
-        return
-    for item in skipped:
-        warning_sink(_warn, "project.custom-endpoint-skipped", subject=item.file)(
-            f"custom endpoint {item.file} skipped: {item.reason}", item.fix
-        )
-    if not skipped:
-        _pass("custom endpoints validated")
-
-
-def _check_disabled_endpoints(project: ProjectAudit, _note: Check) -> None:
-    """NOTE the Specialists and custom Flows that ``booley.toml`` turns off.
-
-    Built-in Flows are left out: the Flow audit already prints a line for each.
-    Invalid endpoint configuration is reported by the custom-endpoint check instead.
-    """
-    from booley.mcp.endpoint_config import EndpointConfigError, parse_endpoint_config
-    from booley.mcp.registry import BUILTIN_ENDPOINTS, discover_mcp_inventory, filter_mcp_tools
-
-    try:
-        specialists, flows = parse_endpoint_config(project.booley_toml)
-        inventory = discover_mcp_inventory(
-            project_mcp_tools_dir=booley_dir_parts.MCP_TOOLS.under(project.booley_dir)
-        )
-        enabled = filter_mcp_tools(inventory, specialist_config=specialists, flow_config=flows)
-    except EndpointConfigError:
-        return
-    enabled_names = {info.name for info in enabled}
-    builtin_flows = {entry.name for entry in BUILTIN_ENDPOINTS if entry.kind == "flow"}
-    disabled = sorted(
-        {
-            info.name
-            for info in inventory
-            if info.name not in enabled_names
-            and not (info.kind == "flow" and info.name in builtin_flows)
-        }
-    )
-    if disabled:
-        _note(f"MCP endpoints disabled in booley.toml: {', '.join(disabled)}")
 
 
 def _check_agent_backend_health(
