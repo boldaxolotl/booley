@@ -34,9 +34,11 @@ list mostly hid choices the user already makes in Booley UI.
   `booley init` records `auth` only for `--auth api-key`.
 - **Doctor grades usability only inside the Sandbox**; on the host it defers
   sign-in checks as now. It fails when no CLI is usable or a `[models]`
-  string's CLI is unusable, and warns for any other unusable CLI. Codex on
-  the gateway counts as usable from the record, even where a Claude session
-  hides the gateway settings. A missing `auth` fails only in a hand-written
+  string's CLI is unusable. Any other unusable CLI is a note while another
+  offered CLI is usable, and a warning where Doctor cannot tell, such as on
+  the host when that CLI signs in inside the Sandbox. Codex on the gateway
+  counts as usable from the record, even where a Claude session hides the
+  gateway settings. A missing `auth` fails only in a hand-written
   Sandbox ([ADR 0094](0094-record-the-visitor-mode-explicitly.md)).
   `booley auth --status` lists the Sandbox's CLIs; `--cli` filters them.
 - **Existing Sandboxes.** An issued spec whose record lists one CLI is
@@ -59,8 +61,8 @@ to choose a CLI, with a branch in Doctor and issuance for each answer.
 choice, and a default whose CLI is not signed in fails every Specialist.
 **Ignore every retired key.** A Codex-default Project would move its
 unattended Specialists, and their billing, to any Claude credential.
-**Fail Doctor for each CLI not signed in.** A Claude-only user would fail
-on a Codex login they never wanted.
+**Fail or warn for each CLI not signed in.** A Claude-only user would have to
+fix or waive a Codex login they never wanted.
 
 ## Consequences
 
