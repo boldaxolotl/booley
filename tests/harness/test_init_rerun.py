@@ -123,9 +123,11 @@ def repo(tmp_path: Path, monkeypatch) -> Path:
     monkeypatch.setattr(
         sr,
         "plan_stopped_headless_runtime_reconciliation",
-        lambda *_args: type("Plan", (), {"pending": False})(),
+        lambda *_args: sr.StoppedHeadlessRuntimePlan(),
     )
-    monkeypatch.setattr(sr, "reconcile_stopped_headless_runtime", lambda *_args: False)
+    monkeypatch.setattr(
+        sr, "reconcile_stopped_headless_runtime", lambda *_args: sr.StoppedHeadlessRuntimePlan()
+    )
     runtime_spec.stamp_store().private.ensure_directory()  # the private config chain comes first
     pdk_root = config_dir() / "pdk" / "nangate45-test"  # where the real cache lives
     pdk_root.mkdir(parents=True)
@@ -366,11 +368,7 @@ class TestFullInitRerun:
         [
             ("reconciled", 0, "reconciled stopped Sandbox resources from their prior issuance"),
             ("apply-fails", 2, "could not reconcile the Sandbox: container became active"),
-            (
-                "inspect-fails",
-                2,
-                "could not reconcile the Sandbox: run `booley session refresh` on the host",
-            ),
+            ("inspect-fails", 2, "could not reconcile the Sandbox: it was not modified"),
         ],
     )
     def test_sandbox_runtime_reconciliation(
@@ -384,13 +382,13 @@ class TestFullInitRerun:
     ) -> None:
         def inspect(*_args: object) -> SimpleNamespace:
             if row == "inspect-fails":
-                raise sr.SessionError("run `booley session refresh` on the host")
-            return SimpleNamespace(pending=True)
+                raise sr.SessionError("it was not modified")
+            return sr.StoppedHeadlessRuntimePlan(container_name="stopped")
 
-        def reconcile(*_args: object) -> bool:
+        def reconcile(*_args: object) -> sr.StoppedHeadlessRuntimePlan:
             if row == "apply-fails":
                 raise sr.SessionError("container became active")
-            return True
+            return sr.StoppedHeadlessRuntimePlan(container_name="stopped")
 
         monkeypatch.setattr(sr, "plan_stopped_headless_runtime_reconciliation", inspect)
         monkeypatch.setattr(sr, "reconcile_stopped_headless_runtime", reconcile)
