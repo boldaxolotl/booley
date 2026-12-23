@@ -19,7 +19,7 @@ from booley.harness import bootstrap, doctor, doctor_deep, sandbox, sandbox_stop
 from booley.harness.setup import readiness
 from booley.runtime import host_docker, platform_paths
 from booley.runtime.images import _capacity, build_execution, image_lifecycle, project_image
-from booley.runtime.session import _session_ops, inspection
+from booley.runtime.session import _session_ops, inspection, sandbox_payload
 
 
 def _record_run_docker(
@@ -95,6 +95,7 @@ BOUNDED_CAPTURE_MODULES = (
     image_lifecycle,
     inspection,
     project_image,
+    sandbox_payload,
 )
 
 

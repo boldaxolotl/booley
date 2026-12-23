@@ -1,4 +1,4 @@
-"""Doctor's network probes of a ``proxy`` Sandbox's egress (#5939).
+"""Network probes of a ``proxy`` Sandbox's egress, and their grading (#5939).
 
 The proxy must accept a connection, and direct connects to public addresses
 must not get through. Every probe runs in its own daemon thread against one
@@ -6,16 +6,28 @@ deadline, so Doctor waits at most ``PROBE_BUDGET_S`` however the network or the
 resolver behaves. A lookup the resolver never ends cannot be cancelled, so a
 thread still running at the deadline is abandoned (it never delays exit, and
 the proxy thread makes no connect after the deadline).
+
+:func:`inspect_sandbox_egress` returns a :class:`DiagnosticReport` that grades the
+declared egress mode and, for a ``proxy`` Sandbox, these probes; Doctor renders it.
+Permitted effects: reads the process environment and the Sandbox's egress mode,
+and opens the probe connections. It never changes a setting.
 """
 
 from __future__ import annotations
 
 import errno
+import os
 import socket
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from urllib.parse import SplitResult, urlsplit
+
+from booley.audit.diagnostic_results import DiagnosticReport, Findings
+from booley.runtime import host_docker, runtime_context
+
+__all__ = ["inspect_sandbox_egress"]
 
 PROBE_BUDGET_S = 3.5
 # Linux resends the first SYN after 1 s, so one lost SYN still connects.
@@ -137,3 +149,94 @@ def probe_egress(proxy: tuple[str, int] | None) -> EgressProbes:
     )
     error = done.get("proxy", _TIMED_OUT) if proxy is not None else None
     return EgressProbes(error if isinstance(error, str) else None, direct)
+
+
+_DEFAULT_PROXY_PORTS = {"": 80, "http": 80, "https": 443}
+
+
+def inspect_sandbox_egress() -> DiagnosticReport:
+    """Report the declared Sandbox egress mode and probe a `proxy` Sandbox's egress.
+
+    Outside a Booley-marked Sandbox Booley forces no egress setting, so the
+    report is empty.
+    """
+    findings = Findings()
+    if os.environ.get("BOOLEY_CONTAINER") != "1":
+        return findings.report()
+    try:
+        mode = runtime_context.egress_mode()
+    except runtime_context.EgressModeError as exc:
+        findings.fail(
+            str(exc),
+            "set BOOLEY_EGRESS to `proxy` or `unproxied` in the Sandbox spec's containerEnv, then rebuild the Sandbox",
+        )
+        return findings.report()
+    if mode == "unproxied":
+        findings.warn(
+            "Unproxied Sandbox (BOOLEY_EGRESS=unproxied): Booley does not force its "
+            "egress proxy, so egress is not mediated by Booley",
+            check_id="sandbox.unproxied",
+        )
+        return findings.report()
+    _grade_probes(_effective_proxy_url(), findings)
+    return findings.report()
+
+
+def _effective_proxy_url() -> str:
+    """The first proxy variable set, else Booley's own.
+
+    Doctor runs after the entry point forced the proxy variables, so the first
+    one set is Booley's unless one was delivered."""
+    proxy_urls = (
+        os.environ.get(var) for var in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy")
+    )
+    return next((url for url in proxy_urls if url), host_docker.PROXY_URL)
+
+
+def _proxy_port(parts: SplitResult) -> int | None:
+    """The port the proxy URL names, else its scheme's default; None when neither is valid."""
+    try:
+        port = parts.port
+    except ValueError:
+        return None
+    return port if port is not None else _DEFAULT_PROXY_PORTS.get(parts.scheme)
+
+
+def _grade_probes(proxy_url: str, findings: Findings) -> None:
+    """FAIL a `proxy` Sandbox whose proxy does not answer or whose direct egress is open.
+
+    The FAIL rows are not waivable: Doctor's waivers reach only WARN rows."""
+    # A scheme-less value such as `corp:3128` parses with no hostname unless
+    # given the netloc marker.
+    parts = urlsplit(proxy_url if "//" in proxy_url else f"//{proxy_url}")
+    host = parts.hostname or host_docker.PROXY_HOST
+    port = _proxy_port(parts)
+    failed = port is None
+    if port is None:
+        findings.fail(
+            f"proxy URL for host {host} names no valid port; agent and model-service calls cannot leave this Sandbox",
+            "set a port in the proxy URL that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv",
+            check_id="sandbox.egress-proxy",
+        )
+    result = probe_egress(None if port is None else (host, port))
+    target = label(host, port or 0)
+    if result.proxy_error is not None:
+        failed = True
+        findings.fail(
+            f"egress proxy {target} {result.proxy_error}; agent and model-service calls cannot leave this Sandbox",
+            "start the proxy that HTTPS_PROXY or HTTP_PROXY names in the Sandbox spec's containerEnv (for a Booley-issued Sandbox, run `booley bootstrap` on the host), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied in a hand-written spec's containerEnv",
+            check_id="sandbox.egress-proxy",
+        )
+    seen = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct if probe.open)
+    if seen:
+        failed = True
+        findings.fail(
+            f"direct egress is open, bypassing the egress proxy ({seen})",
+            "restore the Sandbox's block on direct egress (Booley's internal network, or the spec's own rules), or declare an Unproxied Sandbox with BOOLEY_EGRESS=unproxied, which Doctor reports as the waivable WARN `sandbox.unproxied`",
+            check_id="sandbox.direct-egress",
+        )
+    if not failed:
+        tried = ", ".join(f"{probe.label}: {probe.observed}" for probe in result.direct)
+        findings.pass_(
+            f"egress proxy {target} accepts connections; direct connects blocked ({tried})"
+        )

@@ -312,6 +312,10 @@ DIRECTION_RULES = (
             exact("booley.flows.runtime_reality"),
             exact("booley.flows.fpga.vivado_startup"),
             exact("booley.runtime.sandbox_resources"),
+            exact("booley.runtime.session.sandbox_payload"),
+            exact("booley.harness.sandbox_git_identity"),
+            exact("booley.harness.egress_probes"),
+            exact("booley.harness.web_isolation"),
         ),
         (
             exact("booley.harness.doctor"),
