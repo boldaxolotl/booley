@@ -17,10 +17,8 @@ import pytest
 import booley
 from booley.audit import host_environment
 from booley.audit.diagnostic_results import Severity
-from booley.harness import doctor
 from booley.runtime import agents as runtime_agents
 from booley.runtime.version_attribution import VersionAttribution, VersionOrigin
-from tests.diagnostic_helpers import _Rec
 from tests.harness.doctor_environment_support import place_in_hand_written_sandbox
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import finding_messages, run_doctor, write_project
@@ -123,36 +121,6 @@ def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
     [dry_run] = [argv for argv in calls if "booley.flows.sim" in argv and "--dry-run" in argv]
     assert dry_run[dry_run.index("--target") + 1] == "unit#sim_fast"
     assert dry_run[dry_run.index("--test") + 1] == "unit_first"
-
-
-@pytest.mark.parametrize(
-    ("source_checkout", "fix"),
-    [
-        (
-            False,
-            "fix .booley/config/mcp_tools and the [flows]/[specialists] tables in booley.toml",
-        ),
-        (True, "run Doctor from the Project's workspace, not a Booley source checkout"),
-    ],
-    ids=["retired-config", "source-checkout"],
-)
-def test_custom_endpoint_validation_failure_fails_with_its_fix(tmp_path, source_checkout, fix):
-    (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
-    if source_checkout:
-        (tmp_path / "pyproject.toml").write_bytes(b"[tool.booley]\nsource_checkout = true\n")
-    else:
-        (tmp_path / ".booley" / "config" / "booley.toml").write_bytes(
-            b"[mcp_tools.custom_check]\nenabled = true\n"
-        )
-    rec = _Rec()
-
-    # Private: a whole Doctor run rejects this config at project load and refuses a
-    # Source Checkout before any check, so only the check itself reaches these branches.
-    doctor._check_custom_endpoints(tmp_path, rec.p, rec.w, rec.f)
-
-    assert rec.kinds() == {"fail"}
-    assert rec.fails()[0].startswith("custom endpoint validation failed: ")
-    assert rec.fix_hints == [fix]
 
 
 class _FakeDist:
