@@ -59,3 +59,46 @@ def test_trace_info_decoder_names_signals_in_full_and_refuses_a_cut_listing() ->
         decode_trace_info(_listing(time_unit=None, signal_count=3))
     with pytest.raises(BoundaryError, match="update the engine"):
         decode_trace_info(_listing())
+
+
+def test_list_metadata_display_scope_falls_back_to_roots_then_a_placeholder() -> None:
+    def decode(prefix: str, roots: list[str]):
+        return decode_list_metadata(
+            json.dumps(
+                {
+                    "data": {
+                        "scope_prefix": prefix,
+                        "root_scopes": roots,
+                        "signal_count": 1,
+                        "total_ticks": 1,
+                    }
+                }
+            )
+        )
+
+    assert decode("", ["tb", "u"]).display_scope == "tb, u"
+    assert decode("", []).display_scope == "<top-level signals>"
+    assert decode("", ["tb"]).contains_scope(" ") is False
+    assert decode("tb.uart", []).contains_scope("tb.") is True
+
+
+@pytest.mark.parametrize(
+    ("data", "message"),
+    [
+        (
+            {"root_scopes": [], "signal_count": 1, "total_ticks": 1},
+            "scope_prefix must be a string",
+        ),
+        (
+            {"scope_prefix": "", "root_scopes": "tb", "signal_count": 1, "total_ticks": 1},
+            "root_scopes must be a string list",
+        ),
+        (
+            {"scope_prefix": "", "root_scopes": [], "signal_count": -1, "total_ticks": 1},
+            "signal_count must be non-negative",
+        ),
+    ],
+)
+def test_list_metadata_decoder_rejects_malformed_fields(data: dict, message: str) -> None:
+    with pytest.raises(BoundaryError, match=message):
+        decode_list_metadata(json.dumps({"data": data}))
