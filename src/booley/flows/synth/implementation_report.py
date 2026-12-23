@@ -162,7 +162,10 @@ def synth_baseline_payload(
 
 
 def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetrics:
-    """Reconstruct :class:`SynthMetrics` from a validated persisted baseline payload."""
+    """Reconstruct :class:`SynthMetrics` from a validated persisted baseline payload.
+
+    Raises :class:`ValueError` for a payload that cannot be judged again.
+    """
     from .flow import SynthMetrics
 
     data = validate_implementation_baseline(payload, expected_flow="synth")
@@ -203,7 +206,7 @@ def synth_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> SynthMetr
         recipe_fingerprint=str(recipe["fingerprint"]),
         recipe_snapshot=dict(recipe["snapshot"]),
         run_evidence=dict(prov["producer"]) if prov.get("producer") else {},
-        failure_output=st["diagnostic_excerpt"] or "",
+        failure_output=st.get("diagnostic_excerpt") or "",
         structural_findings=findings,
         synth_waivers=waivers,
     )

@@ -554,6 +554,16 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
+def test_synth_baseline_payload_without_a_diagnostic_excerpt_is_restored() -> None:
+    payload = synth_impl_report.synth_baseline_payload(
+        _sample_synth_metrics(SynthMode.PHYSICAL), fatal_timing=False, invocation_run_id="run-base"
+    )
+    raw = json.loads(json.dumps(payload, allow_nan=False))
+    del raw["status"]["diagnostic_excerpt"]
+
+    assert synth_impl_report.synth_metrics_from_baseline_payload(raw).failure_output == ""
+
+
 def test_mcp_projection_omits_the_stored_judgement() -> None:
     metrics = replace(_sample_synth_metrics(SynthMode.PHYSICAL), **_UNWAIVED)
     report = build_synth_implementation_report(_context(), metrics, metrics, fatal_timing=False)
