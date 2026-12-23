@@ -1168,9 +1168,13 @@ function boot() {
   function findValue(direction) {
     const text = findInputEl.value.trim(), row = isReady() ? allRows(committed.sel).find((r) => r.name === findRow) : null;
     if (!text || !row) return;
+    // A row edit still loading answers the old selection, which seekRow would drop without a word.
+    if (committed.seq !== selSeq) { showFindMsg('The view is still updating; try again in a moment.'); return; }
     showFindMsg('');
+    // The answer shows only while the bar still names this row: a delayed refusal must not land on another row's search.
+    const refused = (msg) => { if (findRow === row.name) showFindMsg(msg); };
     // A bare x or z is not a B-Wave literal; 'hx and 'hz match any value with an X or Z bit.
-    seekRow(row, direction, /^[xz]$/i.test(text) ? `'h${text}` : text, `${direction} occurrence of ${text} on "${row.name}"`, showFindMsg);
+    seekRow(row, direction, /^[xz]$/i.test(text) ? `'h${text}` : text, `${direction} occurrence of ${text} on "${row.name}"`, refused);
   }
   findEl.addEventListener('keydown', (e) => {
     e.stopPropagation();

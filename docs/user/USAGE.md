@@ -291,12 +291,12 @@ Inside the Waveform Viewer:
   `,` for its previous one, or right-click and choose **Next edge** or
   **Previous edge**. The Cursor moves from where it is (or from the window's
   edge when none is placed), and the view pans when the change is off screen.
-- **Find a value:** select one row, right-click and choose **Find value…**,
-  then type a Verilog value such as `'hFF` or `8'd255`, or `x` or `z` for any
-  value with an X or Z bit. A bare number is read as decimal. `Enter` finds the
-  next occurrence and `Shift`+`Enter` the previous one, moving the Cursor and
-  panning as a jump does; `Escape` closes the bar. A value B-Wave cannot read
-  shows its reason beside the box.
+- **Find a value:** select one row, right-click and choose **Find value…** to
+  open a find box, then type a Verilog value such as `'hFF` or `8'd255`, or `x`
+  or `z` for any value with an X or Z bit. A bare number is read as decimal.
+  `Enter` finds the next occurrence and `Shift`+`Enter` the previous one,
+  moving the Cursor and panning as a jump does; `Escape` closes the box. A
+  value that cannot be read is explained next to the box.
 - **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
   `M2`, and so on. Drag a marker's flag above the waves to move it, or
   right-click the flag and choose **Remove Marker**. With the cursor placed,

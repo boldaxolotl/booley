@@ -2252,6 +2252,40 @@ def test_find_bar_reports_an_invalid_or_absent_value_and_keeps_keys_to_itself(wo
     assert [q["ticks"] for q in _requests(out, "/api/waveform/window")] == [["40:60"]]
 
 
+def test_find_bar_drops_a_stale_refusal_and_asks_to_wait_for_a_row_edit(world, tmp_path):
+    refused = _ok({"error": "B-Wave refused the jump: ERROR: invalid"}, status=400, held=True)
+    scenario = _jump_view(
+        world,
+        [refused, _jump_answer(50)],
+        [
+            {"contextRow": 1},
+            {"clickButton": "wave-row-find"},
+            {"findType": "'hG"},
+            {"findKey": {"key": "Enter"}},  # 4: the refusal is held
+            {"contextRow": 0},
+            {"clickButton": "wave-row-find"},  # 6: the bar moves to tb.a
+            {"release": _JUMP_PATH},  # 7: the refusal is for tb.b
+            {"contextRow": 1},
+            {"holdNext": "/api/waveform/window"},
+            {"clickButton": "wave-row-remove"},  # 10: the replacement window is held
+            {"findType": "1"},
+            {"findKey": {"key": "Enter"}},  # 12: asks to wait
+            {"release": "/api/waveform/window"},
+            {"findKey": {"key": "Enter"}},  # 14: searches
+            {"advance": 1000},
+        ],
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find-stale")
+
+    views = out["views"]
+    assert views[4]["find"]["messageHidden"] is True
+    assert views[7]["find"]["row"] == "tb.a" and views[7]["find"]["messageHidden"] is True
+    assert "still updating" in views[12]["find"]["message"]
+    assert [q["row"] for q in _requests(out, _JUMP_PATH)] == [["tb.b%h"], ["tb.a%h"]]
+    assert views[14]["find"]["messageHidden"] is True
+
+
 def test_jump_without_a_change_or_one_picked_row_says_so_and_changes_nothing(world, tmp_path):
     held = "/api/waveform/jump"
     scenario = _jump_view(
