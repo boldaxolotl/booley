@@ -43,7 +43,6 @@ def riscv_probe_specs() -> tuple[ContainerProbe, ...]:
         ContainerProbe("riscv64-unknown-elf-gcc", ("riscv64-unknown-elf-gcc", "--version")),
         ContainerProbe("srec_cat (srecord)", ("sh", "-c", "command -v srec_cat")),
         ContainerProbe("spike (riscv-isa-sim)", ("sh", "-c", "command -v spike")),
-        ContainerProbe("pdftotext (poppler-utils)", ("pdftotext", "-v")),
         ContainerProbe("RISC-V offline specs complete at $BOOLEY_RISCV_DOCS", documents),
     )
 

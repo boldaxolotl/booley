@@ -41,6 +41,8 @@ required_commands = [
   "verible-verilog-format",
   "verible-verilog-lint",
   "chrome-headless-shell",
+  "pdftotext",
+  "pdftoppm",
 ]
 required_paths = [
   "/etc/claude-code/managed-settings.json",
@@ -246,6 +248,38 @@ test -e "$(cocotb-config --lib-name-path vpi icarus)"
 '''
 
 [[common.probe]]
+name = "PDF text extraction and page rendering"
+command = '''
+pdftotext -v
+pdftoppm -v
+work="$(mktemp -d)"
+trap 'rm -rf "$work"' EXIT
+{
+  cat <<'PDF'
+%PDF-1.4
+1 0 obj<</Type/Catalog/Pages 2 0 R>>
+endobj
+2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>
+endobj
+3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 100]/Contents 4 0 R/Resources<</Font<</F1 5 0 R>>>>>>
+endobj
+4 0 obj<</Length 46>>stream
+BT /F1 24 Tf 20 50 Td (Booley PDF probe) Tj ET
+endstream
+endobj
+5 0 obj<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>
+endobj
+PDF
+  printf 'xref\n0 6\n0000000000 65535 f \n'
+  printf '%010d 00000 n \n' 9 53 103 214 306
+  printf 'trailer<</Size 6/Root 1 0 R>>\nstartxref\n368\n%%%%EOF\n'
+} > "$work/sample.pdf"
+pdftotext "$work/sample.pdf" - | grep -Fx 'Booley PDF probe'
+pdftoppm -png "$work/sample.pdf" "$work/page"
+test -s "$work/page-1.png"
+'''
+
+[[common.probe]]
 name = "agent client offline diagnostics"
 timeout_seconds = 120
 command = '''
@@ -368,7 +402,6 @@ PY
 [riscv]
 required_commands = [
   "dtc",
-  "pdftotext",
   "srec_cat",
   "spike",
   "spike-dasm",

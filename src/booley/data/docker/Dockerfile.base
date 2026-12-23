@@ -226,11 +226,12 @@ RUN printf 'Acquire::Check-Date "false";\n' > /etc/apt/apt.conf.d/99-tolerate-cl
 # the audited runtime closure for OpenROAD (its directly NEEDED X11/xcb/dbus/
 # fontconfig/xkbcommon libraries; OR-Tools/Qt5/OpenGL/yaml-cpp/pixman are
 # statically linked), Yosys, Icarus, Python, Booley, and host-provisioned
-# Vivado (libpixman-1-0, libudev1, locales).
+# Vivado (libpixman-1-0, libudev1, locales). poppler-utils lets agents read PDFs:
+# pdftotext extracts text, and Claude Code renders pages with pdftoppm.
 RUN echo ">>> Installing minimal runtime dependencies and Python 3.14..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         build-essential ca-certificates ccache curl file g++ gcc git gnu-coreutils jq locales make \
-        ripgrep time unzip xz-utils zlib1g-dev \
+        poppler-utils ripgrep time unzip xz-utils zlib1g-dev \
         libbz2-1.0 libffi8 libgomp1 liblz4-dev libpixman-1-0 libpython3.14 \
         libreadline8t64 libtcl8.6 libudev1 tcl tcllib zlib1g \
         libdbus-1-3 libfontconfig1 libice6 libsm6 libx11-6 libx11-xcb1 \
