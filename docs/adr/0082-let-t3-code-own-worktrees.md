@@ -21,11 +21,16 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
   any linked worktree of the Project's repository, and keeps T3's branch
   names. Booley's managed T3 policy locks T3's worktree directory to
   `t3-worktrees/` in the Main Booley Directory.
-- **Booley prepares each new worktree.** The managed T3 script runs `booley
-  worktree prepare` before the thread starts (failure blocks launch). Outside a
-  Project it is a no-op; it refuses a Booley Directory outside the checkout.
-  Otherwise it creates the worktree's Booley Directory (nothing when Git tracks
-  it in the Project repository, otherwise a Snapshot) and runs `post-setup`.
+- **Booley prepares the worktrees a person starts and reports the others.** T3
+  runs the managed script, `booley worktree prepare`, before the thread starts
+  (failure blocks launch), but only for a worktree a person starts: it skips
+  one an agent starts below Full access, and the managed policy keeps every
+  thread below it. When a call targets an unprepared linked worktree,
+  `booley_status` and every other Booley MCP tool tell the agent to run the
+  command, and the call runs as usual. Outside a Project the command is a
+  no-op; it refuses a Booley Directory outside the checkout. Otherwise it
+  creates the worktree's Booley Directory (nothing when Git tracks it in the
+  Project repository, otherwise a Snapshot) and runs `post-setup`.
 - **Routing.** MCP tool calls without `work_dir` target the caller's linked
   worktree when present, else the server cwd; explicit `work_dir` wins.
   Project-defined endpoints without `work_dir` are refused for routed callers.
@@ -70,8 +75,8 @@ Git checkouts generically during core scanning.
   and T3 deletes worktrees without Booley's checks.
 - **Share one Booley Directory across worktrees.** Config edits could not be
   tested in one worktree alone.
-- **Prepare lazily on first routed call.** Adds a prepared marker and delays
-  setup cost to the first MCP tool call.
+- **Prepare lazily on first routed call.** Delays setup cost to the first MCP
+  tool call.
 - **Route Codex via a cwd header or session-start hook.** Codex shares one MCP
   connection across threads; a session-start hook keeps retired machinery for a
   rare first-call case.
