@@ -1737,33 +1737,37 @@ _CUSTOM_FLOW = (
 )
 
 
-@pytest.mark.parametrize("row", ["custom-and-specialist", "none", "builtin-only"])
-def test_disabled_endpoints_note(row, tmp_path, monkeypatch):
-    """One NOTE names disabled Specialists and custom Flows, never a built-in Flow."""
+def test_endpoint_rows_follow_the_project_repository_rows(tmp_path, monkeypatch, capsys):
+    """A whole run validates the custom endpoints, then names the disabled ones.
+
+    A leftover ``criteria.toml`` gets no endpoint row.
+    """
     forbid_builtin_source_parsing(monkeypatch)
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
-    disabled = {
-        "custom-and-specialist": ("flows.custom_flow", "flows.lint", "specialists.reviewer"),
-        "builtin-only": ("flows.lint",),
-    }.get(row, ())
-    for name in disabled:
-        if name == "flows.lint":  # the fixture Project already declares this table
-            _edit_booley_toml(booley_dir, "[flows.lint]\n", "[flows.lint]\nenabled = false\n")
-        else:
-            toml = booley_dir / "config" / "booley.toml"
-            toml.write_bytes(toml.read_bytes() + f"\n[{name}]\nenabled = false\n".encode())
-    if row == "custom-and-specialist":
-        (booley_dir / "config" / "mcp_tools").mkdir()
-        (booley_dir / "config" / "mcp_tools" / "custom_flow.py").write_text(
-            _CUSTOM_FLOW, encoding="utf-8"
-        )
+    toml = booley_dir / "config" / "booley.toml"
+    toml.write_bytes(
+        toml.read_bytes()
+        + b"\n[flows.custom_flow]\nenabled = false\n[specialists.reviewer]\nenabled = false\n"
+    )
+    custom = booley_dir / "config" / "mcp_tools"
+    custom.mkdir()
+    (custom / "custom_flow.py").write_text(_CUSTOM_FLOW, encoding="utf-8")
+    (custom / "broken.py").write_bytes(b"class Invalid(:\n")
+    (booley_dir / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "x"\n')
 
     result = run_doctor(tmp_path)
 
-    notes = [m for m in finding_messages(result, Severity.NOTE) if "MCP endpoints disabled" in m]
-    expected = ["MCP endpoints disabled in booley.toml: custom_flow, reviewer"]
-    assert notes == (expected if row == "custom-and-specialist" else [])
+    lines = [line.strip() for line in colors.strip_ansi(capsys.readouterr().out).splitlines()]
+    end = next(i for i, line in enumerate(lines) if "worker backend" in line)
+    assert lines[end - 4 : end] == [
+        "✓  no Booley scaffolding files tracked in the repo",
+        "!  custom endpoint broken.py skipped: Python syntax error on line 1: invalid syntax  "
+        "project.custom-endpoint-skipped:broken.py",
+        "→ fix the syntax error",
+        "·  MCP endpoints disabled in booley.toml: custom_flow, reviewer",
+    ]
+    assert result.exit_code == 0
 
 
 def _selftest_run(tmp_path, monkeypatch, capsys, exit_by_kind, *, inside=False, stderr=""):
@@ -2709,32 +2713,6 @@ def test_doctor_renders_each_project_policy_migration(tmp_path, monkeypatch, cap
     assert "config.toml" in output
 
 
-def test_project_checks_run_custom_endpoint_checks_and_no_criteria_check(tmp_path, monkeypatch):
-    from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
-
-    isolate_git(tmp_path, monkeypatch)
-    init_repo(tmp_path)
-    project = tmp_path / ".booley"
-    (project / "config" / "mcp_tools").mkdir(parents=True)
-    (project / "config" / "booley.toml").write_bytes(b"[stealth]\nenabled = false\n")
-    (project / "criteria.toml").write_bytes(b'[lint_clean]\ndescription = "x"\n')
-    commit_all(tmp_path)
-    (project / "config" / "mcp_tools" / "lint.py").write_bytes(
-        b"class Lint(McpTool):\n    name = 'lint'\n    description = 'x'\n"
-    )
-    for name in ("_check_disabled_endpoints", "_check_agent_backend_health"):
-        monkeypatch.setattr(doctor, name, lambda *args, **kwargs: None)
-    reporter = doctor_shared.Reporter.create()
-    doctor._run_project_checks(doctor.ProjectAudit(tmp_path, project, {}, None), reporter)
-    findings = reporter.findings or []
-    assert [f for f in findings if f.severity == "fail"] == []
-    skipped = [f for f in findings if f.severity == "warn"]
-    assert [(f.check_id, f.subject) for f in skipped] == [
-        ("project.custom-endpoint-skipped", "lint.py")
-    ]
-    assert not any(re.search(r"(?i)criteri", f"{f.message} {f.fix}") for f in findings)
-
-
 def test_missing_pinned_credential_fails_even_without_cli(tmp_path, monkeypatch):
     from booley.runtime import auth_token
 
@@ -2981,22 +2959,6 @@ _LINT_ROWS = [
     "  ✓  lint dry-run [lint_fast] passed",
 ]
 _LINT_VERBOSE_EXCERPT = ["      lint: ok line one", "      … (2 more line(s); see the report dir)"]
-
-
-def test_invalid_endpoint_config_is_left_to_the_endpoint_check(tmp_path):
-    """A disabled name no endpoint carries makes the registry raise: stay silent, never crash."""
-    # An invalid Project never reaches this check in a run, so the guard needs a direct call.
-    notes: list[str] = []
-    audit = doctor.ProjectAudit(
-        project_root=tmp_path,
-        booley_dir=tmp_path / ".booley",
-        booley_toml={"specialists": {"typo": {"enabled": False}}},
-        first_target="",
-    )
-
-    doctor._check_disabled_endpoints(audit, notes.append)
-
-    assert notes == []
 
 
 @pytest.mark.parametrize(
