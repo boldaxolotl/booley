@@ -249,7 +249,7 @@ do not need these files.
 
 | Skill | Use it when | Result |
 |-------|-------------|--------|
-| `/booley-setup` | Set up an initialized Project; start on the host | `SETUP-PLAN.md`; configured Project; Doctor audit |
+| `/booley-setup` | Set up an initialized Project; run it on the host | `SETUP-PLAN.md`; configured Project; Doctor audit |
 | `/booley-heal` | Doctor or Flow health has drifted | Repair safe findings; verify Doctor |
 | `/booley-feedback` | Report bugs, friction, praise, or ideas | Draft sanitized GitHub issue for manual submission |
 

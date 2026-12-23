@@ -73,12 +73,10 @@ After you [install Booley](#installation):
 
 1. Run `booley init` in your RTL repository to make it a Booley Project.
 2. Run `/booley-setup` in your Claude Code or Codex chat. It plans the setup
-   with you.
-3. Run `booley session up`. It starts the Sandbox and prints a pairing link.
-   Open it in your browser: Booley UI shows your Project. Run `/booley-setup`
-   again in a thread on the main checkout to finish.
-4. Commit what setup wrote. Then start a thread in a new worktree and give the
-   agent its first task.
+   with you, gives you a link to sign in to your agent in Booley UI, and
+   finishes the setup.
+3. Commit what setup wrote. Then start a thread on a new worktree in Booley UI
+   and give the agent its first task.
 
 The [Setup guide](https://booley.dev/docs/setup/) has every step.
 

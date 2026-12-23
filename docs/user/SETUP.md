@@ -1,381 +1,76 @@
 # Setup
 
-This guide connects Booley to a specific RTL project. Before you start, finish
-[Install](INSTALL.md), including Host Bootstrap, and sign in to your Claude Code
-or Codex CLI on the host.
+To run Flows (simulation, lint, synthesis, and so on), Booley needs to know
+facts about your project: its source files, top modules, tests, and EDA tools.
+It reads them from configuration files in your repository:
+[`.core` files](TARGETS.md), [`tests.toml`](TESTS.md), `booley.toml`, and a few
+others. The [Configuration reference](CONFIG.md) has the details.
 
-Setup has two parts:
+Setup is filling in those files for your project and testing the result. You can
+do it yourself, but the work is mostly mechanical, so we suggest using the
+`booley-setup` agent skill, as this guide does.
 
-1. **Project Initialization** (`booley init`) makes your codebase a Booley
-   Project. You run it in a host terminal; no agent is involved.
-2. The **`booley-setup` skill** completes design-aware Project Setup. Your
-   Claude Code or Codex agent runs it: it starts in your chat on the host and
-   finishes in Booley UI. Host Bootstrap already installed it.
+To try Booley without setting up a project, use the
+[PicoRV32 demo](https://github.com/boldaxolotl/booley-prj-picorv32#readme).
 
-The skill has one mode for each starting point:
+## Before you start
 
-- **A new IP, from scratch** (`/booley-setup new`). The easy path: every
-  Flow is green by construction with the built-in Booley Flows. The skill
-  asks the design choices, writes a working starter project, and drives it
-  to a clean `booley doctor`, Booley's built-in health check (see
-  [greenfield mode](#a-new-ip-greenfield-mode)).
-- **An existing RTL project, a port** (`/booley-setup`). The harder path:
-  the skill checks which Flows Booley can run on your design, then writes
-  the config (a `.core` is usually a mechanical restatement of the
-  filelists you already have). See [Ports](#ports) for open-source IPs
-  that have gone through this path.
+- [Install Booley](INSTALL.md) and sign in to Claude Code or Codex on your
+  machine.
+- Commit your changes. For a new IP, create an empty Git repository.
+- Booley uses your Claude or ChatGPT subscription. To pay with an API key
+  instead, [set that up first](CONFIG.md#pinning-what-bills-agent-auth).
 
-[Project files](#project-files) lists the files setup writes and where each
-is documented, and [Projects on this machine](#projects-on-this-machine--host)
-covers listing and forgetting Projects.
+## 1. Initialize the project
 
-## Ports
-
-Booley has been set up end to end on these open-source designs, using their
-upstream RTL and testbenches with no source restructuring and almost no
-testbench edits:
-
-| Design | What it is | Upstream build | Public Booley project |
-|---|---|---|---|
-| [PicoRV32](https://github.com/YosysHQ/picorv32) | Small RV32 CPU core | Makefile | [booley-prj-picorv32](https://github.com/boldaxolotl/booley-prj-picorv32) |
-| [Caliptra](https://github.com/chipsalliance/caliptra-rtl) | Hardware root of trust: SoC with a RISC-V core and firmware | Verilator testbench and firmware scripts | [booley-prj-caliptra](https://github.com/boldaxolotl/booley-prj-caliptra) |
-| [Ibex](https://github.com/lowRISC/ibex) | RV32 CPU core | FuseSoC | — |
-| [biRISC-V](https://github.com/ultraembedded/biriscv) | Dual-issue RV32 CPU core | Makefiles | — |
-| [OpenC910](https://github.com/XUANTIE-RV/openc910) | Out-of-order RV64GC core, 415 K LOC | Vendor test runner | — |
-| [verilog-pcie](https://github.com/alexforencich/verilog-pcie) | PCIe interface IP | cocotb under pytest | — |
-| [taxi](https://github.com/fpganinja/taxi) | 10G Ethernet MAC | cocotb under pytest | — |
-
-**Use the public projects as references.** Each one publishes the `.booley/`
-and `.core` files that setup produced. When you set up your own design,
-compare your [`booley.toml`](CONFIG.md), [`.core` files](TARGETS.md), and
-[`tests.toml`](TESTS.md) with theirs. PicoRV32 is the small one; Caliptra shows
-a large SoC with firmware tests.
-
-The upstream build systems have nothing in common, which is the useful part:
-the real requirement is just RTL that some EDA tool can already build. If your
-project clears that bar, the [`booley-setup`](#the-booley-setup-skill) skill can
-adapt it.
-
-## Initialize the Project · host
-
-**For an existing project, commit or stash your changes first** (a fresh clone
-is best).
-
-<details markdown>
-<summary>On Windows</summary>
-
-If the checkout has CRLF line endings, which is common with Git for Windows,
-the Linux container sees every file as modified. Init converts them to LF and
-turns off Git's line-ending conversion for the repository
-(`core.autocrlf=false`, `core.eol=lf`); it refuses to convert on a dirty tree
-or on files with custom Git filters, and prints the Git commands to run. Don't
-use `git checkout -- .` instead: it keeps the CRLF endings. See
-[Windows support](INSTALL.md#windows-support).
-
-</details>
-
-The command is the same for both paths:
+In a terminal on your machine:
 
 ```bash
-cd your-rtl-project            # an existing project, or an empty repo for a new IP
+cd your-rtl-project
 booley init
 ```
 
-For a new IP, start from an empty repo (`mkdir my_ip && cd my_ip && git init`).
-When init finds no RTL, its closing advice points you at `/booley-setup new`.
+This creates `.booley/`, the folder for Booley's settings, and prepares the
+image for the **Sandbox**, the Docker container your agent and EDA tools run in.
+On Windows, it also converts CRLF line endings to LF.
 
-Every Agent CLI bills your subscription unless you choose its API key; see
-[Sign-in and billing](#sign-in-and-billing).
+## 2. Run the setup skill
 
-`booley init` is safe to re-run. It creates `.booley/` with starter config
-files and prepares the Project's Sandbox Image, the Docker image your agent
-and EDA tools run in, built on top of Booley's base image. It never
-overwrites a hand-edited `.booley/common/docker/{Dockerfile,requirements.txt}`
-(one missing its `# AUTO-GENERATED` header or carrying `# booley:keep`).
-
-`booley init --check-only` reports what init would change and changes nothing.
-It exits 0 when everything is current, 1 when work is pending or a required
-`api_key` CLI has no key, and 2 when the check cannot finish or the
-environment is invalid. A required Agent CLI is one a `[models]` entry runs a
-Specialist on; any other `api_key` CLI without a key gets a warning only.
-`subscription` sign-in is checked inside the Sandbox, not on the host.
-
-### Sign-in and billing
-
-The Developer Agent runs on an Agent CLI, Claude Code or Codex, and Booley
-bills it through a **subscription** or an **API key**. A missing `auth` bills
-the subscription, and an exported API key is ignored. `booley init --auth
-api-key` records the API key as the payer in `.booley/config/booley.toml`:
-
-```toml
-[agent]
-auth = "api_key"
-```
-
-Re-running init keeps an explicit value; to change it later, edit the `[agent]`
-table.
-
-A Project can bill each CLI differently. All values and Doctor grading rules
-are in [CONFIG.md](CONFIG.md#pinning-what-bills-agent-auth).
-
-To see which login each Agent CLI the Sandbox offers would use, run
-`booley auth --status` in a container terminal inside the Sandbox (or from a
-host shell: `booley session enter -- booley auth --status`); add `--cli <name>`
-to see one. On the host, `booley auth --status` checks `api_key` CLIs and
-defers `subscription` CLIs to the Sandbox.
-
-Where each credential comes from:
-
-| Agent CLI | Subscription | API key |
-|---|---|---|
-| `claude` | Claude Pro/Max/Team/Enterprise (sign in inside the Sandbox via **Sign in to Claude** in Booley UI) | `ANTHROPIC_API_KEY` |
-| `codex` | ChatGPT subscription (sign in inside the Sandbox via **Sign in to Codex** in Booley UI) | `OPENAI_API_KEY` |
-
-- **Subscription:** usage counts against your plan. Each Project's Sandbox
-  signs in on its own inside Booley UI (**Sign in to Claude** or **Sign in to
-  Codex**), and the login stays across restarts and rebuilds. Codex sign-in
-  uses a device code, so enable device-code login in your ChatGPT security
-  settings (or ask your workspace admin to allow it). When you hit a Claude
-  rate limit, Booley waits and retries a Specialist call if the limit resets
-  soon; if the reset is too far off, the call stops with a usage-limit error. A
-  Codex call stops and must be invoked again after the limit resets.
-- **API key:** you pay per token.
-
-With `auth = "api_key"`, export `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` before
-you run `booley init`, which reads the key from your shell. So does a command
-that creates or rebuilds the Sandbox (`booley session up`,
-`booley session enter` or `booley session refresh`). Once the Sandbox holds the
-key, later commands that reuse the Sandbox don't need it exported.
-
-To save a Codex API key without exporting it in every shell, run
-`booley auth --cli codex` on the host, paste the key, set
-[`[agent.auth] codex = "api_key"`](CONFIG.md#pinning-what-bills-agent-auth),
-and run `booley session refresh`. The saved key lives in `~/.config/booley/`,
-outside every project, so it can't be committed by accident.
-
-When initialization finishes, use the **`booley-setup`** skill.
-[Host Bootstrap](INSTALL.md#host-bootstrap) deployed it into your Claude Code
-or Codex installation. **Stay on the host**: invoke it in your Claude Code or
-Codex chat at the Project Root.
-
----
-
-## The `booley-setup` skill
-
-Setup proper is driven by the skill. You invoke it **on the host** first; it
-tells you when to start the Sandbox. Then
-[open the Project in Booley UI](#open-the-project-in-booley-ui--host) and
-invoke it again in a thread on the main checkout to finish.
-
-> **Use the most capable model you have** (`/model` in Claude Code). A weaker
-> one tends to skip decisions and cost you round-trips.
+Open Claude Code or Codex in the project folder, pick the most capable model you
+have, and run the skill that fits:
 
 ```text
-/booley-setup           # port: phase-detects, plans if no approved plan yet, else executes
-/booley-setup new       # a new IP: greenfield mode
-/booley-setup --report  # also write the setup report and the notes behind it
-/booley-setup <N>       # runs just step N (0, 1, 2, 4, 5, 6), to re-run or resume one
+/booley-setup        # you have RTL
+/booley-setup new    # you are starting a new IP
 ```
 
-### Porting an existing project: plan, then execute
+1. **Answer its questions.** With existing RTL, the agent works out what Booley
+   can run on your design, asks what it can't decide alone, and stops for you to
+   approve the plan. For a new IP, it asks for your design choices and writes a
+   small working project around a counter, which you replace with your design
+   later.
+2. **Sign in when it asks.** The agent starts the Sandbox and gives you a link
+   to Booley UI, Booley's web interface. Open it within 5 minutes. Click the
+   thread details icon at the top right, then the arrow next to **Booley
+   Dashboard**, and pick **Sign in to Claude** or **Sign in to Codex**. Then
+   tell the agent you're done. The Sandbox doesn't use the login from your
+   machine.
+3. **Let it finish.** The agent fills in the configuration files, adds an
+   [`AGENTS.md`](USAGE.md#editing-project-instructions) with project
+   instructions for future agents, then runs [Doctor](DOCTOR.md), Booley's
+   health check, and fixes what it finds.
 
-Steps 0–4 set the project up, and you're done when Doctor passes in Step 4.
-An optional cross-check (Step 5) follows, and with `--report` a report (Step
-6). The skill cleans up its scratch files itself, and stops for your approval
-only once, after Step 0.
+Setup is done when Doctor reports no failures or warnings. If it stops partway,
+run the command again to resume.
 
-- **0 · Plan · host.** The agent reads your repository and checks, for each Flow
-  (simulation, lint, ASIC synthesis, FPGA), whether Booley can run it: green
-  (works as is), yellow (possible, but something is missing, such as a timing
-  constraints file), or red (not supported, such as a VHDL-only design). It
-  then settles every choice the later steps need. It asks you only a few
-  questions and proposes defaults for the rest, which you can accept in one
-  go. When your repository has no synthesis flow of its own, ASIC synthesis and
-  FPGA stay off unless you ask for them. It writes the result to
-  `.booley/common/SETUP-PLAN.md` and stops for your approval.
-- **1 · Environment · host.** Applies the plan's sandbox-image decision if it
-  made one (`booley init` re-run), then hands you into the Sandbox:
-  [open the Project in Booley UI](#open-the-project-in-booley-ui--host).
-- **2 · Project config.** The [`.core` Target(s)](TARGETS.md),
-  [`tests.toml`](TESTS.md), [`booley.toml`](CONFIG.md), and `AGENTS.md`, a
-  concise Project-level guidance file for Developer Agents.
-- **4 · Doctor.** The skill runs [`booley doctor`](DOCTOR.md), Booley's
-  built-in health check, and fixes what it lists, runs `booley host doctor`
-  on the host, then runs `booley doctor --deep`, which adds real
-  simulation, lint, and synthesis smoke tests, and fixes that too. Setup is
-  done when the last two are clean.
-- **5 · Parity · optional.** Cross-check Booley against the native build system
-  when the approved plan selects one.
-- **6 · Findings · with `--report`.** Report and triage findings from the setup
-  run.
+## 3. Give the agent its first task
 
-Steps 2 and 4 run in the container and follow the approved plan without asking
-again. A test
-that needs a non-RTL build step (per-case firmware, vector staging) is
-declared as [`[flows.sim].pre_run_commands`](FLOW-SIM.md#pre-sim-commands-flowssimpre_run_commands)
-during project config.
-Each step is also a standalone how-to file in the skill's `steps/` directory if
-you'd rather write it by hand.
+Commit what setup wrote, because a new worktree starts from your last commit.
+Then open Booley UI (`booley session up` prints a link), start a thread on a new
+worktree, and type, for example:
 
-Once Step 4 passes, you're set up: start
-[your first task](#your-first-task).
+> Run the simulation and explain the result.
 
-### A new IP: greenfield mode
-
-After `booley init`, run `/booley-setup new` on the host, in your Claude
-Code or Codex chat at the Project Root. It asks the design choices in one
-batched round (IP name, simulator, testbench style, lint Targets, Flows,
-and synthesis mode, each with a recommended answer; the options are those
-of [`booley init --scaffold`](CLI-REFERENCE.md#booley-init)), then writes a
-working, wired-together starter project:
-
-- `rtl/my_ip.sv`: a small parameterized counter standing in for your design
-- `tb/tb_my_ip.sv` (or `tb/test_my_ip.py` for cocotb): a self-checking
-  testbench with two tests
-- `my_ip.core`: one Target per enabled Flow (`sim_my_ip`, `lint_my_ip`,
-  `lint_my_ip_style`, and optionally `synth_my_ip` with a generated 10 ns
-  SDC in physical mode, and `fpga_my_ip` with an XDC)
-- `.booley/config/booley.toml` and [`.booley/config/tests.toml`](TESTS.md),
-  populated rather than skeletons
-
-It writes the starter only into a repository with no RTL or `.core` files
-yet; an existing project is a port.
-
-When the scaffold is written, the skill tells you to start the Sandbox.
-[Open the Project in Booley UI](#open-the-project-in-booley-ui--host) and
-run `/booley-setup new` again in a thread on the main checkout. It finds
-its recorded answers and does not re-ask, skips config authoring, and runs
-the Doctor check of Step 4 (record a deliberate project constraint in
-[`doctor-waivers.toml`](DOCTOR.md#doctor-waivers-doctor-waiverstoml)
-instead of ignoring the warning), the optional `AGENTS.md` of Step 2, and,
-with `--report`, the setup report of Step 6.
-
-Then replace the counter in `rtl/my_ip.sv` with your design and grow the
-testbench, keeping the generated wiring as the pattern. Keep the
-simulation [self-test fixture](DOCTOR.md#self-test-fixtures) buildable
-against the current interface, and re-run the Doctor check whenever the
-shape of the project changes (new Target, new Flow, new constraints).
-From there, start [your first task](#your-first-task).
-
-## Open the Project in Booley UI · host
-
-Booley UI is the web interface the Sandbox serves (built on open-source
-[T3 Code](https://github.com/pingdotgg/t3code)). You talk to Developer Agents
-in its threads, and the [Dashboard](USAGE.md#the-dashboard) opens in its
-preview panel.
-
-1. In a host terminal at the Project Root, run `booley session up`. It creates
-   or starts the Sandbox and prints a pairing link.
-2. Open the link in a browser on this machine within 5 minutes. Booley UI opens
-   with your Project in its project list. The link holds a one-time token, so
-   treat it like a password; `booley session pair` prints a new one, for
-   example for a second browser, or if Booley UI shows "Invalid pairing token"
-   because the link was used or expired.
-3. Under `subscription`, sign in once per Project inside Booley UI with
-   **Sign in to Claude** or **Sign in to Codex** (see
-   [Sign-in and billing](#sign-in-and-billing)).
-4. Start a thread on the main checkout and choose Claude or Codex. During
-   Setup, this is where you run `/booley-setup` again.
-
-For the other `booley session` commands, see
-[the Sandbox guide](SANDBOX.md#entering-the-sandbox).
-
-### Your first task
-
-First commit what Setup wrote, along with your own changes: a new worktree
-starts from your last commit.
-
-Start each task in its own thread on a new worktree. Booley creates the
-worktree and its branch and prepares it before the thread's first turn, so
-agents working in parallel never overwrite each other. Then type the task, for
-example:
-
-> Run the `<target>` simulation.
-
-Replace `<target>` with one of your simulation Targets.
-
-[Worktrees](USAGE.md#worktrees) says what a new worktree gets, and
-[Usage](USAGE.md#what-you-can-ask-for) what else to ask for.
-
-## Projects on this machine · host
-
-`booley projects` manages the list of Projects Booley knows on this computer,
-and what each one holds in Docker:
-
-```bash
-booley projects                          # list known Projects and their EDA Grants
-booley projects discover <dir>...        # find existing Projects under these directories
-booley projects forget <project>         # forget a Project and list what it still holds in Docker
-booley projects forget --purge <project> # also remove its unused managed image tags and state volumes
-```
-
-Each successful host `booley init` remembers its Project Root. `booley projects`
-marks each one `present`, `missing`, `uninitialized`, or `migration-needed`
-(with a per-Project remedy).
-
-`discover` scans only the directories you name and doesn't follow symlinks.
-It stops at each Project it finds, so it doesn't crawl that Project's RTL and
-build trees; to import a Project nested inside another, name its path directly.
-
-`forget` removes the Project from Booley's list and clears its Sandbox record.
-It then lists what the Project still holds in Docker, with sizes: managed image
-tags, agent state volumes (the Sandbox's agent login and session history),
-Booley UI's state volume (its threads and browser pairings), containers, and
-networks. These stay until you add `--purge`, which removes the Project's
-unused managed image tags and unused state volumes, even for a Project already
-forgotten or deleted. Untagged dangling images stay; run `docker image prune`
-to reclaim them. To use a forgotten Project again, run `booley init` in it.
-
-Purging deletes Booley UI's threads and pairings, but not its worktrees: they
-stay as plain Git worktrees in `t3-worktrees/` of the main checkout's Booley
-Directory.
-
-<details markdown>
-<summary>With host-installed licensed tools</summary>
-
-`forget` refuses while the Project still has a live Grant (see
-[Commercial EDA provisioning](SANDBOX.md#commercial-eda-provisioning)).
-
-</details>
-
-A deleted Project that Booley no longer remembers can leave a Sandbox record
-on this machine; `booley host doctor` shows it as a note. `booley projects
-prune-stamps` lists them; add the deleted folders, `booley projects
-prune-stamps <root>...`, to remove them. The managed image tags and state
-volumes stay (`forget --purge` is the choice that removes them too).
-
-## Project files
-
-These files configure a Booley Project. Setup writes `config/booley.toml`, the
-`.core` files, `config/tests.toml` and `config/AGENTS.md`. All but the `.core`
-files and the host `config.toml` live in the Booley Directory, `.booley/` at
-the top of your repository.
-
-| File | What it holds | Reference |
-|---|---|---|
-| `config/booley.toml` | Project settings: which Flows and Specialists run, Job limits, Agent CLIs and billing, models, and each Flow's options | [CONFIG.md](CONFIG.md) |
-| `*.core` | Targets: which files, top module, parameters and EDA tool each Flow builds with. They can sit anywhere in the repository | [TARGETS.md](TARGETS.md) |
-| `config/tests.toml` | The Tests of each simulation Target, their Test Variants and seeds | [TESTS.md](TESTS.md) |
-| `config/AGENTS.md` | Project guidance for Developer Agents | [Step 2](#porting-an-existing-project-plan-then-execute) |
-| `config/doctor-waivers.toml` | Doctor warnings you accept, each with a reason | [DOCTOR.md](DOCTOR.md#doctor-waivers-doctor-waiverstoml) |
-| `common/docker/Dockerfile`, `common/docker/requirements.txt` | The Project's Sandbox Image, in the main checkout only and not committed. `booley init` generates them; edit them to add tools | [SANDBOX.md](SANDBOX.md#custom-sandbox-image) |
-| `config/hooks/` | Scripts that prepare the main checkout at Sandbox start and each new worktree | [CONFIG.md](CONFIG.md#worktree-setup-hooks-booleyconfighooks) |
-| `config/mcp_tools/` | The Project's own tools for the Developer Agent | [CONFIG.md](CONFIG.md#custom-mcp-tools) |
-| `~/.config/booley/config.toml` | Host settings shared by every Project on this machine | [SANDBOX.md](SANDBOX.md#host-configuration-configtoml) |
-
-## See also
-
-- [INSTALL.md](INSTALL.md): host prerequisites, CLI installation, and Host Bootstrap.
-- [CONFIG.md](CONFIG.md): `booley.toml` reference and advanced setups
-  (custom MCP tools and worktree setup hooks).
-- [TARGETS.md](TARGETS.md): `.core` files and Targets.
-- [`tests.toml`](TESTS.md): Tests, Test Variants and seeds.
-- [SANDBOX.md](SANDBOX.md): custom Sandbox image and commercial EDA tools.
-- [SUPPORTED-EDA-TOOLS.md](SUPPORTED-EDA-TOOLS.md): which EDA tools Booley drives, at
-  which boundary. The reference the skill's plan step checks against.
-- [USAGE.md](USAGE.md): day-to-day use and Developer Agent sessions.
-- [FLOW-SIM.md](FLOW-SIM.md#passfail-sentinels-and-cycle-counts): sentinels,
-  the log patterns that decide a simulation's pass/fail verdict.
-- [CLI-REFERENCE.md](CLI-REFERENCE.md): CLI reference.
-- [TROUBLESHOOTING.md](TROUBLESHOOTING.md): the few problems Booley can't
-  report by itself.
+[Usage](USAGE.md) shows what else to ask for. If something goes wrong, see
+[Troubleshooting](TROUBLESHOOTING.md) or
+[report a problem](USAGE.md#when-booley-itself-misbehaves).

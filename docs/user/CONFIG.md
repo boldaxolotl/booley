@@ -198,11 +198,26 @@ pays:
 auth = "subscription"   # "subscription" or "api_key"
 ```
 
-- **`subscription`**: Booley removes API keys from the agents' environment so
-  the subscription pays.
-- **`api_key`**: the API key pays.
+- **`subscription`**: your Claude or ChatGPT plan pays, and Booley removes API
+  keys from the agents' environment.
+  [Sign in inside the Sandbox](SANDBOX.md#agent-cli-logins-in-the-sandbox).
+  When you hit a Claude rate limit that resets soon, Booley waits and retries a
+  Specialist call; otherwise, and always on Codex, the call stops and you run it
+  again after the reset.
+- **`api_key`**: the API key pays, per token.
 
 Leave `auth` out and the subscription pays, whatever API key is exported.
+
+To pay with API keys from the start, export `ANTHROPIC_API_KEY` (Claude Code) or
+`OPENAI_API_KEY` (Codex), then run `booley init --auth api-key` (with a hyphen).
+It records `api_key` for every Agent CLI. Commands that create or rebuild the
+Sandbox, such as `booley session up`, read the key from your shell too.
+
+To save a Codex key instead of exporting it in every shell, run
+`booley auth --cli codex` on the host and paste the key. It is stored in
+`~/.config/booley/`, outside every Project, so it can't be committed by
+accident. Then set `auth` for Codex to `api_key` and run
+`booley session refresh`.
 
 A single value applies to both CLIs. To bill each CLI differently, use a
 table with one entry per CLI:
@@ -226,9 +241,8 @@ On the host, `booley host doctor` leaves `subscription` sign-in to the
 Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
 entry runs on that CLI, and warns otherwise.
 
-`booley init --auth api-key` (with a hyphen) records `api_key` for every Agent
-CLI. Why to pick one:
-[Sign-in and billing](SETUP.md#sign-in-and-billing).
+To see which login each Agent CLI would use, run `booley auth --status` in a
+container terminal. On the host it checks only `api_key` CLIs.
 
 ### Git identity (`[agent.git]`)
 

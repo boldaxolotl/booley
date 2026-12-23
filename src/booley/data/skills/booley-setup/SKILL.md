@@ -32,10 +32,10 @@ interruption.
 | --- | --- | --- | --- | --- |
 | 0 | **Plan** — feasibility + decision grill → `SETUP-PLAN.md`. | host | yes (lightweight in `new` mode) | `steps/0-plan.md` |
 | 1 | **Environment** — planned image + `booley init` re-run. | host | only if the plan changes the sandbox image | (execution phase, below) |
-| 2 | **Project config** — `.core`, `tests.toml`, `booley.toml`, `AGENTS.md`. | container; validate via `booley doctor` | yes | `steps/2-project-config.md` |
-| 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | container terminal (+ one host visit) | yes | `steps/4-doctor.md` |
-| 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | container | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
-| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | container | only with `--report` | `steps/6-findings.md` |
+| 2 | **Project config** — `.core`, `tests.toml`, `booley.toml`, `AGENTS.md`. | host session; commands in the Sandbox | yes | `steps/2-project-config.md` |
+| 4 | **Doctor** — final audit; resolve every failure and warning, then the deep gate. | host session; Doctor in the Sandbox and once on the host | yes | `steps/4-doctor.md` |
+| 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | host session; commands in the Sandbox | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
+| 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | host session | only with `--report` | `steps/6-findings.md` |
 
 Step 4 is the gate: setup is not complete until the final
 `booley doctor --deep` and `booley host doctor` both exit 0 **and report zero
@@ -84,7 +84,7 @@ Read `$ARGUMENTS`, then `.booley/common/SETUP-PLAN.md` (if present) to find
 where setup stands. `$ARGUMENTS` may carry `--report`, alone or with `new`;
 strip it first, then read what is left. `--report` sets `Report: true` (Step 0
 writes it, or update the existing plan); without `--report` the recorded value
-stays, so the in-container resume stays in report mode.
+stays, so a later resume stays in report mode.
 
 - **Empty `$ARGUMENTS`** → phase-detect from the plan's `status`:
   - **No plan file, or `draft`** → run **Step 0 (plan)** — `steps/0-plan.md`.
@@ -104,8 +104,7 @@ stays, so the in-container resume stays in report mode.
 - **`new`** (or `greenfield`) → **greenfield mode** for a from-scratch
   project — read `steps/new-greenfield.md` and follow it. It starts on the
   **host** after plain `booley init`: the skill asks the design choices and
-  runs `booley init --scaffold` itself, then hands into the container for the
-  shared steps.
+  runs `booley init --scaffold` itself, then continues with the shared steps.
 - **A step selector** (`0`, `1`, `2`, `4`, `5`, `6`, or a name like `plan`,
   `project-config`, `doctor`, `parity`, `findings`) → run **only that step**,
   then stop (selecting Step 6 turns report mode on). If `SETUP-PLAN.md` exists,
@@ -114,38 +113,50 @@ stays, so the in-container resume stays in report mode.
 
 ## Host or container?
 
-Steps 0–1 run on the **host**: the plan is written before anything runs in the
-Sandbox, and greenfield mode's grill and `booley init --scaffold` are host steps
-too. Steps 2 and 4 run **inside the Sandbox** (Step 4 also has one host visit),
-normally in a T3 Code thread on the main checkout (item 3 of the
-[execution phase](#execution-phase-after-an-approved-plan) gets there). There,
-each step edits files in the worktree and runs the `booley` CLI in a container
-terminal; the sandbox toolchain ships in the container, so EDA-tool probes and
-smoke checks run directly (`verilator --version`, or
-`booley flow <name> --quiet …`, which runs any Booley Flow and passes the rest
-of the line to it verbatim). `booley dashboard` and `booley doctor` are
-container commands here. Use `--quiet` for captured Flow reproduction output:
-direct shell calls otherwise add live stderr progress and an observation
-transcript (human live-output options: `/booley-docs/FLOW_REFERENCE.md` → “Live
-progress and logs”).
+One session on the **host** runs the whole skill. It reads and edits files in
+the main checkout, which the Sandbox mounts, and runs `booley init`,
+`booley session` and `booley host doctor` directly. From Step 2 on, every other
+command runs **inside the Sandbox**, from the Project Root:
+
+```bash
+booley session enter -- <command>
+```
+
+That covers `booley doctor`, `booley resources`, every
+`booley flow <name> --quiet …` (which runs any Booley Flow and passes the rest
+of the line to it verbatim), EDA-tool probes (`verilator --version`), and
+anything the Project itself supplies. Where a step names one of these commands
+bare, add the prefix. A pipe, redirect or `&&` after it runs on the host; to
+keep one inside, use `booley session enter -- bash -c '<command line>'`.
+`booley cleanup` and `booley targets` run on either side. If the host agent's
+own sandbox blocks Docker, request approval for the command; never work around
+it by running the command on the host.
+
+Use `--quiet` for captured Flow reproduction output: direct shell calls
+otherwise add live stderr progress and an observation transcript (human
+live-output options: `/booley-docs/FLOW_REFERENCE.md` → “Live progress and
+logs”).
+
+A session that is already **inside the Sandbox** (`/.dockerenv` exists only
+there) can resume Steps 2, 4, 5 and 6: it runs the Sandbox commands without the
+prefix and asks the user to run each host command and paste its output.
 
 The Sandbox ships offline copies of the user docs cited here at `/booley-docs/`;
-that path does not exist on the host. On the host, read the copy that matches
-the installed Booley (`booley --version`), in order of preference: the installed
-package's own docs, a Booley checkout **at the matching commit** (a local
-checkout may be an unmerged dev tree ahead of the install), then the GitHub
-release tag `v<booley --version>`, folder `docs/user/`; if they disagree, the
-installed version wins. The docs site (https://booley.dev/docs/, one page per
-doc name) shows the latest release, so use it only when its version equals the
-installed one.
+that path does not exist on the host. Once the Sandbox runs, read them with
+`booley session enter -- cat /booley-docs/<PAGE>.md`. Before that, read the copy
+that matches the installed Booley (`booley --version`), in order of preference:
+the installed package's own docs, a Booley checkout **at the matching commit**
+(a local checkout may be an unmerged dev tree ahead of the install), then the
+GitHub release tag `v<booley --version>`, folder `docs/user/`; if they disagree,
+the installed version wins. The docs site (https://booley.dev/docs/, one page
+per doc name) shows the latest release, so use it only when its version equals
+the installed one.
 
 The CLIs fail fast on the wrong side, each naming the fix: `booley init`
 refuses inside a Booley-issued Sandbox (a hand-written Sandbox runs Project
 Initialization only); `booley dashboard` refuses on the host, and `bwave`
-exists only in the Sandbox. `/.dockerenv` exists only in the container.
-`SETUP-PLAN.md` carries the full context across the boundary: a fresh
-in-container session re-invokes this skill and phase detection resumes
-execution.
+exists only in the Sandbox. `SETUP-PLAN.md` carries the full context: any fresh
+session that invokes this skill resumes execution through phase detection.
 
 ## Running a step
 
@@ -196,7 +207,8 @@ waiting, you are polling.
 - **Start it detached.** Run the command in the background with stdout and
   stderr redirected beneath the [setup scratch root](#setup-scratch). A
   foreground call that outlives your own MCP tool timeout loses the output and
-  reads as a hang.
+  reads as a hang. Keep the `booley session enter` process alive until the run
+  ends: when it stops, everything it started in the Sandbox stops too.
 - **Know the bound before you start.** Most Flow work uses
   `[flows.<flow>].timeout_ms`; Simulation can also consume one
   `[flows.sim].build_timeout_ms` budget and an independent 600-second Pre-Sim
@@ -205,9 +217,9 @@ waiting, you are polling.
   past the accounted outer bound the run is wedged: investigate, do not wait
   longer.
 - **Poll on a fixed cadence**: every ~30 s for the first few minutes, then every
-  1–2 min. Each poll checks three things — the process is alive (`pgrep -f
-  verilator_run`, `pgrep -f yosys`, …), the redirected stdout grew, and for sims
-  the work dir's `run.log`, which carries a live tail stamped
+  1–2 min. Each poll checks three things — the process is alive in the Sandbox
+  (`pgrep -f verilator_run`, `pgrep -f yosys`, …), the redirected stdout grew,
+  and for sims the work dir's `run.log`, which carries a live tail stamped
   `Ns elapsed, N output line(s), last output Ns ago`. **`last output` is the
   hang-versus-slow signal**: a sim silent for minutes is stuck; a slow one keeps
   talking.
@@ -255,12 +267,30 @@ answer and the plain-English reason it matters.
    EDA: follow [host-authority
    bootstrap](refs/commercial-eda.md#host-authority-bootstrap) before creating
    the licensed Sandbox. Skip when every selected EDA tool is image-provisioned.
-3. **Enter the Sandbox** (skip this when already inside it). Tell the user to
-   run `booley session up --rebuild` on the host, open the pairing link it
-   prints in a browser, start a T3 Code thread on the main checkout, and invoke
-   this skill again there. Unattended, with nobody to do that: run
-   `booley session up --rebuild` yourself and run each later in-Sandbox command
-   with `booley session enter -- <command>`.
+3. **Start the Sandbox · host** (skip this when already inside it).
+   1. Run `booley session up --rebuild` yourself. Leave out `--rebuild` when
+      resuming with the Sandbox already recreated for this plan.
+   2. Run `booley session enter -- booley auth --status`. When it reports a
+      usable credential for the Agent CLI the user works with and for every CLI
+      a `[models]` entry names, go on to Step 2.
+   3. Otherwise do the work that needs no login first: Step 2, and Step 4 up to
+      its deep Doctor run. Then ask the user to sign in and **end your turn and
+      wait**; Step 4 cannot pass without a usable Agent CLI. Only they can do
+      it, and the Sandbox does not use the host's login. Run `booley session
+      pair` for a fresh link just before you ask, because a link works once and
+      expires after 5 minutes. Tell them to open the link, click the thread
+      details icon at the top right, then the arrow next to **Booley
+      Dashboard**, pick **Sign in to Claude** or **Sign in to Codex** (each one
+      they use), and reply here with which ones when done. Add that you will
+      waive the Doctor warning for a CLI they leave out. The link holds a
+      one-time token: give it only in that message, never in a file. When they
+      reply, repeat the status check. Then waive `agent.credential-missing` for
+      each CLI they left out (`steps/4-doctor.md`, "Using Doctor waivers")
+      before the deep Doctor run, so it runs once. Under `auth = "api_key"`
+      there is no sign-in: a missing key must be exported in the shell that
+      runs `booley session up --rebuild`.
+   4. Unattended, with nobody to sign in: continue, and report the missing
+      sign-in and the Doctor failure it causes.
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,
    then the doctor gate.
 5. After the Step 4 gate is green, set `status: complete` and give the final
@@ -290,9 +320,13 @@ answer and the plain-English reason it matters.
 
 ## Setup guardrails
 
-Two rules that outrank any step's local convenience. A step may look like it
+Three rules that outrank any step's local convenience. A step may look like it
 wants you to break these; it doesn't.
 
+- **Project code runs only in the Sandbox.** The host session may read and edit
+  the Project's files. Never run its builds, tests, scripts, Makefiles,
+  generators or package installs on the host, not even for a quick probe: the
+  Sandbox is what keeps them away from the user's machine.
 - **Stay out of the repo (minimal footprint).** All of Booley's operational
   state lives under `.booley/` — `config/` (settings and hooks), the project
   `common/docker/` image, logs, and `common/SETUP-PLAN.md`. Do **not** add or
