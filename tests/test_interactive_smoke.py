@@ -495,6 +495,8 @@ def test_init_leaves_a_running_sandbox_for_session_refresh(host, project, capsys
     host.images[_NEW_IMAGE_ID] = sandbox_image(_NEW_IMAGE_ID)
     _init_sandbox(project, check_only=False, image=SANDBOX_IMAGE_ID)
     _running_sandbox(project, host)
+    _orphaned_relay(project, host)  # a license the Sandbox still uses; refresh removes it
+    relay = flexnet_docker.resources_for_session(str(project.resolve())).private_network
     capsys.readouterr()
     if scenario == "changed-settings":
         config.write_bytes(b'[sandbox]\nmask_paths = ["secret"]\n')
@@ -510,11 +512,14 @@ def test_init_leaves_a_running_sandbox_for_session_refresh(host, project, capsys
     assert name in host.containers and host.containers[name]["Running"]
     assert _mutations(host.calls) == []
     assert "booley session refresh" in out
+    assert relay in host.networks and "orphaned license relay" not in out
     assert _init_sandbox(project, check_only=True, image=image) == 1
-    assert "booley session refresh" in capsys.readouterr().out
+    out = capsys.readouterr().out
+    assert "booley session refresh" in out and "orphaned license relay" not in out
 
     issuance = session_issuance.load_issued_record(project).issuance
     _running_sandbox(project, host)  # what `booley session refresh` leaves behind
+    del host.networks[relay]
     assert host.containers[name]["Image"] == issuance.image_id
     assert _init_sandbox(project, check_only=True, image=image) == 0
     assert "booley session refresh" not in capsys.readouterr().out
