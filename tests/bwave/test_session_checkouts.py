@@ -2,10 +2,10 @@
 
 Registration and resolution run in child processes with an explicit working
 directory and a private temporary directory, the way an agent shell and a traced
-sim run reach the store. Registration calls ``register_trace`` (what ``bwave
-register`` calls after its binary probe). Resolution calls ``_resolve_trace`` (what
-every query calls before the binary), and, in the ``native`` cases, runs the native
-binary, which resolves the same store itself.
+sim run reach the store. Registration calls ``register_trace`` (what a traced sim
+run calls) or the native ``register``. Resolution calls ``resolve_session_trace``
+(what ``bwave gui`` calls) or, in the ``native`` cases, runs the native binary, which
+resolves the same store itself.
 """
 
 from __future__ import annotations
@@ -29,22 +29,21 @@ from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
 _REGISTER = (
-    "import sys; from pathlib import Path; from booley.bwave import cli; "
-    "cli.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
+    "import sys; from pathlib import Path; from booley.bwave import sessions; "
+    "sessions.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
 )
 # Moves the temporary directory after import: only a store resolved per call follows it.
 _REGISTER_AFTER_TMPDIR_CHANGE = (
-    "import sys, tempfile; from pathlib import Path; from booley.bwave import cli; "
-    "tempfile.tempdir = sys.argv[3]; cli.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
+    "import sys, tempfile; from pathlib import Path; from booley.bwave import sessions; "
+    "tempfile.tempdir = sys.argv[3]; sessions.register_trace(Path(sys.argv[1]), alias=sys.argv[2])"
 )
-_MARKERS = (
-    "import argparse, sys; from booley.bwave import cli; "
-    "cli.cmd_markers(argparse.Namespace(extra=sys.argv[1:]))"
+_RESOLVE = (
+    "import sys; from booley.bwave import sessions; a = sys.argv[1]; "
+    "print(sessions.resolve_session_trace(a[1:] if a.startswith('@') else None))"
 )
-_RESOLVE = "import sys; from booley.bwave import cli; print(cli._resolve_trace(sys.argv[1:]))"
-# Both resolvers: the wrapper's `_resolve_trace` and the native binary, which loads the
+# Both readers: the Python one `bwave gui` uses and the native binary, which loads the
 # fixture's fake waveform and names the trace it chose in its error.
-RESOLVERS = ("wrapper", pytest.param("native", marks=pytest.mark.native_bwave))
+RESOLVERS = ("python", pytest.param("native", marks=pytest.mark.native_bwave))
 _REGISTER_MANY = """
 import sys
 from pathlib import Path
@@ -87,14 +86,13 @@ def _env(tmp: Path) -> dict[str, str]:
 
 def _python(code: str, cwd: Path, env: dict[str, str], *argv: str | Path) -> tuple[int, str, str]:
     """Run *code* in a child of *cwd*; return its exit code, stdout and stderr."""
-    import sys
 
     child = run_bounded_child([sys.executable, "-c", code, *map(str, argv)], cwd=cwd, env=env)
     return child.returncode, child.stdout, child.stderr
 
 
 def _register(
-    cwd: Path, env: dict[str, str], trace: Path, alias: str, registrar: str = "wrapper"
+    cwd: Path, env: dict[str, str], trace: Path, alias: str, registrar: str = "python"
 ) -> None:
     if registrar == "native":
         argv = [str(require_native_binary()), "register", str(trace), "--as", alias]
@@ -105,7 +103,7 @@ def _register(
     assert code == 0, err
 
 
-def _resolve(cwd: Path, env: dict[str, str], *query: str, resolver: str = "wrapper") -> Path:
+def _resolve(cwd: Path, env: dict[str, str], *query: str, resolver: str = "python") -> Path:
     """The trace a ``bwave`` query run from *cwd* resolves to."""
     if resolver == "native":
         child = run_bounded_child([str(require_native_binary()), *query], cwd=cwd, env=env)
@@ -268,7 +266,6 @@ def test_outside_a_project_uses_the_temporary_store(
 def test_concurrent_registrations_keep_every_alias(tmp_path: Path, registrar: str) -> None:
     """Two registrations finishing together must not drop each other's aliases."""
     import subprocess
-    import sys
 
     project = _plain_project(tmp_path / "project")
     env = _env(tmp_path / "shared-tmp")
@@ -310,18 +307,15 @@ def _holds_open(pid: int, path: Path) -> bool:
 
 
 @pytest.mark.skipif(not Path("/proc/self/fd").is_dir(), reason="reads /proc/<pid>/fd")
-@pytest.mark.parametrize("writer", RESOLVERS)
-def test_marker_write_waits_for_a_registration(tmp_path: Path, writer: str) -> None:
+@pytest.mark.native_bwave
+def test_marker_write_waits_for_a_registration(tmp_path: Path) -> None:
     """A Marker write loads the sessions only once a registration in progress has published."""
     project = _plain_project(tmp_path / "project")
     env = _env(tmp_path / "shared-tmp")
     _register(project, env, _trace(project, "dut.fst"), "dut")
     store = _store(project)
     lock_path = store.with_name(f"{store.name}.lock")
-    command = [str(require_native_binary()), "markers"]
-    if writer == "wrapper":
-        command = [sys.executable, "-c", _MARKERS]
-    command += ["@dut", "set", "start", "10"]
+    command = [str(require_native_binary()), "markers", "@dut", "set", "start", "10"]
 
     # This test plays the registration: it holds the lock and has loaded the sessions.
     with lock_path.open("a+") as lock:

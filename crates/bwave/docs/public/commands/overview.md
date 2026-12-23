@@ -74,7 +74,7 @@ Available on every query/introspect subcommand:
 - `--limit N`: max records (rows, signal blocks, or pairs);
   `wave` counts columns. Headers do not count. Default 2000, and 400 for
   `list`. A query on a session (`@ALIAS` or the default session) caps it at
-  10000 with a warning; the Booley wrapper caps every query.
+  10000 with a warning.
 
 ## Query-specific options
 

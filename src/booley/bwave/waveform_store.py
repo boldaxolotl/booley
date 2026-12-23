@@ -229,7 +229,7 @@ def rejected_caller_input(return_code: int) -> bool:
 
 
 def native_bwave_binary() -> str | None:
-    """Locate the native B-Wave binary without invoking the Python wrapper."""
+    """Locate the native B-Wave binary."""
     from booley.runtime.paths import native_bwave_binary as resolve_binary
 
     found = resolve_binary()

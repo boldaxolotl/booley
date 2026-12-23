@@ -1,6 +1,5 @@
 """Shared prerequisite and fake of the native B-Wave binary for B-Wave tests."""
 
-import argparse
 import json
 import os
 import sys
@@ -83,35 +82,9 @@ else:
 
 def answer_vcd_build(fake: PathToolFake) -> PathToolFake:
     """Convert a piped VCD into a minimal store and list it; refuse headerless input."""
-    # Imported here: ``main`` runs this module as a child CLI without the test conftest.
     from tests.conftest import MINIMAL_FST_BYTES
 
     fake.answer("build", reads_input=True, output=MINIMAL_FST_BYTES, script=_VCD_BUILD)
     hierarchy = {"scope_prefix": "tb", "root_scopes": ["tb"], "signal_count": 1, "total_ticks": 1}
     fake.answer("list", stdout=json.dumps({"data": hierarchy}))
     return fake
-
-
-def main() -> None:
-    """Run a child CLI with a strict, test-only native resolver."""
-    parser = argparse.ArgumentParser(add_help=False)
-    parser.add_argument("binary", type=Path)
-    args, remaining = parser.parse_known_args()
-    sys.argv[1:] = remaining
-
-    from booley.bwave import cli, native_query
-    from booley.runtime import paths
-
-    def resolve() -> Path:
-        return require_exact_binary(args.binary)
-
-    paths.native_bwave_binary = resolve
-    native_query.native_bwave_binary = resolve
-    try:
-        cli.main()
-    except FileNotFoundError as error:
-        raise SystemExit(str(error)) from error
-
-
-if __name__ == "__main__":
-    main()

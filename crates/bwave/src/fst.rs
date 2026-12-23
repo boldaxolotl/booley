@@ -428,7 +428,7 @@ impl FstBacking {
         );
         match read {
             Ok(()) => Ok(by_handle),
-            // Name the inner reader error: the wrapper's own text is the
+            // Name the inner reader error: its own text is more specific than the
             // generic "Failed to read FST file.".
             Err(error) => {
                 use std::error::Error;

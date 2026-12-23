@@ -814,7 +814,7 @@ def test_queue_drafts_and_pushes_skip_flake_stress(
     "path",
     [
         "tests/bwave/test_contract.py",
-        "src/booley/bwave/cli.py",
+        "src/booley/bwave/sessions.py",
         "tests/flows/sim/test_execution_engine.py",
     ],
 )
