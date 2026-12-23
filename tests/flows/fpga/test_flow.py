@@ -2414,7 +2414,6 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     from booley.measurement.run_document import Verdict
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
-        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -2435,7 +2434,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         flow="fpga",
         target="default",
         identity=fresh_report["baseline_target_identity"],
-        payload=unmarked_payload(baseline_payload_from_report(fresh_report, flow="fpga")),
+        payload=baseline_payload_from_report(fresh_report, flow="fpga"),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -2481,8 +2480,11 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         "missing_payload",
         "toolchain_mismatch",
         "corrupt_store",
-        "judged_payload",
-        "unmarked_latch",
+        "counts_only",
+        "judged_counts_only",
+        "no_waivers",
+        "malformed_findings",
+        "malformed_waivers",
     ],
 )
 def test_fpga_baseline_falls_back_to_fresh_worktree(
@@ -2490,12 +2492,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
 ) -> None:
     import shutil
 
-    from tests.flows.baseline_reuse_helpers import (
-        baseline_payload_from_report,
-        seed_fallback_case,
-        unmarked_payload,
-        write_stored_baseline_run,
-    )
+    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
 
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
@@ -2505,35 +2502,17 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     assert seed_report is not None
     payload = baseline_payload_from_report(seed_report, flow="fpga")
     identity = seed_report["baseline_target_identity"]
-    extra: list[str] = []
-    if reason in {"judged_payload", "unmarked_latch"}:
-        # Synth Waivers judged it, or it records a latch: its counts cannot give a fresh verdict.
-        if reason == "unmarked_latch":
-            payload = unmarked_payload(payload)
-            payload["conditions"]["latches"] = 1
-        else:
-            assert payload["conditions"]["synth_waivers_judged"] is True
-        write_stored_baseline_run(
-            project,
-            revision,
-            flow="fpga",
-            target="default",
-            identity=identity,
-            payload=payload,
-            run_id=f"mrun-{reason}",
-        )
-    else:
-        extra = seed_fallback_case(
-            project,
-            tmp_path,
-            monkeypatch,
-            commit=revision,
-            flow="fpga",
-            target="default",
-            identity=identity,
-            payload=unmarked_payload(payload),
-            reason=reason,
-        )
+    extra = seed_fallback_case(
+        project,
+        tmp_path,
+        monkeypatch,
+        commit=revision,
+        flow="fpga",
+        target="default",
+        identity=identity,
+        payload=payload,
+        reason=reason,
+    )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
     runs.clear()
     outcome, report = _run_fpga(project, "--baseline", revision, *extra)
@@ -2544,3 +2523,60 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
     assert report["baseline_reused"] is False
     assert report["baseline_measurement_run_id"] is None
+
+
+@pytest.mark.parametrize(
+    ("trace", "waivers", "passed"),
+    [
+        pytest.param(("latch", "u_icg/en_l_reg"), [_ICG_LATCH], True, id="waived-latch"),
+        pytest.param(("latch", "u_icg/en_l_reg"), [], False, id="unwaived-latch"),
+        pytest.param(("loop", "5"), [_RO_LOOP], True, id="waived-loop"),
+        pytest.param(("loop", "9"), [], False, id="unwaived-loop"),
+        pytest.param(("multi_driven", "1"), [], False, id="multi-driven"),
+        pytest.param(("latch", "u_icg/en_l_reg"), [_ICG_LATCH, _RO_LOOP], True, id="unused"),
+    ],
+)
+def test_stored_fpga_baseline_matches_a_fresh_run(
+    tmp_path: Path,
+    resolution: _Resolution,
+    monkeypatch: pytest.MonkeyPatch,
+    trace: tuple[str, str],
+    waivers: list[tuple[str, str, str]],
+    passed: bool,
+) -> None:
+    import shutil
+
+    from tests.flows import baseline_reuse_helpers as reuse
+    from tests.flows.test_baseline_worktree import _commit_all, _git
+
+    _, project, _, runs = _setup_fpga_reuse_project(tmp_path, resolution, monkeypatch)
+    _judge_with(project, *waivers)
+    _commit_all(project, "baseline waivers")
+    revision = _git(project, "rev-parse", "HEAD")
+    # The candidate's own waivers must not judge the baseline.
+    _judge_with(project)
+    vivado = FakeVivado.install(monkeypatch, project, tmp_path / "vivado")
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    vivado.answer(
+        synth={_TRACE_FILE: _recorded_trace(trace)},
+        metrics=lambda _root, wd: runs.append(wd) or {},
+    )
+    _, seed = _run_fpga(project, "--baseline", revision, "--no-cache")
+    payload = reuse.baseline_payload_from_report(seed, flow="fpga")
+    ident = seed["baseline_target_identity"]
+    reuse.write_stored_baseline_run(
+        project,
+        revision,
+        flow="fpga",
+        target="default",
+        identity=ident,
+        payload=payload,
+        run_id="r",
+    )
+    shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
+    runs.clear()
+    _, rerun = _run_fpga(project, "--baseline", revision)
+    assert (rerun["baseline_reused"], len(runs)) == (True, 1)
+    fresh, reused = (r["implementation"]["comparison"]["baseline"] for r in (seed, rerun))
+    assert fresh["status"]["passed"] is passed
+    assert {**reused, "provenance": None} == {**fresh, "provenance": None}
