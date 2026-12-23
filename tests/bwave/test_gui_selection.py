@@ -56,20 +56,6 @@ def test_a_nonpositive_signal_cap_is_a_usage_error(capsys):
     assert "--max-signals must be greater than zero" in capsys.readouterr().err
 
 
-def test_groups_over_the_cap_are_a_usage_error(monkeypatch, capsys):
-    from booley.bwave import gui_selection
-    from booley.bwave.waveform_store import EXIT_USAGE
-
-    signals = [
-        gui_selection._OpenSignal(f"tb.s{i}", f"tb.s{i}", None, None, None) for i in range(3)
-    ]
-    monkeypatch.setattr(gui_selection, "_resolve_signal_globs", lambda *_a, **_k: (signals, None))
-    with pytest.raises(SystemExit) as raised:
-        gui_selection._resolve_signal_groups("t.vcd", ["g=tb.*"], 2)
-    assert raised.value.code == EXIT_USAGE
-    assert "--group matches 3 unique signals (cap 2)" in capsys.readouterr().err
-
-
 @pytest.mark.parametrize(
     ("stdout", "expected"),
     [

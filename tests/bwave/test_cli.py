@@ -688,6 +688,17 @@ def test_signal_cap_counts_flat_and_grouped_selections_together(tmp_path, fake_r
     assert "10 signals" in msg and "--max-signals" in msg
 
 
+def test_signal_cap_counts_unique_signals_across_groups(tmp_path, fake_rust, capsys):
+    _seed_default(tmp_path)
+    fake_rust["signals"] = [f"tb.dut.bus.bit{i}" for i in range(10)]
+
+    with pytest.raises(SystemExit) as exc:
+        _gui(groups=["Lo=tb.dut.bus.bit[0-4]", "Hi=tb.dut.bus.bit[5-9]"], max_signals=9)
+
+    assert exc.value.code == 2
+    assert "--group matches 10 unique signals (cap 9)" in capsys.readouterr().err
+
+
 def test_time_starting_past_the_trace_fails_before_the_viewer(tmp_path, fake_rust):
     _seed_default(tmp_path)
 
