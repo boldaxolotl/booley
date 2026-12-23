@@ -335,9 +335,11 @@ names. Run the commands below in a container terminal.
 ### Preparing a worktree
 
 A new worktree has no Booley Directory of its own and uses the main checkout's
-configuration until it is prepared. Booley prepares each worktree created from
-Booley UI before the thread's first turn; if that fails, the thread does not
-start. For one made with `git worktree add`, run this in it:
+configuration until it is prepared. Booley prepares each worktree you start
+from Booley UI before the thread's first turn; if that fails, the thread does
+not start. A worktree that a Developer Agent starts, or one made with `git
+worktree add`, is not prepared, and Booley's tools tell the agent so until this
+is run in it:
 
 ```bash
 booley worktree prepare [PATH]

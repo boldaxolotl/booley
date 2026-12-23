@@ -13,6 +13,7 @@ from booley.runtime.worktrees._paths import worktree_state_dir
 from booley.runtime.worktrees._prepare import (
     PreparedWorktree,
     WorktreeBooleyDir,
+    is_prepared,
     prepare_worktree,
     rollback_prepared_worktree,
 )
@@ -33,6 +34,7 @@ __all__ = [
     "WorktreeError",
     "copy_root_fusesoc_ignore",
     "copy_snapshot",
+    "is_prepared",
     "list_worktrees",
     "parse_worktree_porcelain",
     "prepare_worktree",

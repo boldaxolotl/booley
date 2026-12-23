@@ -26,8 +26,10 @@ from typing import Any
 
 from starlette.requests import Request
 
+from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.boundary import as_dict
 from booley.runtime.mcp_config import CHECKOUT_HEADER
+from booley.runtime.worktrees import is_prepared
 
 NO_WORKSPACE_REFUSAL = (
     "ERROR: Codex named no workspace for this call, so Booley cannot tell which checkout "
@@ -62,7 +64,7 @@ def git_checkout_metadata(root: Path) -> tuple[Path, Path, Path] | None:
     ``None`` when no ``.git`` is found. A main checkout has ``git == common``; a linked
     worktree's ``git`` is a subdirectory of its ``common``.
     """
-    # Observational filesystem facts avoid invoking Git on the MCP response path.
+    # This lookup reads filesystem facts and never invokes Git.
     for candidate in islice((root, *root.parents), 128):
         marker = candidate / ".git"
         if marker.is_dir():
@@ -104,6 +106,27 @@ def routable_checkout(cwd: Path, *, server_cwd: Path) -> Path | None:
         and cwd != server_cwd
     )
     return cwd if routable else None
+
+
+def unprepared_worktree(checkout: Path | None) -> Path | None:
+    """The root of the unprepared linked worktree *checkout* (``None`` = server cwd) is in.
+
+    ``None`` for a prepared worktree, the main checkout, a directory outside the server's
+    Project, and when Git metadata cannot say.
+    """
+    try:
+        server_cwd = Path.cwd()
+        server = git_checkout_metadata(server_cwd.resolve())
+        target = git_checkout_metadata((checkout or server_cwd).resolve())
+        if server is None or target is None:
+            return None
+        root, git_dir, common = target
+        in_project = common == server[2] and (common.parent / BOOLEY_DIR_NAME).is_dir()
+        if not in_project or git_dir == common or is_prepared(root, git_dir):
+            return None
+    except Exception:  # noqa: BLE001 — advice must never break the call it precedes
+        return None
+    return root
 
 
 def codex_workspaces(metadata: Mapping[str, Any]) -> list[Path]:

@@ -108,6 +108,7 @@ def _prepare(path: Path) -> int:
         print(skipped_line(skipped), file=sys.stderr)
     try:
         run_post_setup(prepared.main / BOOLEY_DIR_NAME, prepared.worktree, prepared.name)
+        prepared.finish()
     except BaseException as exc:
         try:
             rollback_prepared_worktree(prepared)
