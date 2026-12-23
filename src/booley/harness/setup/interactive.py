@@ -91,13 +91,17 @@ def apply(plan: InteractiveInitPlan, *, force: bool = False) -> InteractiveInitC
         outcome = session.issue(plan.request, force=force)
         issuance, mounts = outcome.issuance, outcome.mounts
     assert issuance is not None
-    runtime = session.reconcile_stopped_headless_runtime(plan.request.project_root, issuance)
+    # A running Sandbox may still use its relay; `session refresh` removes it.
+    refresh_name = session.plan_stopped_headless_runtime_reconciliation(
+        plan.request.project_root, issuance
+    ).refresh_name
     relay_removed = bool(
         issuance.license_profile is None
-        and runtime.refresh_name is None
+        and refresh_name is None
         and shutil.which("docker")
         and session.remove_license_relay(plan.request.project_root)
     )
+    runtime = session.reconcile_stopped_headless_runtime(plan.request.project_root, issuance)
     exclusions_changed = add_git_excludes(plan.request.project_root, EXCLUDE_NAMES)
     return InteractiveInitChanges(
         issuance=issuance,

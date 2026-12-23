@@ -613,3 +613,16 @@ def test_an_unnamed_sandbox_app_is_claude_never_an_installed_cli(project, tmp_pa
     PathToolFake.install(tmp_path / "bin", "codex", monkeypatch)
 
     assert _sandbox(project).detail == "app=claude"
+
+
+def test_init_reports_removing_an_orphaned_relay_without_a_sandbox(host, project, capsys):
+    """The relay of a dropped license is reported as the relay, not as stopped resources."""
+    _init_sandbox(project, check_only=False, image=SANDBOX_IMAGE_ID)
+    _orphaned_relay(project, host)
+    capsys.readouterr()
+
+    assert _init_sandbox(project, check_only=False, image=SANDBOX_IMAGE_ID) == 0
+
+    out = capsys.readouterr().out
+    assert "removed orphaned license relay" in out
+    assert "reconciled stopped Sandbox resources" not in out

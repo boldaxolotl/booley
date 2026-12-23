@@ -220,7 +220,7 @@ def plan_stopped_headless_runtime_reconciliation(
 def reconcile_stopped_headless_runtime(
     workspace: Path, issuance: Issuance
 ) -> StoppedHeadlessRuntimePlan:
-    """Reconcile a stopped headless Sandbox container with *issuance*."""
+    """Reconcile a stopped headless Sandbox with *issuance*; return the plan applied."""
     return session_runtime.reconcile_stopped_headless_runtime(workspace, issuance)
 
 
