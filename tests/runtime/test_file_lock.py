@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from tests.file_lock_clock_fake import FileLockClock
 from tests.file_lock_probe import invocation_lock_paths
 from tests.subprocess_budget import run_bounded_child
 
@@ -113,7 +114,7 @@ def test_wait_rejects_invalid_timeout(timeout_s: float) -> None:
         file_lock.wait_for_file_lock(_MemoryFile("x"), timeout_s=timeout_s)
 
 
-def test_wait_timeout_reports_contention(tmp_path: Path) -> None:
+def test_wait_shorter_than_the_grace_period_times_out_without_a_report(tmp_path: Path) -> None:
     reports: list[bool] = []
     path = tmp_path / "lock"
 
@@ -126,7 +127,25 @@ def test_wait_timeout_reports_contention(tmp_path: Path) -> None:
     ):
         file_lock.wait_for_file_lock(waiter, timeout_s=0.0, on_wait=lambda: reports.append(True))
 
-    assert reports == [True]
+    assert reports == []
+
+
+@pytest.mark.parametrize(("released_at", "expected"), [(1.5, []), (40.0, [2, 32])])
+def test_wait_reports_after_the_grace_period_then_every_30_seconds(
+    tmp_path, monkeypatch, released_at, expected
+) -> None:
+    clock = FileLockClock(monkeypatch)
+    reports: list[int] = []
+    path = tmp_path / "lock"
+    with path.open("a+", encoding="utf-8") as holder, path.open("a+", encoding="utf-8") as waiter:
+        file_lock.acquire_file_lock(holder)
+        clock.steps[released_at] = lambda: file_lock.release_file_lock(holder)
+        file_lock.wait_for_file_lock(
+            waiter, timeout_s=60.0, on_wait=lambda: reports.append(int(clock.now))
+        )
+        file_lock.release_file_lock(waiter)
+
+    assert reports == expected
 
 
 def test_invocation_lock_probe_prunes_git_internals(tmp_path) -> None:

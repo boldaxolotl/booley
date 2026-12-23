@@ -28,6 +28,7 @@ from booley.core.directories import make_directories, safe_rmtree
 from booley.core.doctor_selftest import bad_selftest_requested
 from booley.core.file_hash import file_sha256
 from booley.core.file_lock import (
+    WAIT_REPORT_GRACE_S,
     LockTimeoutError,
     release_file_lock,
     reset_child_lease_fd,
@@ -534,7 +535,8 @@ class TargetBuildLease(AbstractContextManager["TargetBuildLease"]):
 
     def _wait_for_lease(self, lock: IO[str]) -> None:
         """Wait up to the build timeout for the lease, reporting and watching for a stop."""
-        deadline = time.monotonic() + self._wait_s
+        started = time.monotonic()
+        deadline = started + self._wait_s
         reported = False
         while True:
             remaining = max(0.0, deadline - time.monotonic())
@@ -543,7 +545,7 @@ class TargetBuildLease(AbstractContextManager["TargetBuildLease"]):
                 return
             except LockTimeoutError:
                 pass
-            if not reported:
+            if not reported and time.monotonic() - started >= WAIT_REPORT_GRACE_S:
                 announce_unit("waiting for the Simulation build slot")
                 reported = True
             scope = current_supervised_execution()
