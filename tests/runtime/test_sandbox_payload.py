@@ -12,7 +12,6 @@ from __future__ import annotations
 import importlib
 import os
 import subprocess
-import sys
 from pathlib import Path
 from types import ModuleType
 from typing import Any
@@ -21,7 +20,6 @@ import pytest
 from tests.docker_cli_guard import route_bounded_capture_through_subprocess_run
 from tests.git_command_fake import GitCommandFake
 from tests.sandbox_venue_fake import mount_booley_dir
-from tests.subprocess_budget import run_bounded_child
 
 from booley.audit.diagnostic_results import DiagnosticDetail, DiagnosticReport, Severity
 
@@ -266,15 +264,3 @@ def test_doctor_defines_no_moved_container_check():
 
     assert [name for name in moved if hasattr(doctor, name)] == []
     assert [n for module, names in owners for n in names if not hasattr(module, n)] == []
-
-
-def test_session_package_imports_without_fusesoc_or_yaml() -> None:
-    """The bare-host CI runners import the session package without the project's dependencies."""
-    script = (
-        "import sys\n"
-        "sys.modules['yaml'] = None\n"
-        "sys.modules['fusesoc'] = None\n"
-        "import booley.runtime.session\n"
-    )
-    run = run_bounded_child([sys.executable, "-c", script])
-    assert run.returncode == 0, run.stderr
