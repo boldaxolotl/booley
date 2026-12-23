@@ -143,7 +143,6 @@ def test_wait_reports_after_the_grace_period_then_every_30_seconds(
         file_lock.wait_for_file_lock(
             waiter, timeout_s=60.0, on_wait=lambda: reports.append(int(clock.now))
         )
-        file_lock.release_file_lock(waiter)
 
     assert reports == expected
 
