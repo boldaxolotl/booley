@@ -27,10 +27,10 @@ post-setup hook, or pass a Codex thread's worktree via cwd (Codex shares one
   one an agent starts below Full access, and the managed policy keeps every
   thread below it. When a call targets an unprepared linked worktree,
   `booley_status` and every other Booley MCP tool tell the agent to run the
-  command, and the call runs as usual. Outside a Project it is a no-op; it
-  refuses a Booley Directory outside the checkout. Otherwise it creates the
-  worktree's Booley Directory (nothing when Git tracks it in the Project
-  repository, otherwise a Snapshot) and runs `post-setup`.
+  command, and the call runs as usual. Outside a Project the command is a
+  no-op; it refuses a Booley Directory outside the checkout. Otherwise it
+  creates the worktree's Booley Directory (nothing when Git tracks it in the
+  Project repository, otherwise a Snapshot) and runs `post-setup`.
 - **Routing.** MCP tool calls without `work_dir` target the caller's linked
   worktree when present, else the server cwd; explicit `work_dir` wins.
   Project-defined endpoints without `work_dir` are refused for routed callers.

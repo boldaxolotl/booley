@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import threading
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -511,6 +512,27 @@ async def test_tools_warn_until_the_last_prepare_of_the_worktree_succeeded(
         # Git copies the prepared worktree's own settings to one added from inside it.
         git(worktree, "worktree", "add", "-q", "-b", "nested", str(nested))
         assert_warned(await texts(nested), nested)
+
+
+def test_finishing_a_prepare_waits_for_the_worktree_mutation_lock(
+    repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from booley.core.worktree_lock import worktree_mutation_lock
+    from booley.runtime.worktrees import prepare_worktree
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    (repos.main / ".booley").mkdir()
+    prepared = prepare_worktree(repos.main_wt)
+    assert prepared is not None
+    marker = prepared.git_dir / "booley-prepare-unfinished"
+    finisher = threading.Thread(target=prepared.finish)
+    with worktree_mutation_lock(repos.main):  # a rollback in progress
+        finisher.start()
+        finisher.join(0.3)
+        assert finisher.is_alive()
+        assert marker.exists()
+    finisher.join(10)
+    assert not marker.exists()
 
 
 @pytest.mark.asyncio

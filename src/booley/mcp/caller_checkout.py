@@ -64,7 +64,7 @@ def git_checkout_metadata(root: Path) -> tuple[Path, Path, Path] | None:
     ``None`` when no ``.git`` is found. A main checkout has ``git == common``; a linked
     worktree's ``git`` is a subdirectory of its ``common``.
     """
-    # Observational filesystem facts avoid invoking Git on the MCP response path.
+    # This lookup reads filesystem facts and never invokes Git.
     for candidate in islice((root, *root.parents), 128):
         marker = candidate / ".git"
         if marker.is_dir():

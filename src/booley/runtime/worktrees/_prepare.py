@@ -186,8 +186,17 @@ class PreparedWorktree:
         return self.worktree.name
 
     def finish(self) -> None:
-        """Record that every step succeeded: from here the worktree counts as prepared."""
-        (self.git_dir / _UNFINISHED_MARKER).unlink(missing_ok=True)
+        """Record that every step succeeded: from here the worktree counts as prepared.
+
+        Takes the mutation lock, so a rollback never has its marker erased midway; when the
+        lock cannot be taken, the marker is removed anyway rather than failing a good prepare.
+        """
+        marker = self.git_dir / _UNFINISHED_MARKER
+        try:
+            with worktree_mutation_lock(self.main):
+                marker.unlink(missing_ok=True)
+        except OSError:
+            marker.unlink(missing_ok=True)
 
 
 def _prepare_locked(target: PrepareTarget) -> WorktreeBooleyDir:
