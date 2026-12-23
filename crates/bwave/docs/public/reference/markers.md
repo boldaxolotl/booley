@@ -39,8 +39,8 @@ data[7:0]  3          4  5  6     7
 ## Persisted markers: `bwave markers`
 
 `bwave markers [@ALIAS] set|list|delete` persists named cycle references per
-registered trace alias, and each checkout has its own. The native binary and the
-Booley Python wrapper write the same sessions:
+registered trace alias, and each checkout has its own. The native binary writes
+the sessions that Booley's Python helpers (`bwave gui`) read:
 
 1. Register a trace: `bwave register sim.fst --as dut`. A traced
    `booley flow sim` run registers `@<target>` and the default alias itself;
@@ -75,7 +75,7 @@ the current `wave` output.
 
 ## Examples
 
-Persist markers and reuse them across commands (the wrapper resolves the names):
+Persist markers and reuse them across commands (`bwave` resolves the names):
 
 ```bash
 bwave markers @dut set err_start 1234

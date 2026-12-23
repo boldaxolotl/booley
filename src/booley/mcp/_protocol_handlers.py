@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import os
 import socket
-import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
@@ -29,6 +28,7 @@ from booley.mcp.job_ownership import Caller
 from booley.measurement import mcp_job
 from booley.runtime import job_records as jobrec
 from booley.runtime.build_metadata import format_status_line
+from booley.runtime.paths import native_bwave_binary
 
 
 def request_exposure() -> catalog.Exposure:
@@ -202,7 +202,7 @@ async def dispatch_bwave(
     from that checkout's session store; unrouted callers keep the server cwd.
     """
     bwave_subcmds = {
-        "bwave": lambda a: [sys.executable, "-m", "booley.bwave.cli", *a.get("extra_args", [])]
+        "bwave": lambda a: [str(native_bwave_binary() or "bwave"), *a.get("extra_args", [])]
     }
     builder = bwave_subcmds.get(name)
     if builder is None:

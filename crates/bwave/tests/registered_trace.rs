@@ -204,10 +204,10 @@ fn store_path_before_the_subcommand_and_meta_alias() {
     let (out, _, code) = world.run(&["list", "--help"]);
     assert_eq!(code, 0);
     assert!(out.contains("STORE_FILE"));
-    // An alias still resolves for help, so an unknown one fails as in the wrapper.
+    // Help needs no session, named or default: an unknown alias still prints it.
     let (out, err, code) = world.run(&["@nope", "list", "--help"]);
-    assert_eq!((out.as_str(), code), ("", 1), "{err}");
-    assert!(err.contains("No registered alias"), "{err}");
+    assert_eq!(code, 0, "{err}");
+    assert!(out.contains("STORE_FILE"));
     // A leading token that is not a store stays a clap error.
     assert_eq!(world.run(&["nothing", "list"]).2, 2);
     // A token after `--` is a store.
@@ -447,7 +447,7 @@ fn register_writes_the_store_queries_read() {
 }
 
 #[test]
-fn register_refuses_what_the_wrapper_refuses() {
+fn register_refuses_untraceable_input() {
     let world = World::new();
     let dir = world.cwd.path();
     let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");

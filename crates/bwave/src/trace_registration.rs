@@ -1,5 +1,5 @@
 //! `bwave register PATH --as ALIAS [--build]`: record a trace in the session
-//! store `registered_trace::resolve` reads, as the Booley `bwave` wrapper does.
+//! store `registered_trace::resolve` reads.
 //!
 //! The store is rewritten without re-encoding the entries Python wrote: each
 //! alias's value is kept as its source text, so escapes, integers of any size,
@@ -491,7 +491,7 @@ fn register(trace: &Path, alias: &str) -> Result<(), String> {
     write_atomically(&store, document.as_bytes())
 }
 
-/// The scope(s) a store holds, as the wrapper's `display_scope`; `None` without signals.
+/// The scope(s) a store holds; `None` without signals.
 fn display_scope(cache: &ColumnCache) -> Option<String> {
     let names: Vec<String> = cache.signals.iter().map(|s| s.name.clone()).collect();
     if names.is_empty() {

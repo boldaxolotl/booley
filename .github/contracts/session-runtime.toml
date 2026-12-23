@@ -166,7 +166,7 @@ stripped_elf = [
 hard_link_groups = [
   [
     "/usr/local/lib/python3.14/dist-packages/booley/data/bin/bwave",
-    "/usr/local/libexec/booley/bwave",
+    "/usr/local/bin/bwave",
   ],
 ]
 

@@ -1,5 +1,5 @@
-//! Pick the trace in a sim directory, as the Booley `bwave` wrapper does
-//! (`find_trace` and `discover_waveform`): a viable `*.fst` store, else the
+//! Pick the trace in a sim directory (`booley.bwave.sessions.find_trace` picks the same
+//! one): a viable `*.fst` store, else the
 //! `trace.vcd` (or a `trace.fifo` holding a VCD) converted in this process.
 
 use std::fs::{self, File, OpenOptions};
@@ -103,7 +103,7 @@ fn stores_in(directory: &Path) -> Result<Vec<PathBuf>, String> {
     Ok(viable)
 }
 
-/// The note on `*.fst` files the search skipped as unqueryable (`_headeronly_store_note`), or "".
+/// The note on `*.fst` files the search skipped as unqueryable, or "".
 fn unqueryable_store_note(directory: &Path) -> String {
     let Ok(listed) = names_ending(directory, ".fst") else {
         return String::new();
@@ -237,7 +237,7 @@ fn conversion_detail(vcd: &Path, store: &Path, code: i32, stderr: &str) -> Strin
 }
 
 /// Build `store` from the dump `vcd` in this process (`convert_vcd`), printing the
-/// conversion's events on stdout as the wrapper does.
+/// conversion's events on stdout.
 pub(crate) fn convert(vcd: &Path, store: &Path) -> Result<(), ConversionFailure> {
     if !vcd.is_file() {
         return Err(ConversionFailure {
@@ -272,7 +272,7 @@ pub(crate) fn convert(vcd: &Path, store: &Path) -> Result<(), ConversionFailure>
 }
 
 /// Copy the cached `store` over `published`, or say it failed (`_publish_discovered_store`).
-/// Like the wrapper, it writes the destination in place: no predictable temporary
+/// It writes the destination in place: no predictable temporary
 /// name is created in a directory other writers may share.
 fn publish(store: &Path, published: &Path) -> bool {
     if fs::canonicalize(published).ok() == fs::canonicalize(store).ok() {

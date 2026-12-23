@@ -1,5 +1,5 @@
 //! `bwave markers [@ALIAS] set|list|delete`: the named cycles of a session, as
-//! the Booley `bwave` wrapper keeps them in the store `register` writes.
+//! kept in the store `register` writes.
 //!
 //! A write rereads the store under the registration lock and changes only the
 //! one Marker: every other alias, entry field, and Marker keeps its source text.
@@ -14,10 +14,10 @@ use crate::trace_registration::{
 };
 use crate::{META_SUBCOMMANDS, QUERY_SUBCOMMANDS};
 
-/// Python's default `int_max_str_digits`: a longer cycle could not be read back by the wrapper.
+/// Python's default `int_max_str_digits`: a longer cycle could not be read back by Booley's Python readers.
 const MAX_CYCLE_DIGITS: usize = 4300;
 const SOFT_MAX_CYCLE: &str = "10000000000";
-const WRAPPER_COMMANDS: [&str; 3] = ["register", "markers", "gui"];
+const RESERVED_COMMANDS: [&str; 3] = ["register", "markers", "gui"];
 
 /// A time argument of `wave` and the query commands: an integer and an optional unit.
 fn is_time_token(name: &str) -> bool {
@@ -45,7 +45,7 @@ fn valid_name(name: &str) -> bool {
         && ![
             &QUERY_SUBCOMMANDS[..],
             &META_SUBCOMMANDS[..],
-            &WRAPPER_COMMANDS[..],
+            &RESERVED_COMMANDS[..],
         ]
         .iter()
         .any(|commands| commands.contains(&name))
@@ -260,7 +260,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn time_tokens_match_the_wrapper_grammar() {
+    fn time_tokens_match_the_session_grammar() {
         for token in ["5", "+5c", "-7t", "10ns", "3us", "4ms", "5ps"] {
             assert!(is_time_token(token), "{token}");
         }
@@ -270,7 +270,7 @@ mod tests {
     }
 
     #[test]
-    fn names_follow_the_wrapper_rules() {
+    fn names_follow_the_session_rules() {
         for name in ["irq_start", "t12", "5C", "a-b"] {
             assert!(valid_name(name), "{name}");
         }
