@@ -303,13 +303,11 @@ USER root
 #                          image generation (examples/.../common.mk).
 #   device-tree-compiler — dtc; Spike compiles its device tree at runtime, and
 #                          many RISC-V SoC flows need it.
-#   poppler-utils        — pdftotext; makes the baked reference PDFs searchable
-#                          from an agent or shell without network access.
 # ---------------------------------------------------------------------------
-RUN echo ">>> Installing srecord + device-tree-compiler + poppler-utils..." \
+RUN echo ">>> Installing srecord + device-tree-compiler..." \
     && printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
     && apt-get update && apt-get install -y --no-install-recommends \
-        srecord device-tree-compiler poppler-utils \
+        srecord device-tree-compiler \
     && rm -rf /var/lib/apt/lists/*
 
 # One COPY per tree keeps every xPack hard-link group inside a single exported
