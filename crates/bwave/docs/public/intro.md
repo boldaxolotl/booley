@@ -21,7 +21,7 @@ map of the docs; each topic below is one `bwave docs show <topic>` away.
 - `reference/verilog-literals`: values for `find`, `sample`, `stuck`, and
   edge keywords.
 - `reference/virtual-signals`: `--virtual` predicates.
-- `reference/markers`: named times in `wave` and the wrapper.
+- `reference/markers`: named times in `wave` and `bwave markers`.
 - `reference/sessions`: `@<alias>` sessions and the default trace.
 
 `bwave docs topics` lists every topic and `bwave docs search <text>`

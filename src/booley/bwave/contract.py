@@ -29,7 +29,7 @@ from booley.core.boundary import (
     require_int,
 )
 
-# Exit codes of the bwave binary (and of wrapper errors that mirror it):
+# Exit codes of the bwave binary (and of Python helper errors that mirror it):
 #   0 — success, including a *partial* pattern miss (some -s matched).
 #   1 — environment / I-O: cannot open input, cannot load store, write failed.
 #   2 — caller input: bad flag/glob/time/radix, a -s/--clock/trigger pattern
@@ -59,8 +59,8 @@ BEYOND_RANGE_MARKER = "beyond simulation range"
 NO_SIGNALS_IN_STORE_MARKER = "has no signals"
 
 # Prefix of the stderr line naming the common scope of the listed signals
-# ("# scope: <top>"). bwave_sessions._trace_identity parses the design
-# identity out of `list --tree` stderr through this prefix.
+# ("# scope: <top>"). native `bwave register` reads the design identity
+# out of `list --tree` stderr through this prefix.
 SCOPE_LINE_PREFIX = "# scope: "
 
 
@@ -124,7 +124,7 @@ def exit_usage(message: str) -> NoReturn:
     """Exit with the caller-input code the Rust binary uses (2, not 1).
 
     ``sys.exit("ERROR: ...")`` exits 1, which this contract reserves for
-    environment/I-O failures — so wrapper-side input errors (a glob that
+    environment/I-O failures — so helper-side input errors (a glob that
     matches nothing, registering a raw VCD) must not use it, or scripted
     callers cannot tell "my input was wrong" from "the B-Wave executable broke".
     """

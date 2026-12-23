@@ -141,8 +141,8 @@ installed one.
 
 The CLIs fail fast on the wrong side, each naming the fix: `booley init`
 refuses inside a Booley-issued Sandbox (a hand-written Sandbox runs Project
-Initialization only); the workflow CLI (`booley dashboard`, `bwave`) refuses on
-the host. `/.dockerenv` exists only in the container.
+Initialization only); `booley dashboard` refuses on the host, and `bwave`
+exists only in the Sandbox. `/.dockerenv` exists only in the container.
 `SETUP-PLAN.md` carries the full context across the boundary: a fresh
 in-container session re-invokes this skill and phase detection resumes
 execution.

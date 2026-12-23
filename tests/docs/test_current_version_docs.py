@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from booley.bwave import cli as bwave_cli
 from booley.bwave import gui_view
 from booley.flows.base import BuiltinFlow
 from booley.flows.builtin_cli import build_parser
@@ -124,10 +123,7 @@ def cli_help() -> dict[str, str]:
             else human_endpoint_parser(endpoint)
         )
         rendered.update(parser_help(parser, f"booley {info.kind} {info.name}"))
-    rendered.update(parser_help(bwave_cli._build_parser(), "bwave"))
     rendered.update(parser_help(gui_view.build_parser(), "bwave gui"))
-    rendered["bwave top help"] = bwave_cli._TOP_HELP_TEXT
-    rendered["bwave query help"] = bwave_cli._QUERY_HELP_TEXT
     return rendered
 
 
@@ -146,7 +142,7 @@ def test_visible_cli_help_describes_current_version() -> None:
         "booley flow lint",
         "booley flow fpga",
         "booley specialist reviewer",
-        "bwave query help",
+        "bwave gui",
     } <= rendered.keys()
     assert not {"booley session", "booley cleanup", "booley upgrade"} & rendered.keys()
     # Skill-only groups are omitted; still exercise the nested public help tree.

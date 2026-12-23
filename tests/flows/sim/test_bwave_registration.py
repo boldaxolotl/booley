@@ -28,9 +28,10 @@ from tests.flows.sim.simulation_record_boundary import (
 )
 from tests.subprocess_budget import run_bounded_child
 
-# The child prints the trace a bwave argv resolves to (what ``bwave`` would query).
+# The child prints the trace a bwave argv resolves to (what ``bwave gui`` would show).
 _RESOLVE_CHILD = (
-    "import sys; from booley.bwave import cli; print(cli._resolve_trace(sys.argv[1:]))"
+    "import sys; from booley.bwave import sessions; a = sys.argv[1]; "
+    "print(sessions.resolve_session_trace(a[1:] if a.startswith('@') else None))"
 )
 
 

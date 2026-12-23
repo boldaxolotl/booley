@@ -118,7 +118,6 @@ dev = [
 [project.scripts]
 booley = "booley.harness.booley:main"
 booley-mcp = "booley.mcp.server:main"
-bwave = "booley.bwave.cli:main"
 
 [project.urls]
 Homepage = "https://booley.dev/"

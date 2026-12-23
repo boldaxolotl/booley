@@ -437,13 +437,14 @@ const snap = () => ({
   columns: { names: byId('wave-view').style.getPropertyValue('--wave-names-width'), values: byId('wave-view').style.getPropertyValue('--wave-values-width') },
   storage: store.has(STORE_KEY) ? JSON.parse(store.get(STORE_KEY)) : null,
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
+  rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
   help: els['wave-help-popover'] ? {
     hidden: els['wave-help-popover'].hidden,
     expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
     rows: els['wave-help-popover'].children.map((row) => {
       const [how, does] = row.children;
-      return { keys: how.children.map((k) => k.dataset.key), how: how.children.length ? '' : how.textContent, does: does.textContent };
+      return { keys: how.children.map((k) => k.dataset.key), text: how.children.map((k) => k.textContent), how: how.children.length ? '' : how.textContent, does: does.textContent };
     }),
   } : null,
 });
@@ -531,7 +532,7 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
     } else if (s.key !== undefined) {
       lastKeyPrevented = false;
       emitWin('keydown', {
-        key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
+        key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: Boolean(s.altKey),
         target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() { lastKeyPrevented = true; },
       });
     } else if (s.clickScope !== undefined) {

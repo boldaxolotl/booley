@@ -12,7 +12,6 @@ from types import ModuleType
 
 import pytest
 from tests.subprocess_budget import run_nested_pytest
-from tests.time_budget import hang_guard_s
 
 ROOT = Path(__file__).resolve().parents[2]
 _SCRIPTS_DIR = ROOT / ".github" / "scripts"
@@ -113,7 +112,7 @@ def test_full_profile_rejects_partial_selection(tmp_path: Path, options: list[st
     assert "complete tests/ suite without filters" in result.stderr
 
 
-@pytest.mark.parametrize("consumer", ["runtime", "cached_cli", "child_cli"])
+@pytest.mark.parametrize("consumer", ["runtime", "cached_cli"])
 def test_native_test_fixture_refuses_runtime_fallback(tmp_path: Path, consumer: str) -> None:
     bodies = {
         "runtime": "from booley.runtime import paths\nassert paths.native_bwave_binary() is None",
@@ -121,19 +120,6 @@ def test_native_test_fixture_refuses_runtime_fallback(tmp_path: Path, consumer: 
             "from booley.bwave import native_query\n"
             "with pytest.raises(FileNotFoundError, match='native B-Wave debug binary is missing'):\n"
             "    native_query.native_bwave_binary()"
-        ),
-        "child_cli": (
-            "import os, subprocess, sys\nfrom pathlib import Path\n"
-            'script = "import sys; from pathlib import Path; from booley.runtime import paths; '
-            "fallback=Path(sys.argv.pop(1)); paths._native_bwave_candidates=lambda:[fallback]; "
-            'from tests.bwave.native_binary import main; main()"\n'
-            "result = subprocess.run([sys.executable, '-c', script, "
-            "str(Path(__file__).with_name('fallback-bwave')), os.environ['BOOLEY_BWAVE_BIN'], "
-            "'query', 'build', 'missing.vcd'], env={**os.environ, 'BOOLEY_CONTAINER': '1'}, "
-            f"capture_output=True, text=True, timeout={hang_guard_s()}, check=False)\n"
-            "assert result.returncode != 0\n"
-            "assert 'native B-Wave debug binary is missing' in result.stderr\n"
-            "assert 'building from' not in result.stderr"
         ),
     }
     result = _run_suite(tmp_path, [], native_body=bodies[consumer], seed_fallback=True)

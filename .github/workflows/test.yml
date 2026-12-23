@@ -1011,7 +1011,7 @@ jobs:
           --label "B-Wave crate integration" --min-tests 1 --max-skips 0
           --summary "${GITHUB_STEP_SUMMARY}"
 
-      - name: Run native B-Wave wrapper and contract tests
+      - name: Run native B-Wave CLI and contract tests
         shell: bash
         run: |
           test -x crates/bwave/target/debug/bwave

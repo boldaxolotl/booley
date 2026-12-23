@@ -8,7 +8,7 @@ import os
 import shutil
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, parse_qsl, urlsplit
 
 import pytest
 from starlette.testclient import TestClient
@@ -2036,8 +2036,10 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         # The keys the viewer acted on before the list existed, plus "?".
         assert set(all_keys) == {
             "ArrowLeft", "ArrowRight", "Home", "End", "+", "=", "-", "_", "0", "f", "F",
-            "Delete", "Backspace", "Escape", "?",
+            "Delete", "Backspace", "Escape", "?", ",", ".", "ArrowUp", "ArrowDown",
         }  # fmt: skip
+        moves = [r for r in shown["views"][1]["help"]["rows"] if "ArrowUp" in r["keys"]]
+        assert [r["text"] for r in moves] == [["Alt+↑", "Alt+↓"]]
         assert any("gesture" in e for e in shortcuts)
         gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
         assert gestures["Shift-click the waveform"] == "Place a marker"
@@ -2051,8 +2053,11 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
             {"clickRow": {"index": 0}},
             {"rebind": {"from": "+", "to": "y"}},
             {"key": "y"},
+            {"key": "y", "altKey": True},  # Alt does not fire an entry without it
+            {"key": "ArrowDown"},  # and the move entry needs Alt
             {"unbindAll": True},
             *[{"key": k} for k in [*all_keys, "y"]],
+            {"key": "ArrowDown", "altKey": True},
         ]
         out = _run_probe(assets, scenario, tmp_path / "b")
 
@@ -2068,9 +2073,224 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
     assert views[3]["keyPrevented"] is True and views[3]["fetchCount"] == fetched + 1
     assert ticks == ["0:100", "25:75"]  # and nothing after "y" was unbound
     # With every key unbound, no original key does anything.
-    for view in views[5:]:
+    for view in views[4:]:
         assert view["keyPrevented"] is False and view["fetchCount"] == fetched + 1
         assert view["help"]["hidden"] is True and _picked(view) == "10000"
+
+
+_JUMP_PATH = "/api/waveform/jump"
+_JUMP_NOTICE = "Select exactly one row to jump to its previous or next change."
+
+
+def _jump_answer(tick: int | None, **extra: Any) -> dict[str, Any]:
+    change = None if tick is None else {"tick": tick, "bits": "1", "value": "1"}
+    return _ok({"name": "tb.b", "change": change}, **extra)
+
+
+def _jump_view(
+    world: Any, jumps: list[dict[str, Any]], steps: list[Any], *, cursor: int | None = None
+) -> dict[str, Any]:
+    """Two rows a, b in a trace of 1000 ticks, window 40:60; each jump answered in turn."""
+    names = ["tb.a", "tb.b"]
+    trace = wf._named(world.wt)
+    url = f"/waveform?worktree={world.wt}&trace={trace}&row=tb.a%25h&row=tb.b%25h&ticks=40:60"
+    if cursor is not None:
+        url += f"&cursor={cursor}"
+    info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": n, "width": 8} for n in names]}
+    point = _ok(_picker_point([("tb.a", 8, "A1"), ("tb.b", 8, "B2")]))
+    routes = {
+        "/api/waveform/info": [_ok(info)],
+        "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
+        "/api/waveform/window": [
+            _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
+        ],
+        "/api/waveform/point": [point] * 8,
+        _JUMP_PATH: jumps,
+        _LINK_PATH: [_ok({"url": "/waveform?worktree=w", "record": None})] * 4,
+    }
+    return {"mode": "page", "url": url, "width": 400, "routes": routes, "steps": steps}
+
+
+def _requests(out: dict[str, Any], path: str) -> list[dict[str, list[str]]]:
+    return [
+        parse_qs(urlsplit(f["url"]).query)
+        for f in out["fetches"]
+        if f["url"].split("?")[0] == path
+    ]
+
+
+def test_jump_lands_the_cursor_on_the_change_of_the_picked_row_and_pans_to_it(
+    world, tmp_path, monkeypatch
+):
+    steps: list[Any] = [
+        {"clickRow": {"index": 1}},
+        {"key": "."},  # 2: from the window start, 40: the link Cursor past the trace is dropped
+        {"key": "."},  # 3: from the Cursor, 50; off screen, so pan to 890:910
+        {"key": "."},  # 4: clamped to 980:1000
+        {"contextRow": 1},
+        {"clickButton": "wave-row-previous"},  # 6: clamped to 0:20
+        {"advance": 1000},
+    ]
+    scenario = _jump_view(world, [_jump_answer(t) for t in (50, 900, 995, 10)], steps, cursor=5000)
+    with wf._client(world) as client:
+        wf._engine(tmp_path, monkeypatch)
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "jump")
+        asked = _requests(out, _JUMP_PATH)
+        assert [(q["row"], q["tick"], q["direction"]) for q in asked] == [
+            (["tb.b%h"], ["40"], ["next"]),
+            (["tb.b%h"], ["50"], ["next"]),
+            (["tb.b%h"], ["900"], ["next"]),
+            (["tb.b%h"], ["995"], ["previous"]),
+        ]
+        posts = _link_posts(out)
+        reopened = wf._link(client, world.wt, posts[-1][1]).json()["url"]
+
+    ticks = [q["tick"] for q in _requests(out, "/api/waveform/point")]
+    assert ticks == [["50"], ["900"], ["995"], ["10"]]
+    windows = [q["ticks"] for q in _requests(out, "/api/waveform/window")]
+    assert windows == [["40:60"], ["890:910"], ["980:1000"], ["0:20"]]
+    views = out["views"]
+    assert views[2]["fetchCount"] == views[1]["fetchCount"] + 2  # the jump and its point only
+    assert [views[i]["cursorTitle"].split()[1] for i in (2, 3, 4, 6)] == ["50", "900", "995", "10"]
+    assert [v["text"] for v in views[6]["values"]] == ["A1", "B2"]
+    assert len(posts) == 1 and {k: posts[0][1][k] for k in ("start", "end", "cursor")} == {
+        "start": "0", "end": "20", "cursor": "10",
+    }  # fmt: skip
+    query = parse_qs(urlsplit(reopened).query)
+    assert (query["ticks"], query["cursor"]) == (["0:20"], ["10"])
+
+
+def test_jump_without_a_change_or_one_picked_row_says_so_and_changes_nothing(world, tmp_path):
+    held = "/api/waveform/jump"
+    scenario = _jump_view(
+        world,
+        [
+            _jump_answer(None),
+            _jump_answer(60, held=True, ignoreAbort=True),
+            _jump_answer(70),
+            _jump_answer(10),
+            _jump_answer(900),
+        ],
+        [
+            {"key": "."},  # 1: no row picked
+            {"clickRow": {"index": 0}},
+            {"clickRow": {"index": 1, "ctrlKey": True}},
+            {"key": ","},  # 4: two rows picked
+            {"clickRow": {"index": 1}},
+            {"key": ","},  # 6: no change before the window's end
+            {"advance": 1000},
+            {"key": "."},  # 8: held
+            {"key": "."},  # 9: newer, answered 70
+            {"release": held},  # 10: the older answer (60) is stale
+            {"failNext": held},
+            {"key": ","},  # 12: the route fails
+            {"failNext": "/api/waveform/window"},
+            {"key": "."},  # 14: off screen, but the pan fails
+        ],
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "none")
+
+    views = out["views"]
+    assert views[1]["notices"] == [_JUMP_NOTICE] and views[4]["notices"] == [_JUMP_NOTICE]
+    assert views[4]["fetchCount"] == views[1]["fetchCount"]
+    assert views[6]["notices"] == ['No previous change of "tb.b" before tick 60.']
+    assert (views[6]["cursorText"], views[6]["range"]) == ("", views[0]["range"])
+    before = out["fetches"][: views[7]["fetchCount"]]
+    assert [f["method"] for f in before if f["method"] != "GET"] == []  # no link was minted
+    assert [urlsplit(f["url"]).path for f in before[-1:]] == [_JUMP_PATH]  # and nothing followed
+    assert views[9]["cursorTitle"].startswith("Tick 70 ") and views[9]["notices"] == []
+    assert views[10]["cursorTitle"].startswith("Tick 70 ")
+    assert out["fetches"][views[7]["fetchCount"]]["aborted"] is True
+    assert views[12]["errorHidden"] is False and views[12]["cursorTitle"].startswith("Tick 70 ")
+    assert views[14]["errorHidden"] is False and views[14]["cursorTitle"].startswith("Tick 70 ")
+    assert views[14]["range"] == views[13]["range"]  # rolled back to the window before the pan
+    assert [q["tick"] for q in _requests(out, "/api/waveform/point")] == [["70"]]
+
+
+def _titles(layout: str) -> list[str]:
+    """Row names of a layout: a lowercase letter is row tb.<letter>, a [G] word is a group name."""
+    return [
+        f"tb.{x}" if x.isalpha() and len(x) == 1 and x.islower() else x[1:-1]
+        for x in layout.split()
+    ]
+
+
+def test_picked_rows_move_one_step_across_group_edges_and_stay_picked(world, tmp_path):
+    win = "/api/waveform/window"
+    down, up = {"key": "ArrowDown", "altKey": True}, {"key": "ArrowUp", "altKey": True}
+
+    def click(i: int, **keys: bool) -> dict[str, Any]:
+        return {"clickRow": {"index": i, **keys}}
+
+    # (step, layout shown after it, picks after it); a [G] word is a group's name line.
+    table: list[tuple[dict[str, Any], str, str]] = [
+        (click(3), "a b [G] c d [H] e", "00010"),
+        ({"holdNext": win}, "a b [G] c d [H] e", "00010"),
+        (down, "a b [G] c d [H] e", "00000"),  # the old commit is drawn, the pick hidden
+        (down, "a b [G] c d [H] e", "00000"),  # inactive until the redraw
+        ({"release": win}, "a b [G] c [H] d e", "00010"),
+        ({"contextRow": 3}, "a b [G] c [H] d e", "00010"),
+        ({"clickButton": "wave-row-move-up"}, "a b [G] c d [H] e", "00010"),
+        ({**down, "targetTag": "INPUT"}, "a b [G] c d [H] e", "00010"),
+        (click(2), "a b [G] c d [H] e", "00100"),
+        (click(3, ctrlKey=True), "a b [G] c d [H] e", "00110"),
+        (up, "a b c d [H] e", "00110"),  # G is emptied and dropped
+        (up, "a c d b [H] e", "01100"),
+        (up, "c d a b [H] e", "11000"),
+        (up, "c d a b [H] e", "11000"),  # top edge
+        ({"failNext": win}, "c d a b [H] e", "11000"),
+        (down, "c d a b [H] e", "00000"),  # the failed move is rolled back
+        (click(3), "c d a b [H] e", "00010"),
+        (down, "c d a [H] b e", "00010"),
+        (click(2, ctrlKey=True), "c d a [H] b e", "00110"),
+        (down, "c d [H] a e b", "00101"),  # straddling picks: one step each
+        (down, "c d [H] a e b", "00101"),  # bottom edge
+    ]
+    moves = ["a b [G] c [H] d e", "a b [G] c d [H] e", "a b c d [H] e", "a c d b [H] e"]
+    moves += ["c d a b [H] e", "a c d b [H] e", "c d a [H] b e", "c d [H] a e b"]
+    names = [f"tb.{x}" for x in "abcde"]
+    signals = [{"name": n, "width": 8} for n in names]
+    windows = [
+        _ok(_picker_window([(n, 8, "00") for n in _titles(m) if n in names])) for m in moves
+    ]
+    link = _ok({"url": "/waveform?worktree=w", "record": None})
+    trace = wf._named(world.wt)
+    scenario = {
+        "mode": "page",
+        "url": f"/waveform?worktree={world.wt}&trace={trace}&row=tb.a%25h&row=tb.b%25h&group=G"
+        "&row=tb.c%25h&row=tb.d%25h&group=H&row=tb.e%25h&ticks=0:100",
+        "width": 400,
+        "routes": {
+            "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": signals})],
+            "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
+            win: [_ok(_picker_window([(n, 8, "00") for n in names])), *windows],
+            "/api/waveform/link": [link] * len(moves),
+        },
+        "steps": [step for step, _, _ in table],
+    }
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "move")
+        bodies = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        reopened = wf._link(client, world.wt, bodies[-1])
+
+    views = out["views"]
+    for view, (step, layout, picks) in zip(views[1:], table, strict=True):
+        assert [x["title"] for x in view["labels"]] == _titles(layout), step
+        assert _picked(view) == picks, step
+    idle = {i for i in range(1, 22) if views[i]["fetchCount"] == views[i - 1]["fetchCount"]}
+    assert {4, 8, 14, 21} <= idle and not {3, 7, 11, 12, 13, 16, 18, 20} & idle
+    assert views[6]["rowMenuHidden"] is False and views[7]["rowMenuHidden"] is True
+    sent = [parse_qs(urlsplit(f["url"]).query)["row"] for f in out["fetches"] if win in f["url"]]
+    assert sent[1:] == [[f"{n}%h" for n in _titles(m) if n in names] for m in moves]
+    assert [r["name"] for r in bodies[-1]["rows"]] == ["tb.c", "tb.d"]
+    assert [g["name"] for g in bodies[-1]["groups"]] == ["H"]
+    assert [r["name"] for r in bodies[-1]["groups"][0]["rows"]] == ["tb.a", "tb.e", "tb.b"]
+    params = parse_qsl(urlsplit(reopened.json()["url"]).query)
+    assert [(k, v.split("%")[0]) for k, v in params if k in ("row", "group")] == [
+        ("row", "tb.c"), ("row", "tb.d"), ("group", "H"), ("row", "tb.a"), ("row", "tb.e"),
+        ("row", "tb.b"),
+    ]  # fmt: skip
 
 
 def _marker_scenario(world: Any, markers: str, steps: list[Any], **routes: Any) -> dict[str, Any]:
@@ -2613,6 +2833,94 @@ def test_time_ruler_labels_ticks_in_a_unit_from_the_span_without_overlap(world, 
             assert all(len(label) <= 8 for label in want[0])
 
 
+def _edit_rows(body: dict[str, Any]) -> list[str]:
+    rows = [*body["rows"], *(r for g in body["groups"] for r in g["rows"])]
+    return [f"{r['name']}%{r['radix']}" + (f"@{r['color']}" if r["color"] else "") for r in rows]
+
+
+def _sent_rows(out: dict[str, Any], path: str) -> list[list[str]]:
+    sent = [f["url"] for f in out["fetches"] if f"/api/waveform/{path}?" in f["url"]]
+    return [parse_qs(urlsplit(u).query)["row"] for u in sent]
+
+
+def test_row_menu_sets_the_radix_and_color_of_the_picked_rows_only(world, tmp_path):
+    bus = [(f"tb.{n}", 8, "170" if n in "bc" else "00") for n in "abecd"]
+    hexbus = [(n, w, "aa" if v == "170" else v) for n, w, v in bus]
+    links = [f"/waveform?worktree={world.wt}&edit={i}" for i in range(3)]
+    routes = {"/api/waveform/point": [_ok(_picker_point(hexbus)), *[_ok(_picker_point(bus))] * 3]}
+    routes[_LINK_PATH] = [_ok({"url": u, "record": None}) for u in links]
+    scenario = _row_scenario(world, windows=[_ok(_picker_window(bus))] * 3, **routes)
+    pick_bc = [{"clickRow": {"index": 1}}, {"clickRow": {"index": 3, "ctrlKey": True}}]
+    pick_ab = [{"clickRow": {"index": 0}}, {"clickRow": {"index": 1, "shiftKey": True}}]
+    scenario["steps"] = [
+        {"clickCanvas": {"x": 100}},  # 1: the cursor
+        *pick_bc, {"contextRow": 3}, {"clickButton": "wave-row-radix-d"},  # 2-5: b and c
+        *pick_bc, {"contextRow": 3}, {"clickButton": "wave-row-color-red"},  # 6-9
+        *pick_ab, {"contextRow": 1}, {"clickButton": "wave-row-color-default"},  # 10-13: mixed
+    ]  # fmt: skip
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "radix_color")
+        posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        reopened = wf._link(client, world.wt, posts[-1]).json()["url"] if posts else ""
+    views, ops = out["views"], out["ops"]
+    assert [views[i]["rowMenuChecked"] for i in (4, 8, 12)] == [
+        ["wave-row-radix-h", "wave-row-color-default"], ["wave-row-radix-d", "wave-row-color-default"], [],
+    ]  # fmt: skip
+    edit = _edit_rows(posts[0])
+    assert _sent_rows(out, "window")[1:] == [edit] * 3 and _sent_rows(out, "point")[1] == edit
+    drawn = ops[views[4]["opCount"] : views[5]["opCount"]]
+    assert "170" in [o["args"][0] for o in drawn if o["op"] == "fillText"]
+    assert [v["text"] for v in views[5]["values"]] == ["00", "170", "00", "", "170", "00"]
+    assert [views[i]["linkHref"].rsplit("=")[-1] for i in (5, 9, 13)] == ["0", "1", "2"]
+    assert [[x["color"] for x in views[i]["labels"]] for i in (9, 13)] == [
+        [None, "red", None, None, "red", None], [None, None, None, None, "red", None],
+    ]  # fmt: skip
+    assert "oklch(72% 0.19 25)" in {o["stroke"] for o in ops[views[8]["opCount"] :]}
+    final = ["tb.a%h", "tb.b%d", "tb.e%h", "tb.c%d@red", "tb.d%h"]
+    assert [_edit_rows(b) for b in posts] == [  # the cursor click shares the first edit's link
+        ["tb.a%h", "tb.b%d", "tb.e%h", "tb.c%d", "tb.d%h"],
+        ["tb.a%h", "tb.b%d@red", "tb.e%h", "tb.c%d@red", "tb.d%h"], final,
+    ]  # fmt: skip
+    query = parse_qs(urlsplit(reopened).query)
+    assert (query["row"], query["group"]) == (final, ["G"])
+
+
+def test_row_menu_edits_a_stored_view_and_keeps_rows_of_one_signal_apart(world, tmp_path):
+    from booley.bwave import view_records, view_url
+
+    names = [f"tb.long_signal_name_{i:03d}_bus" for i in range(94)]
+    rows = tuple(view_url.ViewRow(n, "h") for n in [names[0], *names])  # names[0] fills rows 0, 1
+    sel = view_url.ViewSelection(str(world.wt), str(wf._named(world.wt)), rows, 0, 100)
+    rec = view_records.write_view_record(world.wt, sel)
+    fresh = ["f" * 32, "0123456789abcdef" * 2]
+    links = [f"/waveform?worktree={world.wt}&record={r}" for r in fresh]
+    signals = [{"name": n, "width": 8} for n in names]
+    with wf._client(world) as client:
+        params = {"worktree": str(world.wt), "record": rec.record_id}
+        record = _ok(client.get("/api/waveform/record", params=params).json())
+        routes = {
+            "/api/waveform/record": [record],
+            "/api/waveform/info": [_ok({"time_unit": "1ns", "end_tick": 100, "rows": []})],
+            "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": signals})],
+            "/api/waveform/window": [_ok(_picker_window([(r.name, 8, "00") for r in rows]))] * 3,
+            _LINK_PATH: [_ok({"url": u, "record": r}) for u, r in zip(links, fresh, strict=True)],
+        }
+        steps = [{"contextRow": 0}, {"clickButton": "wave-row-radix-b"}, {"contextRow": 1}]
+        steps.append({"clickButton": "wave-row-color-green"})
+        scenario = {"mode": "page", "url": rec.url, "width": 400, "routes": routes, "steps": steps}
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "stored")
+        posts = [json.loads(f["body"]) for f in out["fetches"] if f["method"] == "POST"]
+        params["record"] = wf._link(client, world.wt, posts[-1]).json()["record"]
+        reopened = client.get("/api/waveform/record", params=params).json()
+    urls = [f["url"] for f in out["fetches"] if "/api/waveform/window?" in f["url"]]
+    assert [parse_qs(urlsplit(u).query)["record"][0] for u in urls] == [rec.record_id, *fresh]
+    n0, n1 = names[:2]
+    assert [_edit_rows(b)[:3] for b in posts] == [
+        [f"{n0}%b", f"{n0}%h", f"{n1}%h"], [f"{n0}%b", f"{n0}%h@green", f"{n1}%h"],
+    ]  # fmt: skip
+    assert _edit_rows(reopened["selection"])[:3] == [f"{n0}%b", f"{n0}%h@green", f"{n1}%h"]
+
+
 def _splitter(col: str, *moves: int, release: bool = True) -> dict[str, Any]:
     return {"splitter": {"id": f"wave-{col}-splitter", "moves": list(moves), "release": release}}
 
@@ -2703,3 +3011,45 @@ def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, 
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
     # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
     assert _window_columns(out)[2:] == ["672", "572"]
+
+
+def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world, tmp_path):
+    held = {"held": True, "ignoreAbort": True}
+    clicked = _jump_view(
+        world,
+        [_jump_answer(50, **held)],
+        [
+            {"clickRow": {"index": 1}},
+            {"key": "."},  # 2: held
+            {"clickCanvas": {"x": 100}},  # 3: the newer placement, tick 45
+            {"release": _JUMP_PATH},
+            {"advance": 1000},
+        ],
+    )
+    panned = _jump_view(
+        world,
+        [_jump_answer(900), _jump_answer(905)],
+        [
+            {"clickRow": {"index": 1}},
+            {"failNext": "/api/waveform/window"},
+            {"holdNext": "/api/waveform/window"},
+            {"key": "."},  # 4: 900 is off screen: its pan is held, then fails
+            {"key": "."},  # 5: 905 is inside the pending window: it waits for that pan
+            {"advance": 1000},
+            {"release": "/api/waveform/window"},
+            {"advance": 1000},
+        ],
+    )
+    with wf._client(world) as client:
+        asset = _waveform_assets(client)
+        out_click = _run_probe(asset, clicked, tmp_path / "click")
+        out_pan = _run_probe(asset, panned, tmp_path / "pan")
+
+    assert [q["tick"] for q in _requests(out_click, "/api/waveform/point")] == [["45"]]
+    assert out_click["views"][-1]["cursorTitle"].startswith("Tick 45 ")
+    assert not {"900", "905"} & {
+        t for q in _requests(out_pan, "/api/waveform/point") for t in q["tick"]
+    }
+    last = out_pan["views"][-1]
+    assert last["errorHidden"] is False and last["range"] == out_pan["views"][1]["range"]
+    assert last["cursorText"] == ""

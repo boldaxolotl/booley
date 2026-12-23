@@ -38,6 +38,14 @@ def _record_ref(url: str):
 
 
 WINDOW = {"start": 10, "end": 20, "columns": 3, "rows": []}
+SEEK = {
+    "name": "tb.clk",
+    "width": 1,
+    "from": 12,
+    "direction": "next",
+    "match": "change",
+    "change": {"tick": 15, "bits": "0", "value": "0"},
+}
 LISTING = {
     "data": {
         "scope_prefix": "tb",
@@ -63,6 +71,7 @@ def _engine(tmp_path, monkeypatch):
     fake = fake_native_binary(tmp_path / "engine", monkeypatch)
     fake.answer("list", stdout=json.dumps(LISTING))
     fake.answer("window", stdout=json.dumps(WINDOW))
+    fake.answer("seek", stdout=json.dumps(SEEK))
     return fake
 
 
@@ -159,6 +168,25 @@ def _point(client, worktree, trace, *, view="v", rows=("tb.clk%h",), tick="10", 
     return client.get("/api/waveform/point", params=params, headers=headers)
 
 
+def _jump(
+    client,
+    worktree,
+    trace,
+    *,
+    view="v",
+    rows=("tb.clk%h",),
+    tick="10",
+    direction="next",
+    match=None,
+    **headers,
+):
+    params = {"worktree": str(worktree), "trace": str(trace), "view": view, "row": list(rows)}
+    for key, value in {"tick": tick, "direction": direction, "match": match}.items():
+        if value is not None:
+            params[key] = str(value)
+    return client.get("/api/waveform/jump", params=params, headers=headers)
+
+
 def _open(client, worktree, trace, *, follow_redirects=True, **headers):
     params = {"worktree": str(worktree)}
     if trace is not None:
@@ -169,7 +197,7 @@ def _open(client, worktree, trace, *, follow_redirects=True, **headers):
 
 
 _ALL_ROUTES = pytest.mark.parametrize(
-    "send", [_info, _window, _point, _open], ids=["info", "window", "point", "open"]
+    "send", [_info, _window, _point, _jump, _open], ids=["info", "window", "point", "jump", "open"]
 )
 
 
@@ -272,6 +300,34 @@ def test_point_returns_exact_value_at_tick_for_a_session_or_job_trace(
         "--",
         str(trace.resolve()),
     ]
+
+
+def test_jump_answers_the_engine_seek_of_one_row_for_a_change_or_a_literal(
+    world, tmp_path, monkeypatch
+):
+    fake = _engine(tmp_path, monkeypatch)
+    trace = _named(world.wt)
+
+    with _client(world) as client:
+        change = _jump(client, world.wt, trace, rows=["tb.clk%b"], tick=12)
+        literal = _jump(
+            client,
+            world.wt,
+            trace,
+            rows=["tb.clk%b"],
+            tick=12,
+            direction="previous",
+            match="8'hff",
+        )
+
+    assert (change.status_code, literal.status_code) == (200, 200), change.text
+    assert change.json() == SEEK
+    assert change.headers["content-type"] == "application/json"
+    store = str(trace.resolve())
+    first, second = fake.calls()
+    seek = ["seek", "--signal=tb.clk%b", "--from=12t"]
+    assert first.args == [*seek, "--direction=next", "--match=change", "--", store]
+    assert second.args == [*seek, "--direction=previous", "--match=8'hff", "--", store]
 
 
 @pytest.mark.parametrize("which", ["main", "linked"])

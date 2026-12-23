@@ -14,9 +14,6 @@ COPY src/booley/data/edalize/verible.py /tmp/booley-build/verible.py
 RUN python -c 'import pathlib, shutil, edalize.tools; src = pathlib.Path("/tmp/booley-build/verible.py"); dst = pathlib.Path(list(edalize.tools.__path__)[0]); shutil.copyfile(src, dst / "verible.py"); shutil.copyfile(src, dst / "veriblelint.py")' \
     && rm -f /tmp/booley-build/verible.py
 
-RUN echo '#!/bin/bash\nexec python3 -m booley.bwave.cli "$@"' \
-    > /usr/local/bin/bwave && chmod +x /usr/local/bin/bwave
-
 # A substrate carrying an older wheel would make a fresh overlay look current
 # while stale package files remain hidden below it.  Fail that migration loudly.
 RUN ! python3 -m pip show booley-rtl >/dev/null 2>&1 \

@@ -140,6 +140,13 @@ function buildPointRequest(selection, tick, viewId, recordId = null) {
   pt.append('tick', BigInt(tick).toString());
   return `/api/waveform/point?${pt}`;
 }
+function buildJumpRequest(selection, row, tick, direction, viewId) {
+  const jump = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
+  jump.append('row', `${row.name}%${row.radix}`);
+  jump.append('tick', BigInt(tick).toString());
+  jump.append('direction', direction);
+  return `/api/waveform/jump?${jump}`;
+}
 function buildScopeRequest(worktree, trace, scopePath = null) {
   const p = new URLSearchParams({ worktree, trace });
   if (scopePath) p.set('scope', scopePath);
@@ -184,6 +191,42 @@ function removeRowsFromSelection(sel, picked) {
   const rows = (sel.rows || []).filter(stays);
   const groups = (sel.groups || []).map((g) => ({ ...g, rows: g.rows.filter(stays) })).filter((g) => g.rows.length > 0);
   return { ok: true, reason, selection: { ...sel, rows, groups } };
+}
+// Sets `field` (radix or color) on the rows at the flat indexes in `picked`; order and groups stay.
+function setRowsField(sel, picked, field, value) {
+  let i = 0;
+  const set = (r) => (picked.has(i++) ? { ...r, [field]: value } : r);
+  return { ...sel, rows: (sel.rows || []).map(set), groups: (sel.groups || []).map((g) => ({ ...g, rows: g.rows.map(set) })) };
+}
+const ROW_CHOICES = [
+  ['radix', [['h', 'Hex'], ['d', 'Decimal'], ['b', 'Binary']]],
+  ['color', [[null, 'Default'], ['red', 'Red'], ['blue', 'Blue'], ['green', 'Green']]],
+];
+// Moves each picked row one line up (dir -1) or down (+1) in the view's lines: top-level rows, then each
+// group's name line and rows. A row that swaps with a name line crosses that group's edge. Returns null at an edge.
+function moveRowsInSelection(sel, picked, dir) {
+  const lines = [];
+  let flat = 0;
+  for (const row of sel.rows || []) lines.push({ row, moved: picked.has(flat++) });
+  for (const g of sel.groups || []) {
+    lines.push({ group: g });
+    for (const row of g.rows) lines.push({ row, moved: picked.has(flat++) });
+  }
+  const order = lines.flatMap((l, i) => (l.moved ? [i] : []));
+  if (dir > 0) order.reverse();
+  for (const i of order) {
+    if (i + dir < 0 || i + dir >= lines.length) return null;
+    [lines[i], lines[i + dir]] = [lines[i + dir], lines[i]];
+  }
+  const rows = [], groups = [], moved = new Set();
+  let into = rows, n = 0;
+  for (const l of lines) {
+    if (l.group) { groups.push({ ...l.group, rows: (into = []) }); continue; }
+    into.push(l.row);
+    if (l.moved) moved.add(n);
+    n += 1;
+  }
+  return { selection: { ...sel, rows, groups: groups.filter((g) => g.rows.length > 0) }, picked: moved };
 }
 const signalDisplayName = (signalName, scopePath) => (scopePath && signalName.startsWith(`${scopePath}.`) ? signalName.slice(scopePath.length + 1) : signalName);
 function filterLoadedScopes(scopeCache, query) {
@@ -592,18 +635,22 @@ const SHORTCUTS = [
   { gesture: 'Drag the waveform', does: 'Pan' },
   { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
+  { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
+  { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
   { gesture: 'Shift-click the waveform', does: 'Place a marker' },
   { gesture: 'Drag a marker flag', does: 'Move the marker' },
   { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
   { gesture: 'Click a row name', does: 'Select the row' },
   { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
   { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name', does: 'Open the Remove menu' },
+  { gesture: 'Right-click a row name', does: 'Open the row menu: radix, color, move, Remove' },
+  { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Cancel a zoom drag, close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
-const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→' };
+const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
+const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓' };
 function createShortcutHelp(controlsEl) {
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
   const label = 'Keyboard and mouse shortcuts';
@@ -613,7 +660,7 @@ function createShortcutHelp(controlsEl) {
   pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', label);
   pop.replaceChildren(...SHORTCUTS.map((entry) => {
     const how = mk('span', { className: 'wave-help-how' });
-    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: KEY_LABELS[k] || k }); kbd.dataset.key = k; return kbd; }));
+    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: (entry.alt ? 'Alt+' : '') + (KEY_LABELS[k] || k) }); kbd.dataset.key = k; return kbd; }));
     else how.textContent = entry.gesture;
     const row = mk('div', { className: 'wave-help-row' });
     row.replaceChildren(how, mk('span', { className: 'wave-help-does', textContent: entry.does }));
@@ -770,6 +817,7 @@ function boot() {
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '', markers = [];
+  let jumpController = null, jumpSeq = 0, jumpLanding = null;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -799,10 +847,30 @@ function boot() {
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
-  const removeBtn = Object.assign(document.createElement('button'), { id: 'wave-row-remove', type: 'button', textContent: 'Remove' });
-  removeBtn.setAttribute('role', 'menuitem');
-  removeBtn.addEventListener('click', () => removePickedRows());
-  menuEl.appendChild(removeBtn);
+  const choiceBtns = [];
+  for (const [field, choices] of ROW_CHOICES) {
+    const head = Object.assign(document.createElement('div'), { className: 'wave-row-menu-head', textContent: field === 'radix' ? 'Radix' : 'Color' });
+    head.setAttribute('role', 'presentation');
+    menuEl.appendChild(head);
+    for (const [value, label] of choices) {
+      const btn = Object.assign(document.createElement('button'), { id: `wave-row-${field}-${value ?? 'default'}`, type: 'button', textContent: label });
+      btn.setAttribute('role', 'menuitemradio');
+      btn.addEventListener('click', () => setPickedRows(field, value));
+      menuEl.appendChild(btn);
+      choiceBtns.push({ btn, field, value });
+    }
+  }
+  const menuItem = (id, text, onClick) => {
+    const btn = Object.assign(document.createElement('button'), { id, type: 'button', textContent: text });
+    btn.setAttribute('role', 'menuitem');
+    btn.addEventListener('click', onClick);
+    menuEl.appendChild(btn);
+  };
+  menuItem('wave-row-previous', 'Previous edge', () => jumpToChange('previous'));
+  menuItem('wave-row-next', 'Next edge', () => jumpToChange('next'));
+  menuItem('wave-row-move-up', 'Move up', () => movePickedRows(-1));
+  menuItem('wave-row-move-down', 'Move down', () => movePickedRows(1));
+  menuItem('wave-row-remove', 'Remove', () => removePickedRows());
   document.querySelector('.wave-main').appendChild(menuEl);
   // Markers are page state, not part of the selection, so an edit made while a window request is in flight survives its answer.
   const markerMenuEl = Object.assign(document.createElement('div'), { id: 'wave-marker-menu', className: 'wave-marker-menu', hidden: true });
@@ -833,6 +901,28 @@ function boot() {
     picker.showMsg('');
     applySelection(res.selection);
     rowNotice = res.reason; // after applySelection, which clears the previous notice
+  }
+  // The value every picked row has for `field`, or undefined when they differ.
+  function sharedValue(field) {
+    const flat = allRows(selection), values = new Set([...pickedRows()].map((i) => flat[i][field] ?? null));
+    return values.size === 1 ? [...values][0] : undefined;
+  }
+  function setPickedRows(field, value) {
+    const picked = pickedRows();
+    if (!picked.size) return;
+    const same = sharedValue(field) === value;
+    clearRows();
+    if (same) return;
+    picker.showMsg('');
+    applySelection(setRowsField(selection, picked, field, value));
+  }
+  function movePickedRows(dir) {
+    const picked = pickedRows();
+    menuEl.hidden = true;
+    const res = picked.size ? moveRowsInSelection(selection, picked, dir) : null;
+    if (!res) return;
+    applySelection(res.selection);
+    rowPick = { seq: selSeq, rows: res.picked, anchor: null };
   }
   const showError = (message) => {
     fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
@@ -978,11 +1068,13 @@ function boot() {
         const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
         const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
         committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
-        clearTransientError(); redraw(); flushLinkRefresh();
+        clearTransientError(); redraw();
+        if (jumpLanding) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
+        flushLinkRefresh();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
-        windowBusy = false;
+        windowBusy = false; jumpLanding = null;
         if (isReady()) {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
@@ -995,6 +1087,7 @@ function boot() {
   }
   const navigateTo = (next) => {
     if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
+    jumpLanding = null;
     viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
   };
   const keyActions = {
@@ -1003,6 +1096,8 @@ function boot() {
     zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
+    jump: (direction) => jumpToChange(direction),
+    moveRows: (dir) => movePickedRows(dir),
     // Escape closes the topmost layer only: a zoom drag first, then the help, then the Marker menu, then the row selection.
     escape: () => { if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true; else clearRows(); },
     toggleHelp: () => help.toggle(),
@@ -1026,6 +1121,44 @@ function boot() {
         cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
+  }
+  function placeJumpCursor(tick) {
+    const before = shownViewKey();
+    placeCursor(tick);
+    if (shownViewKey() !== before) viewChanged();
+  }
+  function jumpToChange(direction) {
+    if (!isReady()) return;
+    const picked = [...pickedRows()];
+    if (picked.length !== 1) { rowNotice = JUMP_ONE_ROW_NOTICE; redraw(); return; }
+    const target = committed, row = allRows(target.sel)[picked[0]];
+    // The cursor the last drawing placed, else the window's edge the jump moves away from.
+    const from = shown && shown.cursor ? BigInt(shown.cursor.tick) : (direction === 'next' ? viewStart : viewEnd);
+    if (jumpController) jumpController.abort();
+    const ctrl = (jumpController = new AbortController()), seq = ++jumpSeq;
+    jumpLanding = null;
+    if (rowNotice) { rowNotice = ''; redraw(); }
+    fetch(buildJumpRequest(target.sel, row, from, direction, viewId), { cache: 'no-store', signal: ctrl.signal })
+      .then((res) => readResponse(res, parseWindowJson))
+      .then((data) => {
+        if (fatal || seq !== jumpSeq || !committed || committed.seq !== target.seq || target.seq !== selSeq) return;
+        if (!data.change) {
+          rowNotice = `No ${direction} change of "${row.name}" ${direction === 'next' ? 'after' : 'before'} tick ${from}.`;
+          redraw();
+        } else if (data.change.tick >= viewStart && data.change.tick <= viewEnd) {
+          // A window still answering (an earlier jump's pan) may fail and roll back: land after it answers.
+          if (windowBusy) jumpLanding = { tick: data.change.tick }; else placeJumpCursor(data.change.tick);
+        } else {
+          const tick = data.change.tick, span = viewEnd - viewStart;
+          navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, tick - span / 2n - viewStart));
+          jumpLanding = { tick };
+        }
+      })
+      .catch((err) => {
+        if (fatal || seq !== jumpSeq || (err && err.name === 'AbortError')) return;
+        showTransientError(err);
+      })
+      .finally(() => { if (jumpController === ctrl) jumpController = null; });
   }
   function requestUpdatedLink(targetSel, targetSelSeq) {
     if (linkController) linkController.abort();
@@ -1076,7 +1209,7 @@ function boot() {
     applySelection(res.selection);
   }
   function applySelection(next) {
-    selection = next; selSeq += 1; rowNotice = ''; clearRows();
+    selection = next; selSeq += 1; rowNotice = ''; jumpLanding = null; clearRows();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     refreshOwed = linkTimer !== null || linkDue || refreshOwed;
@@ -1218,9 +1351,10 @@ function boot() {
     if (done.moved || done.onFlag || !isReady()) return;
     const tick = tickAt(e);
     if (done.shift) { setMarkers([...markers, { name: nextMarkerName(markers), tick: tick.toString() }]); return; }
-    const before = shownViewKey();
-    placeCursor(tick);
-    if (shownViewKey() !== before) viewChanged();
+    // A click is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
+    if (jumpController) jumpController.abort();
+    jumpSeq += 1; jumpLanding = null;
+    placeJumpCursor(tick);
   };
   window.addEventListener('pointerup', (e) => finishDrag(e, true));
   window.addEventListener('pointercancel', (e) => finishDrag(e, false));
@@ -1283,6 +1417,7 @@ function boot() {
     e.preventDefault();
     const idx = Number(label.dataset.row);
     if (!pickedRows().has(idx)) pickRow(idx, {});
+    for (const { btn, field, value } of choiceBtns) btn.setAttribute('aria-checked', String(sharedValue(field) === value));
     menuEl.hidden = false;
     menuEl.style.left = `${Math.max(0, Math.min(e.clientX, window.innerWidth - menuEl.offsetWidth))}px`;
     menuEl.style.top = `${Math.max(0, Math.min(e.clientY, window.innerHeight - menuEl.offsetHeight))}px`;
@@ -1292,8 +1427,8 @@ function boot() {
     return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || Boolean(t && t.isContentEditable);
   };
   window.addEventListener('keydown', (e) => {
-    if (!isReady() || e.ctrlKey || e.metaKey || e.altKey) return;
-    const entry = SHORTCUTS.find((x) => x.keys?.includes(e.key));
+    if (!isReady() || e.ctrlKey || e.metaKey) return;
+    const entry = SHORTCUTS.find((x) => x.keys?.includes(e.key) && Boolean(x.alt) === e.altKey);
     if (!entry || (!entry.whileTyping && isTyping(e.target))) return;
     // A key that also works while typing keeps the browser's own handling (Escape clears a search box).
     if (!entry.whileTyping) e.preventDefault();
@@ -1313,7 +1448,7 @@ if (typeof module !== 'undefined' && module.exports) {
   module.exports = {
     parseViewUrl, parsePageUrl, buildRecordRequest, buildRequests, buildCursorRequest, buildPointRequest, parseWindowJson,
     zoomWindow, panWindow, fitWindow, intervalWindow, xToTick, fitColumns, buildDrawing, renderWaveform, readPalette,
-    MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildScopeRequest, buildLinkRequest,
+    MAX_VIEW_ROWS, MAX_INLINE_QUERY_LEN, buildJumpRequest, buildScopeRequest, buildLinkRequest,
     selectionPayload, toggleSignalInSelection, signalDisplayName, filterLoadedScopes,
   };
 } else { boot(); }
