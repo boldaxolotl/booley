@@ -1,5 +1,5 @@
-//! Resolve `@ALIAS` and the default registered trace, as the Booley `bwave`
-//! wrapper does, so one native process answers a query.
+//! Resolve `@ALIAS` and the default registered trace, so one native process
+//! answers a query.
 //!
 //! The lookup is read-only: it never creates a directory or a file. The store
 //! is the one Python registration writes (`bwave_sessions.json`), found from
@@ -147,7 +147,7 @@ pub(crate) fn session_store(cwd: &Path) -> (PathBuf, Option<PathBuf>) {
     )
 }
 
-/// A JSON object's entries in file order, so `Available:` lists them as the wrapper does.
+/// A JSON object's entries in file order, so `Available:` lists them in that order.
 pub(crate) struct Entries<V>(pub(crate) Vec<(String, V)>);
 
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
@@ -175,7 +175,7 @@ impl<'de, V: Deserialize<'de>> Deserialize<'de> for Entries<V> {
 }
 
 /// A Markers table in file order: any JSON value other than an object reads as
-/// no entries, as in the wrapper.
+/// no entries.
 struct Ordered<V>(Vec<(String, V)>);
 
 impl<'de, V: Deserialize<'de>> Deserialize<'de> for Ordered<V> {
@@ -336,8 +336,8 @@ pub struct Session {
     pub markers: Vec<(String, i64)>,
 }
 
-/// The registered session for `alias` (`None` is the default session), or the
-/// wrapper's error text. A trace older than 24 hours warns on stderr.
+/// The registered session for `alias` (`None` is the default session), or its
+/// error text. A trace older than 24 hours warns on stderr.
 pub fn resolve(alias: Option<&str>) -> Result<Session, String> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let (store, checkout) = session_store(&cwd);

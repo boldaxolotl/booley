@@ -121,7 +121,7 @@ def _clock_of(data: dict) -> _OpenSignal | None:
     """The clock the Rust binary detected, from a `list` envelope.
 
     Reusing its detection (which honors `--clock`) beats re-deriving "1-bit and
-    named *clk*" wrapper-side. None on an async trace with no clock.
+    named *clk*" Python-side. None on an async trace with no clock.
     """
     name = data.get("clock")
     if not isinstance(name, str) or not name:
@@ -278,7 +278,7 @@ class TickResolver:
     The plan speaks native FST/VCD timescale units; the Rust binary already
     resolves every accepted time token to that unit as `valueData.target_tick`,
     so one tiny `value` query per distinct token is the whole conversion — no
-    clock math is duplicated wrapper-side (and the sync/async + marker grammar
+    clock math is duplicated Python-side (and the sync/async + marker grammar
     stays single-sourced in Rust).
     """
 

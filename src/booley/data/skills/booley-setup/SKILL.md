@@ -154,9 +154,9 @@ the installed one.
 
 The CLIs fail fast on the wrong side, each naming the fix: `booley init`
 refuses inside a Booley-issued Sandbox (a hand-written Sandbox runs Project
-Initialization only); the workflow CLI (`booley dashboard`, `bwave`) refuses on
-the host. `SETUP-PLAN.md` carries the full context: any fresh session that
-invokes this skill resumes execution through phase detection.
+Initialization only); `booley dashboard` refuses on the host, and `bwave`
+exists only in the Sandbox. `SETUP-PLAN.md` carries the full context: any fresh
+session that invokes this skill resumes execution through phase detection.
 
 ## Running a step
 

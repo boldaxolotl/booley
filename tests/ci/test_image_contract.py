@@ -58,6 +58,16 @@ def test_repository_contract_distinguishes_standard_and_riscv_capabilities() -> 
     assert "riscv32-unknown-elf riscv64-unknown-elf" in multilib_probe["command"]
 
 
+def test_native_bwave_is_the_bwave_on_path() -> None:
+    standard = image_contract.load_contract(CONTRACT, "standard")
+    wheel = (DOCKER_DIR / "Dockerfile.wheel").read_text(encoding="utf-8")
+
+    assert any("/usr/local/bin/bwave" in group for group in standard["hard_link_groups"])
+    assert "ENV BOOLEY_BWAVE_BIN=/usr/local/bin/bwave\n" in wheel
+    for name in ("Dockerfile.substrate", "Dockerfile.base"):
+        assert "booley.bwave.cli" not in (DOCKER_DIR / name).read_text(encoding="utf-8")
+
+
 _PRUNED_SPIKE_PATHS = (
     *(f"/opt/riscv/bin/{b}" for b in ("xspike", "termios-xspike", "spike-log-parser")),
     *(
@@ -298,15 +308,15 @@ def test_coreutils_contract_rejects_non_gnu_default(tmp_path: Path, command: str
 
 # --- exported-layer hard-link audit (issue #828) ---------------------------------
 
-LIBEXEC = "usr/local/libexec/booley/bwave"
+ON_PATH = "usr/local/bin/bwave"
 PACKAGE = "usr/lib/python3/dist-packages/booley/data/bin/bwave"
-GROUP = [[f"/{LIBEXEC}", f"/{PACKAGE}"]]
+GROUP = [[f"/{ON_PATH}", f"/{PACKAGE}"]]
 
 # An entry is (name, kind, linkname); kind is file, hardlink or symlink.
 Entry = tuple[str, str, str]
-FILE_LIBEXEC: Entry = (LIBEXEC, "file", "")
+FILE_ON_PATH: Entry = (ON_PATH, "file", "")
 FILE_PACKAGE: Entry = (PACKAGE, "file", "")
-LINK_PACKAGE: Entry = (PACKAGE, "hardlink", LIBEXEC)
+LINK_PACKAGE: Entry = (PACKAGE, "hardlink", ON_PATH)
 
 
 def _layer_tar(entries: list[Entry], compression: str) -> bytes:
@@ -377,7 +387,7 @@ def _blob_archive(name: str, blob: bytes) -> io.BytesIO:
     return _tar_of({name: blob, "manifest.json": manifest})
 
 
-_LINKED: list[tuple[list[Entry], str]] = [([FILE_LIBEXEC, LINK_PACKAGE], "gzip")]
+_LINKED: list[tuple[list[Entry], str]] = [([FILE_ON_PATH, LINK_PACKAGE], "gzip")]
 _SPLIT = "carried by 2 exported layers (expected 1)"
 _NOT_ONE_SET = "not one tar hard-link set"
 
@@ -391,23 +401,23 @@ def _row(case: str, archive: Callable[[], io.BytesIO], *errors: str) -> object:
 
 
 _AUDIT_CASES = [
-    _row("containerd-split", _layered(([FILE_LIBEXEC], "gzip"), ([FILE_PACKAGE], "gzip")), _SPLIT),
+    _row("containerd-split", _layered(([FILE_ON_PATH], "gzip"), ([FILE_PACKAGE], "gzip")), _SPLIT),
     _row(
         "classic-copy-up-split",
-        _layered(([FILE_LIBEXEC], "plain"), ([FILE_LIBEXEC, LINK_PACKAGE], "plain")),
+        _layered(([FILE_ON_PATH], "plain"), ([FILE_ON_PATH, LINK_PACKAGE], "plain")),
         _SPLIT,
     ),
     _row(
         "hardlink-to-other-file",
-        _layered(([FILE_LIBEXEC, (PACKAGE, "hardlink", "usr/bin/other")], "gzip")),
+        _layered(([FILE_ON_PATH, (PACKAGE, "hardlink", "usr/bin/other")], "gzip")),
         "not one tar hard-link set in exported layer 0",
     ),
     _row(
         "symlink-at-path",
-        _layered(([FILE_LIBEXEC, (PACKAGE, "symlink", LIBEXEC)], "gzip")),
+        _layered(([FILE_ON_PATH, (PACKAGE, "symlink", ON_PATH)], "gzip")),
         _NOT_ONE_SET,
     ),
-    _row("two-files", _layered(([FILE_LIBEXEC, FILE_PACKAGE], "gzip")), _NOT_ONE_SET),
+    _row("two-files", _layered(([FILE_ON_PATH, FILE_PACKAGE], "gzip")), _NOT_ONE_SET),
     _row(
         "missing-everywhere",
         _layered(([("etc/os-release", "file", "")], "gzip")),
@@ -553,7 +563,7 @@ def test_validate_records_probe_absence_hard_links_and_behavior(
 def test_validate_keeps_probe_and_layer_failures_in_evidence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    split = _archive([([FILE_LIBEXEC], "gzip"), ([FILE_PACKAGE], "gzip")])
+    split = _archive([([FILE_ON_PATH], "gzip"), ([FILE_PACKAGE], "gzip")])
     _docker(
         tmp_path,
         monkeypatch,

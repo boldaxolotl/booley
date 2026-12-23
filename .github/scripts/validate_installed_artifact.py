@@ -20,7 +20,6 @@ from booley.runtime.images.packaged_docs import SHIPPED_DOCS
 EXPECTED_ENTRY_POINTS = {
     "booley": "booley.harness.booley:main",
     "booley-mcp": "booley.mcp.server:main",
-    "bwave": "booley.bwave.cli:main",
 }
 EXPECTED_RESOURCES = {
     "booley/data/refs/CHANGELOG.md",

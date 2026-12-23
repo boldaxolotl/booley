@@ -39,8 +39,8 @@ def native_test_problem(root: Path) -> str | None:
             return "native B-Wave debug binary is not executable"
         with binary.open("rb") as stream:
             head = stream.read(512)
-        if head.startswith(b"#!") or b"booley.bwave.cli" in head:
-            return "native B-Wave debug path contains a wrapper"
+        if head.startswith(b"#!"):
+            return "native B-Wave debug path is a script"
         result = subprocess.run(
             [str(binary), "--version"],
             cwd=root.resolve(),

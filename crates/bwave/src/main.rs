@@ -107,7 +107,7 @@ enum Command {
     /// Set, list, or delete named cycles on a session
     #[command(after_help = MARKERS_EXAMPLES)]
     Markers(MarkersArgs),
-    /// Build a scoped Waveform Viewer URL with Booley's Waveform Viewer helper
+    /// Build a scoped Waveform Viewer URL for Booley UI's preview panel
     #[command(disable_help_flag = true)]
     Gui(GuiArgs),
     /// Print the JSON Schema describing `--format json` envelopes
@@ -1929,10 +1929,10 @@ fn option_value_count(subcommand: &clap::Command, token: &str) -> usize {
 }
 
 /// Rewrite `[@ALIAS | STORE] --grep PATTERN [options]` to
-/// `[@ALIAS] list [STORE] --signals PATTERN [options]`, as the wrapper does.
+/// `[@ALIAS] list [STORE] --signals PATTERN [options]`.
 /// Only a first token that starts with `-` (after an existing store path, when
 /// no alias is given) is looked at; anything else is left to clap. A pattern that
-/// starts with `-` is rejected by clap, as in the wrapper.
+/// starts with `-` is rejected by clap.
 fn expand_grep(
     args: &mut Vec<OsString>,
     at: usize,
@@ -1969,7 +1969,7 @@ fn expand_grep(
     }
     let Some(pattern) = args.get(index + 1).cloned() else {
         if !store {
-            // The wrapper resolves the trace first, so a bad alias exits 1.
+            // Resolve the trace first, so a bad alias exits 1.
             registered_trace::resolve(alias).unwrap_or_else(|message| {
                 eprintln!("{message}");
                 process::exit(1);
@@ -1984,8 +1984,8 @@ fn expand_grep(
 }
 
 /// Let `bwave @ALIAS <subcommand>` and `bwave <subcommand>` query a registered
-/// trace, and `bwave STORE <subcommand>` take its store first, as the wrapper
-/// does: the store lands right after the subcommand, where clap expects it.
+/// trace, and `bwave STORE <subcommand>` take its store first: the store lands
+/// right after the subcommand, where clap expects it.
 ///
 /// The Markers are `Some` when the trace came from `@ALIAS` or the default
 /// session: only then does `main` cap the query's `--limit`.
@@ -2034,8 +2034,8 @@ fn with_registered_trace(
     let explicit = command
         .find_subcommand(&subcommand)
         .is_some_and(|sub| has_explicit_store(sub, &args[at + 1..], alias.is_some()));
-    // Help needs no default session; an alias still resolves (and can fail) as in the wrapper.
-    let session = if alias.is_none() && (help || explicit) {
+    // Help needs no session, named or default.
+    let session = if help || (alias.is_none() && explicit) {
         None
     } else {
         Some(
@@ -2089,7 +2089,7 @@ impl Command {
 }
 
 /// Cap a stated limit on a session query, and say so on stderr and in the
-/// JSON `warnings`, as the wrapper does.
+/// JSON `warnings`.
 fn cap_registered_limit(global: &mut GlobalOpts) {
     if global
         .limit

@@ -285,6 +285,10 @@ Inside the Waveform Viewer:
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
+- **Jump to a change:** select one row, then press `.` for its next change or
+  `,` for its previous one, or right-click and choose **Next edge** or
+  **Previous edge**. The Cursor moves from where it is (or from the window's
+  edge when none is placed), and the view pans when the change is off screen.
 - **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
   `M2`, and so on. Drag a marker's flag above the waves to move it, or
   right-click the flag and choose **Remove Marker**. With the cursor placed,

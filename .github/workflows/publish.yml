@@ -141,11 +141,9 @@ jobs:
         run: |
           python -c "from booley.runtime.paths import bwave_binary; p = bwave_binary(); assert not p.exists(), f'unexpected bundled binary: {p}'"
 
-      - name: Verify bwave wrapper entry point
-        run: >-
-          python -c "import subprocess; result = subprocess.run(['bwave',
-          '--help'], capture_output=True, text=True); assert result.returncode == 2,
-          result; assert 'Sandbox' in result.stderr, result.stderr"
+      - name: Verify the wheel installs no bwave
+        run: |
+          python -c "import shutil; assert shutil.which('bwave') is None, shutil.which('bwave')"
 
   test-sdist:
     needs: build-package

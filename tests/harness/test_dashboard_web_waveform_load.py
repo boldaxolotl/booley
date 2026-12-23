@@ -21,6 +21,7 @@ from tests.harness.test_dashboard_web_waveform import (
     SCOPE_TOP,
     _client,
     _info,
+    _jump,
     _named,
     _point,
     _scope,
@@ -100,6 +101,7 @@ def test_engine_cap_answers_429_and_the_snapshot_stays_prompt(world, tmp_path, m
         assert {r.result().status_code for r in held if r.done()} == {429}
         assert _info(client, world.wt, trace).status_code == 429
         assert _point(client, world.wt, trace).status_code == 429
+        assert _jump(client, world.wt, trace).status_code == 429
         with ThreadPoolExecutor(1) as pool:
             snapshot = pool.submit(client.get, "/api/snapshot", params={"worktree": str(world.wt)})
             assert snapshot.result(timeout=hang_guard_s()).status_code == 200
@@ -288,6 +290,43 @@ def test_a_window_query_over_the_output_cap_stops_the_engine_and_frees_its_slot(
         after = _window(client, world.wt, trace, view="after", columns=2)
 
     assert after.status_code == 200, after.text
+
+
+def test_a_jump_keeps_the_window_routes_deadline_output_cap_and_supersede(
+    world, tmp_path, monkeypatch
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("seek", "--from=1t", hang_s=10 * hang_guard_s())
+    fake.answer("seek", "--from=2t", script=_OVERFLOW_WRITE)
+    fake.answer("seek", "--from=3t", stdout="{}")
+    trace = _named(world.wt)
+
+    with _client(world) as client, ThreadPoolExecutor(1) as pool:
+        older = pool.submit(_jump, client, world.wt, trace, view="a", tick=1)
+        try:
+            wait_for(
+                lambda: len(fake.calls()) >= 1,
+                failure="the older jump's engine process did not start",
+                timeout_s=hang_guard_s(),
+            )
+            newer = _jump(client, world.wt, trace, view="a", tick=3)
+            older_result = older.result(timeout=hang_guard_s())
+        finally:
+            if not older.done():
+                _jump(client, world.wt, trace, view="a", tick=3)
+                older.result(timeout=hang_guard_s())
+        oversized = _jump(client, world.wt, trace, view="b", tick=2)
+        with monkeypatch.context() as short:
+            short.setattr(  # boundary: the window query's deadline (clock); no input shortens 30 s
+                web_waveform, "WINDOW_TIMEOUT_S", scaled(0.5)
+            )
+            late = _jump(client, world.wt, trace, view="c", tick=1)
+
+    assert newer.status_code == 200, newer.text
+    assert older_result.status_code == 409, older_result.text
+    assert oversized.status_code == 413, oversized.text
+    assert "16 MiB" in oversized.json()["error"]
+    assert late.status_code == 503, late.text
 
 
 _STDERR_HOLDER = """
