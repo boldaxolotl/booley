@@ -25,7 +25,6 @@ from pathlib import Path
 from booley.audit.diagnostic_results import DiagnosticReport, Findings
 from booley.runtime import runtime_context
 from booley.runtime.platform_paths import run_captured_bounded
-from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES
 
 __all__ = [
@@ -165,6 +164,10 @@ def _declares_verible_lint(checkout: Path | None) -> bool:
     if checkout is None:
         return False
     try:
+        # Lazy: the catalog pulls in fusesoc and PyYAML, which the bare-host CI runners
+        # (requirements-runners.txt) do not install but import this package without.
+        from booley.targets.catalog import TargetCatalog
+
         handles = TargetCatalog.build(checkout).list(include_rejected=True)
     except Exception:  # noqa: BLE001 — unreadable .core files are their own doctor findings
         return False
