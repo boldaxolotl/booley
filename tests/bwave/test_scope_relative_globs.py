@@ -182,13 +182,11 @@ def test_gui_resolves_relative_glob(
 
 @pytest.mark.parametrize("glob", ["u_core.*", "tb.*"])
 def test_glob_total_miss_suggests_anchored_form(store: Path, glob: str) -> None:
-    """AC5: a total miss names the anchored form; the exit code stays 2."""
+    """AC5: a total miss carries the anchored form in the JSON envelope."""
     anchored = {"u_core.*": "TOP.tb.dut.u_core.*", "tb.*": "TOP.tb.*"}[glob]
-    result = _run("value", str(store), "--at", "2", "-s", glob)
-    assert result.returncode == 2
-    assert f"did you mean '{anchored}'?" in result.stderr
-    # The suggestion precedes the existing hint.
-    assert result.stderr.index("did you mean") < result.stderr.index("signals in store")
+    result = _run("list", str(store), "--format", "json", "-s", glob)
+    assert result.returncode == 0
+    assert json.loads(result.stdout)["data"]["suggestions"] == [anchored]
 
 
 def test_gui_total_miss_suggests_anchored_form(

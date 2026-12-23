@@ -291,6 +291,13 @@
           },
           "type": "array"
         },
+        "suggestions": {
+          "description": "On a total miss, the anchored full-path patterns the `did you mean` warning names, in the same order. Left out when there are none.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
         "time_unit": {
           "description": "One tick of the trace, such as `1ns` or `10ps`: the unit of `total_ticks`. Null when the trace records no time unit.",
           "type": [
@@ -688,6 +695,10 @@
             "async"
           ],
           "type": "string"
+        },
+        "past_end": {
+          "description": "True when the time lies past the end of the trace: the query then exits 2 with no signals. Left out otherwise.",
+          "type": "boolean"
         },
         "sample_tick": {
           "minimum": 0,

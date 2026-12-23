@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import IO, Any
 
 from booley.bwave import gui_selection, native_query, view_records, view_url, waveform_store
-from booley.bwave.contract import exit_usage
+from booley.bwave.native_query import exit_usage
 from booley.bwave.sessions import (
     DEFAULT_ALIAS,
     alias_markers,

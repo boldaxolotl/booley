@@ -25,13 +25,15 @@ from pathlib import Path
 from time import monotonic
 from typing import IO
 
-from booley.bwave.contract import EXIT_USAGE, BWaveListMetadata, decode_list_metadata
 from booley.bwave.view_url import parse_row, parse_ticks
 from booley.core import booley_dir_parts
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_layout import BooleyLayoutError
 from booley.core.boundary import (
     BoundaryError,
+    as_str,
+    as_str_list,
+    is_str_list,
     require_dict,
     require_int,
     require_list,
@@ -39,6 +41,10 @@ from booley.core.boundary import (
 )
 from booley.core.directories import make_directories
 
+# The native binary's exit code for caller input: a bad flag, glob, or time, or
+# a pattern that matches nothing. 0 is success and 1 is an environment or I/O
+# failure.
+EXIT_USAGE = 2
 _DIAGNOSTIC_LIMIT = 4000
 _BWAVE_BUILD_TIMEOUT_SECONDS = 900
 _BUDGET_EXHAUSTED = "conversion budget exhausted"
@@ -46,6 +52,62 @@ _BWAVE_EXIT_TIMEOUT_SECONDS = 15
 _BWAVE_KILL_TIMEOUT_SECONDS = 5
 _WINDOW_COLUMNS = re.compile(r"[1-9][0-9]{0,8}")
 _MAX_WINDOW_COLUMNS = 999_999_999
+
+
+@dataclass(frozen=True)
+class BWaveListMetadata:
+    """Validated metadata returned by ``bwave list --format json``."""
+
+    scope_prefix: str
+    root_scopes: tuple[str, ...]
+    signal_count: int
+    total_ticks: int
+
+    @property
+    def display_scope(self) -> str:
+        """The most precise human-readable hierarchy identity available."""
+        if self.scope_prefix:
+            return self.scope_prefix
+        if self.root_scopes:
+            return ", ".join(self.root_scopes)
+        return "<top-level signals>"
+
+    def contains_scope(self, expected: str) -> bool:
+        """Whether the listed hierarchy contains the expected DUT scope."""
+        expected = expected.strip().rstrip(".")
+        if not expected:
+            return False
+        return (
+            self.scope_prefix == expected
+            or self.scope_prefix.startswith(f"{expected}.")
+            or expected in self.root_scopes
+        )
+
+
+def decode_list_metadata(text: str) -> BWaveListMetadata:
+    """Decode and validate one B-Wave JSON ``list`` response."""
+    payload = require_dict(json.loads(text), field="B-Wave list response")
+    data = require_dict(payload.get("data"), field="B-Wave list response.data")
+    scope_prefix = as_str(data.get("scope_prefix"))
+    if scope_prefix is None:
+        raise BoundaryError("B-Wave list response.data.scope_prefix must be a string")
+    raw_roots = data.get("root_scopes")
+    if not is_str_list(raw_roots):
+        raise BoundaryError("B-Wave list response.data.root_scopes must be a string list")
+    return BWaveListMetadata(
+        scope_prefix=scope_prefix.strip(),
+        root_scopes=tuple(scope.strip() for scope in as_str_list(raw_roots) if scope.strip()),
+        signal_count=_require_non_negative_int(data, "signal_count"),
+        total_ticks=_require_non_negative_int(data, "total_ticks"),
+    )
+
+
+def _require_non_negative_int(data: dict, key: str) -> int:
+    field = "B-Wave list response.data"
+    value = require_int(data.get(key), field=f"{field}.{key}")
+    if value < 0:
+        raise BoundaryError(f"{field}.{key} must be non-negative")
+    return value
 
 
 class StoreStructure(Enum):

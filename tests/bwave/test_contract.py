@@ -1,11 +1,8 @@
-"""Cross-process pins for the native B-Wave/Python contract.
+"""Cross-process pins for the native B-Wave/Python boundary.
 
-``booley.bwave.contract`` documents what the Rust binary promises;
-these tests run the *built binary* and assert the promise holds, so a
-metadata or diagnostic change fails here instead of silently breaking a Python
-consumer (TraceSession and bwave_sessions'
-identity probe). The Rust side pins the same markers in ``crates/bwave/src/cache/tests.rs``
-(contract tests at the bottom of its test mod).
+These tests run the *built binary* and assert that the exit codes and JSON
+envelopes Python reads still hold, so a metadata change fails here instead of
+silently breaking a Python consumer (TraceSession and the identity probe).
 """
 
 from __future__ import annotations
@@ -18,18 +15,12 @@ import pytest
 from jsonschema import Draft202012Validator
 from starlette.datastructures import QueryParams
 
-from booley.bwave.contract import (
-    BEYOND_RANGE_MARKER,
-    EXIT_ENV,
-    EXIT_OK,
-    EXIT_USAGE,
-    NO_MATCH_MARKER,
-    NO_SIGNALS_IN_STORE_MARKER,
-    SCOPE_LINE_PREFIX,
+from booley.bwave.waveform_store import (
     BWaveListMetadata,
     decode_list_metadata,
+    decode_trace_info,
+    window_options,
 )
-from booley.bwave.waveform_store import decode_trace_info, window_options
 from booley.flows.sim.trace_session import TraceSession
 from booley.harness.dashboard.web_waveform import (
     EngineQueries,
@@ -60,14 +51,14 @@ def _run(*args: str) -> subprocess.CompletedProcess[str]:
 
 def _build_store(vcd: Path, out: Path) -> Path:
     result = _run("build", str(vcd), "-o", str(out))
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     assert out.exists(), "successful build did not create an FST store"
     return out
 
 
 def _list_metadata(store: Path) -> tuple[BWaveListMetadata, list[object]]:
     result = _run("list", str(store), "--format", "json", "--limit", "1")
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     payload = json.loads(result.stdout)
     return decode_list_metadata(result.stdout), payload["data"]["signals"]
 
@@ -100,7 +91,7 @@ def test_native_list_metadata_crosses_single_root_python_decoder(store: Path) ->
 
 def test_native_list_crosses_trace_info_python_decoder(store: Path) -> None:
     result = _run("list", str(store), "--format", "json")
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
 
     info = decode_trace_info(result.stdout)
 
@@ -114,7 +105,7 @@ def test_native_window_answers_the_dashboard_window_command(store: Path) -> None
 
     result = _run(*command[1:])
 
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     window = json.loads(result.stdout)
     assert (window["start"], window["end"], window["columns"]) == (0, 200, 4)
     assert [row["name"] for row in window["rows"]] == ["tb.data[7:0]", "tb.clk"]
@@ -181,7 +172,7 @@ def test_native_point_returns_exact_value_inside_a_thinned_column(
             "bwave", big, WindowQuery("v", window_options(("tb.en%b",), f"0:{u64_max}", "4"))
         )[1:]
     )
-    assert fit.returncode == EXIT_OK, fit.stderr
+    assert fit.returncode == 0, fit.stderr
 
 
 def test_native_list_metadata_crosses_multi_root_python_decoder(multi_root_store: Path) -> None:
@@ -217,29 +208,13 @@ def test_trace_session_accepts_native_multi_root_store(
     assert status["trace_metadata"]["total_ticks"] == 10
 
 
-def test_total_miss_is_exit_usage_plus_marker(store: Path) -> None:
-    """The native total-miss result remains distinguishable from other errors."""
-    result = _run("stats", str(store), "-s", "no_such_signal_anywhere")
-    assert result.returncode == EXIT_USAGE, result.stderr
-    assert NO_MATCH_MARKER in result.stderr.lower(), result.stderr
-
-
-def test_value_past_the_trace_end_is_exit_usage_plus_marker(store: Path) -> None:
-    """`bwave gui` clamps a --time end on this marker."""
+def test_value_past_the_trace_end_reports_past_end(store: Path) -> None:
+    """`bwave gui` clamps a --time end on the envelope's `past_end`."""
     result = _run("value", str(store), "--async", "--at", "999999999t", "--format", "json")
-    assert result.returncode == EXIT_USAGE, result.stderr
-    assert BEYOND_RANGE_MARKER in result.stderr.lower(), result.stderr
-
-
-def test_list_tree_stderr_carries_the_scope_line(store: Path) -> None:
-    """`bwave register` reads `# scope: <top>` off stderr."""
-    result = _run("list", str(store), "--tree")
-    assert result.returncode == EXIT_OK, result.stderr
-    scope_lines = [
-        line for line in result.stderr.splitlines() if line.startswith(SCOPE_LINE_PREFIX)
-    ]
-    assert scope_lines, f"no scope line on stderr:\n{result.stderr}"
-    assert scope_lines[0][len(SCOPE_LINE_PREFIX) :].strip(), "scope line names no scope"
+    assert result.returncode == 2, result.stderr
+    data = json.loads(result.stdout)["data"]
+    assert data["past_end"] is True
+    assert data["signals"] == []
 
 
 def test_build_refuses_zero_signal_vcd(tmp_path: Path) -> None:
@@ -248,30 +223,15 @@ def test_build_refuses_zero_signal_vcd(tmp_path: Path) -> None:
     vcd.write_text(EMPTY_VCD, encoding="utf-8")
     out = tmp_path / "empty.fst"
     result = _run("build", str(vcd), "-o", str(out))
-    assert result.returncode == EXIT_USAGE, result.stderr
-    assert "declares no signals" in result.stderr, result.stderr
+    assert result.returncode == 2, result.stderr
     assert not out.exists(), "refusal must not leave a store file behind"
-
-
-def test_empty_store_marker_survives_in_binary() -> None:
-    """NO_SIGNALS_IN_STORE_MARKER must appear in the binary's diagnostic.
-
-    A header-only store can no longer be produced via `build`, so this pins
-    the marker through the compiled-in message rather than a live query (the
-    Rust integration suite covers the live query path in-process).
-    """
-    binary = _native_bwave_binary().read_bytes()
-    assert NO_SIGNALS_IN_STORE_MARKER.encode() in binary, (
-        "the empty-store diagnostic (cache/diagnostics.rs no_signals_in_store_message) "
-        f"no longer contains the pinned marker {NO_SIGNALS_IN_STORE_MARKER!r}"
-    )
 
 
 def test_env_errors_stay_exit_env(tmp_path: Path) -> None:
     """Exit 1 is reserved for environment/I-O: an unreadable store is not usage."""
     missing = tmp_path / "does_not_exist.fst"
     result = _run("stats", str(missing), "-s", "*")
-    assert result.returncode == EXIT_ENV, result.stderr
+    assert result.returncode == 1, result.stderr
 
 
 def test_native_open_ended_range_includes_tail_clock_events(
@@ -286,10 +246,11 @@ def test_native_open_ended_range_includes_tail_clock_events(
     monkeypatch.setattr(native_query, "native_bwave_binary", _native_bwave_binary)
     resolver = gui_selection.TickResolver(str(store), "test")
     assert resolver.range_to_ticks("170ns:") == (170, 200)
+    assert resolver.range_to_ticks("170ns:999999ns") == (170, 200)
     result = _run(
         "find", str(store), "clk", "rising", "--async", "-t", "170t:200t", "--format", "json"
     )
-    assert result.returncode == EXIT_OK, result.stderr
+    assert result.returncode == 0, result.stderr
     times = [match["time"] for match in json.loads(result.stdout)["data"]["matches"]]
     assert times == [175, 185, 195]
 
@@ -327,7 +288,7 @@ def test_reset_object_validates_against_published_schema(tmp_path: Path) -> None
     ]
     for path, command, signal, skipped, with_flag in cases:
         result = _run(command[0], str(path), *command[1:], "--format", "json")
-        assert result.returncode == EXIT_OK, result.stderr
+        assert result.returncode == 0, result.stderr
         payload = json.loads(result.stdout)
         assert list(validator.iter_errors(payload)) == []
         reset = payload["reset"]

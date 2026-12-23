@@ -322,6 +322,8 @@ def fake_rust(monkeypatch):
                 "signal_count": total_matches,
                 "signals": [_list_row(s) for s in shown],
             }
+            if not selected and "suggestions" in state:
+                data["suggestions"] = state["suggestions"]
         elif sub == "value":
             token = cmd[cmd.index("--at") + 1]
             async_mode = "--async" in cmd
@@ -331,12 +333,22 @@ def fake_rust(monkeypatch):
                 cycles = int(token[:-1]) if token.endswith("c") else int(token)
                 target_tick = cycles * _TICKS_PER_CYCLE
             if target_tick > state["total_ticks"]:
-                # Like the binary: a time past the trace end is a usage error.
+                # Like the binary: a time past the trace end is a usage error
+                # with a `past_end` envelope. Python reads only the exit code
+                # and the envelope, so the stderr text is a placeholder.
+                past_end = {
+                    "scope_prefix": "",
+                    "mode": "async" if async_mode else "sync",
+                    "target_tick": 0,
+                    "time_label": "",
+                    "signals": [],
+                    "past_end": True,
+                }
                 return subprocess.CompletedProcess(
                     cmd,
                     2,
-                    stdout="",
-                    stderr=f"ERROR: value time {token} is beyond simulation range\n",
+                    stdout=json.dumps({"command": "value", "data": past_end, "warnings": []}),
+                    stderr="ERROR: native past-the-end diagnostic\n",
                 )
             data = {
                 "scope_prefix": "",
@@ -630,7 +642,7 @@ def test_glob_without_match_errors_before_the_viewer(tmp_path, fake_rust, capsys
         _gui(signals=["tb.nope.*"])
 
     # Caller-input class: exit 2, message on stderr — same contract as the
-    # Rust binary's total-miss (see _bwave_contract).
+    # Rust binary's total-miss.
     assert exc.value.code == 2
     assert "no signals match" in capsys.readouterr().err
 
@@ -639,7 +651,8 @@ def test_glob_total_miss_relays_the_binary_suggestion(tmp_path, fake_rust, capsy
     """The anchored form the binary suggests rides on gui's own total-miss error."""
     _seed_default(tmp_path)
     fake_rust["signals"] = []
-    fake_rust["warnings"] = ["did you mean 'tb.dut.fifo.*'?", "unrelated warning"]
+    fake_rust["suggestions"] = ["tb.dut.fifo.*"]
+    fake_rust["warnings"] = ["unrelated warning"]
 
     with pytest.raises(SystemExit) as exc:
         _gui(signals=["fifo.*"])
@@ -673,6 +686,17 @@ def test_signal_cap_counts_flat_and_grouped_selections_together(tmp_path, fake_r
     assert exc.value.code == 2
     msg = capsys.readouterr().err
     assert "10 signals" in msg and "--max-signals" in msg
+
+
+def test_signal_cap_counts_unique_signals_across_groups(tmp_path, fake_rust, capsys):
+    _seed_default(tmp_path)
+    fake_rust["signals"] = [f"tb.dut.bus.bit{i}" for i in range(10)]
+
+    with pytest.raises(SystemExit) as exc:
+        _gui(groups=["Lo=tb.dut.bus.bit[0-4]", "Hi=tb.dut.bus.bit[5-9]"], max_signals=9)
+
+    assert exc.value.code == 2
+    assert "--group matches 10 unique signals (cap 9)" in capsys.readouterr().err
 
 
 def test_time_starting_past_the_trace_fails_before_the_viewer(tmp_path, fake_rust):
