@@ -551,15 +551,13 @@ def test_waiver_for_an_optional_cli_is_harmless(home, tmp_path, monkeypatch):
     )
 
     result = run_doctor(tmp_path, verbose=True)
-    assert result.exit_code == 0
-    assert _unusable_row(result.findings, "codex").severity is _NOTE
+    assert (result.exit_code, _unusable_row(result.findings, "codex").severity) == (0, _NOTE)
 
 
 @pytest.mark.parametrize(
     ("inside", "auth", "env", "missing", "severity"),
     [
         (False, {"claude": "api_key", "codex": "api_key"}, "sk-ant-x", "codex", _NOTE),
-        # A host login does not show that the gateway works in the Sandbox.
         (False, {"claude": "api_key", "codex": "gateway"}, "", "claude", Severity.WARN),
         # A key no launch can forward is a policy FAIL, so Claude is not usable and Codex stays a WARN.
         (True, {"claude": "api_key", "codex": "api_key"}, "sk ant x", "codex", Severity.WARN),
@@ -576,7 +574,6 @@ def test_optional_cli_is_a_note_only_beside_a_known_usable_one(
     _login(home, "codex")
 
     findings = credential_findings(tmp_path, {"agent": {"auth": auth}}, host=not inside)
-
     assert _unusable_row(findings, missing).severity is severity
 
 
