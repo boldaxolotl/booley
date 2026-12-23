@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
@@ -422,3 +423,109 @@ async def test_boundary_lookup_failure_degrades_to_the_server_cwd(
         response = await call("tool0", {}, checkout=repos.main_wt)
     assert response.status_code == 200, response.text
     assert seen == [{}]
+
+
+# --- A linked worktree that was never prepared ----------------------------------------
+
+
+@contextlib.asynccontextmanager
+async def tool_texts(
+    repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
+) -> AsyncIterator[Callable[[Path], Awaitable[list[list[str]]]]]:
+    """``texts(checkout)``: what status, a routed call and a ``work_dir`` call answer there."""
+    monkeypatch.setenv("BOOLEY_DIR", str(repos.main / ".booley"))
+    monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
+    tools, call_tool = _bootstrap.build_mcp_dispatch([], [], server._McpLifetime(None, None))
+    async with sdk_calls(tools, call_tool) as call:
+
+        async def texts(checkout: Path) -> list[list[str]]:
+            answers = [
+                await call("booley_status", {}, checkout=checkout),
+                await call("booley_targets", {}, checkout=checkout),
+                await call("booley_targets", {"work_dir": str(checkout)}),
+            ]
+            return [
+                [block["text"] for block in answer.json()["result"]["content"]]
+                for answer in answers
+            ]
+
+        yield texts
+
+
+def assert_warned(answers: list[list[str]], worktree: Path) -> None:
+    warning = (
+        f"WARNING: worktree {worktree} is not prepared. "
+        "Run `booley worktree prepare` in it before other work."
+    )
+    status, *others = answers
+    assert f"(worktree)\n{warning}\n" in status[0]
+    for first, result in others:
+        assert first == warning
+        assert '"cores"' in result
+
+
+def assert_not_warned(answers: list[list[str]]) -> None:
+    assert [len(answer) for answer in answers] == [1, 1, 1]
+    assert "not prepared" not in str(answers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tracked", [True, False], ids=["tracked", "untracked"])
+async def test_tools_warn_until_the_last_prepare_of_the_worktree_succeeded(
+    repos: SimpleNamespace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tracked: bool
+) -> None:
+    from booley.harness import worktree_cmd
+    from booley.runtime.worktrees import prepare_worktree, rollback_prepared_worktree
+
+    hook = repos.main / ".booley/config/hooks/post-setup.py"
+    hook.parent.mkdir(parents=True)
+    broken = tmp_path / "broken"
+    hook.write_text(f"import pathlib, sys\nsys.exit(pathlib.Path({str(broken)!r}).exists())\n")
+    if tracked:
+        git(repos.main, "add", ".booley")
+        git(repos.main, "commit", "-q", "-m", "track")
+    worktree, nested = tmp_path.resolve() / "fresh", tmp_path.resolve() / "from-prepared"
+    git(repos.main, "worktree", "add", "-q", "-b", "fresh", str(worktree))
+
+    def prepare() -> int:
+        return worktree_cmd.run(argparse.Namespace(path=worktree), worktree)
+
+    async with tool_texts(repos, monkeypatch) as texts:
+        assert_warned(await texts(worktree), worktree)
+        for hook_fails in (True, False, True, False):
+            broken.touch() if hook_fails else broken.unlink()
+            assert prepare() == int(hook_fails)
+            if hook_fails:
+                assert_warned(await texts(worktree), worktree)
+            else:
+                assert_not_warned(await texts(worktree))
+        # A run still in its hook, or killed there; then its hook fails after another run's success.
+        running = prepare_worktree(worktree)
+        assert running is not None
+        assert_warned(await texts(worktree), worktree)
+        assert prepare() == 0
+        assert_not_warned(await texts(worktree))
+        rollback_prepared_worktree(running)
+        assert_warned(await texts(worktree), worktree)
+        assert prepare() == 0
+        # Git copies the prepared worktree's own settings to one added from inside it.
+        git(worktree, "worktree", "add", "-q", "-b", "nested", str(nested))
+        assert_warned(await texts(nested), nested)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["main", "other-project", "unreadable", "earlier-release"])
+async def test_tools_do_not_warn_without_an_unprepared_worktree_of_the_project(
+    repos: SimpleNamespace, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    for root in (repos.main, repos.other, repos.main_wt):
+        (root / ".booley").mkdir()
+    checkout = {"main": repos.main, "other-project": repos.other_wt}.get(case, repos.main_wt)
+    if case == "unreadable":
+        (repos.main / ".git/worktrees/main-wt/config.worktree").write_text("[broken\n")
+    if case == "earlier-release":  # The setting every release's prepare leaves, and no more.
+        git(repos.main, "config", "extensions.worktreeConfig", "true")
+        git(repos.main_wt, "config", "--worktree", "core.worktree", str(repos.main_wt))
+
+    async with tool_texts(repos, monkeypatch) as texts:
+        assert_not_warned(await texts(checkout))

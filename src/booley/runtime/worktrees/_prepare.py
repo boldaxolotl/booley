@@ -30,6 +30,10 @@ from booley.runtime.worktrees._setup import (
 )
 from booley.runtime.worktrees._snapshot import copy_snapshot
 
+# In the worktree's own Git directory from a run's start to its success, so a failed or
+# killed run leaves it. Not a Git setting: `git worktree add` copies those to a new worktree.
+_UNFINISHED_MARKER = "booley-prepare-unfinished"
+
 
 class WorktreePrepareError(WorktreeError):
     """A worktree cannot be prepared; the message names the cause."""
@@ -41,6 +45,7 @@ class PrepareTarget:
 
     main: Path
     worktree: Path
+    git_dir: Path
 
     @property
     def name(self) -> str:
@@ -94,7 +99,7 @@ def prepare_target(path: Path) -> PrepareTarget | None:
         )
     worktree = Path(top.stdout.strip())
     require_current_layout(worktree)
-    return PrepareTarget(main, worktree)
+    return PrepareTarget(main, worktree, directories.git_dir)
 
 
 def _superproject_target(path: Path) -> PrepareTarget | None:
@@ -172,6 +177,7 @@ class PreparedWorktree:
 
     main: Path
     worktree: Path
+    git_dir: Path
     booley_dir: WorktreeBooleyDir
 
     @property
@@ -179,11 +185,16 @@ class PreparedWorktree:
         """The worktree's folder name."""
         return self.worktree.name
 
+    def finish(self) -> None:
+        """Record that every step succeeded: from here the worktree counts as prepared."""
+        (self.git_dir / _UNFINISHED_MARKER).unlink(missing_ok=True)
+
 
 def _prepare_locked(target: PrepareTarget) -> WorktreeBooleyDir:
     """Run the prepare steps that need the worktree mutation lock."""
     main_dir = target.main / BOOLEY_DIR_NAME
-    check_booley_dir(target)  # refuse before anything is written
+    (target.git_dir / _UNFINISHED_MARKER).touch()
+    check_booley_dir(target)  # refuse before the worktree or its settings change
     mark_fusesoc_ignore(main_dir)
     configure_worktree_git(target.main, target.worktree, booley_dir=main_dir)
     copy_root_fusesoc_ignore(target.main, target.worktree)
@@ -193,7 +204,8 @@ def _prepare_locked(target: PrepareTarget) -> WorktreeBooleyDir:
 def prepare_worktree(path: Path) -> PreparedWorktree | None:
     """Prepare the linked worktree at *path* under the worktree mutation lock.
 
-    Returns ``None`` outside a Booley Project.
+    It counts as prepared only after :meth:`PreparedWorktree.finish`. Returns ``None``
+    outside a Booley Project.
     """
     target = prepare_target(path)
     if target is None:
@@ -202,10 +214,32 @@ def prepare_worktree(path: Path) -> PreparedWorktree | None:
     worktree_booley_dir(target.main)
     with worktree_mutation_lock(target.main):
         made = _prepare_locked(target)
-    return PreparedWorktree(main=target.main, worktree=target.worktree, booley_dir=made)
+    return PreparedWorktree(target.main, target.worktree, target.git_dir, booley_dir=made)
+
+
+def is_prepared(worktree: Path, git_dir: Path) -> bool:
+    """Whether the last ``booley worktree prepare`` in the linked *worktree* succeeded.
+
+    *git_dir* is the worktree's own Git directory. Prepare sets ``core.worktree`` there,
+    and Git leaves that key out when it copies the settings to a new worktree.
+
+    Raises:
+        WorktreePrepareError: Git cannot read the worktree's settings.
+    """
+    settings = git_dir / "config.worktree"
+    result = run_git(worktree, "config", "--file", str(settings), "--get", "core.worktree")
+    if result.returncode != 0 and (result.returncode != 1 or result.stderr):
+        raise WorktreePrepareError(f"cannot read {settings}: {result.stderr.strip()}")
+    return (
+        result.returncode == 0
+        and (worktree / BOOLEY_DIR_NAME).is_dir()
+        and not (git_dir / _UNFINISHED_MARKER).exists()
+    )
 
 
 def rollback_prepared_worktree(prepared: PreparedWorktree) -> None:
     """Undo :func:`prepare_worktree` under the worktree mutation lock."""
     with worktree_mutation_lock(prepared.main):
+        # Another run of this worktree may have finished while this one's hook ran.
+        (prepared.git_dir / _UNFINISHED_MARKER).touch()
         remove_booley_dir(prepared.booley_dir)

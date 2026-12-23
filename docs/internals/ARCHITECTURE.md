@@ -121,7 +121,7 @@ and Specialists as Standalone Jobs
 ### Why T3 Code
 
 T3 Code is built around supervising agents, and it already owns threads and
-their worktrees, so Booley only prepares each new worktree and adds its
+their worktrees, so Booley only adds worktree preparation and its
 Dashboard ([ADR 0082](../adr/0082-let-t3-code-own-worktrees.md),
 [ADR 0093](../adr/0093-show-jobs-per-worktree-in-the-t3-code-preview-panel.md)).
 
