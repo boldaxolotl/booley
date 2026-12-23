@@ -440,7 +440,7 @@ class TestInitReconciliation:
     ) -> None:
         if query:
             fake_docker.route_run_docker(monkeypatch, _session_ops)
-            fake_docker.time_out(query, times=1)  # one timeout is retried
+            fake_docker.time_out(query, times=1)
         relay = _relay(workspace)
         name = sr.session_container_name(workspace)
         _place(fake_docker, name, _headless_state(workspace, running=False, image=_OLD_IMAGE))

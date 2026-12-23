@@ -178,7 +178,10 @@ def build_relay_image(*, image: str = RELAY_IMAGE, runner: docker_cli.Runner) ->
 def relay_image_exists(*, image: str = RELAY_IMAGE, runner: docker_cli.Runner) -> bool:
     """Return whether Docker can resolve the exact production relay image."""
     try:
-        return runner(["image", "inspect", image], DOCKER_TIMEOUT).returncode == 0
+        return (
+            docker_cli.query_runner(runner)(["image", "inspect", image], DOCKER_TIMEOUT).returncode
+            == 0
+        )
     except (OSError, subprocess.SubprocessError):
         return False
 
