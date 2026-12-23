@@ -40,6 +40,9 @@ def test_repository_contract_distinguishes_standard_and_riscv_capabilities() -> 
     assert "riscv-none-elf-gcc" in riscv["required_commands"]
     assert "riscv32-unknown-elf-g++" in riscv["required_commands"]
     assert "riscv64-unknown-elf-g++" in riscv["required_commands"]
+    for command in ("pdftotext", "pdftoppm"):
+        for contract in (standard, riscv):
+            assert contract["required_commands"].count(command) == 1, command
     assert len(riscv["probes"]) > len(standard["probes"])
 
     multilib_probe = next(

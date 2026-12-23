@@ -17,6 +17,10 @@ packages or EDA tools to the image, use a licensed EDA tool from the host,
 change host-wide network or session limits, or apply a settings change or a
 Booley upgrade.
 
+The Developer Agent can read PDFs in every Sandbox, such as a datasheet or a
+specification you put in the Project: it extracts their text or looks at their
+pages as images.
+
 ## Known Sandbox escape through shared Git metadata
 
 The Project's Git metadata is writable from inside the Sandbox. A Developer
@@ -256,7 +260,7 @@ It adds to the base Sandbox:
   against your core;
 - the ratified RISC-V specifications for offline use in `$BOOLEY_RISCV_DOCS`
   (`/opt/riscv-docs`): the unprivileged and privileged ISA manuals, the debug
-  specification, and the ELF psABI, plus `pdftotext` to read them as text.
+  specification, and the ELF psABI.
 
 Booley downloads the image that matches your Booley version; a failed
 download is an error. Exact versions are in

@@ -75,6 +75,8 @@ def inspect_sandbox_payload(request: SandboxPayloadRequest) -> DiagnosticReport:
             "rebuild the sandbox image — it predates Verible support",
         )
     _check_command(findings, "ripgrep", ["rg", "--version"], _REBUILD)
+    _check_command(findings, "pdftotext", ["pdftotext", "-v"], _REBUILD)
+    _check_command(findings, "pdftoppm", ["pdftoppm", "-v"], _REBUILD)
     # Two checks: the lookup callers use finds the native binary, and the `bwave` on
     # PATH, which a human types, answers `gui`. An image built before the binary
     # gained `gui` fails the second while the first passes.

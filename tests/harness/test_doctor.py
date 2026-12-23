@@ -1212,6 +1212,30 @@ def test_riscv_image_with_a_missing_document_fails_with_the_rebuild_fix(tmp_path
     assert "riscv32-unknown-elf-gcc" in finding_messages(result, Severity.PASS)
 
 
+@pytest.mark.parametrize("flavor", ["standard", "riscv"])
+@pytest.mark.parametrize(
+    ("returncode", "severity", "fix"),
+    [(0, Severity.PASS, ""), (127, Severity.FAIL, "rebuild sandbox image")],
+    ids=["present", "missing"],
+)
+def test_pdf_commands_get_one_finding_each_in_every_sandbox(
+    tmp_path, monkeypatch, flavor, returncode, severity, fix
+):
+    """A command that both the common and the RISC-V checks probe would be reported twice."""
+    booley_dir = write_project(tmp_path)
+    patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
+    if flavor == "riscv":
+        monkeypatch.setenv("BOOLEY_SANDBOX_FLAVOR", "riscv")
+    _answer_command(monkeypatch, lambda cmd: cmd[0].startswith("pdfto"), returncode=returncode)
+
+    result = run_doctor(tmp_path)
+
+    assert [(f.message, f.severity, f.fix) for f in result.findings if "pdfto" in f.message] == [
+        ("pdftotext", severity, fix),
+        ("pdftoppm", severity, fix),
+    ]
+
+
 def test_doctor_fails_when_job_logs_tracked(tmp_path, monkeypatch, capsys):
     booley_dir = write_project(tmp_path)
     patch_doctor_environment(monkeypatch, tmp_path, booley_dir)
