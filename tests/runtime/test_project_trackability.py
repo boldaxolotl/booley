@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 from tests.conftest import reset_git_command_config
 from tests.git_support import git
+from tests.project_repository_support import inspect_repository
 from tests.sandbox_venue_fake import place
 
 from booley.core.host_shell import quote_arg
@@ -370,17 +371,13 @@ def test_unavailable_indexed_input_owner_does_not_hide_other_inputs(project):
     assert result.ignored[0].paths == (".booley/config/booley.toml",)
 
 
-def _doctor_findings(root, selected):
-    """Run only Doctor's trackability check.
-
-    A full Doctor run also needs Docker, the Sandbox and agent backends, and this
-    check's mapping of inspection results to check ids is not reachable alone.
-    """
-    from booley.harness import doctor, doctor_shared
-
-    reporter = doctor_shared.Reporter.create()
-    doctor._check_project_trackability(root, selected, reporter.warn_)
-    return reporter.findings or []
+def _findings(root, selected):
+    """The Project repository owner's trackability findings."""
+    return [
+        finding
+        for finding in inspect_repository(root, selected).findings
+        if finding.check_id in {"project.inputs-ignored", "project.trackability-inspection"}
+    ]
 
 
 def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree(
@@ -397,7 +394,7 @@ def test_doctor_trackability_fixes_name_the_main_checkout_from_a_linked_worktree
     exclude = main / ".git/info/exclude"
     exclude.write_text("/.booley\nbooley.toml\n", encoding="utf-8")
 
-    fixes = {f.check_id: f.fix for f in _doctor_findings(worktree, selected)}
+    fixes = {f.check_id: f.fix for f in _findings(worktree, selected)}
 
     init = f"booley init --project {quote_arg(str(main.resolve()))}"
     assert fixes["project.inputs-ignored"].endswith(f"then rerun {init}")
@@ -420,7 +417,7 @@ def test_doctor_inspects_symlinked_booley_dir_in_target_owner(project, tmp_path,
     (target / "config" / "cores").mkdir(parents=True)
     (target / "config" / "cores/old.core").write_text("input")
 
-    findings = _doctor_findings(root, selected)
+    findings = _findings(root, selected)
     ids = [finding.check_id for finding in findings]
 
     if layout == "embedded":

@@ -14,6 +14,7 @@ from booley.runtime import worktrees
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import findings, hide_booley_dir, run_doctor, write_project
 from tests.harness.git_support import git_stdout as _git
+from tests.project_repository_support import inspect_repository
 
 
 def _repositories(
@@ -121,7 +122,7 @@ def test_unprintable_unclassified_name_is_escaped(tmp_path, monkeypatch, name, s
     root, booley_dir = _repositories(tmp_path, "main")
     _plant(booley_dir / os.fsdecode(name))
 
-    [warning] = _warnings(_doctor(monkeypatch, root), "project-data.unclassified-path")
+    [warning] = _warnings(inspect_repository(root), "project-data.unclassified-path")
 
     assert warning.subject == subject
     assert subject.strip("'") in warning.message.encode("utf-8").decode("utf-8")

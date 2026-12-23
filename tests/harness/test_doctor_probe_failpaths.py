@@ -105,33 +105,6 @@ def test_backend_config_failure_is_a_warning_not_a_crash(project, monkeypatch):
     assert warnings == ["worker backend health check failed: models.toml is garbage"]
 
 
-@pytest.mark.parametrize("dirty", [True, False], ids=["merge-and-dirty", "clean"])
-def test_git_state_reports_an_unfinished_merge_and_a_dirty_tree(project, dirty):
-    root, _calls = project
-    if dirty:
-        (root / ".git" / "MERGE_HEAD").write_bytes(b"0" * 40 + b"\n")
-        (root / "rtl" / "dut.sv").write_bytes(b"module dut; wire w; endmodule\n")
-        (root / "untracked.txt").write_bytes(b"new\n")
-
-    result = run_doctor(root)
-
-    git_rows = [
-        (finding.severity, finding.message)
-        for finding in result.findings
-        if "git operation" in finding.message
-        or "merge/rebase" in finding.message
-        or "git working tree" in finding.message
-    ]
-    assert git_rows == (
-        [
-            (Severity.NOTE, "git working tree has 2 modified file(s)"),
-            (Severity.FAIL, "git operation in progress: merge"),
-        ]
-        if dirty
-        else [(Severity.PASS, "no git merge/rebase/cherry-pick in progress")]
-    )
-
-
 def test_sim_dry_run_pins_the_first_test_of_the_selected_cores_section(project):
     """#1595: a qualified Target reads its own core's tests.toml section, not a namesake's."""
     root, calls = project

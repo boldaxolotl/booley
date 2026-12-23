@@ -152,6 +152,12 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D26", "booley.flows.fpga.vivado_startup", "booley.harness.booley", "seed.py"),
         ("D26", "booley.runtime.sandbox_resources", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.runtime.session.sandbox_payload", "booley.harness.doctor", "seed.py"),
+        (
+            "D26",
+            "booley.runtime.project_repository_inspection",
+            "booley.harness.doctor",
+            "seed.py",
+        ),
         ("D26", "booley.harness.sandbox_git_identity", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.egress_probes", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.web_isolation", "booley.harness.doctor", "seed.py"),
