@@ -19,7 +19,7 @@ import sys
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
-from pathlib import Path, PurePath
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import booley
@@ -105,16 +105,16 @@ from booley.runtime import (
     core_resolution,
     doctor_stamp,
     health,
+    project_repository_inspection,
     runtime_context,
     sandbox_resources,
     session,
 )
-from booley.runtime import handles as handle_maps
 from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
-from booley.runtime.worktrees import unclassified_paths, untracked_common_paths
+from booley.runtime.worktrees import untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError, TargetHandle
 from booley.targets.flow_names import config_section
@@ -1122,12 +1122,13 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
         reporter.skip_("Project checks skipped - project config invalid")
         return
 
-    _check_unclassified_paths(project.booley_dir, reporter)
-    _check_handle_map_size(project.common_booley_dir, reporter.warn_)
-    _note_legacy_project_gitignore(project.booley_dir, reporter.note_)
-    _check_project_trackability(project.project_root, project.booley_dir, reporter.warn_)
-    _check_git_state(project.project_root, reporter.pass_, reporter.note_, reporter.fail_)
-    _check_repo_footprint(project.project_root, reporter.pass_, reporter.warn_)
+    reporter.diagnostics(
+        project_repository_inspection.inspect_project_repository(
+            project_repository_inspection.ProjectRepositoryRequest(
+                project.project_root, project.booley_dir, project.common_booley_dir
+            )
+        )
+    )
     _check_custom_endpoints(project.project_root, reporter.pass_, reporter.warn_, reporter.fail_)
     _check_disabled_endpoints(project, reporter.note_)
     if reporter.agent_check_enabled("worker backend health check"):
@@ -1138,232 +1139,6 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
             _note=reporter.note_,
             deep=reporter.profile.deep,
         )
-
-
-def _printable(text: str) -> str:
-    """Escape what a file name that is not UTF-8 would make unprintable."""
-    return text.encode("utf-8", "backslashreplace").decode("utf-8")
-
-
-def _check_unclassified_paths(booley_dir: Path, reporter: Reporter) -> None:
-    """Warn about each path of *booley_dir* that no classification row covers."""
-    try:
-        unclassified = unclassified_paths(booley_dir)
-    except OSError as exc:
-        reporter.skip_(f"Booley Directory classification check skipped - {exc}")
-        return
-    for path in unclassified:
-        # A warning subject must not be blank, and a file name can be.
-        subject = _printable(path) if path.strip() else repr(path)
-        warning_sink(reporter.warn_, "project-data.unclassified-path", subject=subject)(
-            f"{_printable(str(booley_dir / path))} has no Booley Directory classification: "
-            "a Snapshot does not copy it, and it is not protected as Common Booley State",
-            "move it out of the Booley Directory if you put it there, or commit it if Git "
-            "versions the Booley Directory and it belongs there; if Booley wrote it, "
-            "report it with the booley-feedback skill",
-        )
-    if not unclassified:
-        reporter.pass_(f"every path in {booley_dir} has a Booley Directory classification")
-
-
-def _handle_map_restart() -> str:
-    """Name the smallest step that restarts the MCP server, which prunes handles at start.
-
-    The server starts from ``postStartCommand``, so stopping and resuming the
-    container restarts it without removing the Sandbox container (as
-    ``booley session down`` would).
-    """
-    if runtime_context.in_hand_written_sandbox():
-        return "stop this Sandbox, then start it again"
-    return (
-        "stop the Sandbox container with `docker stop`, then run `booley session up` on the host"
-    )
-
-
-def _check_handle_map_size(booley_dir: Path, _warn: Check) -> None:
-    """Warn when the Job handle map nears the cap past which allocation fails."""
-    path = handle_maps.HandleStore(booley_dir).path
-    try:
-        size = path.stat().st_size
-    except OSError:
-        return
-    if size > handle_maps.MAP_WARN_BYTES:
-        warning_sink(_warn, "handles.map-size", subject="job")(
-            f"job handle map {path} is {size / 2**20:.1f} MiB of its "
-            f"{handle_maps.MAX_MAP_BYTES // 2**20} MiB cap",
-            "restart the Sandbox so its MCP server prunes expired handles at start: "
-            + _handle_map_restart(),
-        )
-
-
-def _is_retired_booley_gitignore_line(line: str) -> bool:
-    """Return whether a ``.booley/.gitignore`` line names an unversioned Booley path."""
-    pattern = line.strip()
-    if not pattern or pattern.startswith(("#", "!")):
-        return False
-    if any(ch in pattern for ch in "*?["):
-        return False
-    candidate = pattern.removeprefix("/")
-    if not candidate or candidate.startswith("/") or ".." in PurePath(candidate).parts:
-        return False
-    try:
-        return (
-            booley_dir_parts.booley_dir_class(candidate)
-            is not booley_dir_parts.BooleyDirClass.VERSIONED
-        )
-    except booley_dir_parts.UnclassifiedBooleyPathError:
-        return booley_dir_parts.is_booley_reserved_path(candidate)
-
-
-def _note_legacy_project_gitignore(booley_dir: Path, _note: Callable[[str, str], None]) -> None:
-    """Note when ``.booley/.gitignore`` still carries retired Booley state patterns."""
-    gitignore = booley_dir_parts.GITIGNORE.under(booley_dir)
-    if gitignore.is_symlink() or not gitignore.is_file():
-        return
-    try:
-        content = gitignore.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return
-    if any(_is_retired_booley_gitignore_line(line) for line in content.splitlines()):
-        config_dir = booley_dir_parts.CONFIG_FOLDER.under(booley_dir)
-        _note(
-            f"{gitignore} still lists Booley state patterns; "
-            "common/, build/, and t3-worktrees/ now ignore themselves",
-            f"remove any leftover __pycache__/ or *.pyc under {config_dir}, "
-            f"then delete Booley's old pattern list from {gitignore} "
-            "(or remove the file if it has no project-specific rules)",
-        )
-
-
-def _check_project_trackability(root: Path, booley_dir: Path, _warn: Warn) -> None:
-    """Inspect durable inputs in their owning repositories, separately from outer history."""
-    from booley.runtime.project_trackability import fix, inspect_project_trackability
-
-    inspection = inspect_project_trackability(root, booley_dir)
-    for group in inspection.ignored:
-        warning_sink(_warn, "project.inputs-ignored", subject=group.subject)(
-            group.message, fix(root)
-        )
-    for error in inspection.errors:
-        warning_sink(_warn, "project.trackability-inspection", subject="inspection-incomplete")(
-            error, f"repair repository access and rerun {runtime_context.sandbox_doctor()}"
-        )
-
-
-def _check_git_state(project_root: Path, _pass: Check, _note: Check, _fail: Fail) -> None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--is-inside-work-tree"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        _fail(f"git probe failed: {exc}", "install git and check repository state")
-        return
-    if result.returncode != 0:
-        _fail("not inside a git work tree", "run doctor from the RTL repository")
-        return
-
-    _pass("git repository detected")
-    _note_if_dirty(project_root, _note)
-    _check_git_conflicts(project_root, _pass, _fail)
-
-
-def _note_if_dirty(project_root: Path, _note: Check) -> None:
-    try:
-        result = subprocess.run(
-            ["git", "status", "--porcelain", "--ignore-submodules"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return
-    if result.returncode != 0:
-        return
-    dirty = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if dirty:
-        _note(f"git working tree has {len(dirty)} modified file(s)")
-
-
-def _check_git_conflicts(project_root: Path, _pass: Check, _fail: Fail) -> None:
-    try:
-        result = subprocess.run(
-            ["git", "rev-parse", "--git-dir"],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return
-    if result.returncode != 0:
-        return
-    git_dir = Path(result.stdout.strip())
-    if not git_dir.is_absolute():
-        git_dir = project_root / git_dir
-    conflict_markers = {
-        "merge": git_dir / "MERGE_HEAD",
-        "rebase": git_dir / "rebase-merge",
-        "rebase-apply": git_dir / "rebase-apply",
-        "cherry-pick": git_dir / "CHERRY_PICK_HEAD",
-    }
-    active = [name for name, path in conflict_markers.items() if path.exists()]
-    if active:
-        _fail(f"git operation in progress: {', '.join(active)}", "resolve git state")
-    else:
-        _pass("no git merge/rebase/cherry-pick in progress")
-
-
-# Booley-branded scaffolding filenames that must never be committed into a
-# target repo. Booley's operational state lives under the gitignored
-# `.booley/` dir (minimal-footprint / stealth rule, booley-setup
-# SKILL.md); a tracked `*.booley.md` note means a setup agent leaked Booley
-# scaffolding into the project's history. Leading `*` makes each git pathspec
-# match at any depth (git wildcard pathspecs cross `/`).
-_BOOLEY_FOOTPRINT_PATHSPECS = ("*.booley.md", "*.booley.txt", "*.booley.rst")
-
-
-def _check_repo_footprint(project_root: Path, _pass: Check, _warn: Check) -> None:
-    """Warn when Booley-branded scaffolding is committed into the target repo.
-
-    Booley keeps all operational state under the gitignored `.booley/`
-    dir, so a tracked `README.booley.md` / integration note means the setup
-    agent broke the minimal-footprint rule and littered the project's history
-    with Booley scaffolding. Warn (the repo still builds) with a `git rm
-    --cached` remedy; notes belong under `.booley/`.
-    """
-    _warn = warning_sink(_warn, "project.scaffolding-tracked")
-    try:
-        result = subprocess.run(
-            ["git", "ls-files", "--", *_BOOLEY_FOOTPRINT_PATHSPECS],
-            cwd=project_root,
-            capture_output=True,
-            text=True,
-            timeout=10,
-            check=False,
-        )
-    except (FileNotFoundError, subprocess.SubprocessError):
-        return  # not a git repo / git missing — footprint is unknowable, stay quiet
-    if result.returncode != 0:
-        return
-    stray = [line.strip() for line in result.stdout.splitlines() if line.strip()]
-    if stray:
-        shown = ", ".join(stray[:5]) + (", …" if len(stray) > 5 else "")
-        _warn(
-            f"{len(stray)} Booley scaffolding file(s) committed into the repo "
-            f"({shown}) — Booley state belongs under the gitignored "
-            ".booley/; move any notes there and `git rm --cached` the "
-            "strays (booley-setup SKILL.md: minimal-footprint rule)"
-        )
-    else:
-        _pass("no Booley scaffolding files tracked in the repo")
 
 
 def _check_custom_endpoints(project_root: Path, _pass: Check, _warn: Warn, _fail: Fail) -> None:
