@@ -19,6 +19,25 @@ DEVCONTAINER_FOLDER_LABEL = "devcontainer.local_folder"
 #: Runs ``docker <args>`` within *timeout* seconds; a non-zero exit is returned, not raised.
 Runner = Callable[[list[str], int], subprocess.CompletedProcess[str]]
 
+#: Seconds the one retry of a timed-out read-only query may run.
+QUERY_RETRY_TIMEOUT_S = 60
+
+
+def query_runner(run: Runner) -> Runner:
+    """*run* for read-only queries: one that times out runs once more, with a longer limit.
+
+    A busy machine can delay a healthy daemon past the first limit. Never use it for a
+    command that changes Docker state: the timed-out first run may still have taken effect.
+    """
+
+    def query(args: list[str], timeout: int) -> subprocess.CompletedProcess[str]:
+        try:
+            return run(args, timeout)
+        except subprocess.TimeoutExpired:
+            return run(args, QUERY_RETRY_TIMEOUT_S)
+
+    return query
+
 
 class InspectError(Exception):
     """A Docker inspection command failed, or printed no valid document."""

@@ -16,7 +16,7 @@ import pytest
 from tests.fake_docker_executable import FakeDocker, install_fake_docker
 from tests.time_budget import hang_guard_s, scaled
 
-from booley.runtime.images import docker_build, docker_capacity
+from booley.runtime.images import _capacity, docker_build, docker_capacity
 from booley.runtime.images.docker_build import DockerBuildResult, run_docker_build
 
 _GUIDANCE = (
@@ -543,6 +543,31 @@ def test_capacity_probe_failure_stops_build_before_starting(
         _build(program)
 
     assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in str(raised.value)
+    assert not docker.built
+
+
+@pytest.mark.parametrize("query", ["info --format", "context inspect"])
+@pytest.mark.parametrize("times", [1, 2])
+def test_capacity_query_timeout_is_retried_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, query: str, times: int
+) -> None:
+    docker = _docker(
+        tmp_path, monkeypatch, info=(0, _info("/var/lib/docker", context="remote-ssh")), **_SSH_CTX
+    )
+    _set_capacity_platform(monkeypatch, "linux")
+    docker.route_run_docker(monkeypatch, _capacity)
+    docker.time_out(query, times=times)
+
+    if times == 1:
+        assert _build(docker).returncode == 0
+        assert docker.built
+        return
+    with pytest.raises(docker_capacity.DockerCapacityError) as raised:
+        _build(docker)
+    message = str(raised.value)
+    assert f"could not run Docker capacity probe {query}" in message
+    assert "timed out after 60 seconds" in message
+    assert "BOOLEY_SKIP_IMAGE_DISK_PREFLIGHT=1" in message
     assert not docker.built
 
 

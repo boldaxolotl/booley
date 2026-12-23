@@ -74,6 +74,8 @@ class _Site:
     expected: dict[str, str]
     #: Keyword arguments the bounded call must carry (``stdin``, ``text``).
     kwargs: dict[str, Any] = field(default_factory=dict)
+    #: Whether a timeout runs the query once more, for 60 seconds.
+    retried: bool = False
 
 
 def _same(shown: str) -> dict[str, str]:
@@ -173,6 +175,7 @@ def _sites() -> list[_Site]:
             lambda _root: _bootstrap_state("docker", "--version"),
             "Docker version 27\n",
             {"ok": "returned:'CURRENT'"} | _same("returned:'ERROR'"),
+            retried=True,
         ),
         _Site(
             "bootstrap docker info",
@@ -185,8 +188,9 @@ def _sites() -> list[_Site]:
                 "ok": "returned:None",
                 "nonzero": "returned:'Docker daemon is not running or accessible: boom'",
                 "missing": "returned:'cannot contact Docker daemon: docker'",
-                "timeout": "returned:'Docker daemon did not respond within 10 seconds'",
+                "timeout": "returned:'Docker daemon did not respond within 60 seconds'",
             },
+            retried=True,
         ),
         _Site(
             "sandbox verify docker info",
@@ -393,10 +397,11 @@ def _check_site(
             f"{site.name} [{outcome}]: shows {shown!r}, expected {site.expected[outcome]!r}"
         )
     made = [call for call in calls if call[0][: len(site.target)] == site.target]
-    if len(made) != 1 or made[0][1] != site.timeout:
+    limits = [site.timeout, 60] if site.retried and outcome == "timeout" else [site.timeout]
+    if [call[1] for call in made] != limits:
         problems.append(
-            f"{site.name} [{outcome}]: bounded calls {[c[:2] for c in calls]!r}, expected one "
-            f"{site.target!r} with timeout {site.timeout}"
+            f"{site.name} [{outcome}]: bounded calls {[c[:2] for c in calls]!r}, expected "
+            f"{site.target!r} with timeouts {limits}"
         )
     elif any(made[0][2].get(key) != value for key, value in site.kwargs.items()):
         problems.append(

@@ -169,7 +169,7 @@ def _confirmed_absent(relay: RelayResources) -> bool:
 def _inspect_container(name: str) -> dict[str, Any] | None:
     """Inspect the relay container; ``None`` when Docker says it is gone."""
     try:
-        state = docker_cli.inspect(idk.relay_docker, "container", name, timeout=_INSPECT_TIMEOUT)
+        state = docker_cli.inspect(idk.query_runner(), "container", name, timeout=_INSPECT_TIMEOUT)
     except docker_cli.InspectError as exc:
         if exc.result is None:
             raise SessionError(f"Docker returned invalid inspection for Sandbox {name!r}") from exc

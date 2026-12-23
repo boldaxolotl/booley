@@ -829,6 +829,20 @@ def test_prerequisite_probe_findings(monkeypatch, tmp_path, setup, resource, sta
             assert fragment in finding.detail
 
 
+@pytest.mark.parametrize("query", ["--version", "info"])
+@pytest.mark.parametrize("times", [1, 2])
+def test_docker_prerequisite_timeout_is_retried_once(monkeypatch, tmp_path, query, times):
+    docker = install_fake_docker(tmp_path / "bin", monkeypatch, {"--version": (0, "Docker 1.2")})
+    docker.route_run_docker(monkeypatch, bootstrap)
+    docker.time_out(query, times=times)
+
+    result = bootstrap.inspect_bootstrap(include_images=False)
+
+    finding = next(item for item in result.findings if item.resource == "docker")
+    assert finding.state is (_CURRENT if times == 1 else _ERROR)
+    assert ("60 seconds" in finding.detail) is (times == 2)
+
+
 _CONFLICT = _skill_event("conflict", "`x` is not Booley's")
 _FAILURE = _skill_event("error", "broken")
 

@@ -178,7 +178,10 @@ def build_relay_image(*, image: str = RELAY_IMAGE, runner: docker_cli.Runner) ->
 def relay_image_exists(*, image: str = RELAY_IMAGE, runner: docker_cli.Runner) -> bool:
     """Return whether Docker can resolve the exact production relay image."""
     try:
-        return runner(["image", "inspect", image], DOCKER_TIMEOUT).returncode == 0
+        return (
+            docker_cli.query_runner(runner)(["image", "inspect", image], DOCKER_TIMEOUT).returncode
+            == 0
+        )
     except (OSError, subprocess.SubprocessError):
         return False
 
@@ -195,7 +198,7 @@ def ensure_relay_image(
 
 def resolve_relay_image_id(*, image: str = RELAY_IMAGE, runner: docker_cli.Runner) -> str:
     """Resolve one relay tag/digest to the immutable local Docker image ID."""
-    image_id = _inspect_value(runner, "image", image, "{{.Id}}")
+    image_id = _inspect_value(docker_cli.query_runner(runner), "image", image, "{{.Id}}")
     if _IMAGE_ID_RE.fullmatch(image_id) is None:
         raise RelayDockerError(f"Docker returned an invalid relay image ID for {image!r}")
     return image_id
@@ -500,7 +503,7 @@ def cleanup_project_resources_for_identity(
         ("network", ["network", "ls", "-q", "--filter", label]),
     ):
         try:
-            listed = runner(list_args, DOCKER_TIMEOUT)
+            listed = docker_cli.query_runner(runner)(list_args, DOCKER_TIMEOUT)
         except (OSError, subprocess.SubprocessError):
             residual.append(f"<{kind}-list-failed>")
             continue
