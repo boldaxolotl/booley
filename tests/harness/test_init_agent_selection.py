@@ -643,7 +643,7 @@ def test_unchanged_sandbox_is_recorded_as_current(tmp_path):
 
     # private: only `_step_sandbox` reports Sandbox changes, after a Sandbox Issuance
     # that needs Docker.
-    init_cmd._report_sandbox_changes(ctx, SimpleNamespace(changed=False))
+    init_cmd._report_sandbox_changes(ctx, SimpleNamespace(changed=False, refresh_name=None))
 
     assert ctx.results[-1] == init_cmd.StepResult("interactive", "current", "current")
 

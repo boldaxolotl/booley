@@ -18,6 +18,7 @@ from tests.harness.init_agent_support import (
     seed_init,
     stub_host_images,
 )
+from tests.signin_text import SIGN_IN
 
 
 @pytest.fixture(autouse=True)
@@ -88,11 +89,7 @@ def test_retired_auto_takes_the_detected_auth(
         assert f'{cli} = "api_key" under [agent.auth]' in output
         assert "--auth" not in output
     if state == "neither":
-        fix = {
-            "claude": "run 'Sign in to Claude' in T3 Code",
-            "codex": "run 'Sign in to Codex' in T3 Code",
-        }[cli]
-        assert f"{cli}: no credential found; sign in: {fix}" in output
+        assert f"{cli}: no credential found; sign in: {SIGN_IN[cli]}" in output
 
 
 @pytest.mark.parametrize("state", ["neither", "both"])

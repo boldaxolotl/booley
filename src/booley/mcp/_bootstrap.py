@@ -273,7 +273,8 @@ def _make_tool_dispatch(
         checkout: Path | None,
         agent: AgentThread | None,
     ) -> CallToolResult:
-        return await _protocol_handlers.dispatch_tool(
+        unprepared = await _protocol_handlers.unprepared_target(name, arguments, checkout)
+        result = await _protocol_handlers.dispatch_tool(
             name,
             arguments,
             tool_def,
@@ -284,6 +285,7 @@ def _make_tool_dispatch(
             agent=agent,
             server_identity=identity,
         )
+        return _protocol_handlers.prepend_unprepared_warning(result, unprepared)
 
     return dispatch
 

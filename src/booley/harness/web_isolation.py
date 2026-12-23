@@ -1,10 +1,16 @@
-"""Validate provider-side web-MCP-tool policy in the Sandbox Image."""
+"""Validate provider-side web-MCP-tool policy in the Sandbox Image.
+
+:func:`inspect_web_isolation` returns a :class:`DiagnosticReport` for Doctor to
+render; it only reads the two policy files under a filesystem root.
+"""
 
 from __future__ import annotations
 
 import json
 import tomllib
 from pathlib import Path
+
+from booley.audit.diagnostic_results import DiagnosticReport, Findings
 
 CODEX_POLICY = Path("etc/codex/requirements.toml")
 CLAUDE_POLICY = Path("etc/claude-code/managed-settings.json")
@@ -31,6 +37,20 @@ def policy_error(root: Path = Path("/")) -> str | None:
     if missing:
         return f"Claude web policy at {claude_path} does not deny: {', '.join(missing)}"
     return None
+
+
+def inspect_web_isolation(root: Path = Path("/")) -> DiagnosticReport:
+    """Check the provider-side web policy baked into the image under *root*."""
+    findings = Findings()
+    error = policy_error(root)
+    if error:
+        findings.fail(
+            f"agent provider-side web access is not disabled: {error}",
+            "rebuild the sandbox image, then rebuild/reopen the Sandbox",
+        )
+    else:
+        findings.pass_("agent provider-side web access disabled")
+    return findings.report()
 
 
 def main() -> int:

@@ -183,7 +183,7 @@ class TestAgentSessionApp:
             (
                 "booley session up",
                 "pairing link",
-                "T3 Code thread's terminal",
+                "Booley UI thread's terminal",
                 "booley session enter -- bwave",
                 "`booley session --help`",
             ),

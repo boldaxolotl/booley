@@ -14,9 +14,8 @@ from pathlib import Path
 
 import pytest
 
-from booley.audit.diagnostic_results import Severity
+from booley.audit.diagnostic_results import DiagnosticFinding, Severity
 from booley.harness import sandbox_git_identity
-from booley.harness.sandbox_git_identity import IdentityCheck
 from tests.harness.doctor_host_support import serve_healthy_doctor_host
 from tests.harness.doctor_run_support import findings, run_doctor, write_project
 from tests.subprocess_budget import run_bounded_child
@@ -87,32 +86,33 @@ def sandbox_git(tmp_path, monkeypatch) -> _SandboxGit:
     return _SandboxGit(tmp_path, monkeypatch)
 
 
-def _inspect(sandbox: _SandboxGit) -> dict[str, list[IdentityCheck]]:
-    """What the three public inspections report for the checkout, by check ID."""
-    checkout = sandbox.checkout
-    return {
-        OVERRIDE_ID: [sandbox_git_identity.inspect_override(checkout, sandbox.booley_dir)],
-        GITCONFIG_ID: [sandbox_git_identity.inspect_gitconfig_identity(checkout)],
-        CREDENTIAL_ID: sandbox_git_identity.inspect_credential_helpers(checkout),
-    }
+def _inspect(sandbox: _SandboxGit) -> dict[str, list[DiagnosticFinding]]:
+    """What the operation reports for the checkout, by check ID.
+
+    The report lists the override row, the gitconfig row, then one row per helper.
+    """
+    request = sandbox_git_identity.SandboxGitIdentityRequest(sandbox.booley_dir, sandbox.checkout)
+    report = sandbox_git_identity.inspect_sandbox_git_identity(request)
+    override, gitconfig, *helpers = report.findings
+    return {OVERRIDE_ID: [override], GITCONFIG_ID: [gitconfig], CREDENTIAL_ID: helpers}
 
 
-def _warned(checks: dict[str, list[IdentityCheck]], check_id: str) -> IdentityCheck:
-    """The check for *check_id*, which must carry a warning of that ID."""
+def _warned(checks: dict[str, list[DiagnosticFinding]], check_id: str) -> DiagnosticFinding:
+    """The row for *check_id*, which must be a warning of that ID."""
     (check,) = checks[check_id]
-    assert check.warning is not None, f"expected a {check_id} warning, got {check.passed!r}"
-    assert (check.warning.check_id, check.warning.subject) == (check_id, None)
+    assert check.severity is Severity.WARN, f"expected a {check_id} warning, got {check.message!r}"
+    assert (check.check_id, check.subject) == (check_id, None)
     return check
 
 
-def _passed(checks: dict[str, list[IdentityCheck]], check_id: str) -> str:
+def _passed(checks: dict[str, list[DiagnosticFinding]], check_id: str) -> str:
     (check,) = checks[check_id]
-    assert check.warning is None, check.warning
-    return check.passed
+    assert check.severity is Severity.PASS, check.message
+    return check.message
 
 
-def _subjects(checks: dict[str, list[IdentityCheck]]) -> list[str | None]:
-    return [c.warning.subject for c in checks[CREDENTIAL_ID] if c.warning is not None]
+def _subjects(checks: dict[str, list[DiagnosticFinding]]) -> list[str | None]:
+    return [c.subject for c in checks[CREDENTIAL_ID] if c.severity is Severity.WARN]
 
 
 _VISITOR = ("Visitor", "v@example.com")
@@ -152,8 +152,8 @@ def test_override_warning_names_the_problem(sandbox_git, identities, pairs, toml
 
     check = _warned(_inspect(sandbox_git), OVERRIDE_ID)
 
-    assert has in check.warning
-    assert not lacks or lacks not in check.warning
+    assert has in check.message
+    assert not lacks or lacks not in check.message
     if not toml:
         assert _RECREATE in check.fix
         assert _NO_EDITOR.search(check.fix) is None
@@ -182,7 +182,7 @@ def test_gitconfig_identity_is_foreign_unless_it_is_the_image_default(
     # The override is complete, so the two checks are independent.
     assert _passed(checks, OVERRIDE_ID).startswith("Git identity override matches")
     if foreign:
-        message = _warned(checks, GITCONFIG_ID).warning
+        message = _warned(checks, GITCONFIG_ID).message
         assert "Visitor" in message
         assert "'Dev'" not in message
     else:
@@ -225,16 +225,16 @@ def test_each_credential_helper_warns_with_its_own_subject_and_file(sandbox_git)
     system, global_ = (sandbox_git.config_files[s].as_posix() for s in ("system", "global"))
     files = (system, global_, global_, global_)
     for check, file, literal in zip(checks, files, literals, strict=True):
-        assert check.warning is not None
-        assert check.warning.check_id == CREDENTIAL_ID
+        assert check.severity is Severity.WARN
+        assert check.check_id == CREDENTIAL_ID
         # Git echoes the path as given for some scopes and slash-normalized for others.
-        message = check.warning.replace("\\", "/")
+        message = check.message.replace("\\", "/")
         assert file in message
         assert (system if file == global_ else global_) not in message
         assert _NO_EDITOR.search(message + check.fix) is None
         assert "remove this credential helper line" in check.fix
         assert f'check = "{CREDENTIAL_ID}", subject = {literal},' in check.fix
-        assert tomllib.loads(f"subject = {literal}")["subject"] == check.warning.subject
+        assert tomllib.loads(f"subject = {literal}")["subject"] == check.subject
     assert checks[0].fix == _STORE_FIX
 
 
@@ -302,10 +302,10 @@ def test_credential_helper_is_listed_not_run(sandbox_git, tmp_path):
     ]
     for check, subject in zip(checks[CREDENTIAL_ID], subjects, strict=True):
         key, value = str(subject).split("=", 1)
-        assert f"{key}='{value}'" in str(check.warning)
+        assert f"{key}='{value}'" in check.message
     assert not marker.exists()
     everything = "".join(
-        c.passed + str(c.warning) + c.fix for results in checks.values() for c in results
+        c.message + c.fix for results in checks.values() for c in results
     ) + "".join(map(str, subjects))
     for secret in ("SECRET1", "SECRET2", "SECRET3", "SECRET4", "SECRET5", "RET6", "secret"):
         assert secret not in everything
@@ -318,7 +318,7 @@ def test_unrunnable_git_warns_for_every_check(sandbox_git, tmp_path, monkeypatch
     checks = _inspect(sandbox_git)
 
     for check_id in (OVERRIDE_ID, GITCONFIG_ID, CREDENTIAL_ID):
-        assert "could not be inspected" in _warned(checks, check_id).warning
+        assert "could not be inspected" in _warned(checks, check_id).message
 
 
 @pytest.mark.parametrize("waived", [None, OVERRIDE_ID, GITCONFIG_ID, CREDENTIAL_ID])
@@ -391,3 +391,18 @@ def test_doctor_helper_waiver_reaches_only_its_subject(sandbox_git, monkeypatch,
     found = findings(run_doctor(sandbox_git.checkout), CREDENTIAL_ID)
 
     assert [(f.subject, f.severity) for f in found] == [(None, other)]
+
+
+@pytest.mark.parametrize("missing", ["project", "checkout"])
+def test_git_identity_checks_skip_without_a_project(sandbox_git, missing):
+    """A Project or checkout that did not load leaves one SKIP row and runs no Git."""
+    request = sandbox_git_identity.SandboxGitIdentityRequest(
+        None if missing == "project" else sandbox_git.booley_dir,
+        None if missing == "checkout" else sandbox_git.checkout,
+    )
+
+    report = sandbox_git_identity.inspect_sandbox_git_identity(request)
+
+    assert [(f.severity, f.message) for f in report.findings] == [
+        (Severity.SKIP, "Sandbox Git identity checks skipped - project config invalid")
+    ]

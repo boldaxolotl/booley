@@ -139,6 +139,7 @@ function makeEl(tag, hidden, id = '') {
     setPointerCapture: (pid) => captured.add(pid),
     releasePointerCapture: (pid) => captured.delete(pid),
     hasPointerCapture: (pid) => captured.has(pid),
+    focus() {},
   };
   el.appendChild = (c) => { c.parentNode = el; el.children.push(c); return c; };
   el.insertBefore = (c, ref) => {
@@ -439,6 +440,10 @@ const snap = () => ({
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
   rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
+  find: els['wave-find'] ? {
+    hidden: els['wave-find'].hidden, row: els['wave-find-row'].textContent, value: els['wave-find-input'].value,
+    message: els['wave-find-msg'].textContent, messageHidden: els['wave-find-msg'].hidden,
+  } : null,
   help: els['wave-help-popover'] ? {
     hidden: els['wave-help-popover'].hidden,
     expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
@@ -535,6 +540,15 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
         key: s.key, shiftKey: Boolean(s.shiftKey), ctrlKey: false, metaKey: false, altKey: Boolean(s.altKey),
         target: { tagName: s.targetTag || 'BODY', isContentEditable: false }, preventDefault() { lastKeyPrevented = true; },
       });
+    } else if (s.findType !== undefined) {
+      if (els['wave-find-input']) els['wave-find-input'].value = s.findType;
+    } else if (s.findKey !== undefined && els['wave-find']) {
+      // The bar's own listener runs first; the key reaches the window handler only if the bar lets it bubble.
+      let stopped = false;
+      const evt = { key: s.findKey.key, shiftKey: Boolean(s.findKey.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
+        target: els['wave-find-input'], preventDefault() {}, stopPropagation() { stopped = true; } };
+      els['wave-find']._emit('keydown', evt);
+      if (!stopped) emitWin('keydown', evt);
     } else if (s.clickScope !== undefined) {
       const btn = treeBtns('wave-picker-scope').find((b) => b.dataset.scope === s.clickScope);
       if (btn && !btn.disabled) btn._emit('click', { preventDefault() {} });

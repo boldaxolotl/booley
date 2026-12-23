@@ -52,6 +52,12 @@ from booley.runtime.session.issuance_invalidation import (
     invalidate,
     journal_store,
 )
+from booley.runtime.session.sandbox_payload import (
+    SandboxCocotbRequest,
+    SandboxPayloadRequest,
+    inspect_sandbox_cocotb,
+    inspect_sandbox_payload,
+)
 from booley.runtime.session.session_admission import (
     AdmissionError,
     Sandbox,
@@ -211,8 +217,10 @@ def plan_stopped_headless_runtime_reconciliation(
     return session_runtime.plan_stopped_headless_runtime_reconciliation(workspace, issuance)
 
 
-def reconcile_stopped_headless_runtime(workspace: Path, issuance: Issuance) -> bool:
-    """Reconcile a stopped headless Sandbox container with *issuance*."""
+def reconcile_stopped_headless_runtime(
+    workspace: Path, issuance: Issuance
+) -> StoppedHeadlessRuntimePlan:
+    """Reconcile a stopped headless Sandbox with *issuance*; return the plan applied."""
     return session_runtime.reconcile_stopped_headless_runtime(workspace, issuance)
 
 
@@ -300,8 +308,10 @@ __all__ = [
     "RuntimeInspectionRequest",
     "RuntimeSpecError",
     "Sandbox",
+    "SandboxCocotbRequest",
     "SandboxEntrySkippedError",
     "SandboxMounts",
+    "SandboxPayloadRequest",
     "SessionError",
     "agent_home",
     "apply_claude_post_signin",
@@ -323,6 +333,8 @@ __all__ = [
     "inspect_preview_browser",
     "inspect_retained_resources",
     "inspect_runtime",
+    "inspect_sandbox_cocotb",
+    "inspect_sandbox_payload",
     "inspect_ui",
     "inspect_ui_in_sandbox",
     "invalidate",

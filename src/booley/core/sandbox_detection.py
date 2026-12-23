@@ -41,7 +41,7 @@ def sandbox_doctor(options: str = "") -> str:
     if inside_session_runtime():
         return f"`{command}`"
     return (
-        f"`{command}` in a T3 Code thread's terminal "
+        f"`{command}` in a Booley UI thread's terminal "
         f"(from a host shell: `booley session enter -- {command}`)"
     )
 

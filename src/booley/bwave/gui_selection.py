@@ -3,19 +3,16 @@
 from __future__ import annotations
 
 import argparse
+import json
 import re
 import sys
 from typing import NamedTuple
 
 from booley.bwave import native_query, view_url
-from booley.bwave.contract import (
-    BEYOND_RANGE_MARKER,
-    DID_YOU_MEAN_MARKER,
-    EXIT_USAGE,
-    NO_MATCH_MARKER,
-)
-from booley.bwave.contract import exit_usage as _exit_usage
+from booley.bwave.native_query import exit_usage
 from booley.bwave.sessions import MarkerLookup, alias_markers
+from booley.bwave.waveform_store import EXIT_USAGE
+from booley.core.boundary import as_dict, is_str_list
 
 # Cap on the glob expansion of `gui --signals`. A selection of hundreds of
 # signals is a query bug, so overflow is a hard error, not a silent truncation.
@@ -83,13 +80,13 @@ def _parse_display_selector(spec: str, *, option: str) -> _DisplaySelector:
     """Parse ``GLOB[%RADIX][@COLOR]`` before passing the glob to B-Wave."""
     raw = spec.strip()
     if "@" in raw and "%" in raw and raw.rfind("@") < raw.rfind("%"):
-        _exit_usage(f"ERROR: radix must precede color in {option} {spec!r}; use GLOB%RADIX@COLOR")
+        exit_usage(f"ERROR: radix must precede color in {option} {spec!r}; use GLOB%RADIX@COLOR")
     color: str | None = None
     if "@" in raw:
         raw, _separator, color = raw.rpartition("@")
         color = color.lower()
         if color not in _WAVEFORM_COLORS:
-            _exit_usage(
+            exit_usage(
                 f"ERROR: unknown waveform color '@{color}' in {option} {spec!r}; "
                 "valid colors are @red, @blue, @green"
             )
@@ -98,12 +95,12 @@ def _parse_display_selector(spec: str, *, option: str) -> _DisplaySelector:
         raw, _separator, radix = raw.rpartition("%")
         number_format = _RADIX_FORMATS.get(radix.lower())
         if number_format is None:
-            _exit_usage(
+            exit_usage(
                 f"ERROR: unknown radix suffix '%{radix}' in {option} {spec!r}; "
                 "valid radixes are %b, %h, %d"
             )
     if not raw:
-        _exit_usage(f"ERROR: {option} needs a non-empty signal glob before its display suffix")
+        exit_usage(f"ERROR: {option} needs a non-empty signal glob before its display suffix")
     return _DisplaySelector(raw, number_format, color)
 
 
@@ -151,11 +148,9 @@ def _resolve_signal_globs(
             listing = data
         if not data.get("signals"):
             unmatched.append(selector.glob)
-            suggestions.extend(
-                warning
-                for warning in envelope.get("warnings") or []
-                if isinstance(warning, str) and DID_YOU_MEAN_MARKER in warning
-            )
+            hinted = data.get("suggestions")
+            if is_str_list(hinted) and hinted:
+                suggestions.append("did you mean " + ", ".join(f"'{s}'" for s in hinted) + "?")
         prefix = data.get("scope_prefix") or ""
         for sig in data.get("signals", []):
             name = sig.get("name")
@@ -168,18 +163,17 @@ def _resolve_signal_globs(
             )
             signals[full] = _with_selector_style(signal, selector)
     if not signals:
-        # Same wording class (and exit code) as the Rust total-miss error —
-        # NO_MATCH_MARKER keeps the two surfaces greppable the same way.
+        # Same wording class and exit code as the native total-miss error.
         pat = ", ".join(f"'{g}'" for g in globs)
         hint = f"; {' '.join(suggestions)}" if suggestions else ""
-        _exit_usage(f"ERROR: {NO_MATCH_MARKER} {option} {pat} in {trace}{hint}")
+        exit_usage(f"ERROR: no signals match {option} {pat} in {trace}{hint}")
     for glob in unmatched:
         # Like the Rust partial miss: the other selectors still show.
-        print(f"WARNING: {NO_MATCH_MARKER} {option} '{glob}'; not shown", file=sys.stderr)
+        print(f"WARNING: no signals match {option} '{glob}'; not shown", file=sys.stderr)
     resolved = list(signals.values())
     if len(resolved) > cap:
         head = "\n".join(f"  {signal.bwave_name}" for signal in resolved[:5])
-        _exit_usage(
+        exit_usage(
             f"ERROR: {option} matches {len(resolved)} signals (cap {cap}); first matches:\n"
             f"{head}\n"
             "Narrow the glob, or raise the cap with --max-signals if you really "
@@ -195,9 +189,9 @@ def _parse_group_spec(spec: str) -> tuple[str, str]:
     name = name.strip()
     glob = glob.strip()
     if not separator or not name or not glob:
-        _exit_usage(f"ERROR: --group takes NAME=GLOB with both parts non-empty (got {spec!r})")
+        exit_usage(f"ERROR: --group takes NAME=GLOB with both parts non-empty (got {spec!r})")
     if len(name) > 80 or any(ord(char) < 32 or char in "<>&" for char in name):
-        _exit_usage(
+        exit_usage(
             "ERROR: --group NAME must be at most 80 characters and cannot contain "
             f"control characters or <, >, &: {name!r}"
         )
@@ -228,7 +222,7 @@ def _resolve_signal_groups(
         head = "\n".join(
             f"  {signal.bwave_name}" for group in by_name.values() for signal in group
         )
-        _exit_usage(
+        exit_usage(
             f"ERROR: --group matches {len(seen)} unique signals (cap {cap}); "
             f"first matches:\n{head[:1000]}\n"
             "Narrow the globs, or raise the cap with --max-signals if you really "
@@ -263,13 +257,24 @@ def _merge_gui_signals(
     unique = [*flat, *(signal for group in groups for signal in group.signals)]
     if len(unique) > cap:
         head = "\n".join(f"  {signal.bwave_name}" for signal in unique[:5])
-        _exit_usage(
+        exit_usage(
             f"ERROR: gui selection matches {len(unique)} signals (cap {cap}); "
             f"first matches:\n{head}\n"
             "Narrow the globs, or raise the cap with --max-signals if you really "
             "want them all."
         )
     return unique, groups
+
+
+def _reports_past_end(stdout: str) -> bool:
+    """Whether a `value` envelope on stdout marks the time as past the trace end."""
+    try:
+        payload = json.loads(stdout)
+    except ValueError:
+        return False
+    envelope = as_dict(payload) or {}
+    data = as_dict(envelope.get("data")) or {}
+    return data.get("past_end") is True
 
 
 class TickResolver:
@@ -316,7 +321,7 @@ class TickResolver:
             command.append("--async")
         command.extend(["--at", token, "--format", "json", "--limit", "1"])
         result = native_query.run_query(command)
-        if result.returncode == EXIT_USAGE and BEYOND_RANGE_MARKER in result.stderr.lower():
+        if result.returncode == EXIT_USAGE and _reports_past_end(result.stdout):
             self._resolved_ticks[token] = None
             return None
         data = native_query.capture_data(result, command)
@@ -373,7 +378,7 @@ def resolve_gui_selection_parts(
     """Resolve ungrouped rows (with optional implicit clock), non-empty groups, and listing."""
     cap = args.max_signals if args.max_signals is not None else GUI_SIGNAL_CAP
     if cap <= 0:
-        _exit_usage("ERROR: --max-signals must be greater than zero")
+        exit_usage("ERROR: --max-signals must be greater than zero")
     flat_signals: list[_OpenSignal] = []
     listing: dict | None = None
     if args.signals:

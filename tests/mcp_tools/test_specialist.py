@@ -22,6 +22,7 @@ from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified, enter_worktree
 from tests.runtime.test_execution_ports import FAR_RESET_MESSAGE
 from tests.sandbox_venue_fake import place
+from tests.signin_text import SIGN_IN
 
 
 def _env_with_state(state_file: Path, slug: str = "test") -> dict[str, str]:
@@ -356,8 +357,8 @@ def test_unpinned_specialist_runs_on_the_first_usable_cli(
     assert result.detail["specialist_model"] == {"model": model, "agent_cli": cli}
 
 
-_CLAUDE_SIGN_IN = "claude: run 'Sign in to Claude' in T3 Code"
-_CODEX_SIGN_IN = "codex: run 'Sign in to Codex' in T3 Code"
+_CLAUDE_SIGN_IN = f"claude: {SIGN_IN['claude']}"
+_CODEX_SIGN_IN = f"codex: {SIGN_IN['codex']}"
 _CODEX_PIN = {"reviewer": "gpt-6.1-sol"}
 _CODEX_PIN_NAMED = "`[models] reviewer` = 'gpt-6.1-sol'"
 

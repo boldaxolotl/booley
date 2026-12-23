@@ -14,8 +14,7 @@ import sys
 from pathlib import Path
 from typing import NoReturn
 
-from booley.bwave.contract import EXIT_USAGE
-from booley.bwave.contract import exit_usage as _exit_usage
+from booley.bwave.waveform_store import EXIT_USAGE
 from booley.runtime.paths import native_bwave_binary
 from booley.runtime.platform_paths import cargo_bin
 
@@ -23,6 +22,18 @@ logger = logging.getLogger(__name__)
 
 _REPO_ROOT = Path(__file__).resolve().parents[3]
 BWAVE_CARGO_TOML = _REPO_ROOT / "crates" / "bwave" / "Cargo.toml"
+
+
+def exit_usage(message: str) -> NoReturn:
+    """Exit with the caller-input code the native binary uses (2, not 1).
+
+    ``sys.exit("ERROR: ...")`` exits 1, which is reserved for environment and
+    I/O failures, so helper-side input errors (a glob that matches nothing,
+    registering a raw VCD) must not use it: scripted callers could not tell
+    "my input was wrong" from "the B-Wave executable broke".
+    """
+    print(message, file=sys.stderr)
+    raise SystemExit(EXIT_USAGE)
 
 
 def bwave_cmd() -> list[str]:
@@ -138,7 +149,7 @@ def list_envelope(trace: str, globs: list[str], *, limit: int = 10000) -> dict:
     result = run_query(cmd_args)
     if result.returncode == EXIT_USAGE:
         # `gui` takes whole signals: a bit-slice selector is refused.
-        _exit_usage(_inner_message(result))
+        exit_usage(_inner_message(result))
     return _capture_envelope(result, cmd_args)
 
 
