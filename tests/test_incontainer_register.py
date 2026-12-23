@@ -26,6 +26,7 @@ from booley.runtime.session import incontainer_setup as reg
 from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
+from tests.signin_text import SIGN_IN
 from tests.t3code_fake import serve_t3_code, step_t3_clock, t3_listener, write_t3_runtime
 from tests.time_budget import scaled
 
@@ -1886,7 +1887,7 @@ def test_subscription_refusal_on_shared_volume_names_the_file(first_run, monkeyp
 
     assert code == 1
     assert "auth.json" in err
-    assert "codex login --device-auth" in err
+    assert SIGN_IN["codex"] in err
     assert "recreate the Sandbox" not in err
     assert not reg.codex_config_path(first_run.home).exists()
 

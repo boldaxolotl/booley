@@ -16,6 +16,7 @@ from tests.gateway_command_support import write_token_command
 from tests.harness.agent_auth_support import install_agent_clis, pin_issued, pin_venue
 from tests.harness.doctor_environment_support import patch_doctor_environment
 from tests.harness.doctor_run_support import run_doctor, write_project
+from tests.signin_text import SIGN_IN
 
 _CLAUDE_LOGIN = {
     "claudeAiOauth": {"accessToken": "a", "refreshToken": "r", "expiresAt": 4102444800000}
@@ -176,7 +177,7 @@ def test_default_cli_missing_credential_carries_login_fix(
     (missing,) = _with_id(findings, "agent.credential-missing", "claude")
     assert missing.fix == auth_token.missing_credential_fix("claude", policy)
     if policy == "subscription":
-        assert "Sign in to Claude" in missing.fix
+        assert missing.fix == SIGN_IN["claude"]
     else:
         assert missing.fix == "run claude and use /login"
 

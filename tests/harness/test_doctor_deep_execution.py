@@ -41,6 +41,7 @@ from tests.harness.doctor_run_support import (
 from tests.harness.git_support import git_stdout
 from tests.harness.test_doctor_selftest_builtin import _write_sim_bad_report
 from tests.sandbox_venue_fake import place
+from tests.signin_text import SIGN_IN
 
 
 @pytest.fixture(autouse=True)
@@ -574,6 +575,15 @@ def test_deep_probes_each_model_list_entry(
         )
         assert len(warnings) == 2
         assert not failures
+        fixes = [f.fix for f in result.findings if f.check_id == "agent.model-fallback"]
+        assert (
+            fixes
+            == [
+                f"sign in to the Agent CLI of the first entry ({SIGN_IN['claude']})"
+                " or choose a model the account can use"
+            ]
+            * 2
+        )
         for warning in warnings:
             assert "falls back to gpt-6-luna" in warning
             assert f"claude-opus-5-5 ({why})" in warning

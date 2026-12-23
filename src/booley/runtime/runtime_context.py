@@ -202,7 +202,7 @@ def container_only_error(what: str) -> str | None:
     return (
         f"ERROR: `{what}` runs inside the Booley Sandbox, not on the host.\n\n"
         f"  Run `booley session up` on the host, open the pairing link it prints, and\n"
-        f"  run this command in a T3 Code thread's terminal. From a host shell, use:\n"
+        f"  run this command in a Booley UI thread's terminal. From a host shell, use:\n"
         f"      booley session enter -- {what}\n\n"
         f"  See `booley session --help` for Sandbox entry options, "
         f"`booley --help` for public commands,\n"

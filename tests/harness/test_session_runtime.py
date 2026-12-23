@@ -2035,7 +2035,7 @@ class TestT3CodeRelay:
         status, _ = relay_cli.run(["status"], workspace)
 
         assert "pair#token" not in no_ui
-        assert "T3 Code thread" in up and "T3 Code thread" not in no_ui
+        assert "Booley UI thread" in up and "Booley UI thread" not in no_ui
         assert "booley session enter" in no_ui
         assert any(call[1:3] == ["-e", "BOOLEY_NO_UI=1"] for call in hooks)
         assert off == "running\nUI: off\nDashboard: off\n"
@@ -2097,7 +2097,7 @@ class TestT3CodeRelay:
         started.containers.pop("editor")
         out, _ = relay_cli.run(["up"], workspace)
         assert "T3 Code relay: 127.0.0.1:" in out
-        assert "T3 Code thread" in out
+        assert "Booley UI thread" in out
 
     def test_a_foreign_listener_on_the_t3_code_port_gets_no_pairing_link(
         self,
@@ -2134,7 +2134,7 @@ class TestT3CodeRelay:
 
         _, err = relay_cli.up(workspace)
 
-        assert "no T3 Code pairing link: t3 auth pairing create failed (exit 1)" in err
+        assert "no Booley UI pairing link: t3 auth pairing create failed (exit 1)" in err
         assert TOKEN not in err
 
     def test_status_and_pair_report_an_unobservable_relay(

@@ -545,7 +545,7 @@ def test_host_agent_session_explains_the_sandbox_boundary(
             "booley_status",
             "booley session up",
             "pairing link",
-            "T3 Code thread",
+            "Booley UI thread",
         ):
             assert fragment in finding.message
         assert "Reopen in Container" not in finding.message
@@ -594,7 +594,7 @@ def test_host_doctor_sends_its_reruns_to_itself(
 
     assert "then rerun `booley host doctor`" in out
     # Plain `booley doctor` appears only in the Sandbox route.
-    sandbox_route = "`booley doctor` in a T3 Code thread's terminal"
+    sandbox_route = "`booley doctor` in a Booley UI thread's terminal"
     assert out.count("`booley doctor`") == out.count(sandbox_route)
 
 

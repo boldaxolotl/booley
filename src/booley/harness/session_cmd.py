@@ -64,7 +64,7 @@ def _session_up(args: argparse.Namespace, project_root: Path) -> int:
         _report_relay(result.relay)
         _report_pairing(name, result.relay.port)
         print(
-            "  work in a T3 Code thread and its terminal; from a host shell: booley session enter"
+            "  work in a Booley UI thread and its terminal; from a host shell: booley session enter"
         )
     else:
         print("  enter it with: booley session enter")
@@ -85,7 +85,7 @@ def _report_pairing(name: str, port: int) -> None:
     try:
         _print_pairing(sr.create_pairing_link(name, port))
     except sr.SessionError as exc:
-        print(f"warning: no T3 Code pairing link: {exc}", file=sys.stderr)
+        print(f"warning: no Booley UI pairing link: {exc}", file=sys.stderr)
 
 
 def _report_relay(relay: RelayStart) -> None:

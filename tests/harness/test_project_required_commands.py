@@ -217,7 +217,7 @@ def test_bare_host_help_precedes_project_and_runtime_work(
         "booley bootstrap",
         "booley init",
         "booley session up",
-        "T3 Code thread",
+        "Booley UI thread",
         f"{SITE_URL}docs/setup/",
     ):
         assert text in help_text

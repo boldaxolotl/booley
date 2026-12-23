@@ -17,6 +17,7 @@ from tests.harness.init_agent_support import (
     login,
     project_config,
 )
+from tests.signin_text import SIGN_IN
 
 
 @pytest.fixture(autouse=True)
@@ -46,7 +47,7 @@ def _auth_step(selection, **kwargs):
                 "agent auth: claude=subscription,codex=subscription",
                 "claude: subscription sign-in happens inside the Sandbox",
                 "codex: subscription sign-in happens inside the Sandbox",
-                "Sign in to Claude",
+                SIGN_IN["claude"],
             ),
             (),
             id="every-cli-reported",

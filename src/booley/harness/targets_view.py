@@ -164,7 +164,7 @@ def _entry_lines(host_command: str) -> list[str]:
     """How to resolve this Target in the Sandbox: T3 Code first, then a host shell."""
     return [
         "  Run `booley session up` on the host, open the pairing link it prints and run",
-        "  `booley targets` for this Target in a T3 Code thread's terminal.",
+        "  `booley targets` for this Target in a Booley UI thread's terminal.",
         f"  From a host shell, run `{host_command}`.",
     ]
 
