@@ -2160,6 +2160,132 @@ def test_jump_lands_the_cursor_on_the_change_of_the_picked_row_and_pans_to_it(
     assert (query["ticks"], query["cursor"]) == (["0:20"], ["10"])
 
 
+_FIND_NOTICE = "Select exactly one row to find a value on it."
+
+
+def test_find_bar_steps_through_a_value_x_and_z_and_reopens_at_the_match(
+    world, tmp_path, monkeypatch
+):
+    steps: list[Any] = [
+        {"contextRow": 1},
+        {"clickButton": "wave-row-find"},
+        {"findType": "10"},
+        {"findKey": {"key": "Enter"}},  # 4: from the window start, 40
+        {"findKey": {"key": "Enter"}},  # 5: from the Cursor, 50; off screen, so pan to 890:910
+        {"findKey": {"key": "Enter", "shiftKey": True}},  # 6: back to 50, panning to 40:60
+        {"findType": "x"},
+        {"findKey": {"key": "Enter"}},  # 8
+        {"findType": "Z"},
+        {"clickButton": "wave-find-previous"},  # 10
+        {"advance": 1000},
+        {"key": "?"},
+    ]
+    scenario = _jump_view(world, [_jump_answer(t) for t in (50, 900, 50, 55, 45)], steps)
+    with wf._client(world) as client:
+        wf._engine(tmp_path, monkeypatch)
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find")
+        asked = _requests(out, _JUMP_PATH)
+        assert [(q["row"], q["tick"], q["direction"], q["match"]) for q in asked] == [
+            (["tb.b%h"], ["40"], ["next"], ["10"]),
+            (["tb.b%h"], ["50"], ["next"], ["10"]),
+            (["tb.b%h"], ["900"], ["previous"], ["10"]),
+            (["tb.b%h"], ["50"], ["next"], ["'hx"]),
+            (["tb.b%h"], ["55"], ["previous"], ["'hZ"]),
+        ]
+        posts = _link_posts(out)
+        reopened = wf._link(client, world.wt, posts[-1][1]).json()["url"]
+
+    assert out["views"][2]["find"] == {
+        "hidden": False, "row": "tb.b", "value": "", "message": "", "messageHidden": True,
+    }  # fmt: skip
+    assert [q["tick"] for q in _requests(out, "/api/waveform/point")] == [
+        ["50"], ["900"], ["50"], ["55"], ["45"],
+    ]  # fmt: skip
+    windows = [q["ticks"] for q in _requests(out, "/api/waveform/window")]
+    assert windows == [["40:60"], ["890:910"], ["40:60"]]
+    assert {k: posts[-1][1][k] for k in ("start", "end", "cursor")} == {
+        "start": "40", "end": "60", "cursor": "45",
+    }  # fmt: skip
+    query = parse_qs(urlsplit(reopened).query)
+    assert (query["ticks"], query["cursor"]) == (["40:60"], ["45"])
+    hows = [r["how"] for r in out["views"][-1]["help"]["rows"]]
+    assert "Find value… in the row menu" in hows
+
+
+def test_find_bar_reports_an_invalid_or_absent_value_and_keeps_keys_to_itself(world, tmp_path):
+    refused = (
+        "B-Wave refused the jump: ERROR: invalid Verilog literal ''hG': 'G' is not a hex digit"
+    )
+    scenario = _jump_view(
+        world,
+        [_ok({"error": refused}, status=400), _jump_answer(None)],
+        [
+            {"clickButton": "wave-row-find"},  # 1: no row picked
+            {"contextRow": 1},
+            {"clickButton": "wave-row-find"},
+            {"findType": "'hG"},
+            {"findKey": {"key": "Enter"}},  # 5: refused
+            {"findType": "'hFF"},
+            {"findKey": {"key": "Enter"}},  # 7: never occurs
+            {"findKey": {"key": "f"}},
+            {"findKey": {"key": "."}},  # 9: shortcuts stay quiet
+            {"findKey": {"key": "Escape"}},  # 10
+            {"clickButton": "wave-row-find"},  # 11: no row menu open, still one row picked
+            {"key": "Escape"},  # 12: from outside the bar
+            {"advance": 1000},
+        ],
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find-none")
+
+    views = out["views"]
+    assert views[1]["notices"] == [_FIND_NOTICE] and views[1]["find"]["hidden"] is True
+    assert views[5]["find"]["message"] == refused and views[5]["find"]["messageHidden"] is False
+    assert (views[5]["cursorText"], views[5]["range"]) == ("", views[0]["range"])
+    assert views[7]["find"]["message"] == "" and views[7]["find"]["messageHidden"] is True
+    assert views[7]["notices"] == ['No next occurrence of \'hFF on "tb.b" after tick 40.']
+    assert views[9]["fetchCount"] == views[7]["fetchCount"]
+    assert views[10]["find"]["hidden"] is True and _picked(views[10]) == "01"
+    assert views[11]["find"]["hidden"] is False
+    assert views[12]["find"]["hidden"] is True and _picked(views[12]) == "01"
+    assert _requests(out, "/api/waveform/point") == []
+    assert [q["ticks"] for q in _requests(out, "/api/waveform/window")] == [["40:60"]]
+
+
+def test_find_bar_drops_a_stale_refusal_and_asks_to_wait_for_a_row_edit(world, tmp_path):
+    refused = _ok({"error": "B-Wave refused the jump: ERROR: invalid"}, status=400, held=True)
+    scenario = _jump_view(
+        world,
+        [refused, _jump_answer(50)],
+        [
+            {"contextRow": 1},
+            {"clickButton": "wave-row-find"},
+            {"findType": "'hG"},
+            {"findKey": {"key": "Enter"}},  # 4: the refusal is held
+            {"contextRow": 0},
+            {"clickButton": "wave-row-find"},  # 6: the bar moves to tb.a
+            {"release": _JUMP_PATH},  # 7: the refusal is for tb.b
+            {"contextRow": 1},
+            {"holdNext": "/api/waveform/window"},
+            {"clickButton": "wave-row-remove"},  # 10: the replacement window is held
+            {"findType": "1"},
+            {"findKey": {"key": "Enter"}},  # 12: asks to wait
+            {"release": "/api/waveform/window"},
+            {"findKey": {"key": "Enter"}},  # 14: searches
+            {"advance": 1000},
+        ],
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find-stale")
+
+    views = out["views"]
+    assert views[4]["find"]["messageHidden"] is True
+    assert views[7]["find"]["row"] == "tb.a" and views[7]["find"]["messageHidden"] is True
+    assert "still updating" in views[12]["find"]["message"]
+    assert [q["row"] for q in _requests(out, _JUMP_PATH)] == [["tb.b%h"], ["tb.a%h"]]
+    assert views[14]["find"]["messageHidden"] is True
+
+
 def test_jump_without_a_change_or_one_picked_row_says_so_and_changes_nothing(world, tmp_path):
     held = "/api/waveform/jump"
     scenario = _jump_view(

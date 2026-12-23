@@ -140,11 +140,12 @@ function buildPointRequest(selection, tick, viewId, recordId = null) {
   pt.append('tick', BigInt(tick).toString());
   return `/api/waveform/point?${pt}`;
 }
-function buildJumpRequest(selection, row, tick, direction, viewId) {
+function buildJumpRequest(selection, row, tick, direction, viewId, match = 'change') {
   const jump = new URLSearchParams({ worktree: selection.worktree, trace: selection.trace, view: viewId });
   jump.append('row', `${row.name}%${row.radix}`);
   jump.append('tick', BigInt(tick).toString());
   jump.append('direction', direction);
+  jump.append('match', match);
   return `/api/waveform/jump?${jump}`;
 }
 function buildScopeRequest(worktree, trace, scopePath = null) {
@@ -637,6 +638,7 @@ const SHORTCUTS = [
   { gesture: 'Click the waveform', does: 'Place the cursor' },
   { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
   { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
+  { gesture: 'Find value… in the row menu', does: 'Find a value, x or z on that row: Enter for the next, Shift+Enter for the previous, Escape to close' },
   { gesture: 'Shift-click the waveform', does: 'Place a marker' },
   { gesture: 'Drag a marker flag', does: 'Move the marker' },
   { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
@@ -646,10 +648,11 @@ const SHORTCUTS = [
   { gesture: 'Right-click a row name', does: 'Open the row menu: radix, color, move, Remove' },
   { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
-  { keys: ['Escape'], does: 'Cancel a zoom drag, close this list, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
+  { keys: ['Escape'], does: 'Cancel a zoom drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
 const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
+const FIND_ONE_ROW_NOTICE = 'Select exactly one row to find a value on it.';
 const KEY_LABELS = { ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓' };
 function createShortcutHelp(controlsEl) {
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
@@ -817,7 +820,7 @@ function boot() {
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '', markers = [];
-  let jumpController = null, jumpSeq = 0, jumpLanding = null;
+  let jumpController = null, jumpSeq = 0, jumpLanding = null, findRow = null;
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -868,10 +871,27 @@ function boot() {
   };
   menuItem('wave-row-previous', 'Previous edge', () => jumpToChange('previous'));
   menuItem('wave-row-next', 'Next edge', () => jumpToChange('next'));
+  menuItem('wave-row-find', 'Find value…', () => openFind());
   menuItem('wave-row-move-up', 'Move up', () => movePickedRows(-1));
   menuItem('wave-row-move-down', 'Move down', () => movePickedRows(1));
   menuItem('wave-row-remove', 'Remove', () => removePickedRows());
   document.querySelector('.wave-main').appendChild(menuEl);
+  const mk = (tag, props, label = {}) => {
+    const el = Object.assign(document.createElement(tag), props);
+    for (const [k, v] of Object.entries(label)) el.setAttribute(k, v);
+    return el;
+  };
+  const findEl = mk('div', { id: 'wave-find', className: 'wave-find', hidden: true }, { role: 'search', 'aria-label': 'Find a value on a row' });
+  const findRowEl = mk('span', { id: 'wave-find-row', className: 'wave-find-row' });
+  const findInputEl = mk('input', { id: 'wave-find-input', className: 'wave-find-input', type: 'text', placeholder: "'hFF, 8'd255, x, z" }, { 'aria-label': 'Value, x or z to find' });
+  const findPrevEl = mk('button', { id: 'wave-find-previous', type: 'button', textContent: 'Previous', title: 'Previous (Shift+Enter)' });
+  const findNextEl = mk('button', { id: 'wave-find-next', type: 'button', textContent: 'Next', title: 'Next (Enter)' });
+  const findCloseEl = mk('button', { id: 'wave-find-close', type: 'button', textContent: '×', title: 'Close (Escape)' }, { 'aria-label': 'Close (Escape)' });
+  const findMsgEl = mk('span', { id: 'wave-find-msg', className: 'wave-find-msg', hidden: true }, { role: 'alert' });
+  for (const child of [findRowEl, findInputEl, findPrevEl, findNextEl, findCloseEl, findMsgEl]) findEl.appendChild(child);
+  document.querySelector('.wave-main').insertBefore(findEl, noticeEl);
+  const showFindMsg = (text) => { findMsgEl.textContent = text; findMsgEl.hidden = !text; };
+  const closeFind = () => { findEl.hidden = true; showFindMsg(''); findRow = null; };
   // Markers are page state, not part of the selection, so an edit made while a window request is in flight survives its answer.
   const markerMenuEl = Object.assign(document.createElement('div'), { id: 'wave-marker-menu', className: 'wave-marker-menu', hidden: true });
   markerMenuEl.setAttribute('role', 'menu');
@@ -925,7 +945,7 @@ function boot() {
     rowPick = { seq: selSeq, rows: res.picked, anchor: null };
   }
   const showError = (message) => {
-    fatal = true; statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
+    fatal = true; closeFind(); statusEl.hidden = true; viewEl.hidden = true; headerEl.hidden = true; noticeEl.hidden = true;
     picker.hideAll();
     namesEl.replaceChildren(); valuesEl.replaceChildren(); errorEl.textContent = message; errorEl.hidden = false;
   };
@@ -1098,8 +1118,11 @@ function boot() {
     removeRows: () => removePickedRows(),
     jump: (direction) => jumpToChange(direction),
     moveRows: (dir) => movePickedRows(dir),
-    // Escape closes the topmost layer only: a zoom drag first, then the help, then the Marker menu, then the row selection.
-    escape: () => { if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true; else clearRows(); },
+    // Escape closes the topmost layer only: a zoom drag first, then the help, then the Marker menu, then the find bar, then the row selection.
+    escape: () => {
+      if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true;
+      else if (findRow !== null) closeFind(); else clearRows();
+    },
     toggleHelp: () => help.toggle(),
   };
   function placeCursor(tick) {
@@ -1131,19 +1154,50 @@ function boot() {
     if (!isReady()) return;
     const picked = [...pickedRows()];
     if (picked.length !== 1) { rowNotice = JUMP_ONE_ROW_NOTICE; redraw(); return; }
-    const target = committed, row = allRows(target.sel)[picked[0]];
+    const row = allRows(committed.sel)[picked[0]];
+    seekRow(row, direction, 'change', `${direction} change of "${row.name}"`);
+  }
+  function openFind() {
+    menuEl.hidden = true;
+    if (!isReady()) return;
+    const picked = [...pickedRows()];
+    if (picked.length !== 1) { rowNotice = FIND_ONE_ROW_NOTICE; redraw(); return; }
+    findRow = allRows(committed.sel)[picked[0]].name;
+    findRowEl.textContent = findRow; findEl.hidden = false; showFindMsg(''); findInputEl.focus();
+  }
+  function findValue(direction) {
+    const text = findInputEl.value.trim(), row = isReady() ? allRows(committed.sel).find((r) => r.name === findRow) : null;
+    if (!text || !row) return;
+    // A row edit still loading answers the old selection, which seekRow would drop without a word.
+    if (committed.seq !== selSeq) { showFindMsg('The view is still updating; try again in a moment.'); return; }
+    showFindMsg('');
+    // The answer shows only while the bar still names this row: a delayed refusal must not land on another row's search.
+    const refused = (msg) => { if (findRow === row.name) showFindMsg(msg); };
+    // A bare x or z is not a B-Wave literal; 'hx and 'hz match any value with an X or Z bit.
+    seekRow(row, direction, /^[xz]$/i.test(text) ? `'h${text}` : text, `${direction} occurrence of ${text} on "${row.name}"`, refused);
+  }
+  findEl.addEventListener('keydown', (e) => {
+    e.stopPropagation();
+    if (e.key === 'Escape') closeFind();
+    else if (e.key === 'Enter' && e.target === findInputEl) { e.preventDefault(); findValue(e.shiftKey ? 'previous' : 'next'); }
+  });
+  findPrevEl.addEventListener('click', () => findValue('previous'));
+  findNextEl.addEventListener('click', () => findValue('next'));
+  findCloseEl.addEventListener('click', () => closeFind());
+  function seekRow(row, direction, match, what, refused = null) {
+    const target = committed;
     // The cursor the last drawing placed, else the window's edge the jump moves away from.
     const from = shown && shown.cursor ? BigInt(shown.cursor.tick) : (direction === 'next' ? viewStart : viewEnd);
     if (jumpController) jumpController.abort();
     const ctrl = (jumpController = new AbortController()), seq = ++jumpSeq;
     jumpLanding = null;
     if (rowNotice) { rowNotice = ''; redraw(); }
-    fetch(buildJumpRequest(target.sel, row, from, direction, viewId), { cache: 'no-store', signal: ctrl.signal })
+    fetch(buildJumpRequest(target.sel, row, from, direction, viewId, match), { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
         if (fatal || seq !== jumpSeq || !committed || committed.seq !== target.seq || target.seq !== selSeq) return;
         if (!data.change) {
-          rowNotice = `No ${direction} change of "${row.name}" ${direction === 'next' ? 'after' : 'before'} tick ${from}.`;
+          rowNotice = `No ${what} ${direction === 'next' ? 'after' : 'before'} tick ${from}.`;
           redraw();
         } else if (data.change.tick >= viewStart && data.change.tick <= viewEnd) {
           // A window still answering (an earlier jump's pan) may fail and roll back: land after it answers.
@@ -1156,7 +1210,7 @@ function boot() {
       })
       .catch((err) => {
         if (fatal || seq !== jumpSeq || (err && err.name === 'AbortError')) return;
-        showTransientError(err);
+        if (refused && err && err.status === 400) refused(errorMessage(err)); else showTransientError(err);
       })
       .finally(() => { if (jumpController === ctrl) jumpController = null; });
   }
@@ -1210,6 +1264,7 @@ function boot() {
   }
   function applySelection(next) {
     selection = next; selSeq += 1; rowNotice = ''; jumpLanding = null; clearRows();
+    if (findRow !== null && !allRows(next).some((r) => r.name === findRow)) closeFind();
     cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1;
     picker.renderLinkPending();
     refreshOwed = linkTimer !== null || linkDue || refreshOwed;
@@ -1394,7 +1449,7 @@ function boot() {
     if (!e.target.closest('.wave-marker-menu')) markerMenuEl.hidden = true;
     if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
-    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-splitter, button, input, a, canvas')) clearRows();
+    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-find, .wave-splitter, button, input, a, canvas')) clearRows();
   });
   function openMarkerMenu(hits, e) {
     const items = hits.flatMap(({ flag }) => flag.parts).map((part) => {
