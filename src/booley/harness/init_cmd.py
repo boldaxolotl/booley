@@ -1157,8 +1157,8 @@ def _print_success_advisory(ctx: InitContext, *, scaffolded: bool) -> str:
         if scaffolded:
             info("Scaffolded starter project; finish greenfield setup with `/booley-setup new`.")
         info("Next: run `/booley-setup new` in your agent chat here on the host;")
-        info("it tells you when to run `booley session up`, open its pairing link and")
-        info("continue in a T3 Code thread, and runs the Doctor gate there.")
+        info("it starts the Sandbox, asks you to sign in there if needed, and runs the")
+        info("Doctor gate.")
         info("AGENTS.md is optional; commit the scaffolded files before verification.")
         return "scaffold"
     if not outstanding:
@@ -1192,9 +1192,8 @@ def _step_advisories(ctx: InitContext) -> None:
         return
     if ctx.check_only and any(r.name == "scaffold" and r.status == "warn" for r in ctx.results):
         info("After applying the scaffold, the greenfield route would be:")
-        info("  * Run `/booley-setup new` in your agent chat here on the host; it tells you when")
-        info("    to run `booley session up`, open its pairing link and continue in a T3 Code")
-        info("    thread, and runs the Doctor gate there")
+        info("  * Run `/booley-setup new` in your agent chat here on the host; it starts the")
+        info("    Sandbox, asks you to sign in there if needed, and runs the Doctor gate")
         info("No scaffold files were written by this check.")
         ctx.record("advisories", "ok", "planned scaffold")
         return
@@ -1285,9 +1284,8 @@ _SUMMARY_SEND_OFFS: dict[str | None, tuple[str, ...]] = {
     "configured": ("Booley setup complete — this project is ready.", _SESSION_UP_NEXT),
     "": (
         "Booley base setup complete. Run the booley-setup skill from your agent",
-        "chat here on the host — it plans setup with you first, then tells you",
-        "when to run `booley session up`, open its pairing link and continue in a",
-        "T3 Code thread.",
+        "chat here on the host — it plans setup with you first, then starts the",
+        "Sandbox, asks you to sign in there if needed, and finishes the setup.",
     ),
 }
 

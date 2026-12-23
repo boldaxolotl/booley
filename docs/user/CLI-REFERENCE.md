@@ -64,8 +64,14 @@ Inside a Project, `booley host doctor` also runs before Host Bootstrap
 ([Check the host only](DOCTOR.md#check-the-host-only)).
 
 Host Bootstrap is described in [INSTALL.md](INSTALL.md#host-bootstrap);
-`init` and its options in [SETUP.md](SETUP.md); logins and billing in
-[Sign-in and billing](SETUP.md#sign-in-and-billing).
+Project setup in [SETUP.md](SETUP.md); billing in
+[Pinning what bills](CONFIG.md#pinning-what-bills-agent-auth).
+
+`booley init` is safe to re-run and keeps your edits to the Project's
+`Dockerfile` and `requirements.txt`. `booley init --check-only` changes nothing
+and exits 0 when everything is current, 1 when work is pending or a required API
+key is missing, and 2 when the check cannot finish or the environment is
+invalid.
 
 ### Work in the Sandbox · container
 
@@ -147,11 +153,22 @@ listing in [Finding uncovered points](COVERAGE.md#finding-uncovered-points).
 booley projects                          # list known Projects and their EDA Grants
 booley projects discover <dir>...        # find existing Projects under these directories
 booley projects forget <project>         # forget a Project and list what it still holds in Docker
+booley projects forget --purge <project> # also remove its unused image tags and state volumes
 booley projects prune-stamps [<project>...]   # list, or remove, stamps of deleted Projects
 ```
 
-What each command lists, keeps, and removes is in
-[Projects on this machine](SETUP.md#projects-on-this-machine--host).
+Each successful `booley init` adds its Project to the list. `discover` stops at
+each Project it finds; to add a Project nested inside another, name its path.
+
+`forget` keeps the Project's Docker data until you add `--purge`, which also
+works on a Project already forgotten or deleted. Purging deletes the agent
+logins, session history, and Booley UI threads and pairings; worktrees stay. To
+use a forgotten Project again, run `booley init` in it. `forget` refuses while
+the Project has a live [Grant](#commercial-eda--host).
+
+`prune-stamps` cleans up the Sandbox records of deleted Projects that
+`booley host doctor` notes. It keeps their images and volumes; use
+`forget --purge` to remove those too.
 
 ### Commercial EDA · host
 

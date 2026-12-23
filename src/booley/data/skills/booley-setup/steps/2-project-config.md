@@ -1,9 +1,10 @@
 # Step 2 — Project config (.core, tests.toml, booley.toml, AGENTS.md)
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
-> with `booley-setup 2`. Most of this step runs inside the Sandbox. When
-> the plan selects host-provisioned EDA, the small host-authority bootstrap
-> in `../refs/commercial-eda.md` runs first, before that Sandbox is created.
+> with `booley-setup 2`. Its commands run inside the Sandbox (`SKILL.md`,
+> "Host or container?"). When the plan selects host-provisioned EDA, the small
+> host-authority bootstrap in `../refs/commercial-eda.md` runs first, before
+> that Sandbox is created.
 > It **consumes the approved `SETUP-PLAN.md`** (Step 0): every decision-level
 > choice — flow routing, target names, toplevels, TB flavor, sentinels, image,
 > data-file strategy — is already made there. This step turns those decisions
@@ -385,7 +386,7 @@ section.
 not hardcode `<booley_dir>`. The Project Root carries only generated
 `AGENTS.md` and `CLAUDE.md` links to it. Write the canonical file here; Step
 4's host visit runs `booley init`, which creates or repairs the links. When you
-run this Step alone, have the user run `booley init` on the host afterward (a
+run this Step alone, run `booley init` on the host afterward (a
 hand-written Sandbox runs it in place).
 
 **Inputs.** Read the existing canonical file and any Project Root `AGENTS.md`

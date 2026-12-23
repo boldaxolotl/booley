@@ -571,7 +571,7 @@ def test_check_only_scaffold_reports_prospective_greenfield_route(repo, monkeypa
     assert "After applying the scaffold" in output, "planned scaffold needs prospective advice"
     assert "/booley-setup new` in your agent chat here on the host" in output
     advice = output[output.index("After applying the scaffold") :]
-    assert advice.index("/booley-setup new") < advice.index("booley session up")
+    assert "it starts the" in advice and "T3 Code" not in advice
     assert "Reopen in Container" not in output
     assert "Scaffolded starter project" not in output
     assert "plan phase, here on the host" not in output

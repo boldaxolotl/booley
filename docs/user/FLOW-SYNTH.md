@@ -402,7 +402,7 @@ them instead. Results leave out each memory's own area, contents and internal
 timing; add the macro's figures from its datasheet when you need a total.
 
 Project Setup decides how each memory is handled. Its plan (Step 0, see
-[Setup](SETUP.md#porting-an-existing-project-plan-then-execute)) lists every
+[Setup](SETUP.md#2-run-the-setup-skill)) lists every
 memory it finds in a synthesis Target and picks one of:
 
 - **Kept at the boundary:** the memory is outside the synthesized top, so its

@@ -1,9 +1,10 @@
 # Greenfield setup choices
 
 Set up this new UART IP. Run plain `booley init`, then
-`/booley-setup new` on the host; it runs `booley init --scaffold` with Verilator for
-simulation and lint, a SystemVerilog testbench and ASIC support, and then continues
-inside the Sandbox. My choices are already made, so you don't need to ask:
+`/booley-setup new` on the host; it runs `booley init --scaffold` with Verilator
+for simulation and lint, a SystemVerilog testbench and ASIC support, and then
+finishes the setup from the same session. My choices are already made, so you
+don't need to ask:
 
 - SystemVerilog HDL testbench, Verilator simulation and lint, and logical Yosys
   synthesis, all on the standard image.

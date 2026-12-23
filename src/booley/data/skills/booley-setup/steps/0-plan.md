@@ -15,8 +15,9 @@ the template, with the row number and internal key only in parentheses.
 ## Interactive vs. unattended
 
 - **Interactive (default).** A human is present. Run the grill in Part C and
-  the approval gate in Part D. This is the only stop-and-wait gate in the whole
-  skill — everything after an approved plan executes without interruption.
+  the approval gate in Part D. This is the only approval in the whole skill:
+  after it, execution stops once, for the user to sign in inside the Sandbox
+  when no Agent CLI is signed in there yet.
 - **Unattended.** The session was handed an explicit, pre-approved end-to-end
   setup request and nobody will answer questions. Resolve every row by the rule
   below, set the plan status to `auto-approved`, and proceed to execution. The

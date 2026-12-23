@@ -2,8 +2,8 @@
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
 > with `booley-setup 4`. This step is one plain `booley doctor` and one
-> `booley doctor --deep` in a container terminal, plus one `booley host doctor`
-> on the host.
+> `booley doctor --deep` in the Sandbox (`booley session enter -- …`, see
+> `SKILL.md`, "Host or container?"), plus one `booley host doctor` on the host.
 
 Use this as the last Booley setup skill. The goal is a fully clean Doctor:
 zero failures and zero active (unwaived) warnings in the final host and deep
@@ -30,12 +30,12 @@ it with a project waiver.
 
 ## Workflow
 
-Recreating the Sandbox ends the session running this step. Before asking the
-user for it (item 5, or during calibration), record in plan §3
-`Step 4 status: pending, resume at item <N>` with the initial plain Doctor
-counts. A resume starts at that item: it never repeats the plain Doctor run or
-a completed calibration run, and it asks for the output of any host command the
-user already ran.
+Before recreating the Sandbox (item 5, or during calibration), record in plan
+§3 `Step 4 status: pending, resume at item <N>` with the initial plain Doctor
+counts: recreating it ends a session that runs inside it. A resume starts at
+that item and never repeats the plain Doctor run or a completed calibration
+run. `--rebuild` also stops the user's running threads and Jobs in this
+Sandbox, so ask first if there are any.
 
 1. Run `booley doctor` once, from the repository root. It is a diagnostic run
    that lists the work, not the gate.
@@ -77,7 +77,7 @@ user already ran.
    warning or failure (Host Bootstrap, the host clock) and another Project's
    unusable claim or journal file keep their severity: hand each to the user
    with its remedy.
-6. Run `booley doctor --deep` once in the container. It also runs every plain
+6. Run `booley doctor --deep` once in the Sandbox. It also runs every plain
    check and is the final deep evidence over the exact configuration and waiver
    file being delivered.
    Confirm the deep smoke and self-test lines actually **executed** — a SKIP on

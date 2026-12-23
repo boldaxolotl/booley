@@ -110,7 +110,7 @@ first ([ADR
 0084](../adr/0084-run-each-specialist-on-the-agent-cli-its-model-implies.md)).
 Billing is under [`[agent]`](../user/CONFIG.md#agent-clis-agent), Specialist
 models under [`[models]`](../user/CONFIG.md#model-selection-models); sign-in is
-in [SETUP.md](../user/SETUP.md#sign-in-and-billing).
+in [SANDBOX.md](../user/SANDBOX.md#agent-cli-logins-in-the-sandbox).
 
 `booley dashboard` serves the Booley Dashboard, a web page of each worktree's
 Jobs for T3 Code's preview panel that also starts enabled built-in Booley Flows
