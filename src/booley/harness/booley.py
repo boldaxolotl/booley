@@ -899,7 +899,7 @@ def _add_commit_subparsers(sub) -> None:
 
 _ENTER_HELP = (
     "From a host shell, open a shell in the Sandbox or run `-- <cmd>` in it; "
-    "in T3 Code, use a thread's terminal"
+    "in Booley UI, use a thread's terminal"
 )
 
 
@@ -921,7 +921,9 @@ def _add_session_subparser(sub) -> None:
         action="store_true",
         help="Start the Sandbox without T3 Code, its relay, the Dashboard and a pairing link",
     )
-    session_sub.add_parser("pair", help="Print a new T3 Code pairing link for the running Sandbox")
+    session_sub.add_parser(
+        "pair", help="Print a new Booley UI pairing link for the running Sandbox"
+    )
     enter_p = session_sub.add_parser("enter", help=_ENTER_HELP)
     enter_p.add_argument(
         "exec_cmd",
@@ -1056,7 +1058,7 @@ def _normalize_args(
             getting_started = (
                 "Getting started: run `booley bootstrap`, then `booley init` in your RTL "
                 "repo, then `booley session up`; open the pairing link it prints and work in "
-                "a T3 Code thread. "
+                "a Booley UI thread. "
                 f"See `booley --help` and {docs_url('SETUP.md')}"
             )
             print("\n" + "\n".join(_wrap(getting_started, _help_width())))

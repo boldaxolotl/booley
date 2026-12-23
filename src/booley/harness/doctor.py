@@ -114,6 +114,7 @@ from booley.runtime.agents import ModelUnavailableError
 from booley.runtime.images import NativeDependencyRequest, inspect_native_dependencies
 from booley.runtime.platform_paths import run_captured_bounded
 from booley.runtime.resource_history import DOCTOR_RUN_ENV
+from booley.runtime.t3code_policy import signin_hint
 from booley.runtime.worktrees import untracked_common_paths
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import LINT_EDA_TOOL_FAMILIES, FuseSocError, TargetHandle
@@ -815,10 +816,17 @@ def _run_developer_probe(
     return AgentCallRecord("agent probe", usage)
 
 
+def _first_entry_login_advice(settings: AgentSettings, entry: str) -> str:
+    """Tell the user to sign in to the Agent CLI of *entry*, and where when it bills a subscription."""
+    cli = settings.cli_for_model_id(entry)
+    where = f" ({signin_hint(cli)})" if settings.auth_for(cli) == "subscription" else ""
+    return f"{'sign' if where else 'log'} in to the Agent CLI of the first entry{where}"
+
+
 _MODEL_REFUSAL_FIX = "re-run `booley doctor --deep` after changing the setting named above"
 _DEVELOPER_PROBE_FIX = (
-    "run `booley auth --status` inside the Sandbox and sign in via Booley UI "
-    "(Sign in to Claude / Sign in to Codex) or check your API key; see the "
+    "run `booley auth --status` inside the Sandbox and sign in "
+    f"({signin_hint('claude', 'codex')}) or check your API key; see the "
     "harness log for the provider's error"
 )
 
@@ -999,7 +1007,7 @@ def _probe_model_list(
                 f"Specialist model list for {key} falls back to {model}: {skipped}.",
                 subject=key,
             ),
-            "log in to the Agent CLI of the first entry or choose a model the account can use",
+            f"{_first_entry_login_advice(settings, entries[0])} or choose a model the account can use",
         )
         return True
     tried = ", ".join(f"'{item}' ({why})" for item, why in passed_over)

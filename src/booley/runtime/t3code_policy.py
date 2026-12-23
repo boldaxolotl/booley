@@ -30,11 +30,13 @@ _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {
 }
 
 
-def signin_action_name(cli: str) -> str | None:
-    """Return the T3 Code sign-in action label for *cli*, or ``None`` if none is defined."""
-    script = _SIGNIN_SCRIPTS.get(cli)
-    name = script.get("name") if script is not None else None
-    return name if isinstance(name, str) else None
+def signin_hint(*clis: str) -> str:
+    """How to sign in *clis* in Booley UI: where the actions are, then their names."""
+    actions = " or ".join(f"'{_SIGNIN_SCRIPTS[cli]['name']}'" for cli in clis)
+    return (
+        "in Booley UI, click the thread details icon at the top right, then the "
+        f"arrow next to Booley Dashboard, and choose {actions}"
+    )
 
 
 def _lock_codex_instance(providers: dict[str, Any]) -> bool:
