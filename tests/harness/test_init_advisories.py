@@ -153,7 +153,8 @@ def test_send_off_lists_only_outstanding_setup_steps(
         assert "Step 0, the plan phase" in off.advice
         assert "Step 4 (doctor)" in off.advice
         assert "plans setup with you first" in off.summary
-        assert "Booley UI thread" in off.summary and "Reopen in Container" not in off.summary
+        assert "starts the Sandbox" in " ".join(off.summary.split())
+        assert "Reopen in Container" not in off.summary
     else:
         assert off.detail == "configured"
         assert (
@@ -261,11 +262,10 @@ def test_scaffold_send_off_is_unchanged(project: Path, send_off: SendOffRunner) 
 
     assert "Scaffolded starter project" in off.advice
     assert off.detail == "scaffold"
-    # Host first: the skill runs here, and it says when to move into the Sandbox.
+    # The skill runs here from start to finish and starts the Sandbox itself.
     assert "`/booley-setup new` in your agent chat here on the host" in off.advice
-    assert "tells you when to run `booley session up`" in off.advice
-    assert off.advice.index("/booley-setup new") < off.advice.index("booley session up")
-    assert "Booley UI thread" in off.advice and "Reopen in Container" not in off.advice
+    assert "it starts the Sandbox" in off.advice
+    assert "Booley UI thread" not in off.advice and "Reopen in Container" not in off.advice
 
 
 @pytest.mark.parametrize(

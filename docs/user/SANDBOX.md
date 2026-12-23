@@ -363,7 +363,9 @@ the Sandbox never reads or copies host logins; sign each CLI in once per
 Sandbox inside Booley UI (not its Welcome setup): click the thread details
 icon at the top right, then the arrow next to **Booley Dashboard**, and choose
 **Sign in to Claude** or **Sign in to Codex**. The login and session history
-stay across restarts and rebuilds. Under `api_key`, keys come from your shell
+stay across restarts and rebuilds. Codex sign-in uses a device code, so first
+enable device-code login in your ChatGPT security settings, or ask your
+workspace admin to allow it. Under `api_key`, keys come from your shell
 environment or, for Codex, from `booley auth --cli codex`. After you export a
 different set of credential variables or first run `booley auth --cli codex`,
 [apply the change](#applying-sandbox-changes) before the Sandbox starts
@@ -396,7 +398,7 @@ taken the relay's port.
 ### What survives `session down`
 
 - **Threads and browser pairings** live in a Docker volume, one per Project.
-  [`booley projects forget --purge <project>`](SETUP.md#projects-on-this-machine--host)
+  [`booley projects forget --purge <project>`](CLI-REFERENCE.md#projects-on-this-machine--host)
   removes it.
 - **Booley UI's worktrees** are in `.booley/t3-worktrees/` of the Project's
   main checkout on the host. They stay plain Git worktrees if the volume is

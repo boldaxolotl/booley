@@ -98,11 +98,9 @@ Don't continue until `booley host doctor` shows no failures or warnings.
 
 ### Open your first Developer Agent session
 
-1. Open Booley UI and start a thread on the main checkout (your Project
-   folder), as in
-   [Open the Project in Booley UI](SETUP.md#open-the-project-in-booley-ui--host).
-   If the agent can't sign in, run `booley auth --status` in a container
-   terminal and follow its advice.
+1. Open [Booley UI](SANDBOX.md#entering-the-sandbox) and start a thread on the
+   main checkout (your Project folder). If the agent can't sign in, run
+   `booley auth --status` in a container terminal and follow its advice.
 
 2. Type this first request into the chat:
 
@@ -151,7 +149,7 @@ Agent chat:
 
 | Skill | Use it when |
 | --- | --- |
-| `/booley-setup` | Setting up a Project (you started this on the host during setup) |
+| `/booley-setup` | Setting up a Project (runs in your agent chat on the host) |
 | `/booley-heal` | Doctor reports problems, or a Flow stopped working |
 | `/booley-feedback` | Reporting a Booley bug, confusion, praise, or an idea |
 

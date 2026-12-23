@@ -6,9 +6,8 @@
 > lightweight grill; Step 2's `AGENTS.md` section and Step 4 run at the end,
 > plus report-writing Step 6 in report mode.
 >
-> **Run it on the host, after plain `booley init`.** The grill and the
-> `booley init --scaffold` run happen there; only the shared steps after the
-> scaffold need the container. If you are invoked inside the container on a repo
+> **Run it on the host, after plain `booley init`.** The same session finishes
+> the setup. If you are invoked inside the container on a repo
 > that is not yet scaffolded, stop and tell the user to run `/booley-setup new`
 > on the host (`booley init` refuses in the container).
 >
@@ -59,8 +58,8 @@ decision sheet, approval, and §3 status list; Steps 1 and 5 are `skipped`), and
 create the setup scratch root per `SKILL.md`, "Setup scratch":
 
 - **`SETUP-PLAN.md` approved with `scaffold: applied`** (checked first): the
-  grill and scaffold already ran on the host. Do not re-grill; continue with
-  the container steps below.
+  grill and scaffold already ran. Do not re-grill; continue with the shared
+  steps below.
 - **Repo not yet scaffolded** (no `.core`, no RTL): run
   `booley init --scaffold <name>` on the host, passing **every** answer as a flag
   (`booley init --scaffold` asks nothing and defaults a missing flag):
@@ -77,10 +76,9 @@ create the setup scratch root per `SKILL.md`, "Setup scratch":
   `.booley/.git` manually) and change nothing yourself.
 
   When the scaffold succeeds, record `scaffold: applied` and the exact command in
-  `SETUP-PLAN.md` §3. Then tell the user to run `booley session up` on the
-  host, open the pairing link it prints, and re-invoke `/booley-setup new` in
-  a T3 Code thread on the main checkout; that session takes the first branch
-  above.
+  `SETUP-PLAN.md` §3. Then start the Sandbox and get the user signed in, as in
+  item 3 of `SKILL.md` → "Execution phase", and continue with the shared steps
+  below in this same session.
 - **Already scaffolded** (populated `.booley/` and a `.core`): don't
   re-ask what the scaffold already fixed — read the choices from the config,
   confirm them in the grill message as `pre-set`, and record them in SETUP-PLAN.
@@ -93,10 +91,10 @@ create the setup scratch root per `SKILL.md`, "Setup scratch":
 With row 6a `now`, apply Step 2 §2d to the scaffold's simulation Target before
 the Step 4 gate.
 
-In the container, reuse the setup scratch root (`SKILL.md`, "Setup scratch";
+Reuse the setup scratch root (`SKILL.md`, "Setup scratch";
 report mode reads the Run ID from §3).
 
-Then, in the container, run **Step 2's
+Then run **Step 2's
 [`AGENTS.md` section](2-project-config.md#2e-agentsmd-row-15) (optional — offer
 it) and Step 4 (the doctor gate)**. Follow Step 4's one plain and one deep
 Doctor run over the settled files; this summary does not schedule an additional

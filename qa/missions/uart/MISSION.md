@@ -167,8 +167,8 @@ Intent: packaged Setup plus an Interactive child session give a green,
 committed baseline.
 Try:
 - On the host, run `/booley-setup new` with `prompts/setup.md` supplied up
-  front, then continue in the Sandbox. Because `/booley-setup new` runs
-  `booley session up`, capture any host-run child transcript to a `umask 077`
+  front; the same host session finishes the setup. Because `/booley-setup new`
+  runs `booley session up`, capture any host-run child transcript to a `umask 077`
   scratch file and filter pairing lines (`grep -v 'pair a browser'`) and redact
   any `pair#token=` URLs before saving it to `evidence/` or leaving it in
   `scratch/`. Plain, deep (`--deep` runs the scaffold counter) and plain Doctor
