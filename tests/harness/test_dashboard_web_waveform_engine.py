@@ -15,6 +15,7 @@ from tests.harness.test_dashboard_web_waveform import (
     LISTING,
     _client,
     _info,
+    _jump,
     _named,
     _point,
     _window,
@@ -244,6 +245,40 @@ def test_point_refuses_what_the_engine_or_request_cannot_answer(
 
     with _client(world) as client:
         response = _point(client, world.wt, trace, **request_)
+
+    assert response.status_code == status, response.text
+    assert text in response.json()["error"]
+    assert len(fake.calls()) == (answer is not None)
+
+
+@pytest.mark.parametrize(
+    ("answer", "request_", "status", "text"),
+    [
+        (
+            {"returncode": 2, "stderr": "ERROR: --match 'zz' is not a literal\n"},
+            {},
+            400,
+            "--match",
+        ),
+        ({"returncode": 1}, {}, 500, "exit status 1"),
+        (None, {"view": ""}, 400, "view is required"),
+        (None, {"rows": ()}, 400, "row is required"),
+        (None, {"rows": ["tb.clk%h", "tb.dut%h"]}, 400, "exactly one row"),
+        (None, {"rows": ["tb.clk%x"]}, 400, "row: the radix"),
+        (None, {"tick": None}, 400, "tick"),
+        (None, {"direction": None}, 400, "direction: must be next or previous"),
+        (None, {"direction": "up"}, 400, "direction: must be next or previous"),
+    ],
+)
+def test_jump_refuses_what_the_engine_or_request_cannot_answer(
+    world, tmp_path, monkeypatch, answer, request_, status, text
+):
+    fake = fake_native_binary(tmp_path / "engine", monkeypatch)
+    fake.answer("seek", **(answer or {}))
+    trace = _named(world.wt)
+
+    with _client(world) as client:
+        response = _jump(client, world.wt, trace, **request_)
 
     assert response.status_code == status, response.text
     assert text in response.json()["error"]
