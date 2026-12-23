@@ -162,7 +162,7 @@ def _check_host_agent_session(findings: Findings) -> None:
             f"{app} is running on the HOST, as expected for host-side Project Setup. "
             "The Booley MCP server, booley_status, and Booley Flows (sim, lint, synth) "
             "exist only inside the Sandbox. For Interactive work, run `booley session up`, "
-            "open the pairing link it prints and work in a T3 Code thread"
+            "open the pairing link it prints and work in a Booley UI thread"
         )
     findings.pass_(message, check_id="session.agent-on-host")
 

@@ -153,11 +153,11 @@ def test_send_off_lists_only_outstanding_setup_steps(
         assert "Step 0, the plan phase" in off.advice
         assert "Step 4 (doctor)" in off.advice
         assert "plans setup with you first" in off.summary
-        assert "T3 Code thread" in off.summary and "Reopen in Container" not in off.summary
+        assert "Booley UI thread" in off.summary and "Reopen in Container" not in off.summary
     else:
         assert off.detail == "configured"
         assert (
-            "Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout."
+            "Verify with `booley doctor --deep` in a Booley UI thread's terminal on the main checkout."
             in off.advice
         )
 
@@ -238,7 +238,7 @@ def test_configured_project_send_off_routes_through_doctor(
 
     assert "already configured" in off.advice
     assert (
-        "Verify with `booley doctor --deep` in a T3 Code thread's terminal on the main checkout."
+        "Verify with `booley doctor --deep` in a Booley UI thread's terminal on the main checkout."
         in off.advice
     )
     assert ("you're good to go" in off.advice) is (stamp != "none")
@@ -265,7 +265,7 @@ def test_scaffold_send_off_is_unchanged(project: Path, send_off: SendOffRunner) 
     assert "`/booley-setup new` in your agent chat here on the host" in off.advice
     assert "tells you when to run `booley session up`" in off.advice
     assert off.advice.index("/booley-setup new") < off.advice.index("booley session up")
-    assert "T3 Code thread" in off.advice and "Reopen in Container" not in off.advice
+    assert "Booley UI thread" in off.advice and "Reopen in Container" not in off.advice
 
 
 @pytest.mark.parametrize(
@@ -381,7 +381,7 @@ def test_configured_scaffold_stops_repeating_greenfield_setup(
             assert "/booley-setup new" not in output
             assert "AGENTS.md is\n" not in output
             assert "doctor" in output.lower()
-            assert "T3 Code thread's terminal on the main checkout." in output
+            assert "Booley UI thread's terminal on the main checkout." in output
             (project / ".booley/config/AGENTS.md").unlink(missing_ok=True)
     (project / "demo.core").unlink()
     output = send_off().advice

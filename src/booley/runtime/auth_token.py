@@ -667,11 +667,9 @@ def missing_credential_fix(cli: str, policy: str) -> str:
         except GatewayConfigError as exc:
             return str(exc)
     if policy == "subscription":
-        from booley.runtime.t3code_policy import signin_action_name
+        from booley.runtime.t3code_policy import signin_hint
 
-        action = signin_action_name(cli)
-        if action is not None:
-            return f"run '{action}' in T3 Code"
+        return signin_hint(cli)
     if cli == APP_CLAUDE:
         if policy == "api_key":
             return f"export {API_KEY_ENV[cli]}"

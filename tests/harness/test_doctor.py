@@ -106,6 +106,7 @@ from tests.harness.doctor_run_support import (
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import store_issued_spec
+from tests.signin_text import SIGN_IN
 from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import hang_guard_s
 
@@ -2207,6 +2208,12 @@ class TestDeveloperProbe:
         assert [(f.severity, f.message) for f in probe_findings] == expected
         assert f"Agent-backed checks: {summary}" in output
         if row in {"agent-failure", "unknown-usage"}:
+            (fix,) = {f.fix for f in probe_findings}
+            assert fix == (
+                "run `booley auth --status` inside the Sandbox and sign in "
+                f"({SIGN_IN['claude']} or 'Sign in to Codex') or check your API key; "
+                "see the harness log for the provider's error"
+            )
             assert [(f.check_id, f.subject) for f in probe_findings] == [
                 ("agent.developer-probe", None)
             ]
@@ -3640,7 +3647,7 @@ def test_doctor_checks_the_preview_browser_version(
 
 
 _HOST_RERUN = (
-    "rerun `booley doctor` in a T3 Code thread's terminal "
+    "rerun `booley doctor` in a Booley UI thread's terminal "
     "(from a host shell: `booley session enter -- booley doctor`)"
 )
 
