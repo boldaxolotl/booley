@@ -838,6 +838,7 @@ def test_a_firing_announces_only_a_long_total_wait(tmp_path, monkeypatch, locks,
     clock = FileLockClock(monkeypatch, pre_sim)
     stream = Screen()
     # Taken in this order, one lock each: every single wait is shorter than a poll round.
+    # The names are in ascending stripe order for the suite's stripe count; a change breaks this.
     tests = ("t1", "t4", "t9", "t15", "t21", "t25", "t28")[:locks]
     with ExitStack() as stack:
         for index, test in enumerate(tests, start=1):

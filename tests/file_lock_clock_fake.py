@@ -19,7 +19,7 @@ class FileLockClock:
         clock = SimpleNamespace(monotonic=lambda: self.now, sleep=self._sleep)
         monkeypatch.setattr(file_lock, "monotonic", clock.monotonic)  # boundary: the clock
         for module in (file_lock, *callers):
-            monkeypatch.setattr(module, "time", clock)
+            monkeypatch.setattr(module, "time", clock)  # boundary: the clock
 
     def _sleep(self, seconds: float) -> None:
         self.now += seconds
