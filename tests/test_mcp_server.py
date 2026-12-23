@@ -1042,6 +1042,7 @@ def test_bwave_call_returns_the_cli_answer(monkeypatch, tmp_path, answer, exit_c
 
 
 class TestBwaveDispatch:
+    @pytest.mark.native_bwave
     def test_routed_call_reads_the_worktree_store(self, tmp_path, monkeypatch):
         """A routed bwave call resolves `@<alias>` from the caller's checkout store (#3483)."""
         import booley
