@@ -281,14 +281,11 @@ answer and the plain-English reason it matters.
       expires after 5 minutes. Tell them to open the link, click the thread
       details icon at the top right, then the arrow next to **Booley
       Dashboard**, pick **Sign in to Claude** or **Sign in to Codex** (each one
-      they use), and reply here with which ones when done. Add that you will
-      waive the Doctor warning for a CLI they leave out. The link holds a
+      they use), and reply here with which ones when done. The link holds a
       one-time token: give it only in that message, never in a file. When they
-      reply, repeat the status check. Then waive `agent.credential-missing` for
-      each CLI they left out (`steps/4-doctor.md`, "Using Doctor waivers")
-      before the deep Doctor run, so it runs once. Under `auth = "api_key"`
-      there is no sign-in: a missing key must be exported in the shell that
-      runs `booley session up --rebuild`.
+      reply, repeat the status check before the deep Doctor run, so it runs
+      once. Under `auth = "api_key"` there is no sign-in: a missing key must be
+      exported in the shell that runs `booley session up --rebuild`.
    4. Unattended, with nobody to sign in: continue, and report the missing
       sign-in and the Doctor failure it causes.
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,

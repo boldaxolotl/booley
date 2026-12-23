@@ -3,7 +3,7 @@
 Grades each Agent CLI the Sandbox offers, and each CLI a ``[models]`` string pins:
 the recorded ``[agent] auth``, the gateway model and effort pin variables and the
 credential the policy needs. Inside the Sandbox an unusable CLI fails when no offered
-CLI is usable or a ``[models]`` string runs on it, and warns otherwise (ADR 0110).
+CLI is usable or a ``[models]`` string runs on it, and is a note otherwise (ADR 0110).
 Outside it a subscription sign-in is deferred to the Sandbox; ``booley host doctor``
 also checks the host's gateway hand-off and the stored credential's permissions.
 """
@@ -62,6 +62,13 @@ class _Missing:
     fix: str
 
 
+@dataclass(frozen=True)
+class _Ungraded:
+    """A CLI whose credential Doctor cannot judge here, so it does not count as usable."""
+
+    cli: str
+
+
 _NO_CLI_FIX = (
     "set BOOLEY_AGENT_APP to claude or codex in the Sandbox spec; for a Booley-issued "
     "Sandbox, run `booley session refresh` on the host"
@@ -100,7 +107,7 @@ def run_agent_credential_checks(
     inside = inside_session_runtime()
     if inside and not audit.offered:
         reporter.fail_(NO_AGENT_CLI_OFFERED, _NO_CLI_FIX, check_id="agent.credential-missing")
-    missing = [
+    not_usable = [
         found
         for cli in audit.graded
         if (
@@ -115,20 +122,24 @@ def run_agent_credential_checks(
             )
         )
     ]
-    _report_missing(audit, missing, reporter, inside=inside)
+    _report_missing(audit, not_usable, reporter, inside=inside)
 
 
 def _report_missing(
-    audit: _AgentAudit, missing: list[_Missing], reporter: Reporter, *, inside: bool
+    audit: _AgentAudit, not_usable: list[_Missing | _Ungraded], reporter: Reporter, *, inside: bool
 ) -> None:
-    """Report each CLI without a usable credential, a FAIL or a WARN (ADR 0110).
+    """Report each CLI without a usable credential: a FAIL, a NOTE or a WARN (ADR 0110).
 
     A FAIL when a ``[models]`` string runs on the CLI (the message names the entries),
     or, inside the Sandbox, when it is offered and no offered CLI is usable: unpinned
-    Specialists launch only on an offered CLI. Otherwise a WARN.
+    Specialists launch only on an offered CLI. Otherwise a NOTE when another offered CLI
+    is usable, and a WARN when Doctor cannot tell.
     """
+    missing = [found for found in not_usable if isinstance(found, _Missing)]
     unusable = {found.cli for found in missing}
     none_usable = inside and all(cli in unusable for cli in audit.offered)
+    excluded = {found.cli for found in not_usable}
+    usable = next((cli for cli in audit.offered if cli not in excluded), None)
     for found in missing:
         keys = audit.pins.get(found.cli, ())
         message = found.message
@@ -137,6 +148,12 @@ def _report_missing(
         if keys or (none_usable and found.cli in audit.offered):
             reporter.fail_(
                 message, found.fix, check_id="agent.credential-missing", subject=found.cli
+            )
+        elif usable is not None:
+            labels = auth_token.AGENT_CLI_LABELS
+            reporter.note_(
+                f"{labels[found.cli]} is optional while {labels[usable]} is usable: {message}",
+                found.fix,
             )
         else:
             reporter.warn_(
@@ -281,22 +298,23 @@ def _check_cli_credentials(
     auth_policy: str,
     host: bool,
     inside: bool,
-) -> _Missing | None:
-    """Audit one graded Agent CLI's credential and policy; the missing credential, if any.
+) -> _Missing | _Ungraded | None:
+    """Audit one graded Agent CLI's credential and policy; ``None`` when it is usable.
 
-    Outside the Sandbox a ``subscription`` sign-in is left to the Sandbox's Doctor.
+    Outside the Sandbox a ``subscription`` sign-in is left to the Sandbox's Doctor, and a
+    host login does not show that a CLI recorded on the gateway works in the Sandbox.
     """
     if auth_policy == GATEWAY_AUTH:
         return _check_gateway_cli(cli, reporter, auto_choice=auto_choice)
     recorded = _recorded_auth(doctor_shared.declared_agent(project), cli)
     if auth_policy == "subscription" and recorded != GATEWAY_AUTH and not inside:
         reporter.diagnostics(host_doctor.inspect_host_subscription_note(cli))
-        return None
+        return _Ungraded(cli)
     try:
         plan = auth_token.credential_plan(cli, auth_policy)
     except ValueError as exc:
         reporter.fail_(str(exc), check_id="agent.credential-policy", subject=cli)
-        return None
+        return _Ungraded(cli)
     missing = _check_agent_auth_token(
         cli,
         reporter.pass_,
@@ -307,6 +325,8 @@ def _check_cli_credentials(
     )
     if host:
         _check_stored_credential_permissions(cli, auth_policy, reporter)
+    if missing is None and recorded == GATEWAY_AUTH and not inside:
+        return _Ungraded(cli)
     return missing
 
 

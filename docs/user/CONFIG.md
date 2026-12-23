@@ -234,12 +234,14 @@ credential its `auth` accepts: a sign-in, a token, an API key, or the gateway.
 
 - **No usable CLI**: Doctor fails when no offered CLI is usable.
 - **A `[models]` entry's CLI** that is not usable fails, naming the entry.
-- **Any other CLI** that is not usable warns, naming how to sign in or which
-  key to export.
+- **Any other CLI** that is not usable gets a note, not a warning, naming how
+  to sign in or which key to export.
 
 On the host, `booley host doctor` leaves `subscription` sign-in to the
 Sandbox. It fails an `api_key` CLI without its key only when a `[models]`
-entry runs on that CLI, and warns otherwise.
+entry runs on that CLI. Otherwise the missing key is a note when the other CLI
+has its API key, and a warning when that CLI's login can't be checked from the
+host.
 
 To see which login each Agent CLI would use, run `booley auth --status` in a
 container terminal. On the host it checks only `api_key` CLIs.
