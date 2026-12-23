@@ -5,15 +5,14 @@ from __future__ import annotations
 import os
 import re
 import stat
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
 
-from booley.core.file_lock import LockContentionError
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.runtime import lifecycle_lock
-from tests.lifecycle_lock_support import held_lifecycle_lock, observe_lifecycle_contention
-from tests.time_budget import hang_guard_s
+from tests.file_lock_clock_fake import FileLockClock
+from tests.lifecycle_lock_support import held_lifecycle_lock
 
 
 @pytest.fixture
@@ -47,30 +46,25 @@ def test_host_lifecycle_lock_keeps_its_directories_private(
     assert stat.S_IMODE((booley_config / "locks").stat().st_mode) == 0o700
 
 
-def test_host_lifecycle_lock_waits_for_current_owner(lock_path, monkeypatch, caplog) -> None:
-    waiting = observe_lifecycle_contention(monkeypatch)
-
-    def acquire() -> None:
+def test_host_lifecycle_lock_names_its_owner_after_the_grace_period(
+    lock_path, monkeypatch, caplog
+) -> None:
+    clock = FileLockClock(monkeypatch)
+    lock_path.parent.mkdir(parents=True)
+    with lock_path.open("a+", encoding="utf-8") as holder:
+        holder.write("pid=41 operation=booley init\n")
+        holder.flush()
+        acquire_file_lock(holder)
+        early: list[str] = []
+        clock.steps[1.5] = lambda: early.extend(caplog.messages or ["silent"])
+        clock.steps[3.0] = lambda: release_file_lock(holder)
         with lifecycle_lock.host_lifecycle_lock("session up"):
             pass
 
-    with (
-        held_lifecycle_lock(lock_path, "pid=41 operation=booley init") as holder,
-        ThreadPoolExecutor(max_workers=1) as executor,
-    ):
-        acquired = executor.submit(acquire)
-        assert waiting.wait(hang_guard_s())
-        assert not acquired.done()
-        holder.release()
-        acquired.result(timeout=hang_guard_s())
-
-    expected_owner = (
-        "another Booley command" if os.name == "nt" else "pid=41 operation=booley init"
-    )
-    assert expected_owner in caplog.text
-    assert f"waiting up to {lifecycle_lock.DEFAULT_WAIT_TIMEOUT_SECONDS:g}s" in caplog.text
-    owner = lock_path.read_text(encoding="utf-8")
-    assert owner == f"pid={os.getpid()} operation=session up\n"
+    owner = "another Booley command" if os.name == "nt" else "pid=41 operation=booley init"
+    assert early == ["silent"]
+    assert caplog.messages == [f"host Docker lifecycle is busy ({owner}); waiting up to 120s"]
+    assert lock_path.read_text(encoding="utf-8") == f"pid={os.getpid()} operation=session up\n"
 
 
 def test_host_lifecycle_lock_does_not_reclassify_body_error() -> None:

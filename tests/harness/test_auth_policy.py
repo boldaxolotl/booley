@@ -31,6 +31,7 @@ from tests.harness.agent_auth_support import (
 )
 from tests.path_tool_fake import PathToolFake
 from tests.runtime import test_session_issuance as issuance_fixtures
+from tests.signin_text import SIGN_IN
 
 _TOKEN = "sk-ant-oat01-abcdef123456"
 _TRAFFIC_ENV = {"CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1"}
@@ -419,7 +420,7 @@ def test_reporting_policy_matrix(clean_env, monkeypatch, capsys, app, policy, ke
 
 
 _DEFERRED_NOTE = (
-    "sign-in is checked inside the Sandbox — run `booley auth --status` in a T3 Code "
+    "sign-in is checked inside the Sandbox — run `booley auth --status` in a Booley UI "
     "thread's terminal to check it (from a host shell: `booley session enter -- booley auth --status`)"
 )
 
@@ -795,7 +796,7 @@ def test_auth_status_in_a_handwritten_sandbox_accepts_the_visitor_key(
             (),
             None,
             1,
-            ["Sign in to Claude", "Sign in to Codex", "not signed in inside the Sandbox"],
+            [SIGN_IN["claude"], SIGN_IN["codex"], "not signed in inside the Sandbox"],
             ["revoke"],
             id="sandbox-signed-out",
         ),

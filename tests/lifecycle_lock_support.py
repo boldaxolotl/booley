@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 
-from booley.core.file_lock import acquire_file_lock, release_file_lock
+from booley.core.file_lock import LockContentionError, acquire_file_lock, release_file_lock
 from booley.runtime import lifecycle_lock
 from tests.time_budget import hang_guard_s
 
@@ -68,12 +68,11 @@ def observe_lifecycle_contention(monkeypatch: pytest.MonkeyPatch) -> threading.E
     real_wait = lifecycle_lock.wait_for_file_lock
 
     def observed_wait(handle, *, timeout_s, on_wait=None) -> None:
-        def report_wait() -> None:
+        try:
+            acquire_file_lock(handle)
+        except LockContentionError:
             contended.set()
-            if on_wait is not None:
-                on_wait()
-
-        real_wait(handle, timeout_s=timeout_s, on_wait=report_wait)
+            real_wait(handle, timeout_s=timeout_s, on_wait=on_wait)
 
     monkeypatch.setattr(lifecycle_lock, "wait_for_file_lock", observed_wait)
     return contended

@@ -99,10 +99,10 @@ def test_bare_booley_in_the_sandbox_prints_help(monkeypatch, capsys):
     assert "Getting started" not in out
 
 
-def test_session_enter_help_names_the_t3_code_terminal(monkeypatch, capsys):
+def test_session_enter_help_names_the_booley_ui_terminal(monkeypatch, capsys):
     with pytest.raises(SystemExit):
         _parse_argv(monkeypatch, "session", "-h")
-    assert "in T3 Code, use a thread's terminal" in " ".join(capsys.readouterr().out.split())
+    assert "in Booley UI, use a thread's terminal" in " ".join(capsys.readouterr().out.split())
 
 
 @pytest.mark.parametrize(

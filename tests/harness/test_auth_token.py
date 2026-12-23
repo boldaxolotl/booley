@@ -26,6 +26,7 @@ from tests.fake_docker_executable import install_fake_docker
 from tests.sandbox_venue_fake import place
 from tests.session_issuance_support import sandbox_image
 from tests.sharing_error_support import hold_replaces, hold_unlinks
+from tests.signin_text import SIGN_IN
 from tests.subprocess_budget import run_bounded_child
 
 _TOKEN = "sk-ant-oat01-abcdef123456"  # claude: one-year setup-token
@@ -621,9 +622,13 @@ def _auth_sandbox_ports(project, monkeypatch):
     monkeypatch.setattr(
         session_runtime,
         "plan_stopped_headless_runtime_reconciliation",
-        lambda *a: SimpleNamespace(pending=False),
+        lambda *a: session_runtime.StoppedHeadlessRuntimePlan(),
     )
-    monkeypatch.setattr(session_runtime, "reconcile_stopped_headless_runtime", lambda *a: False)
+    monkeypatch.setattr(
+        session_runtime,
+        "reconcile_stopped_headless_runtime",
+        lambda *a: session_runtime.StoppedHeadlessRuntimePlan(),
+    )
     monkeypatch.setattr(interactive, "git_excludes_pending", lambda *a: False)
     monkeypatch.setattr(interactive, "add_git_excludes", lambda *a: False)
 
@@ -843,5 +848,5 @@ def test_claude_setup_token_path_is_removed_and_points_to_sandbox_signin(home, c
         rc = auth_cmd.run_auth(args, None)
         out = capsys.readouterr().out
         assert rc == 1
-        assert "Sign in to Claude" in out
+        assert SIGN_IN["claude"] in out
         assert "booley auth --cli codex" in out

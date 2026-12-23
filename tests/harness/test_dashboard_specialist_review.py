@@ -16,6 +16,7 @@ from booley.harness.dashboard.review import SpecialistFacts, specialist_lines
 from tests.harness import test_dashboard_run as run_tests
 from tests.harness.test_dashboard_run import write_config
 from tests.harness.test_dashboard_run_specialist import empty_home as empty_home_fixture
+from tests.signin_text import SIGN_IN as SIGN_IN_TEXT
 
 # Fixtures of the Run tests, shared by assignment so a test finds them by name.
 checkout = run_tests.checkout
@@ -83,6 +84,8 @@ def test_a_missing_credential_warns_a_visitor_and_refuses_a_host(
     assert facts.policy == policy
     assert [line for line in specialist_lines(facts) if line.startswith("Warning")] == warnings
     assert refusal in facts.refusal and bool(facts.refusal) == bool(refusal)
+    if refusal:
+        assert SIGN_IN_TEXT["claude"] in facts.refusal
 
 
 def test_timeout_line_shows_a_raised_minimum(checkout, empty_home):

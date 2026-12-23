@@ -19,6 +19,7 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.directories import make_directories
 from booley.core.file_lock import (
+    WAIT_REPORT_GRACE_S,
     LockTimeoutError,
     active_child_lease_fd,
     release_file_lock,
@@ -490,8 +491,8 @@ def _lock_keys(handle: TargetHandle, test_names: tuple[str, ...], mode: str) -> 
 def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[tuple[int, ...]]:
     """Hold this firing's turn; yield the lock descriptors a hook must inherit.
 
-    A firing that has to wait announces it in the progress output, and a stopped supervised
-    scope ends the wait with :class:`PreSimScopeStoppedError`.
+    A firing whose wait outlasts ``WAIT_REPORT_GRACE_S`` announces it in the progress output,
+    and a stopped supervised scope ends the wait with :class:`PreSimScopeStoppedError`.
     """
     from booley.flows.terminal_progress import announce_unit
 
@@ -507,12 +508,13 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
     except ValueError:
         mode = "per-target"  # edited invalid during the run: the mode that locks most
     tests = ",".join(test_names)
-    waited = False
+    started = time.monotonic()
+    announced = False
 
-    def announce_wait() -> None:
-        nonlocal waited
-        if not waited:
-            waited = True
+    def report_wait() -> None:
+        nonlocal announced
+        if not announced and time.monotonic() - started >= WAIT_REPORT_GRACE_S:
+            announced = True
             announce_unit(
                 f"Pre-Sim Commands: {tests} waiting for another firing of {handle.selector}",
                 target=handle.selector,
@@ -524,23 +526,25 @@ def pre_sim_turn(handle: TargetHandle, test_names: tuple[str, ...]) -> Iterator[
             path = _lock_path(locks_dir, key)
             make_directories(path.parent)
             lock = stack.enter_context(path.open("a+", encoding="utf-8"))
-            _take(lock, announce_wait)
+            _take(lock, report_wait)
             stack.callback(release_file_lock, lock)  # runs before the close above
             descriptors.append(lock.fileno())
-        if waited:
+        if announced:
             announce_unit("Pre-Sim Commands: " + tests, target=handle.selector)
         yield tuple(descriptors)
 
 
-def _take(lock: IO[str], announce_wait: Callable[[], None]) -> None:
-    """Wait for one lock. The loop ends when the holder's firing ends or the scope stops.
+def _take(lock: IO[str], report_wait: Callable[[], None]) -> None:
+    """Wait for one lock, calling ``report_wait`` before each round.
 
-    A holder's hook ends within its own time limit and kill drain, and a holder whose hook
-    tree has exited has released its OS lock.
+    The loop ends when the holder's firing ends or the scope stops. A holder's hook ends
+    within its own time limit and kill drain, and a holder whose hook tree has exited has
+    released its OS lock.
     """
     while True:
+        report_wait()
         try:
-            wait_for_file_lock(lock, timeout_s=_POLL_S, on_wait=announce_wait)
+            wait_for_file_lock(lock, timeout_s=_POLL_S)
         except LockTimeoutError:
             scope = current_supervised_execution()
             stopped = scope is not None and scope.cancelled()

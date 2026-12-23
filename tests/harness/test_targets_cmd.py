@@ -492,7 +492,7 @@ class TestTargetsDetail:
         out = capsys.readouterr().out
         assert "Resolved view unavailable" in out
         assert "booley session enter -- booley targets sim" in out
-        assert "booley session up" in out and "T3 Code thread's terminal" in out
+        assert "booley session up" in out and "Booley UI thread's terminal" in out
 
 
 @pytest.mark.parametrize("json_output", [False, True])

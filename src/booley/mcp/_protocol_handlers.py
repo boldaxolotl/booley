@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import socket
@@ -53,6 +54,13 @@ def interactive_session_id() -> str:
     return f"pid{os.getpid()}"
 
 
+def _unprepared_warning(worktree: Path) -> str:
+    return (
+        f"WARNING: worktree {worktree} is not prepared. "
+        "Run `booley worktree prepare` in it before other work."
+    )
+
+
 def _checkout_lines(checkout: Path | None) -> tuple[str, str]:
     """Branch and checkout lines of *checkout*, with what Git metadata cannot say as unknown."""
     try:
@@ -83,6 +91,9 @@ def format_status_card(mcp_tool_names: list[str], checkout: Path | None) -> str:
     except Exception:  # noqa: BLE001 — status must survive corrupt/missing advisory state
         health = "Automatic Doctor status unavailable."
     identity = "\n".join(_checkout_lines(checkout))
+    unprepared = caller_checkout.unprepared_worktree(checkout)
+    if unprepared is not None:
+        identity += f"\n{_unprepared_warning(unprepared)}"
     return (
         "```text\n"
         f"Booley ready. Sandbox container {session_id} is running.\n"
@@ -112,6 +123,14 @@ def prepend_changed_health_alert(result: CallToolResult) -> CallToolResult:
     if alert is None:
         return result
     block = TextContent(type="text", text=f"HEALTH WARNING: {alert}")
+    return _subprocess_runner.prepend_text_block(result, block)
+
+
+def prepend_unprepared_warning(result: CallToolResult, worktree: Path | None) -> CallToolResult:
+    """Put the warning about the unprepared *worktree* first; ``None`` changes nothing."""
+    if worktree is None:
+        return result
+    block = TextContent(type="text", text=_unprepared_warning(worktree))
     return _subprocess_runner.prepend_text_block(result, block)
 
 
@@ -337,6 +356,21 @@ async def dispatch_special_mcp_tool(
     if name in _COMMAND_TOOLS or name == catalog.CANCEL_MCP_TOOL_NAME:
         return await dispatch_command_or_cancel(name, arguments, jobs, caller)
     return None
+
+
+async def unprepared_target(
+    name: str, arguments: Mapping[str, Any], checkout: Path | None
+) -> Path | None:
+    """The unprepared worktree the call targets, when its result must warn about it.
+
+    ``booley_status`` says it in its card. A Specialist's own server stays silent: the
+    call that started the Specialist carries the warning.
+    """
+    if name == catalog.STATUS_MCP_TOOL_NAME or not catalog.status_visible(request_exposure()):
+        return None
+    work_dir = arguments.get("work_dir")
+    target = Path(str(work_dir)) if work_dir else checkout
+    return await asyncio.to_thread(caller_checkout.unprepared_worktree, target)
 
 
 async def dispatch_tool(

@@ -43,7 +43,7 @@ if TYPE_CHECKING:
 # Shown wherever a Claude session cannot grade the gateway it was deliberately kept from.
 HIDDEN_GATEWAY_NOTE = (
     "Codex gateway settings are hidden from Claude sessions; "
-    "run `booley doctor` in a T3 Code thread's terminal to check them "
+    "run `booley doctor` in a Booley UI thread's terminal to check them "
     "(from a host shell: `booley session enter -- booley doctor`)"
 )
 
