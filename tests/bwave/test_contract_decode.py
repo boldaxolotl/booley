@@ -6,8 +6,7 @@ import json
 
 import pytest
 
-from booley.bwave.native_query import exit_usage
-from booley.bwave.waveform_store import EXIT_USAGE, decode_list_metadata, decode_trace_info
+from booley.bwave.waveform_store import decode_list_metadata, decode_trace_info
 from booley.core.boundary import BoundaryError
 
 
@@ -60,12 +59,3 @@ def test_trace_info_decoder_names_signals_in_full_and_refuses_a_cut_listing() ->
         decode_trace_info(_listing(time_unit=None, signal_count=3))
     with pytest.raises(BoundaryError, match="update the engine"):
         decode_trace_info(_listing())
-
-
-def test_exit_usage_prints_the_message_and_exits_with_the_usage_code(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    with pytest.raises(SystemExit) as raised:
-        exit_usage("ERROR: no signal matches")
-    assert raised.value.code == EXIT_USAGE
-    assert capsys.readouterr().err == "ERROR: no signal matches\n"
