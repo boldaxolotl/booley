@@ -862,21 +862,24 @@ _TONE_SEMANTIC: dict[Tone, str] = {"met": "pass", "warn": "warn", "fail": "fail"
 
 
 def _table_rows(title: str, table: Rows) -> list[ResultLine]:
-    """The first ``_ITEM_LIMIT`` rows of a table and every failing one."""
+    """The first ``_ITEM_LIMIT`` rows (failing and warning ones first) and every failing one."""
+    ranked = sorted(range(len(table.rows)), key=lambda index: (table.tones[index] == "met", index))
+    kept = set(ranked[:_ITEM_LIMIT]) | {
+        index for index, tone in enumerate(table.tones) if tone == "fail"
+    }
     shown = [
         ResultLine(
-            _value(row[0]),
+            _value(table.rows[index][0]),
             _value(
                 " · ".join(
                     f"{header}: {cell}"
-                    for header, cell in zip(table.headers[1:], row[1:], strict=True)
+                    for header, cell in zip(table.headers[1:], table.rows[index][1:], strict=True)
                     if cell != "—"
                 )
             ),
-            _TONE_SEMANTIC[tone],
+            _TONE_SEMANTIC[table.tones[index]],
         )
-        for index, (row, tone) in enumerate(zip(table.rows, table.tones, strict=True))
-        if index < _ITEM_LIMIT or tone == "fail"
+        for index in sorted(kept)
     ]
     hidden = len(table.rows) - len(shown)
     return [*shown, _row(title, f"{hidden} more rows in report")] if hidden else shown

@@ -261,17 +261,17 @@ def test_report_blocks_supply_headline_facts_and_highlights():
 
     assert result.headline == "Lint: 0 warnings · verilator"
     assert result.flow_result.value == "FAILED · Lint: 0 warnings · verilator"
-    # Five rows and every failing one; a "—" cell is left out; a code block is page-only.
+    # Five rows, failing ones first; a "—" cell is left out; a code block is page-only.
     assert result.result_rows == (
         ResultLine("bad", "Linter: verilator · Warnings: 0 · Errors: 1 · Status: errors", "fail"),
         *[
             ResultLine(
                 f"t{i}", "Linter: verilator · Warnings: 0 · Errors: 0 · Status: clean", "pass"
             )
-            for i in range(4)
+            for i in range(3)
         ],
         ResultLine("worse", "Warnings: 0 · Errors: 1 · Status: errors", "fail"),
-        ResultLine("Lint Targets", "2 more rows in report", ""),
+        ResultLine("Lint Targets", "3 more rows in report", ""),
         ResultLine("Notes", "see the log", "warn"),
     )
     # A met highlight is muted on a failed run.
@@ -382,6 +382,31 @@ def test_specialist_blocks_supply_card_headline_facts_and_highlights():
         ResultLine("Eligibility", "eligible", ""),
         ResultLine("Recommendations", "1", ""),
     )
+
+
+def test_card_shows_the_open_finding_before_fixed_ones_past_the_row_limit():
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    findings = [
+        *[specialist_finding(i, "CRITICAL", "fixed") for i in range(5)],
+        specialist_finding(5, "MAJOR"),
+    ]
+    detail = review_detail(findings)
+    card = present_report(
+        {
+            "mcp_tool": "reviewer",
+            "exit_code": 1,
+            "detail": detail,
+            "report_blocks": reviewer_report_blocks(detail).as_json(),
+        }
+    )
+
+    shown = [
+        (row.label, row.semantic) for row in card.result_rows if row.label in {"CRITICAL", "MAJOR"}
+    ]
+    assert ("MAJOR", "warn") in shown
+    assert shown.count(("CRITICAL", "pass")) == 4
+    assert ResultLine("Findings", "1 more rows in report", "") in card.result_rows
 
 
 @pytest.mark.parametrize(
