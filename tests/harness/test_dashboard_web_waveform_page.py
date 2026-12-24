@@ -2001,17 +2001,30 @@ def _row_scenario(world, **routes: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _picked(view: dict[str, Any]) -> str:
-    rows = [x for x in view["labels"] if x["className"] == "wave-label"]
-    return "".join("1" if x["selected"] else "0" for x in rows)
+    """The selected rows, one digit each, once the name, Value cell and waveform agree on them."""
+    lines = list(zip(view["labels"], view["selectedValues"], strict=True))
+    heights = [32 if x["className"] == "wave-label" else 24 for x, _ in lines]
+    tops = itertools.accumulate(heights, initial=int(view["cornerHeight"].removesuffix("px")))
+    picks = [
+        (name["selected"], value, top in view["selectedTops"])
+        for (name, value), top in zip(lines, tops, strict=False)
+        if name["className"] == "wave-label"
+    ]
+    assert all(len(set(parts)) == 1 for parts in picks), picks
+    return "".join("1" if name else "0" for name, _, _ in picks)
 
 
-def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp_path):
+@pytest.mark.parametrize("cell", ["name", "value"])
+def test_row_cells_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp_path, cell):
     steps_and_picks: list[tuple[dict[str, Any], str]] = [
         ({"clickRow": {"index": 0}}, "10000"),
         ({"clickRow": {"index": 3, "shiftKey": True}}, "11110"),
         ({"clickRow": {"index": 1, "ctrlKey": True}}, "10110"),
         ({"clickRow": {"index": 4, "metaKey": True}}, "10111"),
         ({"clickCanvas": {"x": 100}}, "10111"),
+        ({"key": "+"}, "10111"),
+        ({"key": "ArrowRight"}, "10111"),
+        ({"theme": "light"}, "10111"),
         ({"key": "Escape"}, "00000"),
         ({"clickRow": {"index": 2}}, "00100"),
         ({"clickEmpty": True}, "00000"),
@@ -2019,12 +2032,17 @@ def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp
         ({"key": "Escape", "targetTag": "INPUT"}, "00000"),
     ]
     with wf._client(world) as client:
-        scenario = {**_row_scenario(world), "steps": [step for step, _ in steps_and_picks]}
+        echo = _ok(_picker_window([(f"tb.{x}", 8, "00") for x in "abecd"]), echoTicks=True)
+        scenario = {**_row_scenario(world, windows=[echo]), "rowCell": cell}
+        scenario["url"] += "&bracket=10:90"
+        scenario["steps"] = [step for step, _ in steps_and_picks]
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "pick")
     assert [_picked(v) for v in out["views"][1:]] == [picks for _, picks in steps_and_picks]
     assert out["views"][-2]["rowMenuHidden"] is False and out["rowMenuHidden"] is True
-    # Selecting fetches nothing.
-    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
+    assert [v["mousePrevented"] for v in out["views"][1:3]] == [False, True]  # Shift: no text
+    # Only the zoom and the pan fetch a window; selecting fetches nothing.
+    assert len(_window_ticks(out)) == 3
+    assert out["views"][4]["fetchCount"] == out["views"][0]["fetchCount"]
 
 
 def test_help_popover_opens_and_closes_by_key_button_escape_and_outside_click(world, tmp_path):

@@ -308,10 +308,10 @@ Inside the Waveform Viewer:
 - **Share the view:** after any zoom, pan, cursor, marker, signal, radix, or
   color change, **View changed** in the header opens the view as it is now; the
   copy button beside it copies its link to share.
-- **Remove rows:** click a row name to select it (`Shift`-click for a range,
-  `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
-  `Backspace`, or right-click and choose **Remove**. `Escape` clears the
-  selection. The view keeps at least one row.
+- **Remove rows:** click a row's name or value to select it (`Shift`-click for
+  a range, `Ctrl`-click or `Cmd`-click to add or drop one), then press
+  `Delete` or `Backspace`, or right-click and choose **Remove**. `Escape`
+  clears the selection. The view keeps at least one row.
 - **Radix and color:** select rows as above, then right-click and choose a
   radix (**Hex**, **Decimal**, or **Binary**) or a color (**Default**, **Red**,
   **Blue**, or **Green**) for all of them. A check marks the value every
