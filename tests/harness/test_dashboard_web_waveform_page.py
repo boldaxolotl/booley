@@ -387,7 +387,7 @@ def _single_bit_window(cols: int, val: str) -> dict[str, Any]:
     }
 
 
-def test_resize_refetches_at_new_width_and_ignores_superseded_responses(world, tmp_path):
+def test_resize_refetches_at_new_width_after_a_failed_or_drawn_answer(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info_body = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -428,7 +428,6 @@ def test_resize_refetches_at_new_width_and_ignores_superseded_responses(world, t
         out["errorHidden"] is True and out["viewHidden"] is False and out["viewState"] == "ready"
     )
     assert out["canvas"]["width"] == 1400  # 700 * dpr(2)
-    assert out["views"][-2]["opCount"] == out["views"][-3]["opCount"]
     assert out["views"][-2]["lastBg"] == "#000"
     assert out["views"][-1]["lastBg"] == "oklch(99.2% 0 0)"
     final_bit_lines = [
@@ -1258,7 +1257,7 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
     )
 
 
-def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses(world, tmp_path):
+def test_navigation_waits_for_the_window_in_flight_and_drops_stale_points(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 1000, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1312,7 +1311,7 @@ def test_navigation_cancels_superseded_window_requests_and_drops_stale_responses
     win_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/window"]
     pt_f = [f for f in out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/point"]
     assert len(win_f) == 4 and len(pt_f) == 5
-    assert win_f[1]["aborted"] is True and win_f[2]["aborted"] is False
+    assert not any(f["aborted"] for f in win_f)
     assert [out["views"][i]["range"] for i in (3, 4)] == ["150 ns \u2013 250 ns"] * 2
     assert out["views"][4]["errorHidden"] is False and out["views"][4]["viewHidden"] is False
     assert pt_f[0]["aborted"] is True and pt_f[1]["aborted"] is True
@@ -1609,6 +1608,45 @@ def test_each_view_change_offers_a_link_to_the_view_on_screen(
     assert out["linkHref"].endswith("&x=A") and out["linkCopyDisabled"] is False
 
 
+@pytest.mark.parametrize(
+    ("events", "asked"),
+    [
+        ([{"pointer": {"type": "move", "x": x}} for x in (8, 6, 4, 0)], "216:416 218:418 220:420"),
+        ([{"wheel": {"x": 0, "deltaY": d}} for d in (-9, -9, -9, 9)], "200:300 200:225 200:250"),
+        ([{"resize": width} for width in (500, 600, 700, 800)], "500 700 800"),
+    ],
+    ids=["drag", "wheel", "resize"],
+)
+def test_a_fast_gesture_draws_answers_and_ends_at_the_last_window(world, tmp_path, events, asked):
+    win, press = "/api/waveform/window", {"pointer": {"type": "down", "x": 40, "y": 44}}
+    release, resized = {"release": win}, "resize" in events[0]
+    steps = [release, press, *events[:3], {"failNext": win}, {"holdNext": win}]  # 1-7
+    # 8 draws the first answer; the request it starts fails at 10, after the last event.
+    steps += [release, events[3], release, release, {"advance": 300}]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["routes"][win] = [_ok(_win_range(0, 1), echoTicks=True, held=True)]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert (_window_columns(out) if resized else _window_ticks(out))[1:] == asked.split()
+    assert [len(_window_columns(out, i)) for i in (5, 8, 9, 10)] == [2, 3, 3, 4]
+    assert not any(f["aborted"] for f in out["fetches"]) and out["errorHidden"]
+    assert out["views"][8]["opCount"] > out["views"][7]["opCount"], "nothing drawn mid-gesture"
+    final = "200:400" if resized else asked.split()[-1]
+    assert out["range"] == "{} ns \u2013 {} ns".format(*final.split(":"))
+    assert [body["end"] for _, body in _link_posts(out)] == ([] if resized else [final[4:]])
+
+
+def test_a_signal_edit_replaces_the_window_in_flight_and_drops_its_late_answer(world, tmp_path):
+    win = "/api/waveform/window"
+    steps = [{"holdNext": win}, {"key": "+"}, {"clickSignal": "tb.extra"}, {"release": win}]
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["routes"][win][0]["ignoreAbort"] = True
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert [len(q["row"]) for q in _requests(out, win)] == [1, 1, 2]
+    assert out["views"][4]["opCount"] == out["views"][3]["opCount"] > out["views"][2]["opCount"]
+
+
 def test_failed_signal_edit_keeps_the_pending_view_link_refresh(world, tmp_path):
     wheel, fail = {"wheel": {"x": 100, "deltaY": -100}}, {"failNext": "/api/waveform/window"}
     steps: list[Any] = [wheel, fail, {"clickSignal": "tb.extra"}, {"advance": 300}]
@@ -1790,7 +1828,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                         _ok(w_nogrp),
                         _ok(w_one),
                         {"status": 500, "body": {"error": "win fail 1"}},
-                        {**_ok(w_added), "held": True},
+                        {"status": 500, "body": {"error": "win fail"}},
                         {"status": 500, "body": {"error": "win fail 2"}},
                         _ok(w_nogrp),
                         {"status": 500, "body": {"error": "win fail 3"}},
@@ -1833,10 +1871,8 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                         "release": "/api/waveform/point"
                     },  # 8: late point must not clear error/values
                     {"release": "/api/waveform/link"},  # 9: late link must not undo rollback
-                    {"clickSignal": "tb.data[7:0]"},  # 10: pending row change (window held)
-                    {
-                        "clickTogglePicker": {"nextWidth": 520}
-                    },  # 11: replacement window 500 -> rollback
+                    {"clickSignal": "tb.data[7:0]"},  # 10: window 500 -> rollback
+                    {"clickTogglePicker": {"nextWidth": 520}},  # 11: window 500 at the new width
                     {
                         "clickSignal": "tb.data[7:0]"
                     },  # 12: window ok, non-spillover link invalid URL
@@ -3128,15 +3164,16 @@ def test_a_width_released_during_a_failing_refetch_is_fetched_afterwards(world, 
         {"failNext": path},
         {"holdNext": path},
         _splitter("values", 40),
-        _splitter("values", 100),
+        _splitter("values", 100, release=False),
         {"release": path},
+        {"splitterUp": "wave-values-splitter"},
     ]
     scenario = _link_view(world, [("A", {})], steps)
     scenario["layout"] = {"view": 1000, "names": 160}
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
     # The first release asks for 672 and fails; the second width (572) was deferred, so it is asked next.
-    assert _window_columns(out)[2:] == ["672", "572"]
+    assert [_window_columns(out, i)[2:] for i in (7, 8)] == [["672"], ["672", "572"]]
 
 
 def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world, tmp_path):
@@ -3154,16 +3191,21 @@ def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world
     )
     panned = _jump_view(
         world,
-        [_jump_answer(900), _jump_answer(905)],
+        [_jump_answer(900), _jump_answer(905), _jump_answer(900)],
         [
             {"clickRow": {"index": 1}},
-            {"failNext": "/api/waveform/window"},
             {"holdNext": "/api/waveform/window"},
-            {"key": "."},  # 4: 900 is off screen: its pan is held, then fails
+            {"key": "ArrowRight"},  # 3: 44:64, held
+            {"key": "."},  # 4: 900 is off screen: its pan waits for 44:64, then fails
             {"key": "."},  # 5: 905 is inside the pending window: it waits for that pan
             {"advance": 1000},
+            {"failNext": "/api/waveform/window"},
             {"release": "/api/waveform/window"},
-            {"advance": 1000},
+            {"advance": 1000},  # 9
+            *({step: "/api/waveform/window"} for step in ("failNext", "holdNext")),
+            {"key": "ArrowRight"},  # 12: held, then fails
+            {"key": "."},
+            {"release": "/api/waveform/window"},  # 14: the jump's own window answers: it lands
         ],
     )
     with wf._client(world) as client:
@@ -3173,9 +3215,7 @@ def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world
 
     assert [q["tick"] for q in _requests(out_click, "/api/waveform/point")] == [["45"]]
     assert out_click["views"][-1]["cursorTitle"].startswith("Tick 45 ")
-    assert not {"900", "905"} & {
-        t for q in _requests(out_pan, "/api/waveform/point") for t in q["tick"]
-    }
-    last = out_pan["views"][-1]
-    assert last["errorHidden"] is False and last["range"] == out_pan["views"][1]["range"]
+    assert [q["tick"] for q in _requests(out_pan, "/api/waveform/point")] == [["900"]]
+    last = out_pan["views"][9]
+    assert last["errorHidden"] is False and last["range"] == "44 ns \u2013 64 ns"
     assert last["cursorText"] == ""
