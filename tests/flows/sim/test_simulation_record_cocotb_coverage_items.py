@@ -783,7 +783,7 @@ def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
 
 
 class _HitsPerTest(NativeExecution):
-    """Each Test leaves its own hit count, and the native merge sums them.
+    """Each Test leaves its own hit count.
 
     With *lease_busy_once*, the first build's slot lease wait times out: that
     Test Run item ends without a result and the next one builds.
@@ -793,7 +793,6 @@ class _HitsPerTest(NativeExecution):
         super().__init__(missing=missing)
         self.hits_by_test = {"reset": 2, "wrap": 5}
         self.lease_busy = lease_busy_once
-        self.total = 0
 
     def build(self, request):
         if self.lease_busy:
@@ -804,7 +803,6 @@ class _HitsPerTest(NativeExecution):
 
     def run(self, request):
         self.hits = self.hits_by_test[request.test.name]
-        self.total += self.hits
         return super().run(request)
 
 

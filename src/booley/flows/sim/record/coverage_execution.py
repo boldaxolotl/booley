@@ -681,9 +681,9 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
             directory, build_result = settled.failure.directory, settled.failure.result
         else:
             build = ready.state.build
+            observe_stage(self._plan(request).handle.selector, "postprocessing")
             result = _assemble_kept_runs(collection, kept, sources)
             directory, build_result = ready.directory, ready.result
-        observe_stage(self._plan(request).handle.selector, "postprocessing")
         outcome = self._publish_record(request, result, sources, kept)
         if ready is not None:
             _raise_if_coverage_aborted(outcome, build)

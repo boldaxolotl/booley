@@ -7,6 +7,7 @@ coverage is the union over all of them.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import shlex
@@ -622,6 +623,16 @@ def _assert_design_failure_merge_only_resume(tmp_path, monkeypatch) -> None:
         )
 
 
+def _assert_artifacts_are_linked(root: Path, meta: CoverageRecordMetadata) -> None:
+    """Each published artifact exists, matches its digest, and shares its Test Run file."""
+    record_root = next((root / "reports").rglob("coverage-record/coverage.json")).parent
+    assert meta.artifacts
+    for artifact in meta.artifacts:
+        published = record_root / artifact.path
+        assert "sha256:" + hashlib.sha256(published.read_bytes()).hexdigest() == artifact.sha256
+        assert published.stat().st_nlink >= 2
+
+
 def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupted(
     tmp_path, monkeypatch
 ):
@@ -657,11 +668,12 @@ def test_flagged_coverage_resume_runs_missing_test_runs_and_matches_uninterrupte
     assert plain.exit_code == 0, plain.outcome.report_text
 
     resumed_meta, resumed_points = _assert_single_coverage_record(sim_json)
-    with open_coverage_sqlite_query(
-        next((plain_root / "reports").rglob("coverage-record/coverage.json"))
-    ) as query:
+    _assert_artifacts_are_linked(resumed_root, resumed_meta)
+    plain_record = next((plain_root / "reports").rglob("coverage-record/coverage.json"))
+    with open_coverage_sqlite_query(plain_record) as query:
         plain_meta = query.metadata
         plain_points = tuple(item.point for item in query.points(limit=100).items)
+    _assert_artifacts_are_linked(plain_root, plain_meta)
     assert (
         _strip_run_provenance(resumed_meta.runs),
         resumed_points,
@@ -1623,7 +1635,7 @@ def test_coverage_merge_reports_a_raw_database_it_cannot_parse(
     assert [f["code"] for f in document["findings"]] == [code]
 
 
-def test_coverage_replay_preserves_unreadable_raw(
+def test_coverage_abort_preserves_unreadable_raw(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     if running_as_root():
@@ -1642,7 +1654,7 @@ def test_coverage_replay_preserves_unreadable_raw(
     assert "Permission denied" in target["error"] and "COV_RAW_FILE_MISSING" not in target["error"]
 
 
-def test_coverage_replay_rejects_outside_hook_symlink(
+def test_coverage_abort_rejects_outside_hook_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root = tmp_path / "hook"
