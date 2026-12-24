@@ -500,6 +500,7 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+    assert not any("/api/waveform/scope" in f["url"] for f in out["fetches"])
 
 
 def _sample_rich_selection() -> dict[str, object]:
@@ -1503,7 +1504,7 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
     }
 
 
-def test_add_signals_opens_a_collapsed_panel_that_loads_once(world, tmp_path):
+def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}

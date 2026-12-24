@@ -463,8 +463,8 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
 (async () => {
   vm.runInNewContext(source, context);
   await settle();
-  // Pages open with the panel collapsed; a scenario presses Add signals first unless it says `collapsed`.
-  if (!scenario.collapsed && els['wave-picker-toggle']) els['wave-picker-toggle']._emit('click', { preventDefault() {} });
+  // Pages open with the panel collapsed; a scenario presses Add signals first unless it says `collapsed` or the view failed to load.
+  if (!scenario.collapsed && byId('wave-error').hidden && els['wave-picker-toggle']) els['wave-picker-toggle']._emit('click', { preventDefault() {} });
   await settle();
   const views = [snap()];
   // The page's own SHORTCUTS list, read live (a top-level const of the page script).
