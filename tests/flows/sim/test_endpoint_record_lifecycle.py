@@ -989,14 +989,9 @@ def _three_target_coverage_origin(tmp_path, monkeypatch):
 def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, monkeypatch, capsys):
     detail = result.outcome.detail
     report = json.loads((reports / "sim/1/report.json").read_text())
-    counted = {
-        "progress": 1,
-        "terminal_progress": 3,
-        "retention": 2,
-        "run": 1,
-        "cancel": 1,
-        "projection": 3,
-    }[fault]
+    counted = {"progress": 1, "terminal_progress": 3, "run": 1, "cancel": 1, "projection": 3}[
+        fault
+    ]
     assert list(report["cycle_counts"]) == [f"sim_{index}" for index in range(counted)]
     if fault == "terminal_progress":
         assert detail["completion_error"]["operation"] == "publish coverage progress"
@@ -1026,7 +1021,7 @@ def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, mo
             if line.startswith("  Coverage Record: ")
         ]
         assert [Path(line.split(": ", 1)[1]).parent.name for line in lines] == ["sim_0", "sim_2"]
-    if fault in ("retention", "run"):
+    if fault == "run":
         # Retaining the failed Target would make its projection fail with a completion error.
         assert "completion_error" not in detail
     if fault not in ("cancel", "projection"):
@@ -1042,7 +1037,6 @@ def _assert_coverage_fault(fault, result, reports, returned, terminal_phases, mo
     retained = {
         "progress": {"sim_0"},
         "terminal_progress": {"sim_0", "sim_1", "sim_2"},
-        "retention": {"sim_0"},
         "run": {"sim_0"},
         "cancel": {"sim_0"},
         "projection": {"sim_0", "sim_2"},
@@ -1075,9 +1069,7 @@ def _fail_projection_of(monkeypatch, target: str) -> None:
     monkeypatch.setattr(acceptance, "write_compatibility_projection", write)
 
 
-@pytest.mark.parametrize(
-    "fault", ["progress", "terminal_progress", "retention", "run", "cancel", "projection"]
-)
+@pytest.mark.parametrize("fault", ["progress", "terminal_progress", "run", "cancel", "projection"])
 def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, capsys, fault):
     """A fault after some Targets finished keeps their counts apart from what is published.
 
@@ -1110,9 +1102,6 @@ def test_coverage_target_fault_keeps_completed_targets(tmp_path, monkeypatch, ca
             raise SimulationRecordCancellationError("cancelled")
         outcome = original_run(simulation_record, request)
         returned.append(outcome)
-        if fault == "retention" and len(returned) == 2:
-            # The real Coverage Record authentication rejects an empty record.
-            (outcome.target_root / "coverage.json").write_text("{}")
         return outcome
 
     def checkpoint(progress, *, complete=False, phase=None):

@@ -1092,39 +1092,6 @@ def test_flagged_coverage_resume_bind_collector_race_preserves_kept_runs(tmp_pat
     assert target["tests"][1]["execution"] == "not_run"
 
 
-def test_coverage_record_validates_run_provenance_boundary_types(tmp_path, monkeypatch):
-    from booley.flows.sim.coverage_record import (
-        CoverageRecordValidationError,
-        DurableTargetIdentity,
-        decode_manifest,
-    )
-
-    _setup_flagged_project(tmp_path, monkeypatch)
-    result = _coverage(tmp_path, NativeExecution(cycles=7), test=("reset",))
-    assert result.exit_code == 0
-    record_path = next((tmp_path / "reports").rglob("coverage-record/coverage.json"))
-    doc = json.loads(record_path.read_text(encoding="utf-8"))
-    target_id = DurableTargetIdentity(doc["target"]["identity"])
-    for bad_inv in (True, 0, -1, "1"):
-        bad = json.loads(json.dumps(doc))
-        bad["tests"]["runs"][0]["producer_invocation_id"] = bad_inv
-        with pytest.raises(CoverageRecordValidationError) as exc_info:
-            decode_manifest(bad, target_id)
-        assert any(
-            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/producer_invocation_id")
-            for f in exc_info.value.findings
-        ), f"expected COV_FIELD_TYPE for producer_invocation_id={bad_inv!r}"
-    for bad_aid in ("", 123, None):
-        bad = json.loads(json.dumps(doc))
-        bad["tests"]["runs"][0]["attempt_id"] = bad_aid
-        with pytest.raises(CoverageRecordValidationError) as exc_info:
-            decode_manifest(bad, target_id)
-        assert any(
-            f.code == "COV_FIELD_TYPE" and f.pointer.endswith("/attempt_id")
-            for f in exc_info.value.findings
-        ), f"expected COV_FIELD_TYPE for attempt_id={bad_aid!r}"
-
-
 def _coverage_record_comparable(record: tuple[CoverageRecordMetadata, tuple[CoveragePoint, ...]]):
     from booley.flows.sim.coverage_policy import coverage_metrics
 
@@ -1332,6 +1299,8 @@ def test_flagged_coverage_merge_resume_rejects_tampered_or_mismatched_nested_rec
     tamp_nested = next(
         (tamp_sim.parent / "record" / "work-items").rglob("coverage-record/coverage.json")
     )
+    with open_coverage_sqlite_query(tamp_nested) as tamp_query:
+        tamp_metadata = tamp_query.metadata
     with pytest.raises(CoverageRecordReferenceError, match="identity disagrees"):
         build_coverage_record_reference(
             simulation_record_id="sim-1",
@@ -1344,6 +1313,7 @@ def test_flagged_coverage_merge_resume_rejects_tampered_or_mismatched_nested_rec
             target_selector="sim_0",
             origin_target_directory=tamp_sim.parent,
             coverage_record_path=tamp_nested,
+            metadata=tamp_metadata,
         )
     tamp_nested.chmod(0o600)
     tamp_nested.write_bytes(tamp_nested.read_bytes() + b" ")

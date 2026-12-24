@@ -33,9 +33,12 @@ from booley.runtime.endpoint_execution import (
 )
 
 from .. import output_budget
-from .coverage_reference import MAX_REFERENCE_BYTES, open_coverage_record_reference_query
+from .coverage_reference import (
+    MAX_REFERENCE_BYTES,
+    CoverageRecordReference,
+    encode_coverage_record_reference,
+)
 from .coverage_source_gaps import source_gap_report_lines
-from .coverage_sqlite import open_coverage_sqlite_query
 from .custom_metrics import CustomSimMetric, custom_metric_declarations
 from .metrics import sim_table_metrics, simulation_flow_metrics
 from .pre_sim_presentation import pre_sim_lines, pre_sim_projection
@@ -207,10 +210,8 @@ def _resolved_coverage_records(
 ) -> dict[str, CoverageRecordMetadata]:
     coverage_records: dict[str, CoverageRecordMetadata] = {}
     for outcome in outcomes:
-        if outcome.coverage_reference is None:
-            continue
-        with open_coverage_record_reference_query(outcome.coverage_report_path) as resolved:
-            coverage_records[outcome.target.selector] = resolved.query.metadata
+        if outcome.coverage_metadata is not None:
+            coverage_records[outcome.target.selector] = outcome.coverage_metadata
     return coverage_records
 
 
@@ -474,7 +475,7 @@ def _simulation_record_report_detail(
         detail["warnings"] = list(outcome.diagnostics)
     if report_invocation is None:
         detail["resolved_artifacts"] = {
-            name: str(path) for name, (path, _kind, _maximum) in paths.items()
+            name: str(path) for name, (path, _kind, _maximum, _raw) in paths.items()
         }
     return detail
 
@@ -517,12 +518,13 @@ def _simulation_record_test_run_detail(outcome: SimulationRecordOutcome) -> dict
 
 def _simulation_record_artifact_paths(
     outcome: SimulationRecordOutcome,
-) -> dict[str, tuple[Path, str, int]]:
-    paths = {
+) -> dict[str, tuple[Path, str, int, bytes | None]]:
+    paths: dict[str, tuple[Path, str, int, bytes | None]] = {
         "simulation": (
             outcome.simulation_report_path,
             "simulation_projection",
             CHECKPOINT_MAX_BYTES,
+            None,
         )
     }
     if outcome.coverage_reference is not None:
@@ -530,19 +532,20 @@ def _simulation_record_artifact_paths(
             outcome.coverage_report_path,
             "coverage_record_reference",
             MAX_REFERENCE_BYTES,
+            encode_coverage_record_reference(outcome.coverage_reference),
         )
     return paths
 
 
 def _simulation_record_report_artifacts(
-    paths: Mapping[str, tuple[Path, str, int]],
+    paths: Mapping[str, tuple[Path, str, int, bytes | None]],
     *,
     report_invocation: Path | None,
     external_origin_target: Path,
     owner: str,
 ) -> dict[str, object]:
     artifacts: dict[str, object] = {}
-    for name, (path, kind, maximum) in paths.items():
+    for name, (path, kind, maximum, raw) in paths.items():
         reference = report_artifact_reference(
             path,
             report_invocation=report_invocation,
@@ -550,6 +553,7 @@ def _simulation_record_report_artifacts(
             kind=kind,
             owner=owner,
             maximum=maximum,
+            raw=raw,
         )
         if reference is not None:
             artifacts[name] = reference
@@ -682,7 +686,10 @@ def _coverage_compatibility_targets(
             "abort_remaining": False,
         }
         reference = _coverage_reference_artifact(
-            outcome.coverage_report_path, report_invocation, outcome.simulation_record_id
+            outcome.coverage_report_path,
+            report_invocation,
+            outcome.simulation_record_id,
+            outcome.coverage_reference,
         )
         if reference is not None:
             target["coverage_record"] = reference
@@ -696,8 +703,9 @@ def _simulation_record_passed(outcome: SimulationRecordOutcome) -> bool | None:
 
 
 def _coverage_reference_artifact(
-    public: Path, report_invocation: Path | None, owner: str
+    public: Path, report_invocation: Path | None, owner: str, reference: CoverageRecordReference
 ) -> dict[str, object] | None:
+    """The report's reference to the public ``coverage.json``, whose bytes the run itself wrote."""
     return report_artifact_reference(
         public,
         report_invocation=report_invocation,
@@ -705,18 +713,8 @@ def _coverage_reference_artifact(
         kind="coverage_record_reference",
         owner=owner,
         maximum=MAX_REFERENCE_BYTES,
+        raw=encode_coverage_record_reference(reference),
     )
-
-
-def _attach_failure_reference(
-    detail: dict[str, object], public: Path, report_invocation: Path | None, owner: str
-) -> None:
-    try:
-        reference = _coverage_reference_artifact(public, report_invocation, owner)
-    except (OSError, ValueError):
-        return
-    if reference is not None:
-        detail["coverage_record"] = reference
 
 
 def _observed_failure_detail(
@@ -745,49 +743,35 @@ def _publication_failure_detail(
         [_failure_test(item) for item in failure.observations],
         evaluation,
     )
-    if failure.nested_coverage_record is not None:
-        try:
-            with open_coverage_sqlite_query(failure.nested_coverage_record) as query:
-                coverage_record = query.metadata
-        except (OSError, ValueError):
-            pass  # No committed nested Coverage Record: keep infrastructure_error and the prepared policy.
-        else:
-            detail.update(
-                collection=endpoint_collection(coverage_record.collection["status"]),
-                evaluation=coverage_record.evaluation["status"],
-                coverage_metrics=coverage_metrics(coverage_record),
-            )
+    if failure.coverage_metadata is not None:
+        coverage_record = failure.coverage_metadata
+        detail.update(
+            collection=endpoint_collection(coverage_record.collection["status"]),
+            evaluation=coverage_record.evaluation["status"],
+            coverage_metrics=coverage_metrics(coverage_record),
+        )
     if failure.coverage_reference is not None:
-        _attach_failure_reference(
-            detail,
+        reference = _coverage_reference_artifact(
             failure.target_root / "coverage.json",
             report_invocation,
             cast(str, failure.coverage_reference.document["simulation_record_id"]),
+            failure.coverage_reference,
         )
+        if reference is not None:
+            detail["coverage_record"] = reference
     return detail
 
 
 def _coverage_failed_target(
-    failed: str,
-    error: Exception,
-    evaluation: str,
-    outcome: SimulationRecordOutcome | None = None,
-    report_invocation: Path | None = None,
+    failed: str, error: Exception, evaluation: str, report_invocation: Path | None = None
 ) -> dict[str, object]:
     """Use one failure precedence, retaining simulation truth without retrying retention."""
     if isinstance(error, CoverageAggregateError):
         detail = {str(key): _structured_json(value) for key, value in error.detail.items()}
     elif isinstance(error, SimulationRecordPublicationError):
         detail = _publication_failure_detail(error.failure, evaluation, report_invocation)
-    elif outcome is None:
-        detail = _observed_failure_detail(failed, "not_run", [], evaluation)
     else:
-        detail = _observed_failure_detail(
-            failed,
-            outcome.simulation_status,
-            [_failure_test(item.document) for item in outcome.observations],
-            evaluation,
-        )
+        detail = _observed_failure_detail(failed, "not_run", [], evaluation)
     detail.update(error=str(error), abort_remaining=True)
     return detail
 
@@ -892,7 +876,6 @@ class FailedCoverageTarget:
 
     selector: str
     evaluation: str | None
-    outcome: SimulationRecordOutcome | None = None
 
 
 def simulation_record_detail(
@@ -953,15 +936,14 @@ def simulation_record_report(
 
 
 def coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetOutcome:
-    """Authenticate one completed Target's ``coverage.json`` and build its progress entry."""
-    public = outcome.coverage_report_path
-    with open_coverage_record_reference_query(public) as resolved:
-        coverage_record = resolved.query.metadata
+    """Build one completed Target's progress entry from the metadata its run published."""
+    coverage_record = outcome.coverage_metadata
+    assert coverage_record is not None
     return CoverageTargetOutcome(
         outcome.target.selector,
         _coverage_record_exit_code([outcome], {outcome.target.selector: coverage_record})
         or _grade_exit_code(outcome.aggregate_grade),
-        public,
+        outcome.coverage_report_path,
         coverage_record.evaluation,
     )
 
@@ -989,7 +971,7 @@ def coverage_failure_outcome(
     if failed.evaluation is None:
         return _unmatched_coverage_failure(outcomes, targets, error, custom_metrics=custom_metrics)
     targets[failed.selector] = _coverage_failed_target(
-        failed.selector, error, failed.evaluation, failed.outcome, invocation
+        failed.selector, error, failed.evaluation, invocation
     )
     return _coverage_failure_outcome(
         outcomes,

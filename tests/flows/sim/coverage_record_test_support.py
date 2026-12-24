@@ -11,13 +11,11 @@ from typing import Any
 
 from booley.flows.sim.coverage_json import freeze_coverage_mapping
 from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
-from booley.flows.sim.coverage_policy import rescore_stored_evaluation
 from booley.flows.sim.coverage_record import (
     CoveragePoint,
     CoveragePointIdentity,
     CoverageRecord,
     CoverageRollup,
-    DurableTargetIdentity,
     decode_manifest,
     derive_coverage_rollups,
 )
@@ -71,12 +69,15 @@ def _test_point(document: Mapping[str, Any]) -> CoveragePoint:
     )
 
 
-def decode_document(document: dict[str, Any], target: DurableTargetIdentity) -> CoverageRecord:
-    """Decode a single-document test Coverage Record and rescore any pass/fail evaluation."""
-    record = decode_manifest(document, target)
+def decode_document(document: dict[str, Any], _target: object = None) -> CoverageRecord:
+    """Decode a single-document test Coverage Record: its points, rollups and evaluation as stored.
+
+    A Target argument is accepted and ignored: decoding no longer checks it.
+    """
+    record = decode_manifest(document)
     points = tuple(_test_point(point) for point in document.get("points", ()))
     rollups = derive_coverage_rollups(points) if record.collection["status"] == "complete" else ()
-    return rescore_stored_evaluation(replace(record, points=points, rollups=rollups))
+    return replace(record, points=points, rollups=rollups)
 
 
 def rewrite_manifest_as_v4(manifest: dict) -> None:
@@ -90,15 +91,10 @@ def rewrite_manifest_as_v4(manifest: dict) -> None:
             del run[field]
 
 
-def corrupt_coverage_record_with_invalid_thresholds(
-    coverage_record_path: Path, *, threshold_key: str = "run:reset"
-) -> None:
-    """Rewrite one Coverage Record manifest with invalid threshold-key validation findings."""
+def drop_manifest_member(coverage_record_path: Path, member: str = "evaluation") -> None:
+    """Rewrite one Coverage Record manifest without a member the reader needs."""
     manifest = json.loads(coverage_record_path.read_text(encoding="utf-8"))
-    manifest["evaluation"]["thresholds"] = {
-        threshold_key: "invalid",
-        "extra_bad_metric": "invalid",
-    }
+    del manifest[member]
     coverage_record_path.write_text(
         json.dumps(manifest, sort_keys=True, indent=2, allow_nan=False) + "\n", encoding="utf-8"
     )

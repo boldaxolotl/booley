@@ -15,7 +15,6 @@ import pytest
 
 from booley.core.file_lock import LockContentionError
 from booley.flows.base import SubprocessResult
-from booley.flows.sim.coverage_record import DurableTargetIdentity
 from booley.flows.sim.coverage_reference import (
     build_coverage_record_reference,
     open_coverage_record_reference_query,
@@ -749,10 +748,9 @@ def _assert_coverage_reference_layout(
     target_dir: Path, work_item_id: str, attempt_id: str, attempt_dir: Path
 ) -> None:
     target_identity = "acme:demo:counter:1.0#sim_counter"
-    coverage_record = decode_document(_valid_document(), DurableTargetIdentity(target_identity))
-    nested = publish_coverage_record(
-        attempt_dir / "coverage-record", coverage_record
-    ).coverage_record
+    coverage_record = decode_document(_valid_document())
+    published = publish_coverage_record(attempt_dir / "coverage-record", coverage_record)
+    nested = published.coverage_record
     assert nested.relative_to(target_dir).parts == (
         "record",
         "work-items",
@@ -773,6 +771,7 @@ def _assert_coverage_reference_layout(
         simulation_attempt_id=attempt_id,
         origin_target_directory=target_dir,
         coverage_record_path=nested,
+        metadata=published.metadata,
     )
     ref_path = target_dir / "coverage.json"
     publish_coverage_record_reference(ref_path, reference)

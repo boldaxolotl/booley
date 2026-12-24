@@ -1286,7 +1286,6 @@ def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, pre_change: bool
 ) -> None:
     """AC4: Dashboard waveform/specialist views and Measurement metrics preserve fields and fractions."""
-    from booley.flows.metric_declarations import MetricsUnavailableError
     from booley.flows.sim.flow import SimulateFlow
     from booley.flows.sim.metrics import sim_table_metrics, simulation_flow_metrics
     from booley.flows.sim.request import SimRequest
@@ -1319,8 +1318,6 @@ def test_dashboard_and_measurement_preserve_fields_after_simulation_json_cutover
     doc = _read_json(cov_sim)
     doc["complete"] = False
     cov_sim.write_text(json.dumps(doc), encoding="utf-8")
-    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
-        simulation_flow_metrics(outcome)
     assert finished_coverage_records(cov_root, (run,)) == ()
     assert (
         SimulateFlow()
@@ -1374,7 +1371,8 @@ def _assert_checkpoint_helper_guards(
         {**cov_res, "attempt_id": 99},
     ):
         with pytest.raises(codec.SimulationRecordIntegrityError):
-            rec._publish_coverage_reference(cov_st, cov_manifest, cov_wid, bad_pub, nested)
+            # The malformed identity is refused before the metadata is read.
+            rec._publish_coverage_reference(cov_st, cov_manifest, cov_wid, bad_pub, nested, None)  # type: ignore[arg-type]
 
 
 def test_coordinator_final_recovery_coverage_and_facts_read_the_checkpoint(tmp_path: Path) -> None:

@@ -45,7 +45,7 @@ def _owned_copy(tmp_path: Path) -> Path:
     return owned
 
 
-@pytest.mark.parametrize("mode", ["truncated-sqlite", "wal-sidecar", "symlink"])
+@pytest.mark.parametrize("mode", ["truncated-sqlite", "symlink"])
 @pytest.mark.parametrize("link_kind", ["symlink", "hardlink"])
 def test_linked_point_store_cannot_mutate_outside_sentinel(tmp_path, mode, link_kind):
     owned = _owned_copy(tmp_path)
@@ -95,10 +95,8 @@ _PRODUCT_FAULTS = {
     "missing-points": {"COV_PATH_UNSAFE"},
     "truncated-sqlite": {"COV_POINT_FORMAT"},
     "trailing-data": {"COV_POINT_FORMAT"},
-    "wal-sidecar": {"COV_POINT_FORMAT"},
     "symlink": {"COV_PATH_UNSAFE"},
     "legacy-gzip": {"COV_SCHEMA_VERSION_UNSUPPORTED"},
-    "wrong-evaluation": {"COV_EVALUATION_MISMATCH"},
 }
 
 
@@ -116,7 +114,6 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
     from tests.conftest import require_symlinks
 
     from booley.flows.sim.coverage_json import MANIFEST_JSON
-    from booley.flows.sim.coverage_record import CoverageRecordValidationError
     from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
     from booley.flows.sim.coverage_reference import open_coverage_record_reference_query
 
@@ -145,14 +142,9 @@ def test_fault_reaches_product_content_validation(tmp_path: Path) -> None:
             # A manifest fault keeps the product's manifest layout.
             assert manifest_after == MANIFEST_JSON.encode(json.loads(manifest_after))
 
-        with pytest.raises((CoverageRecordValidationError, CoverageRecordStoreError)) as caught:
+        with pytest.raises(CoverageRecordStoreError) as caught:
             open_coverage_record_reference_query(reference)
-        error = caught.value
-        if isinstance(error, CoverageRecordValidationError):
-            codes = {finding.code for finding in error.findings}
-        else:
-            codes = {error.code}
-        assert expected_codes <= codes
+        assert caught.value.code in expected_codes
 
 
 def test_older_layout_is_refused_with_invalid_path_error(tmp_path: Path) -> None:

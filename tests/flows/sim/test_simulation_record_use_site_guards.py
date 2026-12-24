@@ -255,6 +255,25 @@ def test_result_observations_accepts_valid_and_refuses_malformed_custom_metrics(
             result_observations(result)
 
 
+def _published_reference_row(directory: Path, owner: object) -> dict[str, object]:
+    """The checkpoint's row for a ``coverage.json`` reference file that exists and matches."""
+    from booley.flows.sim.coverage_reference import MAX_REFERENCE_BYTES
+    from booley.flows.sim.record import build_artifact_reference, encode_artifact_reference
+
+    path = directory / "coverage.json"
+    path.write_bytes(b"{}\n")
+    return encode_artifact_reference(
+        build_artifact_reference(
+            path,
+            base_name="origin_target",
+            base=directory,
+            kind="coverage_record_reference",
+            owner=str(owner),
+            maximum=MAX_REFERENCE_BYTES,
+        )
+    )
+
+
 def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> None:
     """A result whose evidence lacks a member the owner check reads is a reference error (#1744)."""
     from booley.flows.sim import coverage_reference_owner
@@ -268,10 +287,13 @@ def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> Non
     cp["work_item_states"][0]["state"] = "complete"
     cp["work_item_states"][0]["attempt_count"] = 1
     cp["work_item_states"][0]["result"] = {"evidence": [{"kind": "coverage_record_manifest"}]}
+    cp["coverage_reference"] = _published_reference_row(
+        tmp_path, manifest.document["simulation_record_id"]
+    )
     wid = cp["work_item_states"][0]["work_item_id"]
     (tmp_path / "simulation.json").write_bytes(
         canonical_json_bytes(
-            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": False, "checkpoint": cp}
+            {"$schema": SIMULATION_PROJECTION_SCHEMA, "complete": True, "checkpoint": cp}
         )
     )
     resolved = SimpleNamespace(
@@ -285,10 +307,7 @@ def test_coverage_owner_refuses_malformed_result_evidence(tmp_path: Path) -> Non
         reference_path=tmp_path / "coverage.json",
     )
     with pytest.raises(CoverageRecordReferenceError, match="evidence is malformed"):
-        coverage_reference_owner.authenticate_coverage_record_owner(
-            resolved,
-            require_complete=False,  # type: ignore[arg-type]
-        )
+        coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]
 
 
 def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path: Path) -> None:
@@ -353,17 +372,17 @@ def test_coverage_owner_refuses_malformed_coverage_reference_and_target(tmp_path
     bad_target_cp["work_item_states"][0]["state"] = "complete"
     bad_target_cp["work_item_states"][0]["attempt_count"] = 1
     bad_target_cp["work_item_states"][0]["result"] = {"evidence": []}
+    bad_target_cp["coverage_reference"] = _published_reference_row(
+        tmp_path, manifest.document["simulation_record_id"]
+    )
     (tmp_path / "simulation.json").write_bytes(
         canonical_json_bytes(
             {
                 "$schema": SIMULATION_PROJECTION_SCHEMA,
-                "complete": False,
+                "complete": True,
                 "checkpoint": bad_target_cp,
             }
         )
     )
     with pytest.raises(CoverageRecordReferenceError):
-        coverage_reference_owner.authenticate_coverage_record_owner(
-            resolved,
-            require_complete=False,  # type: ignore[arg-type]
-        )
+        coverage_reference_owner.authenticate_coverage_record_owner(resolved)  # type: ignore[arg-type]

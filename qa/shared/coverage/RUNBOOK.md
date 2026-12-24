@@ -372,9 +372,10 @@ numbered invocation into a new owned reports root, keeping the
 python3 <asset>/faults/record.py <mode> <copied-target>/coverage.json --owned <copy-root>
 ```
 
-Modes: `missing-points`, `truncated-sqlite`, `trailing-data`, `wal-sidecar`,
+Modes: `missing-points`, `truncated-sqlite`, `trailing-data`,
 `legacy-gzip`, `v1`, `v2`, `v3`, `v4`, `v5`, `older-layout`, `symlink` and
-`wrong-evaluation` (the last needs a blocked or not-requested evaluation).
+`wrong-evaluation` (the last needs a blocked or not-requested evaluation, and
+the reader accepts it: it uses the stored verdict as written).
 `v1` to `v5` are the
 `booley.coverage-campaign/` schemas Booley 0.4.0 and earlier wrote.
 `older-layout` renames the Target's `record/` directory to 0.4.0's

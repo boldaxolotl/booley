@@ -17,7 +17,7 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.flows.artifact_durability import durable_create
-from booley.flows.sim.coverage_json import content_digest, freeze_coverage_mapping
+from booley.flows.sim.coverage_json import freeze_coverage_mapping
 from booley.flows.sim.coverage_record_types import COVERAGE_RECORD_SCHEMA, MAX_MANIFEST_BYTES
 from booley.flows.sim.record_files import (
     canonical_json,
@@ -205,21 +205,15 @@ def build_coverage_record_reference(
     simulation_attempt_id: str,
     origin_target_directory: Path,
     coverage_record_path: Path,
+    metadata: CoverageRecordMetadata,
 ) -> CoverageRecordReference:
-    """Construct a reference from an already committed nested Coverage Record."""
-    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query_bytes
+    """Construct a reference to the nested Coverage Record whose metadata the caller holds.
 
-    raw = read_bounded(
-        coverage_record_path, limit=MAX_MANIFEST_BYTES, error=CoverageRecordReferenceError
-    )
-    with open_coverage_sqlite_query_bytes(coverage_record_path, raw) as query:
-        _verify_nested_metadata(
-            query.metadata, target_identity, target_selector, origin_invocation_id
-        )
-        summary = query.metadata.summary
-        assert summary is not None
-        coverage_record_id = query.metadata.coverage_record_id
-        source_schema = summary.source_schema
+    Nothing is read: *metadata* is what the publisher returned, or what a reader opened.
+    """
+    _verify_nested_metadata(metadata, target_identity, target_selector, origin_invocation_id)
+    summary = metadata.summary
+    assert summary is not None
     relative = coverage_record_path.relative_to(origin_target_directory).as_posix()
     return CoverageRecordReference(
         freeze_coverage_mapping(
@@ -235,10 +229,10 @@ def build_coverage_record_reference(
                 "coverage_record": {
                     "path_base": "origin_target",
                     "path": relative,
-                    "bytes": len(raw),
-                    "sha256": content_digest(raw),
-                    "coverage_record_id": coverage_record_id,
-                    "schema": source_schema,
+                    "bytes": summary.manifest_bytes,
+                    "sha256": summary.manifest_sha256,
+                    "coverage_record_id": metadata.coverage_record_id,
+                    "schema": summary.source_schema,
                 },
             }
         )

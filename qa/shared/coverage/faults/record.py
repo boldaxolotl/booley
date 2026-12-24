@@ -7,9 +7,7 @@ from pathlib import Path
 
 REFERENCE_SCHEMA = "booley.coverage-record-reference/v1"
 #: Faults that damage only the point store; the manifest and reference stay as published.
-POINT_FAULTS = frozenset(
-    {"missing-points", "truncated-sqlite", "trailing-data", "wal-sidecar", "symlink"}
-)
+POINT_FAULTS = frozenset({"missing-points", "truncated-sqlite", "trailing-data", "symlink"})
 #: Coverage Campaign schema versions (Booley 0.4.0 and earlier) Booley no longer reads;
 #: each has an unsupported-schema mode.
 RETIRED_SCHEMAS = frozenset({"v1", "v2", "v3", "v4", "v5"})
@@ -56,8 +54,6 @@ def corrupt_points(mode: str, path: Path, owned: Path) -> None:
         path.write_bytes(path.read_bytes()[:-8])
     elif mode == "trailing-data":
         path.write_bytes(path.read_bytes() + b"not a sqlite page")
-    elif mode == "wal-sidecar":
-        path.with_name(f"{path.name}-wal").write_bytes(b"stray wal sidecar")
     else:
         raise ValueError("unknown point fault")
 
@@ -140,8 +136,8 @@ def mutate(reference: Path, owned: Path, mode: str) -> None:
 
 def corrupt_manifest(mode: str, document: dict) -> None:
     if mode == "wrong-evaluation":
-        # Booley rescores a stored pass/fail, so only a forged pass on an evaluation
-        # that was never scored (blocked, not requested) is still refused on load.
+        # Booley reads a stored evaluation as written, so this mode only forges a pass on
+        # an evaluation that was never scored (blocked, not requested).
         if document["evaluation"]["status"] in {"pass", "fail"}:
             raise ValueError("wrong-evaluation needs a blocked or not-requested evaluation")
         document["evaluation"]["status"] = "pass"

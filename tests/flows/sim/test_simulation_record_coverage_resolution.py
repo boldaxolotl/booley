@@ -1,66 +1,50 @@
-"""One Simulation Record outcome resolves its coverage reference once."""
+"""A coverage run takes its Coverage Record from the run that published it."""
 
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 
 import pytest
 
-from booley.flows.sim.acceptance import publish_simulation_record_projections
 
-
-def test_one_outcome_resolves_its_coverage_reference_once_for_its_projection(
+def test_a_coverage_run_never_reopens_its_published_coverage_record(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The projection resolves the outcome's public Coverage Record reference once."""
-    from booley.flows.sim import acceptance
-    from tests.flows.sim.simulation_record_test_support import _run_coverage_simulation_record
-    from tests.flows.sim.test_coverage_transaction import NativeExecution
+    """Acceptance, progress, report and metrics take the metadata the run itself published."""
+    from tests.flows.sim.test_coverage_flow import _coverage, _coverage_project
 
-    monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
-    outcome, _store = _run_coverage_simulation_record(tmp_path, NativeExecution())
+    _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset", "wrap"]\n')
+    target_root = tmp_path / "reports/sim/1/targets/sim_0"
+    deleted: list[str] = []
 
-    calls: dict[str, int] = dict.fromkeys(("resolve", "encode", "hash", "owner"), 0)
+    def delete_what_a_reader_would_open(boundary: str) -> None:
+        """Remove each file the moment it is published: a later read of it fails the run."""
+        if boundary == "after:coverage_record":
+            for nested in target_root.glob("record/work-items/*/attempts/*/coverage-record"):
+                (nested / "coverage.json").unlink()
+                (nested / "coverage.sqlite").unlink()
+                deleted.append("nested")
+        if boundary == "after:coverage_reference":
+            (target_root / "coverage.json").unlink()
+            deleted.append("public")
 
-    def counted(name: str, original):
-        def spy(*args, **kwargs):
-            calls[name] += 1
-            return original(*args, **kwargs)
+    result = _coverage(tmp_path, checkpoint=delete_what_a_reader_would_open)
 
-        return spy
-
-    for name, attribute in (
-        ("resolve", "open_coverage_record_reference_query"),
-        ("encode", "encode_coverage_record_reference"),
-        ("hash", "content_digest"),
-        ("owner", "authenticate_coverage_record_owner"),
-    ):
-        monkeypatch.setattr(acceptance, attribute, counted(name, getattr(acceptance, attribute)))
-
-    publish_simulation_record_projections((outcome,))
-
-    public = outcome.target_root / "coverage.json"
-    assert "coverage_record" in json.loads((public.parent / "simulation.json").read_bytes())
-    # Two encodings: the resolved public reference and the outcome's, whose bytes must agree.
-    assert calls == {"resolve": 1, "encode": 2, "hash": 1, "owner": 1}
-
-
-def test_projection_refuses_a_public_coverage_record_the_outcome_does_not_name(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from dataclasses import replace
-
-    from booley.flows.sim.acceptance import AcceptanceRecordingError
-    from booley.flows.sim.coverage_reference import CoverageRecordReference
-    from tests.flows.sim.simulation_record_test_support import _run_coverage_simulation_record
-    from tests.flows.sim.test_coverage_transaction import NativeExecution
-
-    monkeypatch.setattr(os, "fsync", lambda _descriptor: None)
-    outcome, _store = _run_coverage_simulation_record(tmp_path, NativeExecution())
-    assert outcome.coverage_reference is not None
-    other = CoverageRecordReference({**outcome.coverage_reference.document, "kind": "other"})
-
-    with pytest.raises(AcceptanceRecordingError, match="disagrees with the Simulation Record"):
-        publish_simulation_record_projections((replace(outcome, coverage_reference=other),))
+    assert result.exit_code == 0, result.outcome.report_text
+    assert deleted == ["nested", "public"]
+    target = result.outcome.detail["targets"]["sim_0"]
+    assert target["collection"] == "complete"
+    assert target["evaluation"] == "not_requested"
+    assert target["coverage_metrics"]["line"]["percent"] == 100.0
+    assert target["coverage_record"]["path"] == "targets/sim_0/coverage.json"
+    record = result.outcome.detail["records"]["sim_0"]
+    assert record["artifacts"]["coverage"]["path"] == "targets/sim_0/coverage.json"
+    assert record["metrics"]["plain"]["line_coverage"] == 100.0
+    assert record["metrics"]["plain"]["tests_total"] == 2
+    projection = json.loads((target_root / "simulation.json").read_bytes())
+    assert projection["coverage_record"]["path"] == "coverage.json"
+    assert projection["collection"] == "complete"
+    progress = json.loads((tmp_path / "reports/sim/1/progress.json").read_bytes())
+    assert progress["completed_targets"] == ["sim_0"]
+    assert progress["detail"]["sim_0"]["exit_code"] == 0

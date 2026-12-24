@@ -197,9 +197,7 @@ def test_ungated_target_persists_valid_coverage_record_and_independent_simulatio
     assert document["scoring"] == {"status": "valid", "reason": None}
     assert document["source_rollups"]
     assert "points" not in document
-    with open_coverage_sqlite_query(
-        outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ) as query:
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
         meta = query.metadata
         first_point = query.points(limit=1).items[0].point
     assert meta.evaluation["status"] == "not_requested"
@@ -386,9 +384,7 @@ def _assert_invalid_hook_coverage_record(outcome, plan, events, expected_finding
     if events is not None:
         assert any(item["kind"] == "coverage_hook_evidence" for item in document["artifacts"])
     assert expected_finding in {item["code"] for item in document["findings"]}
-    with open_coverage_sqlite_query(
-        outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ) as query:
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
         meta = query.metadata
     assert meta.total_points > 0
     assert meta.rollups == ()
@@ -463,9 +459,7 @@ def test_collector_errors_are_durable_command_errors_without_changing_simulation
     outcome = run_target(plan, BrokenNative(missing=missing))
     assert outcome.exit_code == 2
     document = json.loads(outcome.coverage_record_path.read_text())
-    with open_coverage_sqlite_query(
-        outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ):
+    with open_coverage_sqlite_query(outcome.coverage_record_path):
         pass
     assert document["evaluation"]["status"] == "not_requested"
     assert document["findings"]
@@ -619,9 +613,7 @@ def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path):
     outcome = run_target(plan, Interrupted())
     assert outcome.exit_code == 2
     assert outcome.abort_remaining is True
-    with open_coverage_sqlite_query(
-        outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
-    ) as query:
+    with open_coverage_sqlite_query(outcome.coverage_record_path) as query:
         meta = query.metadata
     expected = ["pass", "inconclusive"]
     assert [run.simulation_verdict for run in meta.runs] == expected

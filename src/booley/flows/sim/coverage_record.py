@@ -18,13 +18,11 @@ from typing import Literal, NewType, TypeAlias, TypedDict, cast
 
 from booley.core.boundary import (
     BoundaryError,
-    as_dict,
     as_str,
     require_dict,
     require_finite_number,
     require_int,
     require_list,
-    require_positive_int,
     require_sha256_digest,
     require_str,
     require_str_value,
@@ -36,8 +34,7 @@ from booley.flows.sim.coverage_json import (
     coverage_mapping_document,
     freeze_coverage_mapping,
 )
-from booley.flows.sim.coverage_metrics import SCORED_METRICS
-from booley.flows.test_runs import build_test_run, declared_inputs_fingerprint
+from booley.flows.test_runs import declared_inputs_fingerprint
 
 DurableTargetIdentity = NewType("DurableTargetIdentity", str)
 CoverageCapabilityStatus: TypeAlias = Literal["reported", "absent", "unsupported"]
@@ -45,7 +42,6 @@ SimulationVerdict: TypeAlias = Literal["pass", "fail", "elab_error", "timeout", 
 CoverageRunCollectionState: TypeAlias = Literal["included", "collector_error"]
 
 DOCUMENT_SCHEMA = "booley.coverage-record-document/v1"
-_COLLECTION_STATUSES = frozenset({"complete", "collector_error", "incomplete", "incompatible"})
 SOURCE_ROLLUP_METRICS = ("line", "branch", "expression", "toggle")
 _METRIC_SEMANTICS = {
     "line": "One Verilator basic-block point; covered when its count is greater than zero.",
@@ -54,27 +50,11 @@ _METRIC_SEMANTICS = {
     "toggle": "One direction for one signal bit; 0_to_1 and 1_to_0 are separate points.",
     "cover_property": "One user-authored cover-property point; covered when count is greater than zero.",
 }
-_WINDOWS_DRIVE_RE = re.compile(r"^[A-Za-z]:")
 #: Fingerprint of a run that records no Test Variant: no declared arguments or
 #: environment. It is what a run of a document older than the stored Coverage Record had.
 NO_DECLARED_INPUTS_FINGERPRINT = declared_inputs_fingerprint((), {})
-_TOP_LEVEL_FIELDS = (
-    ("coverage_record_id", "string"),
-    ("invocation", "object"),
-    ("target", "object"),
-    ("collector", "object"),
-    ("build", "object"),
-    ("coverage_window", "object"),
-    ("fingerprints", "object"),
-    ("source_closure", "object"),
-    ("tests", "object"),
-    ("artifacts", "array"),
-    ("normalization", "object"),
-    ("rollups", "array"),
-    ("collection", "object"),
-    ("findings", "array"),
-    ("evaluation", "object"),
-)
+#: What every run records about its Test Run (storage v5).
+RUN_IDENTITY_FIELDS = ("test_run", "variant", "seed", "fingerprint")
 
 
 @dataclass(frozen=True)
@@ -151,60 +131,6 @@ class CoverageFinding:
     message: str
 
 
-_VALIDATION_DISPLAY_FINDINGS = 3
-_VALIDATION_DISPLAY_ITEM_CHARS = 256
-_VALIDATION_MESSAGE_MAX_CHARS = 1024
-_TRUNCATION_MARKER = "..."
-
-
-def _escape_display_text(value: str) -> str:
-    return json.dumps(value, ensure_ascii=True)[1:-1]
-
-
-def _truncate_escaped_text(value: str, limit: int) -> str:
-    if len(value) <= limit:
-        return value
-    budget = limit - len(_TRUNCATION_MARKER)
-    end = 0
-    while end < len(value):
-        token_length = 1
-        if value[end] == "\\":
-            token_length = 6 if value.startswith("\\u", end) else 2
-        if end + token_length > budget:
-            break
-        end += token_length
-    return value[:end] + _TRUNCATION_MARKER
-
-
-def _format_validation_finding(finding: CoverageFinding) -> str:
-    code = _escape_display_text(finding.code)
-    pointer = _escape_display_text(finding.pointer) if finding.pointer else "<document-root>"
-    message = _escape_display_text(finding.message)
-    item = f"{code} at {pointer} — {message}"
-    return _truncate_escaped_text(item, _VALIDATION_DISPLAY_ITEM_CHARS)
-
-
-def _format_validation_error(findings: tuple[CoverageFinding, ...]) -> str:
-    summary = f"Coverage Record is invalid ({len(findings)} findings)"
-    displayed = findings[:_VALIDATION_DISPLAY_FINDINGS]
-    if not displayed:
-        return summary
-    details = "; ".join(_format_validation_finding(finding) for finding in displayed)
-    omitted = len(findings) - len(displayed)
-    suffix = f"; +{omitted} more" if omitted else ""
-    rendered = f"{summary}: {details}{suffix}"
-    assert len(rendered) <= _VALIDATION_MESSAGE_MAX_CHARS
-    return rendered
-
-
-class CoverageRecordValidationError(ValueError):
-    """All stable findings produced while decoding one invalid Coverage Record."""
-
-    def __init__(self, findings: tuple[CoverageFinding, ...]) -> None:
-        self.findings = findings
-        super().__init__(_format_validation_error(findings))
-
-
 @dataclass(frozen=True)
 class CoveragePointIdentity:
     """Lossless most-specific identity for one native measurement point."""
@@ -276,482 +202,6 @@ class CoverageRecord:
     evaluation: Mapping[str, FrozenJson]
 
 
-def _error(code: str, pointer: str, message: str) -> CoverageFinding:
-    return CoverageFinding("error", code, pointer, message)
-
-
-def _is_json_array(value: object) -> bool:
-    try:
-        require_list(value)
-    except BoundaryError:
-        return False
-    return True
-
-
-def _is_json_integer(value: object) -> bool:
-    try:
-        require_int(value)
-    except BoundaryError:
-        return False
-    return True
-
-
-def _is_json_number(value: object) -> bool:
-    try:
-        require_finite_number(value, field="value")
-    except (BoundaryError, OverflowError):
-        # A 401-digit integer is not a finite float: ``math.isfinite`` overflows.
-        return False
-    return True
-
-
-def _matches_json_type(value: object, expected: str) -> bool:
-    matches = {
-        "object": as_dict(value) is not None,
-        "array": _is_json_array(value),
-        "string": as_str(value) is not None,
-        "string_or_null": value is None or as_str(value) is not None,
-        "boolean": isinstance(value, bool),
-        "integer": _is_json_integer(value),
-        "number": _is_json_number(value),
-        "number_or_null": value is None or _is_json_number(value),
-    }
-    if expected not in matches:
-        raise AssertionError(f"unknown JSON type {expected}")
-    return matches[expected]
-
-
-def _missing_field(pointer: str, key: str) -> CoverageFinding:
-    """The finding for a required field a document does not record."""
-    return _error("COV_FIELD_REQUIRED", pointer, f"Required field {key!r} is missing.")
-
-
-def _check_field(
-    document: Mapping[str, object],
-    key: str,
-    expected: str,
-    parent: str,
-    findings: list[CoverageFinding],
-) -> object | None:
-    pointer = f"{parent}/{_pointer_token(key)}"
-    if key not in document:
-        findings.append(_missing_field(pointer, key))
-        return None
-    value = document[key]
-    if not _matches_json_type(value, expected):
-        findings.append(
-            _error("COV_FIELD_TYPE", pointer, f"Field {key!r} must be a JSON {expected}.")
-        )
-        return None
-    return value
-
-
-def _check_array_items(
-    values: Sequence[object], expected: str, pointer: str, findings: list[CoverageFinding]
-) -> list[object]:
-    valid: list[object] = []
-    for index, value in enumerate(values):
-        if _matches_json_type(value, expected):
-            valid.append(value)
-        else:
-            findings.append(
-                _error(
-                    "COV_FIELD_TYPE",
-                    f"{pointer}/{index}",
-                    f"Array item must be a JSON {expected}.",
-                )
-            )
-    return valid
-
-
-def _check_string_fields(
-    document: Mapping[str, object],
-    keys: tuple[str, ...],
-    pointer: str,
-    findings: list[CoverageFinding],
-) -> None:
-    for key in keys:
-        _check_field(document, key, "string", pointer, findings)
-
-
-def _validate_target_shape(target: Mapping[str, object], findings: list[CoverageFinding]) -> None:
-    _check_string_fields(target, ("identity", "selector"), "/target", findings)
-
-
-def _validate_invocation_shape(
-    invocation: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_field(invocation, "id", "integer", "/invocation", findings)
-    started_at = _check_field(invocation, "started_at", "string", "/invocation", findings)
-    if isinstance(started_at, str):
-        try:
-            parse_timestamp(started_at)
-        except ValueError:
-            findings.append(
-                _error(
-                    "COV_TIMESTAMP_INVALID",
-                    "/invocation/started_at",
-                    "Invocation timestamp must be valid ISO-8601/RFC-3339.",
-                )
-            )
-
-
-def _validate_capability_shapes(
-    capabilities: list[object], findings: list[CoverageFinding]
-) -> None:
-    valid = _check_array_items(capabilities, "object", "/collector/capabilities", findings)
-    for index, capability in enumerate(valid):
-        assert isinstance(capability, Mapping)
-        _check_string_fields(
-            capability, ("record_class", "status"), f"/collector/capabilities/{index}", findings
-        )
-
-
-def _validate_collector_shape(
-    collector: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_field(collector, "kind", "string", "/collector", findings)
-    version = _check_field(collector, "version", "object", "/collector", findings)
-    if isinstance(version, Mapping):
-        _check_string_fields(version, ("tag", "commit"), "/collector/version", findings)
-    native_format = _check_field(collector, "native_format", "object", "/collector", findings)
-    if isinstance(native_format, Mapping):
-        _check_string_fields(
-            native_format, ("name", "compatibility"), "/collector/native_format", findings
-        )
-    capabilities = _check_field(collector, "capabilities", "array", "/collector", findings)
-    if isinstance(capabilities, list):
-        _validate_capability_shapes(capabilities, findings)
-
-
-def _validate_window_shape(window: Mapping[str, object], findings: list[CoverageFinding]) -> None:
-    _check_field(window, "mode", "string", "/coverage_window", findings)
-    hooks = _check_field(window, "hook_evidence_artifacts", "array", "/coverage_window", findings)
-    if isinstance(hooks, list):
-        _check_array_items(hooks, "string", "/coverage_window/hook_evidence_artifacts", findings)
-
-
-def _validate_build_shape(build: Mapping[str, object], findings: list[CoverageFinding]) -> None:
-    _check_field(build, "recipe_fingerprint", "string", "/build", findings)
-    instrumentation = _check_field(build, "instrumentation", "array", "/build", findings)
-    _check_field(build, "trace", "boolean", "/build", findings)
-    _check_field(build, "coverage", "boolean", "/build", findings)
-    if isinstance(instrumentation, list):
-        _check_array_items(instrumentation, "string", "/build/instrumentation", findings)
-
-
-def _validate_fingerprints_shape(
-    fingerprints: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_string_fields(
-        fingerprints,
-        (
-            "target_definition",
-            "rtl_sources",
-            "testbench_sources",
-            "test_declarations",
-            "instrumented_build",
-        ),
-        "/fingerprints",
-        findings,
-    )
-
-
-def _validate_source_closure_shape(
-    closure: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    for category in ("rtl", "testbench"):
-        sources = _check_field(closure, category, "array", "/source_closure", findings)
-        if not isinstance(sources, list):
-            continue
-        valid = _check_array_items(sources, "object", f"/source_closure/{category}", findings)
-        for index, source in enumerate(valid):
-            assert isinstance(source, Mapping)
-            _check_string_fields(
-                source, ("path", "sha256"), f"/source_closure/{category}/{index}", findings
-            )
-
-
-def _validate_run_shapes(runs: list[object], findings: list[CoverageFinding]) -> None:
-    valid = _check_array_items(runs, "object", "/tests/runs", findings)
-    for index, run in enumerate(valid):
-        assert isinstance(run, Mapping)
-        pointer = f"/tests/runs/{index}"
-        _check_string_fields(
-            run, ("id", "test", "simulation_verdict", "collection"), pointer, findings
-        )
-        verdict = run.get("simulation_verdict")
-        if isinstance(verdict, str) and verdict not in {
-            "pass",
-            "fail",
-            "elab_error",
-            "timeout",
-            "inconclusive",
-        }:
-            findings.append(
-                _error(
-                    "COV_SIMULATION_VERDICT_INVALID",
-                    f"{pointer}/simulation_verdict",
-                    "Simulation verdict is not a supported normalized outcome.",
-                )
-            )
-        collection = run.get("collection")
-        if isinstance(collection, str) and collection not in {"included", "collector_error"}:
-            findings.append(
-                _error(
-                    "COV_RUN_COLLECTION_STATE_INVALID",
-                    f"{pointer}/collection",
-                    "Run collection state must be included or collector_error.",
-                )
-            )
-        if "raw_artifact" in run:
-            _check_field(run, "raw_artifact", "string", pointer, findings)
-        _validate_run_provenance_shape(run, pointer, findings)
-        _validate_run_identity_shape(run, pointer, findings)
-
-
-def _validate_run_provenance_shape(
-    run: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
-) -> None:
-    if "producer_invocation_id" in run:
-        try:
-            require_positive_int(run["producer_invocation_id"], field="producer_invocation_id")
-        except BoundaryError as exc:
-            findings.append(
-                _error("COV_FIELD_TYPE", f"{pointer}/producer_invocation_id", str(exc))
-            )
-    if "attempt_id" in run:
-        try:
-            require_str_value(run["attempt_id"], field="attempt_id")
-        except BoundaryError as exc:
-            findings.append(_error("COV_FIELD_TYPE", f"{pointer}/attempt_id", str(exc)))
-
-
-#: What every run records about its Test Run (storage v5).
-RUN_IDENTITY_FIELDS = ("test_run", "variant", "seed", "fingerprint")
-
-
-def _validate_run_identity_shape(
-    run: Mapping[str, object], pointer: str, findings: list[CoverageFinding]
-) -> None:
-    """A run records its whole Test Run identity; ``variant`` and ``seed`` may be null."""
-    for field in ("test_run", "fingerprint"):
-        _check_field(run, field, "string", pointer, findings)
-    for field in ("variant", "seed"):
-        if field not in run:
-            findings.append(_missing_field(f"{pointer}/{field}", field))
-
-
-def _validate_tests_shape(tests: Mapping[str, object], findings: list[CoverageFinding]) -> None:
-    declared = _check_field(tests, "declared", "array", "/tests", findings)
-    selected = _check_field(tests, "selected", "array", "/tests", findings)
-    runs = _check_field(tests, "runs", "array", "/tests", findings)
-    if isinstance(declared, list):
-        _check_array_items(declared, "string", "/tests/declared", findings)
-    if isinstance(selected, list):
-        _check_array_items(selected, "string", "/tests/selected", findings)
-    if isinstance(runs, list):
-        _validate_run_shapes(runs, findings)
-
-
-def _validate_artifact_shapes(artifacts: list[object], findings: list[CoverageFinding]) -> None:
-    valid = _check_array_items(artifacts, "object", "/artifacts", findings)
-    for index, artifact in enumerate(valid):
-        assert isinstance(artifact, Mapping)
-        pointer = f"/artifacts/{index}"
-        _check_string_fields(
-            artifact, ("id", "kind", "path", "sha256", "state"), pointer, findings
-        )
-        _check_field(artifact, "bytes", "integer", pointer, findings)
-        if "owner_run" in artifact:
-            _check_field(artifact, "owner_run", "string", pointer, findings)
-
-
-def _validate_unknown_record_shapes(
-    records: list[object], findings: list[CoverageFinding]
-) -> None:
-    valid = _check_array_items(records, "object", "/normalization/unrecognized_records", findings)
-    for index, record in enumerate(valid):
-        assert isinstance(record, Mapping)
-        pointer = f"/normalization/unrecognized_records/{index}"
-        _check_string_fields(record, ("raw_artifact", "native_type", "state"), pointer, findings)
-        _check_field(record, "record_ordinal", "integer", pointer, findings)
-
-
-def _validate_normalization_shape(
-    normalization: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_field(normalization, "status", "string", "/normalization", findings)
-    records = _check_field(
-        normalization, "unrecognized_records", "array", "/normalization", findings
-    )
-    if isinstance(records, list):
-        _validate_unknown_record_shapes(records, findings)
-
-
-def _validate_finding_shapes(records: list[object], findings: list[CoverageFinding]) -> None:
-    valid = _check_array_items(records, "object", "/findings", findings)
-    for index, record in enumerate(valid):
-        assert isinstance(record, Mapping)
-        _check_string_fields(
-            record, ("severity", "code", "pointer", "message"), f"/findings/{index}", findings
-        )
-
-
-def _validate_diagnostic_shapes(
-    records: list[object], pointer: str, findings: list[CoverageFinding]
-) -> None:
-    for index, record in enumerate(records):
-        item_pointer = f"{pointer}/{index}"
-        if isinstance(record, str):
-            continue
-        if not isinstance(record, Mapping):
-            findings.append(
-                _error(
-                    "COV_FIELD_TYPE",
-                    item_pointer,
-                    "Diagnostic must be a code string or JSON object.",
-                )
-            )
-            continue
-        _check_string_fields(record, ("code", "pointer", "message"), item_pointer, findings)
-
-
-def _validate_collection_shape(
-    collection: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_field(collection, "status", "string", "/collection", findings)
-    diagnostics = _check_field(collection, "diagnostics", "array", "/collection", findings)
-    if isinstance(diagnostics, list):
-        _validate_diagnostic_shapes(diagnostics, "/collection/diagnostics", findings)
-
-
-def _validate_suite_shape(suite: Mapping[str, object], findings: list[CoverageFinding]) -> None:
-    _check_field(suite, "status", "string", "/evaluation/suite", findings)
-    if "required" not in suite:
-        return
-    required = _check_field(suite, "required", "array", "/evaluation/suite", findings)
-    if isinstance(required, list):
-        _check_array_items(required, "string", "/evaluation/suite/required", findings)
-
-
-def _validate_metric_row_shapes(rows: list[object], findings: list[CoverageFinding]) -> None:
-    """Each row is an object naming a string metric and verdict; a metric is named once."""
-    seen: set[str] = set()
-    _check_array_items(rows, "object", "/evaluation/metrics", findings)
-    for index, row in enumerate(rows):
-        if not isinstance(row, Mapping):
-            continue
-        pointer = f"/evaluation/metrics/{index}"
-        _check_string_fields(row, ("metric", "verdict"), pointer, findings)
-        metric = row.get("metric")
-        if not isinstance(metric, str):
-            continue
-        if metric in seen:
-            findings.append(
-                _error(
-                    "COV_FIELD_TYPE",
-                    f"{pointer}/metric",
-                    f"Evaluation names metric {metric} more than once.",
-                )
-            )
-        seen.add(metric)
-
-
-def _validate_evaluation_shape(
-    evaluation: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    _check_field(evaluation, "status", "string", "/evaluation", findings)
-    fingerprint = _check_field(
-        evaluation, "criterion_fingerprint", "string_or_null", "/evaluation", findings
-    )
-    if isinstance(fingerprint, str):
-        _check_field(evaluation, "approved_waiver_set_digest", "string", "/evaluation", findings)
-    suite = _check_field(evaluation, "suite", "object", "/evaluation", findings)
-    thresholds = _check_field(evaluation, "thresholds", "object", "/evaluation", findings)
-    metrics = _check_field(evaluation, "metrics", "array", "/evaluation", findings)
-    diagnostics = _check_field(evaluation, "diagnostics", "array", "/evaluation", findings)
-    if isinstance(diagnostics, list):
-        _validate_diagnostic_shapes(diagnostics, "/evaluation/diagnostics", findings)
-    if isinstance(suite, Mapping):
-        _validate_suite_shape(suite, findings)
-    if isinstance(thresholds, Mapping):
-        for metric, threshold in thresholds.items():
-            pointer = f"/evaluation/thresholds/{_pointer_token(metric)}"
-            if metric not in SCORED_METRICS:
-                findings.append(
-                    _error(
-                        "COV_FIELD_TYPE",
-                        pointer,
-                        "Coverage threshold must name a scored V1 metric.",
-                    )
-                )
-            if not _matches_json_type(threshold, "number"):
-                findings.append(
-                    _error(
-                        "COV_FIELD_TYPE",
-                        pointer,
-                        "Coverage threshold must be a finite JSON number.",
-                    )
-                )
-    if isinstance(metrics, list):
-        _validate_metric_row_shapes(metrics, findings)
-
-
-def _validate_provenance_shapes(
-    valid_top: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    if isinstance(invocation := valid_top.get("invocation"), Mapping):
-        _validate_invocation_shape(invocation, findings)
-    if isinstance(target := valid_top.get("target"), Mapping):
-        _validate_target_shape(target, findings)
-    if isinstance(collector := valid_top.get("collector"), Mapping):
-        _validate_collector_shape(collector, findings)
-    if isinstance(build := valid_top.get("build"), Mapping):
-        _validate_build_shape(build, findings)
-    if isinstance(coverage_window := valid_top.get("coverage_window"), Mapping):
-        _validate_window_shape(coverage_window, findings)
-    if isinstance(fingerprints := valid_top.get("fingerprints"), Mapping):
-        _validate_fingerprints_shape(fingerprints, findings)
-    if isinstance(source_closure := valid_top.get("source_closure"), Mapping):
-        _validate_source_closure_shape(source_closure, findings)
-
-
-def _validate_observation_shapes(
-    valid_top: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    if isinstance(tests := valid_top.get("tests"), Mapping):
-        _validate_tests_shape(tests, findings)
-    if isinstance(records := valid_top.get("artifacts"), list):
-        _validate_artifact_shapes(records, findings)
-    if isinstance(normalization := valid_top.get("normalization"), Mapping):
-        _validate_normalization_shape(normalization, findings)
-
-
-def _validate_outcome_shapes(
-    valid_top: Mapping[str, object], findings: list[CoverageFinding]
-) -> None:
-    if isinstance(records := valid_top.get("findings"), list):
-        _validate_finding_shapes(records, findings)
-    if isinstance(collection := valid_top.get("collection"), Mapping):
-        _validate_collection_shape(collection, findings)
-    if isinstance(evaluation := valid_top.get("evaluation"), Mapping):
-        _validate_evaluation_shape(evaluation, findings)
-
-
-def _structural_findings(document: Mapping[str, object]) -> tuple[CoverageFinding, ...]:
-    findings: list[CoverageFinding] = []
-    valid_top: dict[str, object] = {}
-    for key, expected in _TOP_LEVEL_FIELDS:
-        value = _check_field(document, key, expected, "", findings)
-        if value is not None:
-            valid_top[key] = value
-    _validate_provenance_shapes(valid_top, findings)
-    _validate_observation_shapes(valid_top, findings)
-    _validate_outcome_shapes(valid_top, findings)
-    return tuple(findings)
-
-
 def encode_coverage_point_id(identity: object) -> str:
     """Return the ``cp1:`` Coverage Point id that encodes one canonical identity."""
     payload = base64.urlsafe_b64encode(POINT_ID_JSON.encode(identity)).decode("ascii").rstrip("=")
@@ -798,275 +248,6 @@ def decode_coverage_point_id(point_id: object) -> Mapping[str, object] | None:
     return identity if complete else None
 
 
-def _pointer_token(value: object) -> str:
-    return str(value).replace("~", "~0").replace("/", "~1")
-
-
-def _artifact_path_is_unsafe(path: object) -> bool:
-    text = str(path).replace("\\", "/")
-    return (
-        text.startswith("/")
-        or _WINDOWS_DRIVE_RE.match(text) is not None
-        or ".." in text.split("/")
-    )
-
-
-def _duplicate_findings(values: list[object], code: str, pointer: str) -> list[CoverageFinding]:
-    findings: list[CoverageFinding] = []
-    seen: set[object] = set()
-    for index, value in enumerate(values):
-        if value in seen:
-            findings.append(_error(code, f"{pointer}/{index}", f"Duplicate value {value!r}."))
-        seen.add(value)
-    return findings
-
-
-def _duplicate_key_findings(
-    records: list[object], key: str, code: str, pointer: str
-) -> list[CoverageFinding]:
-    findings: list[CoverageFinding] = []
-    seen: set[object] = set()
-    for index, record in enumerate(records):
-        assert isinstance(record, Mapping)
-        value = record[key]
-        if value in seen:
-            findings.append(
-                _error(code, f"{pointer}/{index}/{key}", f"Duplicate {key} {value!r}.")
-            )
-        seen.add(value)
-    return findings
-
-
-def _validate_tests(document: Mapping[str, object]) -> list[CoverageFinding]:
-    tests = document["tests"]
-    assert isinstance(tests, Mapping)
-    declared = tests["declared"]
-    selected = tests["selected"]
-    runs = tests["runs"]
-    assert isinstance(declared, list)
-    assert isinstance(selected, list)
-    assert isinstance(runs, list)
-    findings = _duplicate_findings(declared, "COV_DECLARED_TEST_DUPLICATE", "/tests/declared")
-    findings.extend(
-        _duplicate_findings(selected, "COV_SELECTED_TEST_DUPLICATE", "/tests/selected")
-    )
-    findings.extend(_duplicate_key_findings(runs, "id", "COV_RUN_ID_DUPLICATE", "/tests/runs"))
-    findings.extend(_test_run_identity_findings(runs))
-    return findings
-
-
-def _test_run_of(run: Mapping[str, object]) -> str:
-    """The Test Run a run document records."""
-    return str(run["test_run"])
-
-
-def _test_run_identity_problem(run: Mapping[str, object]) -> str:
-    """Why a run's recorded Test Run identity is invalid; empty when it is valid.
-
-    The recorded name must be exactly the name of the recorded Test, Test
-    Variant and seed, under the Test Run name rules; the fingerprint is a
-    canonical SHA-256 digest.
-    """
-    name, test, variant, seed = run["test_run"], run["test"], run["variant"], run["seed"]
-    try:
-        require_sha256_digest(run["fingerprint"], field="fingerprint")
-        recorded = build_test_run(
-            require_str_value(test, field="test"),
-            variant=None if variant is None else require_str_value(variant, field="variant"),
-            seed=None if seed is None else require_int(seed, field="seed"),
-        )
-    except (BoundaryError, ValueError) as exc:
-        return str(exc)
-    if recorded.name != name:
-        return (
-            f"Test Run {name!r} is not the Test Run of Test {test!r}, Test Variant "
-            f"{variant!r} and seed {seed!r}."
-        )
-    return ""
-
-
-def _test_run_identity_findings(runs: list[object]) -> list[CoverageFinding]:
-    """Refuse two runs of one Test Run, and a run whose recorded identity is invalid."""
-    findings: list[CoverageFinding] = []
-    seen: set[str] = set()
-    for index, run in enumerate(runs):
-        assert isinstance(run, Mapping)
-        name = _test_run_of(run)
-        pointer = f"/tests/runs/{index}/test_run"
-        if name in seen:
-            findings.append(
-                _error("COV_TEST_RUN_DUPLICATE", pointer, f"Duplicate Test Run {name!r}.")
-            )
-        seen.add(name)
-        problem = _test_run_identity_problem(run)
-        if problem:
-            findings.append(_error("COV_TEST_RUN_TEST_MISMATCH", pointer, problem))
-    return findings
-
-
-def _validate_artifacts(document: Mapping[str, object]) -> list[CoverageFinding]:
-    artifacts = document["artifacts"]
-    assert isinstance(artifacts, list)
-    findings = _duplicate_key_findings(artifacts, "id", "COV_ARTIFACT_ID_DUPLICATE", "/artifacts")
-    findings.extend(
-        _error(
-            "COV_ARTIFACT_PATH_UNSAFE",
-            f"/artifacts/{index}/path",
-            "Artifact path must be report-root-relative and cannot escape the report.",
-        )
-        for index, artifact in enumerate(artifacts)
-        if _artifact_path_is_unsafe(artifact["path"])
-    )
-    return findings
-
-
-def _validate_capabilities(document: Mapping[str, object]) -> list[CoverageFinding]:
-    collector = document["collector"]
-    assert isinstance(collector, Mapping)
-    capabilities = collector["capabilities"]
-    findings = _duplicate_key_findings(
-        capabilities, "record_class", "COV_CAPABILITY_DUPLICATE", "/collector/capabilities"
-    )
-    for index, capability in enumerate(capabilities):
-        if capability["status"] not in {"reported", "absent", "unsupported"}:
-            findings.append(
-                _error(
-                    "COV_CAPABILITY_STATUS_INVALID",
-                    f"/collector/capabilities/{index}/status",
-                    "Capability status must be reported, absent, or unsupported.",
-                )
-            )
-    return findings
-
-
-def _validate_collection(document: Mapping[str, object]) -> list[CoverageFinding]:
-    collection = document["collection"]
-    assert isinstance(collection, Mapping)
-    if collection["status"] in _COLLECTION_STATUSES:
-        return []
-    return [
-        _error(
-            "COV_COLLECTION_STATUS_INVALID",
-            "/collection/status",
-            "Collection status is not a supported Coverage Record state.",
-        )
-    ]
-
-
-#: A stored pass/fail verdict the load cannot trust or re-score.
-EVALUATION_MISMATCH = _error(
-    "COV_EVALUATION_MISMATCH",
-    "/evaluation",
-    "Stored evaluation does not match the exact deterministic derivation.",
-)
-
-
-def _validate_evaluation(document: Mapping[str, object]) -> list[CoverageFinding]:
-    """Check what the store's re-scoring of a stored pass/fail verdict relies on.
-
-    The verdict itself is recomputed by the store from the points, so this only
-    refuses a verdict that could not have been written: an unknown status, an
-    incomplete collection, a suite that did not match, non-empty diagnostics, or a
-    missing ``required`` list.
-    """
-    evaluation = document["evaluation"]
-    collection = document["collection"]
-    assert isinstance(evaluation, Mapping)
-    assert isinstance(collection, Mapping)
-    status = evaluation["status"]
-    if status not in {"pass", "fail", "blocked", "not_requested"}:
-        return [
-            _error(
-                "COV_EVALUATION_STATUS_INVALID",
-                "/evaluation/status",
-                "Evaluation status is not a V1 verdict.",
-            )
-        ]
-    if status not in {"pass", "fail"}:
-        return []
-    findings: list[CoverageFinding] = []
-    if collection["status"] != "complete":
-        findings.append(
-            _error(
-                "COV_INCOMPLETE_EVALUATED",
-                "/evaluation/status",
-                "Pass or fail requires complete compatible collection evidence.",
-            )
-        )
-    suite = evaluation["suite"]
-    assert isinstance(suite, Mapping)
-    if suite["status"] != "match" or evaluation["diagnostics"]:
-        findings.append(EVALUATION_MISMATCH)
-    elif "required" not in suite:
-        findings.append(_missing_field("/evaluation/suite/required", "required"))
-    return findings
-
-
-def _sections_are_structurally_valid(
-    structural_findings: tuple[CoverageFinding, ...], *pointers: str
-) -> bool:
-    return not any(
-        finding.pointer == pointer or finding.pointer.startswith(f"{pointer}/")
-        for finding in structural_findings
-        for pointer in pointers
-    )
-
-
-def _identity_semantic_findings(
-    document: Mapping[str, object],
-    expected_target: DurableTargetIdentity,
-    structural_findings: tuple[CoverageFinding, ...],
-) -> list[CoverageFinding]:
-    if not _sections_are_structurally_valid(structural_findings, "/target"):
-        return []
-    target = document["target"]
-    assert isinstance(target, Mapping)
-    if target["identity"] == expected_target:
-        return []
-    return [
-        _error(
-            "COV_TARGET_MISMATCH",
-            "/target/identity",
-            "Coverage Record belongs to a different Target.",
-        )
-    ]
-
-
-def _observation_semantic_findings(
-    document: Mapping[str, object], structural_findings: tuple[CoverageFinding, ...]
-) -> list[CoverageFinding]:
-    findings: list[CoverageFinding] = []
-    if _sections_are_structurally_valid(structural_findings, "/tests"):
-        findings.extend(_validate_tests(document))
-    if _sections_are_structurally_valid(structural_findings, "/artifacts"):
-        findings.extend(_validate_artifacts(document))
-    if _sections_are_structurally_valid(structural_findings, "/collector"):
-        findings.extend(_validate_capabilities(document))
-    return findings
-
-
-def _outcome_semantic_findings(
-    document: Mapping[str, object], structural_findings: tuple[CoverageFinding, ...]
-) -> list[CoverageFinding]:
-    findings: list[CoverageFinding] = []
-    if _sections_are_structurally_valid(structural_findings, "/collection"):
-        findings.extend(_validate_collection(document))
-    if _sections_are_structurally_valid(structural_findings, "/evaluation", "/collection"):
-        findings.extend(_validate_evaluation(document))
-    return findings
-
-
-def _semantic_findings(
-    document: Mapping[str, object],
-    expected_target: DurableTargetIdentity,
-    structural_findings: tuple[CoverageFinding, ...],
-) -> tuple[CoverageFinding, ...]:
-    findings = _identity_semantic_findings(document, expected_target, structural_findings)
-    findings.extend(_observation_semantic_findings(document, structural_findings))
-    findings.extend(_outcome_semantic_findings(document, structural_findings))
-    return tuple(findings)
-
-
 def _decode_capability(document: Mapping[str, object]) -> CoverageCapability:
     attributes = {
         key: value for key, value in document.items() if key not in {"record_class", "status"}
@@ -1110,8 +291,7 @@ class _RunIdentity(TypedDict):
 def _decode_run_identity(document: Mapping[str, object]) -> _RunIdentity:
     """A run's Test Run name, Test Variant, seed and fingerprint, exactly as recorded.
 
-    The Coverage Record validator has already checked the recorded identity; nothing
-    is coerced here.
+    Nothing is coerced here: a member of the wrong type raises.
     """
     variant, seed = document["variant"], document["seed"]
     return {
@@ -1148,13 +328,14 @@ def _decode_finding(document: Mapping[str, object]) -> CoverageFinding:
 
 
 def _decode_collector(document: Mapping[str, object]) -> CoverageCollector:
-    capabilities = document["capabilities"]
-    assert isinstance(capabilities, list)
+    capabilities = require_list(document["capabilities"], field="capabilities")
     return CoverageCollector(
         kind=str(document["kind"]),
         version=freeze_coverage_mapping(document["version"]),
         native_format=freeze_coverage_mapping(document["native_format"]),
-        capabilities=tuple(_decode_capability(item) for item in capabilities),
+        capabilities=tuple(
+            _decode_capability(require_dict(item, field="capability")) for item in capabilities
+        ),
     )
 
 
@@ -1165,59 +346,78 @@ def _decode_invocation(document: Mapping[str, object]) -> Mapping[str, FrozenJso
     return freeze_coverage_mapping(invocation)
 
 
-def _decode_valid_coverage_record(document: Mapping[str, object]) -> CoverageRecord:
-    invocation = document["invocation"]
-    target = document["target"]
-    collector = document["collector"]
-    tests = document["tests"]
-    assert isinstance(invocation, Mapping)
-    assert isinstance(target, Mapping)
-    assert isinstance(collector, Mapping)
-    assert isinstance(tests, Mapping)
-    runs = tests["runs"]
-    artifacts = document["artifacts"]
-    findings = document["findings"]
-    collection = document["collection"]
-    assert isinstance(runs, list)
-    assert isinstance(artifacts, list)
-    assert isinstance(findings, list)
-    assert isinstance(collection, Mapping)
-    # Points live in coverage.sqlite; rollups are derived from SQLite by coverage_sqlite.
-    return CoverageRecord(
-        coverage_record_id=str(document["coverage_record_id"]),
-        invocation=_decode_invocation(invocation),
-        target=CoverageTarget(identity=str(target["identity"]), selector=str(target["selector"])),
-        collector=_decode_collector(collector),
-        build=freeze_coverage_mapping(document["build"]),
-        coverage_window=freeze_coverage_mapping(document["coverage_window"]),
-        fingerprints=freeze_coverage_mapping(document["fingerprints"]),
-        source_closure=freeze_coverage_mapping(document["source_closure"]),
-        declared_tests=tuple(str(item) for item in tests["declared"]),
-        selected_tests=tuple(str(item) for item in tests["selected"]),
-        runs=tuple(_decode_run(item) for item in runs),
-        artifacts=tuple(_decode_artifact(item) for item in artifacts),
-        normalization=freeze_coverage_mapping(document["normalization"]),
-        points=(),
-        rollups=(),
-        collection=freeze_coverage_mapping(collection),
-        findings=tuple(_decode_finding(item) for item in findings),
-        evaluation=freeze_coverage_mapping(document["evaluation"]),
+def _decode_rollup(document: Mapping[str, object]) -> CoverageRollup:
+    percent = document["percent"]
+    return CoverageRollup(
+        metric=str(document["metric"]),
+        semantics=str(document["semantics"]),
+        total_points=require_int(document["total_points"], field="total_points"),
+        eligible_points=require_int(document["eligible_points"], field="eligible_points"),
+        covered_points=require_int(document["covered_points"], field="covered_points"),
+        waived_points=require_int(document["waived_points"], field="waived_points"),
+        percent=None if percent is None else require_finite_number(percent, field="percent"),
     )
 
 
-def decode_manifest(
-    manifest: Mapping[str, object], expected_target: DurableTargetIdentity
-) -> CoverageRecord:
-    """Validate a manifest once, then decode it to a Coverage Record without points.
+def _members(document: Mapping[str, object], key: str, *members: str) -> dict[str, object]:
+    """The object at *key*, with every member that later readers index present."""
+    section: dict[str, object] = require_dict(document.get(key), field=key)
+    for member in members:
+        if member not in section:
+            raise BoundaryError(f"{key}.{member} is missing")
+    return section
 
-    Stored rollups are ignored: points live in ``coverage.sqlite`` and rollups are
-    derived from the SQLite store.
+
+def decode_manifest(manifest: Mapping[str, object]) -> CoverageRecord:
+    """Decode a manifest the same Booley wrote into a Coverage Record without points.
+
+    This is a structured parse, not a re-proof: the members that later readers index must be
+    present and have their container type, and the stored rollups and evaluation are
+    taken as written. A missing or mistyped member raises ``ValueError`` (``BoundaryError``),
+    ``KeyError`` or ``TypeError``; the caller words the refusal.
     """
-    structural_findings = _structural_findings(manifest)
-    semantic_findings = _semantic_findings(manifest, expected_target, structural_findings)
-    if all_findings := structural_findings + semantic_findings:
-        raise CoverageRecordValidationError(all_findings)
-    return _decode_valid_coverage_record(manifest)
+    invocation = _members(manifest, "invocation", "id", "started_at")
+    target = _members(manifest, "target", "identity", "selector")
+    collector = _members(manifest, "collector", "capabilities")
+    tests = _members(manifest, "tests", "declared", "selected", "runs")
+    collection = _members(manifest, "collection", "status", "diagnostics")
+    evaluation = _members(manifest, "evaluation", "status", "diagnostics", "metrics", "thresholds")
+    _members(manifest, "normalization", "status")
+    _members(manifest, "source_closure", "rtl", "testbench")
+    runs = require_list(tests["runs"], field="tests.runs")
+    return CoverageRecord(
+        coverage_record_id=str(manifest["coverage_record_id"]),
+        invocation=_decode_invocation(invocation),
+        target=CoverageTarget(identity=str(target["identity"]), selector=str(target["selector"])),
+        collector=_decode_collector(collector),
+        build=freeze_coverage_mapping(manifest["build"]),
+        coverage_window=freeze_coverage_mapping(manifest["coverage_window"]),
+        fingerprints=freeze_coverage_mapping(manifest["fingerprints"]),
+        source_closure=freeze_coverage_mapping(manifest["source_closure"]),
+        declared_tests=tuple(
+            str(item) for item in require_list(tests["declared"], field="tests.declared")
+        ),
+        selected_tests=tuple(
+            str(item) for item in require_list(tests["selected"], field="tests.selected")
+        ),
+        runs=tuple(_decode_run(require_dict(item, field="run")) for item in runs),
+        artifacts=tuple(
+            _decode_artifact(require_dict(item, field="artifact"))
+            for item in require_list(manifest.get("artifacts"), field="artifacts")
+        ),
+        normalization=freeze_coverage_mapping(manifest["normalization"]),
+        points=(),
+        rollups=tuple(
+            _decode_rollup(require_dict(item, field="rollup"))
+            for item in require_list(manifest.get("rollups"), field="rollups")
+        ),
+        collection=freeze_coverage_mapping(collection),
+        findings=tuple(
+            _decode_finding(require_dict(item, field="finding"))
+            for item in require_list(manifest.get("findings"), field="findings")
+        ),
+        evaluation=freeze_coverage_mapping(evaluation),
+    )
 
 
 def _encode_capability(capability: CoverageCapability) -> dict[str, object]:
