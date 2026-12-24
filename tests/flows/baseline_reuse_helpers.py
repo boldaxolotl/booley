@@ -66,10 +66,31 @@ def baseline_payload_from_report(report: Mapping[str, Any], *, flow: str) -> dic
     return {"schema_version": SCHEMA_VERSION, "flow": flow, **baseline}
 
 
-def unmarked_payload(payload: dict[str, Any]) -> dict[str, Any]:
-    """*payload* as stored before Synth Waivers judged every run: without the marker."""
-    payload["conditions"].pop("synth_waivers_judged", None)
-    return payload
+_COUNT_CONDITIONS = (
+    "has_critical",
+    "latches",
+    "unexpected_latches",
+    "comb_loops",
+    "unexpected_comb_loops",
+    "multi_driven",
+    "process_count",
+    "io_bound_critical",
+    "warning_summary",
+)
+#: ``conditions`` entries of payloads that cannot be judged again, by fallback reason.
+UNJUDGEABLE: dict[str, dict[str, Any]] = {
+    "counts_only": {},
+    "judged_counts_only": {"judged_by_an_older_booley": True},
+    "no_waivers": {"structural_findings": []},
+    "malformed_findings": {"structural_findings": [{"kind": "latch"}], "synth_waivers": []},
+    "malformed_waivers": {"structural_findings": [], "synth_waivers": [{"module": "icg"}]},
+}
+
+
+def unjudgeable_payload(payload: dict[str, Any], reason: str) -> dict[str, Any]:
+    """*payload* with only its structural counts, plus what *reason* stores instead of a judgement."""
+    counts = {k: v for k, v in payload["conditions"].items() if k in _COUNT_CONDITIONS}
+    return {**payload, "conditions": {**counts, **UNJUDGEABLE[reason]}}
 
 
 def write_stored_baseline_run(
@@ -188,6 +209,8 @@ def seed_fallback_case(
             toolchain=other,
         )
     elif reason != "stealth_mode":
+        if reason in UNJUDGEABLE:
+            payload = unjudgeable_payload(dict(payload), reason)
         stored = write_stored_baseline_run(
             project,
             commit,

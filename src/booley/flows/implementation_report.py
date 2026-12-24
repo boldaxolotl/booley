@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
@@ -26,6 +27,7 @@ from booley.core.boundary import (
 )
 from booley.core.timefmt import utc_now_rfc3339
 from booley.evidence.timing import CLOCK_TIMING_FIELDS
+from booley.flows.synth_waivers import STORED_JUDGEMENT_KEYS
 
 if TYPE_CHECKING:
     from booley.flows.implementation_comparison import TargetPairPlan
@@ -41,30 +43,9 @@ _COMPLETED_GRADES: frozenset[str] = frozenset({"pass", "warn", "fail"})
 _WARNING_DISPOSITIONS: frozenset[str] = frozenset(
     {"benign", "advisory", "structural", "informational"}
 )
-#: The ``conditions`` key a payload carries when Synth Waivers judged its run.
-SYNTH_WAIVERS_JUDGED = "synth_waivers_judged"
 
 
-#: Warning categories whose structures Synth Waivers decide from the structure check.
-_WAIVER_WARNING_CATEGORIES = frozenset({"combinational_loop", "multi_driver"})
-
-
-def counts_reproduce_verdict(payload: Mapping[str, Any]) -> bool:
-    """Whether a validated baseline *payload*'s counts give a fresh run's verdict.
-
-    A payload Synth Waivers judged keeps only counts, without the waivers and
-    findings. An unmarked one, stored before every run was judged, matches a
-    fresh run only when it records no latch, no loop and no loop or
-    multi-driven warning: the waivers then have nothing to decide. An FPGA
-    payload records no warnings; its validation leaves ``warning_summary``
-    unchecked, so only a synth payload's summary is read.
-    """
-    conditions = payload["conditions"]
-    if SYNTH_WAIVERS_JUDGED in conditions or conditions["latches"] or conditions["comb_loops"]:
-        return False
-    if payload["flow"] != "synth":
-        return True
-    return not _WAIVER_WARNING_CATEGORIES & conditions["warning_summary"]["by_category"].keys()
+_OMITTED_RE = re.compile(r"\[\.\.\. \d+ character\(s\) omitted \.\.\.\]\n")
 
 
 def _json_copy(value: Any) -> Any:
@@ -77,6 +58,9 @@ def _bounded_diagnostic(value: str | None) -> str | None:
         return None
     if len(value) <= _DIAGNOSTIC_LIMIT:
         return value
+    marker = _OMITTED_RE.match(value)
+    if marker and len(value) - marker.end() == _DIAGNOSTIC_LIMIT:
+        return value  # a stored baseline's excerpt, already bounded
     omitted = len(value) - _DIAGNOSTIC_LIMIT
     return f"[... {omitted} character(s) omitted ...]\n{value[-_DIAGNOSTIC_LIMIT:]}"
 
@@ -230,9 +214,11 @@ class ImplementationReport:
     def mcp_entry(self) -> dict[str, Any]:
         """Return the bounded-by-construction target projection for MCP."""
         entry = self.canonical
-        entry["recipe"].pop("snapshot", None)
         entry["status"].pop("diagnostic_excerpt", None)
-        _remove_baseline_recipe_snapshot(entry)
+        _remove_unbounded_evidence(entry)
+        comparison = entry.get("comparison")
+        if isinstance(comparison, dict) and isinstance(comparison.get("baseline"), dict):
+            _remove_unbounded_evidence(comparison["baseline"])
         return entry
 
 
@@ -244,16 +230,11 @@ class ImplementationAggregate:
     exit_code: int
 
 
-def _remove_baseline_recipe_snapshot(entry: dict[str, Any]) -> None:
-    comparison = entry.get("comparison")
-    if not isinstance(comparison, dict):
-        return
-    baseline = comparison.get("baseline")
-    if not isinstance(baseline, dict):
-        return
-    recipe = baseline.get("recipe")
-    if isinstance(recipe, dict):
-        recipe.pop("snapshot", None)
+def _remove_unbounded_evidence(run: dict[str, Any]) -> None:
+    """Drop what grows with the design from one run's MCP projection."""
+    run["recipe"].pop("snapshot", None)
+    for key in STORED_JUDGEMENT_KEYS:
+        run["conditions"].pop(key, None)
 
 
 def _run_grade(run: ImplementationRun) -> Grade:
@@ -462,9 +443,7 @@ def _validate_baseline_status(raw: Any) -> dict[str, Any]:
     if require_str_value(st.get("grade"), field="status.grade") not in _COMPLETED_GRADES:
         raise BoundaryError(f"invalid status.grade: {st.get('grade')!r}")
     require_bool_value(st.get("passed"), field="status.passed")
-    _require_eq(
-        require_int(st.get("tool_returncode"), field="tool_returncode"), 0, "tool_returncode"
-    )
+    require_int(st.get("tool_returncode"), field="tool_returncode")
     _require_eq(require_bool_value(st.get("timed_out"), field="timed_out"), False, "timed_out")
     _require_eq(st.get("infra_error"), None, "infra_error")
     require_finite_number(st.get("elapsed_s"), field="status.elapsed_s")
@@ -535,7 +514,11 @@ _STRUCTURAL_KEYS = (
 def _validate_synth_baseline(
     status: Mapping[str, Any], metrics: Mapping[str, Any], conditions: Mapping[str, Any]
 ) -> None:
-    _require_eq(status.get("termination"), "completed", "status.termination")
+    # A clean synthesis that fails its structure verdict ends as a design failure with exit 1.
+    failed = require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
+    ended = (status.get("termination"), status["tool_returncode"])
+    if ended != ("completed", 0) and not (failed and ended == ("design_failure", 1)):
+        raise BoundaryError(f"synthesis did not complete: {ended!r}")
     _require_true_keys(status["completion"], ("yosys", "structural_checks", "ppa"), "completion")
     timing = require_bool_value(status["completion"].get("timing"), field="completion.timing")
     mode = require_str_value(metrics.get("synth_mode"), field="synth_mode", allow_empty=True)
@@ -554,7 +537,6 @@ def _validate_synth_baseline(
     for key in ("area_source", "cell_count_source"):
         if key in metrics:
             require_str_value(metrics[key], field=f"metrics.{key}", allow_empty=True)
-    require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
     _require_non_neg_ints(conditions, (*_STRUCTURAL_KEYS, "process_count"), "conditions")
     _validate_warning_summary(conditions.get("warning_summary"))
 
@@ -565,6 +547,7 @@ def _validate_fpga_baseline(
     conditions: Mapping[str, Any],
     cache_raw: Any,
 ) -> None:
+    _require_eq(status["tool_returncode"], 0, "tool_returncode")
     _require_true_keys(status["completion"], ("route", "primary_metrics", "timing"), "completion")
     _require_non_neg_ints(metrics, ("lut_count", "ff_count"), "metrics")
     _optional_finite(metrics.get("bram_count"), "metrics.bram_count")
@@ -607,9 +590,6 @@ def validate_implementation_baseline(
         require_dict(prov["producer"], field="provenance.producer")
     for key in ("invocation_run_id", "consumer_run_id"):
         require_opt_str(prov, key, field=f"provenance.{key}")
-    if SYNTH_WAIVERS_JUDGED in conditions:
-        field = f"conditions.{SYNTH_WAIVERS_JUDGED}"
-        _require_eq(require_bool_value(conditions[SYNTH_WAIVERS_JUDGED], field=field), True, field)
     if flow == "synth":
         _validate_synth_baseline(status, metrics, conditions)
     else:

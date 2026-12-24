@@ -8,12 +8,14 @@ module. A finding whose module Booley could not trace is never waived.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable, Sequence
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import asdict, dataclass, fields
 from enum import StrEnum
 from pathlib import Path
+from typing import Any
 
 from booley.config import synth_waivers
+from booley.core.boundary import BoundaryError, require_dict, require_list, require_str_value
 from booley.flows.flow_config import flow_section
 
 
@@ -75,6 +77,67 @@ def match_synth_waivers(
             used.add((waiver.module, waiver.kind.value))
     unused = tuple(w for w in waivers if (w.module, w.kind.value) not in used)
     return SynthWaiverMatch(tuple(waived), tuple(unwaived), unused)
+
+
+#: The ``conditions`` keys that let a stored baseline be judged again.
+STRUCTURAL_FINDINGS_KEY = "structural_findings"
+STORED_JUDGEMENT_KEYS = (STRUCTURAL_FINDINGS_KEY, synth_waivers.SYNTH_WAIVERS_KEY)
+
+
+def stored_judgement(
+    waivers: Sequence[synth_waivers.SynthWaiver] | None,
+    findings: Sequence[StructuralFinding] | None,
+) -> dict[str, Any]:
+    """The ``conditions`` entries :func:`read_stored_judgement` reads; empty unless both exist."""
+    if waivers is None or findings is None:
+        return {}
+    return {
+        STRUCTURAL_FINDINGS_KEY: [
+            {**asdict(finding), "instances": [list(origin) for origin in finding.instances]}
+            for finding in findings
+        ],
+        synth_waivers.SYNTH_WAIVERS_KEY: [asdict(waiver) for waiver in waivers],
+    }
+
+
+def read_stored_judgement(
+    conditions: Mapping[str, Any],
+) -> tuple[tuple[synth_waivers.SynthWaiver, ...], tuple[StructuralFinding, ...]]:
+    """The Synth Waivers and findings a stored baseline recorded; ``ValueError`` if absent or malformed."""
+    findings = require_list(
+        conditions.get(STRUCTURAL_FINDINGS_KEY), field=f"conditions.{STRUCTURAL_FINDINGS_KEY}"
+    )
+    # An absent list must not read as "waives nothing".
+    require_list(
+        conditions.get(synth_waivers.SYNTH_WAIVERS_KEY),
+        field=f"conditions.{synth_waivers.SYNTH_WAIVERS_KEY}",
+    )
+    return (
+        synth_waivers.parse_synth_waivers(conditions),
+        tuple(_stored_finding(raw) for raw in findings),
+    )
+
+
+def _stored_finding(raw: object) -> StructuralFinding:
+    entry = require_dict(raw, field="structural finding")
+    if set(entry) != {item.name for item in fields(StructuralFinding)}:
+        raise BoundaryError(f"structural finding has unexpected fields: {sorted(entry)}")
+    origins: list[tuple[str | None, str | None]] = []
+    for origin in require_list(entry["instances"], field="instances"):
+        path, module = require_list(origin, field="instances[]")
+        origins.append((_stored_name(path), _stored_name(module)))
+    return StructuralFinding(
+        StructuralFindingKind(require_str_value(entry["kind"], field="kind")),
+        _stored_name(entry["module"]),
+        _stored_name(entry["instance"]),
+        _stored_name(entry["signal"]),
+        tuple(origins),
+    )
+
+
+def _stored_name(value: object) -> str | None:
+    """A stored name; ``""`` is the top module's instance path."""
+    return None if value is None else require_str_value(value, field="name", allow_empty=True)
 
 
 def report_rows(

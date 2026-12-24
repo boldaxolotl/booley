@@ -4,11 +4,10 @@ Follows ADR 0092's trust model: a stored ``COMPLETED`` full Measurement Run for
 the baseline commit's ``MeasurementKey`` is eligible when ``--no-cache`` is off,
 no CLI Flow override is set, the ``ToolchainFingerprint`` matches, and every
 requested Target has a valid, non-errored implementation baseline payload matching
-the current Flow checks (including ``synth``'s resolved Liberty library). A payload
-whose counts cannot give a fresh run's verdict is not eligible: one Synth Waivers
-judged, or an older one that records a latch, a loop, or a loop or multi-driven
-warning. That baseline runs fresh under its own commit's waivers. Any mismatch, missing
-entry, or unreadable store falls back cleanly to a fresh baseline commit export.
+the current Flow checks (including ``synth``'s resolved Liberty library). A reused
+payload is judged again from its stored structural findings and Synth Waivers; one
+that lacks them, or whose stored lists are malformed, is not eligible. Any mismatch,
+missing entry, or unreadable store falls back cleanly to a fresh baseline commit export.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from booley.runtime.pinned_history import FileCommitError
 
 from .baseline_worktree import BaselineWorktreeError, git_short_sha, resolve_baseline_commit
 from .implementation_comparison import TargetPairPlan
-from .implementation_report import counts_reproduce_verdict, validate_implementation_baseline
+from .implementation_report import validate_implementation_baseline
 from .request import FlowRequest
 
 logger = logging.getLogger(__name__)
@@ -130,13 +129,13 @@ def _reconstruct_all_targets(
     metrics_by_candidate: dict[str, MetricsT] = {}
     for plan in pairs:
         payload = _stored_baseline_payload(document, plan.baseline.identity, flow)
-        if (
-            payload is None
-            or not counts_reproduce_verdict(payload)
-            or not payload_matches(payload, plan)
-        ):
+        if payload is None or not payload_matches(payload, plan):
             return None
-        metrics = reconstruct_metrics(payload)
+        try:
+            metrics = reconstruct_metrics(payload)
+        except ValueError:
+            logger.debug("stored baseline cannot be judged again", exc_info=True)
+            return None
         if metrics is None:
             return None
         metrics_by_candidate[plan.candidate.selector] = metrics

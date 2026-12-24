@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from booley.config.synth_waivers import SynthWaiver, SynthWaiverKind
 from booley.evidence.timing import ClockTiming, make_clock_timing
 from booley.flows import implementation_report as impl_report
 from booley.flows.fpga import implementation_report as fpga_impl_report
@@ -32,6 +34,7 @@ from booley.flows.synth.flow import SynthMetrics
 from booley.flows.synth.implementation_report import build_synth_implementation_report
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.warnings import WarningGroup, WarningSummary
+from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
 
 
@@ -454,6 +457,8 @@ def _sample_synth_metrics(mode: SynthMode, *, wns_ns: float | None = 0.25) -> Sy
         recipe_fingerprint="sha256:" + "1" * 64,
         recipe_snapshot={"target": "asic", "mode": mode.value},
         run_evidence={"run_id": "prod-synth-1", "source_revision": "deadbeef"},
+        structural_findings=(),
+        synth_waivers=(),
         log_path="reports/synth/1/artifacts/asic/run.log",
         dirs={"build": "build/asic"},
     )
@@ -482,23 +487,44 @@ def _sample_fpga_metrics(*, wns_ns: float = 0.4, cached: bool = True) -> FpgaMet
         recipe_snapshot={"target": "board", "part": "xc7a35t"},
         run_evidence={"run_id": "prod-fpga-1", "source_revision": "cafebabe"},
         cache_consumer_run_id="cons-fpga-1" if cached else "",
+        structural_findings=(),
+        synth_waivers=(),
         log_path="reports/fpga/1/artifacts/board/run.log",
         dirs={"impl": "build/board/impl"},
     )
 
 
+_UNWAIVED: dict[str, Any] = {
+    "returncode": 1,
+    "termination": "design_failure",
+    "failure_output": "x" * 5_000,
+    "structural_findings": (
+        StructuralFinding(StructuralFindingKind.LATCH, "icg", signal="en_l"),
+        StructuralFinding(StructuralFindingKind.LATCH, None),
+        StructuralFinding(
+            StructuralFindingKind.COMB_LOOP, "dut", "", instances=(("u_a", "inv"), (None, None))
+        ),
+    ),
+    "synth_waivers": (
+        SynthWaiver("icg", SynthWaiverKind.LATCH, "clock gate"),
+        SynthWaiver("spare", SynthWaiverKind.LATCH, "unused"),
+    ),
+}
+
+
 @pytest.mark.parametrize(
-    ("mode", "wns_ns", "fatal_timing"),
+    ("mode", "wns_ns", "fatal_timing", "changes"),
     [
-        pytest.param(SynthMode.PHYSICAL, 0.25, False, id="physical-pass"),
-        pytest.param(SynthMode.LOGICAL, None, False, id="logical-pass"),
-        pytest.param(SynthMode.PHYSICAL, -0.25, True, id="physical-fatal-timing"),
+        pytest.param(SynthMode.PHYSICAL, 0.25, False, {}, id="physical-pass"),
+        pytest.param(SynthMode.LOGICAL, None, False, {}, id="logical-pass"),
+        pytest.param(SynthMode.PHYSICAL, -0.25, True, {}, id="physical-fatal-timing"),
+        pytest.param(SynthMode.PHYSICAL, -0.25, True, _UNWAIVED, id="unwaived-long-excerpt"),
     ],
 )
 def test_synth_baseline_payload_round_trips_metrics_and_reports(
-    mode: SynthMode, wns_ns: float | None, fatal_timing: bool
+    mode: SynthMode, wns_ns: float | None, fatal_timing: bool, changes: dict[str, Any]
 ) -> None:
-    metrics = _sample_synth_metrics(mode, wns_ns=wns_ns)
+    metrics = replace(_sample_synth_metrics(mode, wns_ns=wns_ns), **changes)
     payload = synth_impl_report.synth_baseline_payload(
         metrics, fatal_timing=fatal_timing, invocation_run_id="run-base"
     )
@@ -508,7 +534,7 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     assert "artifacts" not in raw and "comparison" not in raw
     assert restored.qor_detail() == metrics.qor_detail()
     assert restored.structural_detail() == metrics.structural_detail()
-    assert restored.warning_summary == metrics.warning_summary
+    assert restored.synth_waiver_match == metrics.synth_waiver_match
     assert restored.synth_mode is metrics.synth_mode
     assert restored.peak_rss_mb == metrics.peak_rss_mb
     assert restored.recipe_fingerprint == metrics.recipe_fingerprint
@@ -517,9 +543,7 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
 
     ctx = _context(requested_baseline_ref="main~1", resolved_baseline_ref="a" * 40)
     current = _sample_synth_metrics(mode, wns_ns=0.5 if mode is SynthMode.PHYSICAL else None)
-    fresh_baseline = _sample_synth_metrics(mode, wns_ns=wns_ns)
-    fresh_baseline.log_path = ""
-    fresh_baseline.dirs = {}
+    fresh_baseline = replace(metrics, log_path="", dirs={})
     assert (
         build_synth_implementation_report(
             ctx, current, restored, fatal_timing=fatal_timing
@@ -530,48 +554,38 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     )
 
 
-def _declared_latches_payload(variant: str) -> dict[str, Any]:
-    # Written by synth_baseline_payload before every run was judged: 8 latches against 8
-    # declared, unmarked. Its `expected_*` keys are the legacy shape a reused payload may hold.
-    fixture = Path(__file__).parent / "fixtures/synth_flag_off_declared_latches_payload.json"
-    raw = json.loads(fixture.read_text(encoding="utf-8"))
-    conditions = raw["conditions"]
-    if variant != "declared-latches":
-        conditions["latches"] = conditions["unexpected_latches"] = 0
-    if variant == "judged":
-        conditions["synth_waivers_judged"] = True
-    if variant == "loop-count":
-        conditions["comb_loops"] = 1
-    if variant in {"loop-warning", "multi-driver-warning"}:
-        category = "combinational_loop" if variant == "loop-warning" else "multi_driver"
-        conditions["warning_summary"]["by_category"][category] = 1
-    return raw
-
-
-@pytest.mark.parametrize(
-    ("variant", "reproduces"),
-    [
-        pytest.param("declared-latches", False, id="declared-latches"),
-        pytest.param("clean", True, id="clean"),
-        pytest.param("judged", False, id="judged"),
-        pytest.param("loop-count", False, id="loop-count"),
-        pytest.param("loop-warning", False, id="loop-warning"),
-        pytest.param("multi-driver-warning", False, id="multi-driver-warning"),
-    ],
-)
-def test_stored_payload_counts_reproduce_its_verdict(variant: str, reproduces: bool) -> None:
-    payload = impl_report.validate_implementation_baseline(
-        _declared_latches_payload(variant), expected_flow="synth"
+def test_synth_baseline_payload_without_a_diagnostic_excerpt_is_restored() -> None:
+    payload = synth_impl_report.synth_baseline_payload(
+        _sample_synth_metrics(SynthMode.PHYSICAL), fatal_timing=False, invocation_run_id="run-base"
     )
-    assert impl_report.counts_reproduce_verdict(payload) is reproduces
+    raw = json.loads(json.dumps(payload, allow_nan=False))
+    del raw["status"]["diagnostic_excerpt"]
+
+    assert synth_impl_report.synth_metrics_from_baseline_payload(raw).failure_output == ""
 
 
-def test_fpga_payload_with_a_stray_warning_summary_still_reproduces_its_verdict() -> None:
-    # FPGA validation leaves `warning_summary` unchecked; a malformed one must not crash reuse.
-    raw = fpga_impl_report.fpga_baseline_payload(_sample_fpga_metrics())
-    raw["conditions"]["warning_summary"] = None
-    payload = impl_report.validate_implementation_baseline(raw, expected_flow="fpga")
-    assert impl_report.counts_reproduce_verdict(payload) is True
+def test_mcp_projection_omits_the_stored_judgement() -> None:
+    metrics = replace(_sample_synth_metrics(SynthMode.PHYSICAL), **_UNWAIVED)
+    report = build_synth_implementation_report(_context(), metrics, metrics, fatal_timing=False)
+    entry = report.mcp_entry()
+    for run in (entry, entry["comparison"]["baseline"]):
+        assert run["conditions"]["has_critical"] is True
+        assert not {"structural_findings", "synth_waivers"} & run["conditions"].keys()
+
+
+def test_synth_baseline_with_an_unstored_failure_cause_is_not_restored() -> None:
+    # The reason names latch cell types, which the payload does not keep.
+    metrics = replace(
+        _sample_synth_metrics(SynthMode.PHYSICAL),
+        returncode=1,
+        termination="design_failure",
+        process_count=1,
+        latches=1,
+        latch_types={"$_DLATCH_P_": 1},
+    )
+    payload = synth_impl_report.synth_baseline_payload(metrics)
+    with pytest.raises(ValueError, match="failure reason"):
+        synth_impl_report.synth_metrics_from_baseline_payload(payload)
 
 
 @pytest.mark.parametrize(
@@ -640,7 +654,6 @@ def test_fpga_baseline_payload_round_trips_metrics_and_reports(
         "synth-bad-area-source",
         "synth-bad-warning-summary",
         "synth-bad-warning-group",
-        "judged-marker-not-true",
         "fpga-unrouted",
         "fpga-missing-lut",
         "fpga-infra-error",
@@ -698,7 +711,5 @@ def test_implementation_baseline_payload_rejects_incomplete_or_invalid_inputs(ca
         payload["conditions"]["warning_summary"]["representatives"] = [{"tool": "yosys"}]
     elif case == "non-impl-flow":
         payload["flow"] = "sim"
-    elif case == "judged-marker-not-true":
-        payload["conditions"]["synth_waivers_judged"] = "yes"
     with pytest.raises(ValueError):
         impl_report.validate_implementation_baseline(payload, expected_flow=expected_flow)
