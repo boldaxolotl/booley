@@ -18,11 +18,9 @@ exact-point query.
 
 1. **Commit-marker pair.** Publication stages `coverage.sqlite` with journaling
    disabled to produce a rollback-format (non-WAL), `STRICT`, versioned SQLite
-   database. Before hard-linking `coverage.sqlite` into place, the publisher
-   verifies the closed staged file has no `-journal`, `-wal`, or `-shm`
-   sidecars, has a valid rollback SQLite header, matches the expected DDL
-   contract, passes integrity and foreign-key checks, and binds `meta` to the
-   record identity and point count. Publication then writes `coverage.json`
+   database. The publisher closes and syncs the
+   staged file and records its size and SHA-256 digest in `coverage.json`; it
+   does not re-validate the content it just wrote. Publication then writes `coverage.json`
    atomically last as the commit marker; if `coverage.json` fails to link,
    `coverage.sqlite` and any sidecars are removed.
 2. **Write-once and orphan cleanup.** Publication refuses to overwrite an
@@ -30,12 +28,13 @@ exact-point query.
    before mutating the directory. When neither final file exists, publication
    sweeps orphan staged files and uncommitted SQLite sidecars before staging,
    and refuses to expose `coverage.sqlite` beside any remaining sidecar entry.
-3. **Bounded read-only queries.** Readers authenticate `coverage.json`, reject
-   stray SQLite sidecars, verify the rollback header, byte size, and SHA-256
-   digest of `coverage.sqlite`, and open the database in read-only immutable
-   mode. Rollups are derived in SQL and threshold evaluations are re-scored
-   once per validated read session. Coverage `sqlite3` imports stay confined to
-   the coverage SQLite backend.
+3. **Bounded read-only queries.** Booley writes both files, so a reader
+   checks only what an incomplete copy or another Booley version can break: the
+   `coverage.json` schema and structure, the byte size of `coverage.sqlite`, and
+   its `user_version`. It opens the database in read-only immutable mode and
+   uses the stored rollups and evaluation. A malformed file, found on open or by
+   a query, is refused with the file's path and the remedy. Coverage `sqlite3`
+   imports stay confined to the coverage SQLite backend.
 4. **Refusal of unsupported point stores.** Coverage Records that reference
    gzip point stores (`booley.coverage-points/v1` or `booley.coverage-points/v2`)
    are refused with `COV_SCHEMA_VERSION_UNSUPPORTED` naming the Coverage Record
@@ -52,6 +51,8 @@ exact-point query.
 
 ## Consequences
 
-CLI commands, MCP evidence tools, presentation, acceptance projections, and
-metrics read validated metadata and bounded point pages directly from
-`coverage.sqlite` without loading all points into RAM.
+CLI commands and MCP evidence tools read metadata and bounded point pages from
+`coverage.sqlite` without loading all points into RAM. The run that publishes a
+Coverage Record hands its metadata in memory to acceptance, presentation and
+metrics. Damage that keeps the file size and leaves SQLite's pages readable is
+not detected; the recorded digest lets a person check for it.

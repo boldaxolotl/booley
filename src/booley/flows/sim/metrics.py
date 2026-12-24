@@ -29,13 +29,6 @@ from booley.flows.metric_declarations import (
     metrics_from_document,
 )
 from booley.flows.sim.backends.cocotb_results import IMPORT_FAILURE_PREFIX
-from booley.flows.sim.coverage_record import CoverageRecordValidationError
-from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
-from booley.flows.sim.coverage_reference import (
-    CoverageRecordReferenceError,
-    open_coverage_record_reference_query,
-)
-from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.custom_metrics import unobserved_reason
 from booley.flows.sim.record.coordinator import SimulationRecordOutcome
 from booley.flows.sim.record.model import ExecutionObservation
@@ -103,16 +96,8 @@ def _coverage_percents(outcome: SimulationRecordOutcome) -> dict[str, MetricValu
     round 20,000 of 20,001 points up to ``100.0`` where the coverage floor compares the
     exact fraction.
     """
-    try:
-        with open_coverage_record_reference_query(outcome.coverage_report_path) as resolved:
-            authenticate_coverage_record_owner(resolved)
-            coverage_record = resolved.query.metadata
-    except (
-        CoverageRecordReferenceError,
-        CoverageRecordStoreError,
-        CoverageRecordValidationError,
-    ) as error:
-        raise MetricsUnavailableError(f"the Coverage Record could not be read: {error}") from error
+    coverage_record = outcome.coverage_metadata
+    assert coverage_record is not None
     collection = coverage_record.collection
     if collection["status"] != "complete":
         for diagnostic in cast("Iterable[Mapping[str, Any]]", collection["diagnostics"]):

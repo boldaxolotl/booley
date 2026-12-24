@@ -16,7 +16,7 @@ from booley.flows.job_estimates import JobRequest
 from booley.flows.sim import faults
 from booley.flows.sim.build_session import SimulationBuildLeaseStoppedError
 from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_record import CoverageRecordValidationError
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
@@ -24,6 +24,7 @@ from booley.flows.sim.coverage_reference import (
     build_coverage_record_reference,
     publish_coverage_record_reference,
 )
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
@@ -120,7 +121,9 @@ class SimulationRecordPublicationFailure:
     target_root: Path  # holds the public coverage.json reference
     target_selector: str
     observations: tuple[Mapping[str, object], ...]
-    nested_coverage_record: Path | None = None  # coverage workloads only
+    coverage_metadata: CoverageRecordMetadata | None = (
+        None  # once the Coverage Record is published
+    )
     coverage_reference: CoverageRecordReference | None = None  # only once published
 
 
@@ -220,6 +223,8 @@ class WorkExecutionRequest:
     #: Called by the executor once the item's shared build is ready (built, reused or recovered).
     build_settled: Callable[[], None] | None = None
     attempt_published: Callable[[SimulationAttempt], None] | None = None
+    #: Called with the Coverage Record's metadata once the coverage merge has published it.
+    coverage_published: Callable[[CoverageRecordMetadata], None] | None = None
     pre_sim_decoder: PreSimFiringDecoder = field(init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
@@ -287,6 +292,8 @@ class SimulationRecordOutcome:
     pre_sim_firings: tuple[PreSimFiring, ...] = ()
     current_pre_sim_keys: frozenset[tuple[str, str, str, int]] = frozenset()
     producer_invocation_directory: Path | None = None
+    #: The nested Coverage Record's metadata, set exactly when ``coverage_reference`` is.
+    coverage_metadata: CoverageRecordMetadata | None = None
 
     @property
     def target(self) -> SimulationRecordTarget:
@@ -354,6 +361,7 @@ class SimulationRecord:
         self._checkpoint_writer: SimulationCheckpointWriter | None = None
         self._executor = executor
         self._publication_gate = threading.Lock()
+        self._coverage_metadata: CoverageRecordMetadata | None = None
 
     def preview(self, request: NewSimulationRecordPreviewRequest) -> NewSimulationRecordPreview:
         return _new_preview(request)
@@ -487,6 +495,7 @@ class SimulationRecord:
         recovery: CheckpointRecovery,
     ) -> SimulationRecordOutcome:
         self._raise_if_cancelled(request)
+        self._coverage_metadata = None
         with self._checkpoint_session(store, manifest, recovery, request.project_root):
             self._run_pending(store, manifest, recovery, request)
         warnings = request.plan.diagnostics
@@ -496,21 +505,26 @@ class SimulationRecord:
         coverage = cast(Mapping[str, object], manifest.document["workload"])["coverage"] is True
         failure: SimulationRecordPublicationFailure | None = None
         reference: CoverageRecordReference | None = None
+        metadata: CoverageRecordMetadata | None = None
         try:
             if coverage:
                 work_item_id, result = _committed_coverage_result(final, manifest)
                 failure = SimulationRecordPublicationFailure(
-                    store.root.parent, target["selector"], _committed_observations(final)
+                    store.root.parent,
+                    target["selector"],
+                    _committed_observations(final),
+                    self._coverage_metadata,
                 )
                 nested = (
                     coverage_attempt_directory(store, work_item_id, result)
                     / f"{COVERAGE_RECORD_DIRECTORY}/coverage.json"
                 )
-                failure = replace(failure, nested_coverage_record=nested)
             complete, grade = _checkpoint_grade(final)
             if failure is not None:
+                metadata = self._coverage_metadata or _open_resumed_coverage_metadata(nested)
+                failure = replace(failure, coverage_metadata=metadata)
                 reference = self._publish_coverage_reference(
-                    store, manifest, work_item_id, result, nested
+                    store, manifest, work_item_id, result, nested, metadata
                 )
                 faults.fault_point("after:coverage_reference")
         except (OSError, ValueError, RuntimeError) as exc:
@@ -519,7 +533,7 @@ class SimulationRecord:
             raise SimulationRecordPublicationError(
                 str(exc), replace(failure, coverage_reference=reference)
             ) from exc
-        return _outcome(store, manifest, (complete, grade), final, reference, warnings)
+        return _outcome(store, manifest, (complete, grade), final, reference, warnings, metadata)
 
     @staticmethod
     def _open_checkpoint_writer(
@@ -562,6 +576,7 @@ class SimulationRecord:
         work_item_id: str,
         result: Mapping[str, object],
         nested_path: Path,
+        metadata: CoverageRecordMetadata,
     ) -> CoverageRecordReference:
         target = cast(Mapping[str, str], manifest.document["target"])
         origin = cast(Mapping[str, object], manifest.document["origin"])
@@ -584,12 +599,9 @@ class SimulationRecord:
                 simulation_attempt_id=attempt_id,
                 origin_target_directory=store.root.parent,
                 coverage_record_path=nested_path,
+                metadata=metadata,
             )
-        except (
-            CoverageRecordReferenceError,
-            CoverageRecordStoreError,
-            CoverageRecordValidationError,
-        ) as exc:
+        except CoverageRecordReferenceError as exc:
             raise SimulationRecordIntegrityError(
                 "nested Coverage Record cannot be authenticated"
             ) from exc
@@ -839,9 +851,7 @@ class SimulationRecord:
                 store.root.parent,
                 target["selector"],
                 cast(tuple[Mapping[str, object], ...], result.document["observations"]),
-                attempt.directory / f"{COVERAGE_RECORD_DIRECTORY}/coverage.json"
-                if coverage is True
-                else None,
+                self._coverage_metadata if coverage is True else None,
             )
             raise SimulationRecordPublicationError(str(exc), failure) from exc
 
@@ -881,7 +891,11 @@ class SimulationRecord:
             pre_sim_firing_published=request.pre_sim_firing_published,
             build_settled=self._build_settled(store, attempt),
             attempt_published=None if writer is None else writer.record_active_attempt,
+            coverage_published=self._record_coverage_metadata,
         )
+
+    def _record_coverage_metadata(self, metadata: CoverageRecordMetadata) -> None:
+        self._coverage_metadata = metadata
 
     def _publish_scheduled_result(self, work_item_id: str, result: SimulationResult) -> None:
         with self._publication_gate:
@@ -940,6 +954,17 @@ def _scheduling_phases(
     merges = [item for item in pending if item["kind"] == "coverage_merge"]
     others = [item for item in pending if item["kind"] != "coverage_merge"]
     return tuple(phase for phase in (others, merges) if phase)
+
+
+def _open_resumed_coverage_metadata(nested: Path) -> CoverageRecordMetadata:
+    """The metadata of a Coverage Record an earlier run published: the one read after publication."""
+    try:
+        with open_coverage_sqlite_query(nested) as query:
+            return query.metadata
+    except (CoverageRecordStoreError, OSError) as exc:
+        raise SimulationRecordIntegrityError(
+            "nested Coverage Record cannot be authenticated"
+        ) from exc
 
 
 def _verify_committed_coverage_evidence(
@@ -1217,6 +1242,7 @@ def _outcome(
     recovery: CheckpointRecovery,
     coverage_reference: CoverageRecordReference | None = None,
     warnings: tuple[str, ...] = (),
+    coverage_metadata: CoverageRecordMetadata | None = None,
 ) -> SimulationRecordOutcome:
     items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
     by_id = {item["work_item_id"]: item for item in items}
@@ -1235,6 +1261,7 @@ def _outcome(
         target_root=store.root.parent,
         diagnostics=warnings,
         pre_sim_firings=collect_pre_sim_firings(_checkpoint_path(store)),
+        coverage_metadata=coverage_metadata,
     )
 
 

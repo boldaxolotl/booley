@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
 from .coverage_json import FrozenJson
 from .coverage_record import CoveragePoint
@@ -34,15 +33,8 @@ class CoverageRecordSummary:
     source_schema: str
     document: Mapping[str, FrozenJson]
     manifest_sha256: str
+    manifest_bytes: int
     point_store: CoveragePointStoreReference | None
-
-
-@dataclass(frozen=True)
-class CoverageRecordPaths:
-    """Canonical files published for one current Coverage Record."""
-
-    coverage_record: Path
-    points: Path
 
 
 class CoverageRecordStoreError(ValueError):

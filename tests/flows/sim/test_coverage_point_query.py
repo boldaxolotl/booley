@@ -30,10 +30,7 @@ from booley.flows.sim.coverage_record import (
 )
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
 from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
-from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_invalid_thresholds,
-    decode_document,
-)
+from tests.flows.sim.coverage_record_test_support import decode_document, drop_manifest_member
 from tests.flows.sim.test_coverage_record import _valid_document
 
 
@@ -271,7 +268,7 @@ def _record_with(
     rtl_paths: tuple[str, ...] = ("rtl/counter.sv",),
     findings: tuple[CoverageFinding, ...] = (),
 ) -> CoverageRecord:
-    base = decode_document(_valid_document(), _TARGET_ID)
+    base = decode_document(_valid_document())
     extra_rtl = tuple(
         dict.fromkeys(
             p.identity.source
@@ -516,7 +513,7 @@ def test_query_validation_rejects_booleans_and_out_of_bound_arguments(tmp_path: 
 def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path) -> None:
     from booley.flows.sim.coverage_sqlite import SqliteCoveragePointQuery
 
-    record = decode_document(_valid_document(), _TARGET_ID)
+    record = decode_document(_valid_document())
     coverage_path = _persist_record(tmp_path, record)
 
     with open_coverage_point_query(coverage_path) as query:
@@ -543,7 +540,7 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
         open_coverage_point_query(tmp_path / "reports/sim/99/targets/sim_counter/coverage.json")
     assert missing_exc.value.__cause__ is not None
 
-    corrupt_coverage_record_with_invalid_thresholds(coverage_path)
+    drop_manifest_member(coverage_path)
     with pytest.raises(CoverageAnalysisError) as corrupt_exc:
         open_coverage_point_query(coverage_path)
     assert corrupt_exc.value.__cause__ is not None

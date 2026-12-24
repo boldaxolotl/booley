@@ -111,8 +111,9 @@ The log that `progress.json` points at while the run is live stays at
 `execution-evidence/run.log`.
 
 The versioned `simulation.json` checkpoint (`booley.simulation-checkpoint/v2`)
-is the sole authority for `--resume-from`, public `coverage.json` validation,
-and Measurement coverage reading. Resume checks the plan digest, the Target's
+is the sole authority for `--resume-from` and public `coverage.json`
+validation. Measurement takes the coverage metadata the run itself published.
+Resume checks the plan digest, the Target's
 current sources, and the test suite, and refuses when the sources or suite
 changed. `simulation.json` itself is `booley.simulation-projection/v5`.
 

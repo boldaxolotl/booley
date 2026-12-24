@@ -4,13 +4,10 @@ from booley.flows.sim.coverage_record import DurableTargetIdentity, decode_cover
 from booley.specialists.coverage_analysis import CoverageAnalyzer
 from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
-from tests.flows.sim.test_coverage_record_store import TARGET, _evaluated_coverage_record
 
 
 def test_exact_eligible_coverage_record_produces_versioned_advisory_report():
-    coverage_record = decode_document(
-        _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
-    )
+    coverage_record = decode_document(_valid_document())
     calls = []
 
     def model(prompt):
@@ -44,9 +41,7 @@ def test_incomplete_usable_coverage_record_keeps_independent_simulation_truth():
     document["rollups"] = []
     document["tests"]["runs"][0]["simulation_verdict"] = "fail"
     document["collector"]["capabilities"][0].update(collection="supported", scoring="scored_v1")
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     report = (
         CoverageAnalyzer(
             lambda prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
@@ -65,9 +60,7 @@ def test_collector_error_rejects_before_model_invocation_with_reason():
     document["collection"]["status"] = "collector_error"
     document["normalization"]["status"] = "partial"
     document["rollups"] = []
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     calls = []
 
     with pytest.raises(CoverageAnalysisError, match="collector_error"):
@@ -92,10 +85,8 @@ def test_unusable_coverage_record_rejects_before_model_invocation(change):
             document["collection"]["status"] = "incompatible"
             document["evaluation"]["status"] = "blocked"
     calls = []
-    with pytest.raises(ValueError):
-        coverage_record = decode_document(
-            document, DurableTargetIdentity(document["target"]["identity"])
-        )
+    with pytest.raises((ValueError, KeyError)):
+        coverage_record = decode_document(document)
         CoverageAnalyzer(calls.append).analyze_coverage_record(coverage_record, None, "")
     assert calls == []
 
@@ -120,9 +111,7 @@ def test_unusable_coverage_record_rejects_before_model_invocation(change):
 )
 def test_model_cannot_overwrite_observations_or_invent_references(response):
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     with pytest.raises(CoverageAnalysisError):
         CoverageAnalyzer(lambda prompt: response).analyze_coverage_record(
             coverage_record, None, ""
@@ -147,9 +136,7 @@ def test_invalid_reference_diagnostics_aggregate_paths_and_categories():
         "recommendations": [{"point_ids": ["cp1:x"], "action": "malformed"}],
         "waiver_candidates": [],
     }
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
 
     with pytest.raises(CoverageAnalysisError) as captured:
         CoverageAnalyzer(lambda prompt: response).analyze_coverage_record(
@@ -184,9 +171,7 @@ def test_candidates_are_screened_and_never_approved(
 ):
     document = _valid_document()
     point_id = document["points"][0]["id"] if point == "known" else "unknown"
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     candidate = {"point_id": point_id, "reason": reason, "evidence": evidence}
     response = {"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
     report = (
@@ -207,9 +192,7 @@ def test_candidates_are_screened_and_never_approved(
 )
 def test_malformed_candidate_rejects_the_model_response(candidate):
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     response = {"hypotheses": [], "recommendations": [], "waiver_candidates": [candidate]}
     with pytest.raises(CoverageAnalysisError, match=r"candidate|Candidate"):
         CoverageAnalyzer(lambda prompt: response).analyze_coverage_record(
@@ -219,9 +202,7 @@ def test_malformed_candidate_rejects_the_model_response(candidate):
 
 def test_duplicate_exact_point_candidates_are_forbidden():
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     candidate = {
         "point_id": document["points"][0]["id"],
         "reason": "excluded",
@@ -245,9 +226,7 @@ def test_forged_source_snapshot_cannot_be_supplied_to_model():
     from booley.specialists.coverage_analysis import CoverageSourceClosure
 
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     snapshot = CoverageSourceClosure(
         coverage_record.target.identity,
         {
@@ -283,7 +262,6 @@ def test_forged_source_snapshot_cannot_be_supplied_to_model():
 )
 def test_closure_recommendations_use_persisted_policy_not_simulation(status, recommendation):
     from dataclasses import replace
-    from fractions import Fraction
 
     from booley.flows.sim.coverage_json import freeze_coverage_mapping
     from booley.flows.sim.coverage_policy import (
@@ -298,7 +276,7 @@ def test_closure_recommendations_use_persisted_policy_not_simulation(status, rec
     document["tests"]["runs"][0]["simulation_verdict"] = "fail"
     document["collector"]["capabilities"][0].update(collection="supported", scoring="scored_v1")
     target = DurableTargetIdentity(document["target"]["identity"])
-    coverage_record = decode_document(document, target)
+    coverage_record = decode_document(document)
     if status == "fail":
         points = tuple(
             replace(point, hits_by_run=freeze_coverage_mapping({}))
@@ -370,15 +348,11 @@ def test_non_rtl_and_unscored_native_points_cannot_be_waiver_candidates(kind, ex
     )
     from booley.flows.sim.coverage_record import encode_coverage_record
 
-    base = decode_document(
-        _valid_document(), DurableTargetIdentity(document["target"]["identity"])
-    )
+    base = decode_document(_valid_document())
     document["rollups"] = encode_coverage_record(
         replace(base, points=(observation,), rollups=derive_coverage_rollups((observation,)))
     )["rollups"]
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     response = {
         "hypotheses": [],
         "recommendations": [],
@@ -416,9 +390,7 @@ def test_unreachable_needs_zero_hits_to_pass_screening(hits, expected, expected_
     from booley.specialists.coverage_analysis import _candidate_screen
 
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     point = replace(coverage_record.points[0], hits_by_run=MappingProxyType(hits))
     rtl = {point.identity.source: "sha256:" + "a" * 64}
     item = {"reason": "unreachable", "evidence": "Tied off"}
@@ -429,34 +401,8 @@ def test_unreachable_needs_zero_hits_to_pass_screening(hits, expected, expected_
     assert reason == expected_reason
 
 
-def test_analysis_input_carries_recomputed_rollups_and_evaluation(tmp_path):
-    honest = _evaluated_coverage_record(1, 2, Fraction(50))
-    paths = publish_coverage_record(tmp_path, honest)
-    honest_manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    manifest["rollups"][0].update(covered_points=0, percent=0.0)
-    manifest["evaluation"]["status"] = "fail"
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
-
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
-        report = (
-            CoverageAnalyzer(
-                lambda prompt: {"hypotheses": [], "recommendations": [], "waiver_candidates": []}
-            )
-            .analyze_coverage_query(query, None, "")
-            .to_dict()
-        )
-
-    evidence = report["observed_evidence"]["coverage_record_manifest"]
-    assert evidence["rollups"] == honest_manifest["rollups"]
-    assert evidence["evaluation"] == honest_manifest["evaluation"]
-    assert report["closure_recommendation"] == "coverage_ready"
-
-
 def test_candidates_carry_no_approval_or_proof_reference():
-    coverage_record = decode_document(
-        _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
-    )
+    coverage_record = decode_document(_valid_document())
     candidate = {"point_id": coverage_record.points[0].id, "reason": "excluded", "evidence": "x"}
     unknown = {**candidate, "point_id": "cp1:unknown"}
 
@@ -571,7 +517,6 @@ def _persisted_record_and_query(tmp_path, point_count: int = 1, *, with_sources:
     from contextlib import contextmanager
 
     from booley.flows.sim.coverage_record import encode_coverage_point_id
-    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 
     @contextmanager
     def _open():
@@ -592,7 +537,7 @@ def _persisted_record_and_query(tmp_path, point_count: int = 1, *, with_sources:
         document["rollups"][0].update(
             total_points=point_count, eligible_points=point_count, covered_points=point_count
         )
-        record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
+        record = decode_document(document)
         paths = publish_coverage_record(tmp_path / f"rec_{point_count}", record)
         with open_coverage_sqlite_query(paths.coverage_record) as query:
             yield (record, query, [p.id for p in record.points], sources)

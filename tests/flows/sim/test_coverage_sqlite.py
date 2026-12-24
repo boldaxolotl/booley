@@ -29,7 +29,6 @@ from booley.flows.sim.coverage_record import (
     CoveragePoint,
     CoveragePointIdentity,
     CoverageRecord,
-    CoverageRecordValidationError,
     DurableTargetIdentity,
     derive_coverage_rollups,
     encode_coverage_point_id,
@@ -54,7 +53,7 @@ _AUX = "module aux;\n  logic b;\nendmodule\n"
 _TB = "module tb;\n  logic t;\nendmodule\n"
 _WCFG = CoverageWaiverConfig("project_data_repository", "coverage-waivers")
 _CRIT50 = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction(50)),), None)
-_SE, _VE = CoverageRecordStoreError, CoverageRecordValidationError
+_SE = CoverageRecordStoreError
 
 
 def _ew(tmp_path: Path) -> WaiverSet:
@@ -236,6 +235,80 @@ def _sql(cjson: Path, stmt: str) -> None:
     _rewrite(cjson)
 
 
+def _rewrite_header_bytes(cjson: Path) -> None:
+    store = cjson.parent / "coverage.sqlite"
+    raw = bytearray(store.read_bytes())
+    raw[18:20] = b"\x02\x02"
+    store.write_bytes(bytes(raw))
+    _rewrite(cjson)
+
+
+@pytest.mark.parametrize(
+    "case", ["header-bytes", "extra-table", "point-order", "capability-status", "stored-verdict"]
+)
+def test_a_published_record_is_not_proved_again_on_read(tmp_path: Path, case: str) -> None:
+    """Booley wrote both files: a reader trusts what they hold and proves none of it again."""
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+
+    points = tuple(
+        _pt("rtl/counter.sv", line, hits={"run:reset": 1} if line == 1 else {})
+        for line in (1, 2, 3)
+    )
+    criterion = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction("33.33")),), None)
+    record = evaluate_coverage_record(
+        _rec(points, rtl=("rtl/counter.sv",)), criterion, _ew(tmp_path)
+    )
+    cjson = publish_coverage_record(tmp_path / "published", record).coverage_record
+    status, percent = "pass", 33.33
+    if case == "header-bytes":
+        _rewrite_header_bytes(cjson)
+    elif case == "extra-table":
+        _sql(cjson, "CREATE TABLE rogue(x INT);")
+    elif case == "point-order":
+        _sql(
+            cjson,
+            "UPDATE points SET ordinal=99 WHERE ordinal=1; "
+            "UPDATE points SET ordinal=1 WHERE ordinal=2; "
+            "UPDATE points SET ordinal=2 WHERE ordinal=99;",
+        )
+    elif case == "capability-status":
+        _rewrite(cjson, lambda d: d["collector"]["capabilities"][0].update(status="unheard-of"))
+    else:
+        status, percent = "fail", 12.5
+
+        def forge(document: dict[str, Any]) -> None:
+            document["evaluation"]["status"] = status
+            document["rollups"][0]["percent"] = percent
+
+        _rewrite(cjson, forge)
+
+    with open_coverage_sqlite_query(cjson) as query:
+        assert query.metadata.total_points == 3
+        assert len(query.points(limit=100).items) == 3
+        assert query.metadata.evaluation["status"] == status
+        assert query.metadata.rollups[0].percent == percent
+
+
+def test_stored_extra_members_cannot_replace_the_authoritative_columns(tmp_path: Path) -> None:
+    """A hand-edited extra document never overrides a point's kind, record type or native key."""
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+
+    record = _rec((_pt("rtl/a.sv", 1),), rtl=("rtl/a.sv",))
+    cjson = publish_coverage_record(tmp_path / "rec", record).coverage_record
+    _sql(
+        cjson,
+        'UPDATE points SET collector_extra_json=\'{"record_type":"forged","native_key":"forged"}\', '
+        'disposition_extra_json=\'{"kind":"waived"}\';',
+    )
+
+    with open_coverage_sqlite_query(cjson) as query:
+        (item,) = query.points(limit=10).items
+
+    assert item.point.disposition["kind"] == "eligible"
+    assert item.point.identity.collector["record_type"] == "v_line"
+    assert item.point.identity.collector["native_key"] != "forged"
+
+
 def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_path: Path) -> None:
     from booley.flows.sim import coverage_sqlite as sq
 
@@ -318,223 +391,28 @@ def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_pat
     assert not (rb / "coverage.sqlite").exists() and not (rb / "coverage.json").exists()
 
 
-def _refused(
-    tmp: Path,
-    name: str,
-    rec: CoverageRecord,
-    fn: Callable[[Path], None],
-    exc: type[Exception],
-    code: str,
-) -> None:
+def test_sqlite_read_refusals_keep_their_codes(tmp_path: Path) -> None:
+    """What a reader still refuses: another schema version, and a column it cannot parse."""
     from booley.flows.sim import coverage_sqlite as sq
 
-    paths = sq.publish_coverage_record(tmp / name, rec)
-    fn(paths.coverage_record)
-    with pytest.raises(exc, match=code):
-        sq.open_coverage_sqlite_query(paths.coverage_record)
-    paths.points.unlink()
-
-
-def _check_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None:
-    def _wal(p: Path) -> None:
-        db = bytearray((p.parent / "coverage.sqlite").read_bytes())
-        db[18:20] = b"\x02\x02"
-        (p.parent / "coverage.sqlite").write_bytes(bytes(db))
-        _rewrite(p)
-
-    def _raw(p: Path) -> None:
-        (p.parent / "coverage.sqlite").write_bytes(b"not-sqlite" * 20)
-        _rewrite(p)
-
-    def _dig(p: Path) -> None:
-        _rewrite(p, lambda d: d["point_store"].update(sha256="sha256:" + "0" * 64))
-
-    _refused(tmp, "raw", rec, _raw, _SE, "COV_POINT_FORMAT")
-    _refused(tmp, "wal", rec, _wal, _SE, "COV_POINT_FORMAT")
-    _refused(tmp, "dig", rec, _dig, _SE, "COV_POINT_FORMAT")
-    sql_cases: tuple[tuple[str, CoverageRecord, str, type[Exception], str], ...] = (
-        ("ver", rec, "PRAGMA user_version=99;", _SE, "COV_SCHEMA_VERSION_UNSUPPORTED"),
-        (
-            "ddl",
-            rec,
-            "DROP TABLE point_hits; CREATE TABLE point_hits (ordinal INT, run_id TEXT, hits INT); INSERT INTO point_hits VALUES (1,'x',0);",
-            _SE,
-            "COV_POINT_FORMAT",
-        ),
-        ("tbl", rec, "CREATE TABLE rogue(x INT);", _SE, "COV_POINT_FORMAT"),
-        (
-            "trg",
-            rec,
-            "CREATE TRIGGER tr AFTER INSERT ON runs BEGIN SELECT 1; END;",
-            _SE,
-            "COV_POINT_FORMAT",
-        ),
-        (
-            "ord",
-            rec,
-            "UPDATE points SET ordinal=99 WHERE ordinal=1; UPDATE points SET ordinal=1 WHERE ordinal=2; UPDATE points SET ordinal=2 WHERE ordinal=99;",
-            _SE,
-            "COV_POINT_FORMAT",
-        ),
-        (
-            "orp",
-            rec,
-            "INSERT INTO point_waivers VALUES (1,'f','sha256:0',NULL,NULL,NULL,NULL);",
-            _SE,
-            "COV_POINT_FORMAT",
-        ),
-        ("msw", rich, "DELETE FROM point_waivers;", _VE, "COV_WAIVER_REFERENCE_INCOMPLETE"),
-        (
-            "fsm",
-            rich,
-            "UPDATE points SET disposition_kind='eligible' WHERE metric='fsm';",
-            _VE,
-            "COV_REPORTED_ONLY_POINT_SCORED",
-        ),
-        (
-            "tb",
-            rich,
-            "UPDATE points SET disposition_kind='eligible' WHERE source='tb/counter_tb.sv';",
-            _VE,
-            "COV_SCORED_POINT_OUTSIDE_RTL",
-        ),
-        (
-            "cap",
-            rec,
-            "UPDATE points SET metric='unreported_metric' WHERE ordinal=1;",
-            _VE,
-            "COV_POINT_CAPABILITY_MISSING",
-        ),
-        (
-            "wex",
-            rich,
-            "UPDATE points SET disposition_extra_json='{\"note\":1}' WHERE disposition_kind='waived';",
-            _SE,
-            "COV_POINT_FORMAT",
-        ),
-    )
-    for name, r, stmt, exc, code in sql_cases:
-        _refused(tmp, name, r, lambda p, s=stmt: _sql(p, s), exc, code)
-    assert not (tmp / "wal" / "coverage.sqlite-shm").exists()
-    _check_query_tampers(tmp, rec, rich)
-
-
-def _check_query_tampers(tmp: Path, rec: CoverageRecord, rich: CoverageRecord) -> None:
-    from booley.flows.sim import coverage_sqlite as sq
-
-    for name, r, stmt in (
-        ("bad_json", rec, "UPDATE points SET subject_json='not-json' WHERE ordinal=1;"),
-        ("nan_json", rec, "UPDATE points SET subject_json='{\"x\":NaN}' WHERE ordinal=1;"),
-        ("empty_sub", rec, "UPDATE points SET subject_json='{}' WHERE ordinal=1;"),
-        (
-            "col_disp",
-            rec,
-            'UPDATE points SET disposition_extra_json=\'{"kind":"waived"}\' WHERE ordinal=1;',
-        ),
-        (
-            "col_col",
-            rec,
-            'UPDATE points SET collector_extra_json=\'{"record_type":"x"}\' WHERE ordinal=1;',
-        ),
-        ("col_waiv", rich, 'UPDATE point_waivers SET extra_json=\'{"waiver_file":"evil"}\';'),
-    ):
-        paths = sq.publish_coverage_record(tmp / name, r)
-        _sql(paths.coverage_record, stmt)
+    record = _rec((_pt("rtl/counter.sv", 1),), rtl=("rtl/counter.sv",))
+    versioned = sq.publish_coverage_record(tmp_path / "versioned", record).coverage_record
+    _sql(versioned, "PRAGMA user_version=99;")
+    with pytest.raises(_SE, match="COV_SCHEMA_VERSION_UNSUPPORTED"):
+        sq.open_coverage_sqlite_query(versioned)
+    for name, column in (("bad_json", "not-json"), ("nan_json", '{"x":NaN}')):
+        cjson = sq.publish_coverage_record(tmp_path / name, record).coverage_record
+        _sql(cjson, f"UPDATE points SET subject_json='{column}' WHERE ordinal=1;")
         with (
-            sq.open_coverage_sqlite_query(paths.coverage_record) as q,
+            sq.open_coverage_sqlite_query(cjson) as query,
             pytest.raises(_SE, match="COV_POINT_FORMAT"),
         ):
-            q.points(limit=100)
-        paths.points.unlink()
-    retired = tmp / "inv" / "targets" / "sim_counter" / "coverage.json"
+            query.points(limit=100)
+    retired = tmp_path / "inv" / "targets" / "sim_counter" / "coverage.json"
     retired.parent.mkdir(parents=True)
     retired.write_bytes(b'{"$schema":"booley.coverage-campaign/v5"}\n')
     with pytest.raises(_SE, match="COV_SCHEMA_VERSION_UNSUPPORTED"):
         sq.open_coverage_sqlite_query(retired)
-
-
-def test_sqlite_validation_and_single_rescoring_semantics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.flows.sim import coverage_sqlite as sq
-
-    ew = _ew(tmp_path)
-    p1, p2, p3 = (
-        _pt("rtl/counter.sv", 1, hits={"run:reset": 1}),
-        _pt("rtl/counter.sv", 2),
-        _pt("rtl/counter.sv", 3),
-    )
-    c33 = CoverageCriterion(_TARGET, (CoverageThreshold("line", Fraction("33.33")),), None)
-    rec = evaluate_coverage_record(_rec((p1, p2, p3), rtl=("rtl/counter.sv",)), c33, ew)
-    paths = sq.publish_coverage_record(tmp_path / "rel", rec)
-    _rewrite(
-        paths.coverage_record,
-        lambda d: d.update(
-            rollups=[], evaluation={**d["evaluation"], "status": "fail", "metrics": []}
-        ),
-    )
-
-    monkeypatch.chdir(tmp_path)
-    with sq.open_coverage_sqlite_query(Path("rel/coverage.json"), expected_target=_TARGET) as q:
-        meta = q.metadata
-        assert meta.evaluation["status"] == "pass" and meta.rollups[0].percent == 33.33
-        q.overview()
-        q.points(limit=10)
-        q.source([p1.id], None)
-        q.zero_point_sources()
-        assert q.metadata is meta
-    for bad_target in (DurableTargetIdentity("other:target"), DurableTargetIdentity("")):
-        with pytest.raises(_VE, match="COV_TARGET_MISMATCH"):
-            sq.open_coverage_sqlite_query(Path("rel/coverage.json"), expected_target=bad_target)
-
-    for name, n, h, thr, exp in (
-        ("e23", 3, 2, Fraction("66.67"), "fail"),
-        ("e1k", 1000, 1, Fraction("0.1"), "pass"),
-    ):
-        pts = tuple(
-            _pt("rtl/counter.sv", i + 1, hits={"run:reset": 1} if i < h else {}) for i in range(n)
-        )
-        er = evaluate_coverage_record(
-            _rec(pts, rtl=("rtl/counter.sv",)),
-            CoverageCriterion(_TARGET, (CoverageThreshold("line", thr),), None),
-            ew,
-        )
-        ep = sq.publish_coverage_record(tmp_path / name, er)
-        _rewrite(
-            ep.coverage_record,
-            lambda d, e=exp: d["evaluation"].update(
-                status="pass" if e == "fail" else "fail", metrics=[]
-            ),
-        )
-        with sq.open_coverage_sqlite_query(ep.coverage_record) as eq:
-            assert eq.metadata.evaluation["status"] == exp
-
-    def _forge(p: Path) -> None:
-        _rewrite(p, lambda d: d["evaluation"].update(status="pass", diagnostics=[]))
-
-    inc = evaluate_coverage_record(
-        _rec((p1,), rtl=("rtl/counter.sv",), col_status="collector_error"), _CRIT50, ew
-    )
-    with sq.open_coverage_sqlite_query(
-        sq.publish_coverage_record(tmp_path / "inc", inc).coverage_record
-    ) as iq:
-        assert iq.metadata.rollups == () and iq.metadata.evaluation["status"] == "blocked"
-    _refused(tmp_path, "inc_f", inc, _forge, _VE, "COV_INCOMPLETE_EVALUATED")
-    mis = evaluate_coverage_record(
-        _rec((p1,), rtl=("rtl/counter.sv",), selected=("reset",)), _CRIT50, ew
-    )
-    _refused(tmp_path, "suite_f", mis, _forge, _VE, "COV_EVALUATION_MISMATCH")
-    rich, _ = _rich(tmp_path / "t_src")
-    w_only = replace(p2, disposition=rich.points[1].disposition)
-    _refused(
-        tmp_path,
-        "empty_f",
-        replace(rec, points=(w_only,), rollups=derive_coverage_rollups((w_only,))),
-        _forge,
-        _VE,
-        "COV_EVALUATION_MISMATCH",
-    )
-    _check_tampers(tmp_path, rec, rich)
 
 
 def test_sqlite_manifest_read_refusals_keep_their_texts(tmp_path: Path) -> None:
@@ -643,30 +521,6 @@ def test_sqlite_large_record_query_latency_benchmark(tmp_path: Path) -> None:
     assert t_page < scaled(0.5) and t_src < scaled(0.25) and t_gaps < scaled(0.25)
 
 
-class _CorruptOnCloseConnection:
-    """Proxy stdlib sqlite3 connection that corrupts header[18:20] on close."""
-
-    def __init__(self, conn: sqlite3.Connection, path: Path) -> None:
-        self._conn = conn
-        self._path = path
-
-    def __getattr__(self, name: str) -> Any:
-        return getattr(self._conn, name)
-
-    def __enter__(self) -> _CorruptOnCloseConnection:
-        self._conn.__enter__()
-        return self
-
-    def __exit__(self, *args: object) -> Any:
-        return self._conn.__exit__(*args)
-
-    def close(self) -> None:
-        self._conn.close()
-        raw = bytearray(self._path.read_bytes())
-        raw[18:20] = b"\x02\x02"
-        self._path.write_bytes(bytes(raw))
-
-
 def _assert_legacy_gzip_refused(message: str, record_dir: Path) -> None:
     assert str(record_dir) in message
     assert "delete" in message.lower()
@@ -734,9 +588,7 @@ def _write_legacy_gzip_record(record_dir: Path, schema: str) -> Path:
     return cjson
 
 
-def test_publish_cleans_orphan_temps_and_validates_database_before_exposure(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_publish_cleans_orphan_temps_and_never_replaces_evidence(tmp_path: Path) -> None:
     from booley.flows.sim import coverage_sqlite as sq
 
     record = decode_document(_valid_document(), _TARGET)
@@ -756,13 +608,6 @@ def test_publish_cleans_orphan_temps_and_validates_database_before_exposure(
     with sq.open_coverage_sqlite_query(paths.coverage_record) as query:
         assert query.metadata.coverage_record_id == record.coverage_record_id
 
-    sidecar = orphan_dir / "coverage.sqlite-wal"
-    sidecar.write_bytes(b"stray-wal")
-    with pytest.raises(_SE) as sidecar_exc:
-        sq.open_coverage_sqlite_query(paths.coverage_record)
-    assert sidecar_exc.value.code == "COV_POINT_FORMAT"
-    sidecar.unlink()
-
     existing_dir = tmp_path / "existing"
     existing_dir.mkdir()
     (existing_dir / "coverage.json").write_bytes(b"owned")
@@ -771,23 +616,6 @@ def test_publish_cleans_orphan_temps_and_validates_database_before_exposure(
     with pytest.raises(_SE, match="cannot replace"):
         publish_coverage_record(existing_dir, record)
     assert kept_orphan.read_bytes() == b"keep"
-
-    corrupt_dir = tmp_path / "corrupt"
-    real_connect = sqlite3.connect
-
-    def corrupt_staged_connect(database: Any, *args: Any, **kwargs: Any) -> Any:
-        conn = real_connect(database, *args, **kwargs)
-        if not kwargs.get("uri") and str(database).endswith(".booley-staged"):
-            return _CorruptOnCloseConnection(conn, Path(str(database)))
-        return conn
-
-    monkeypatch.setattr(sqlite3, "connect", corrupt_staged_connect)
-    with pytest.raises(_SE) as corrupt_exc:
-        publish_coverage_record(corrupt_dir, record)
-    assert corrupt_exc.value.code == "COV_POINT_FORMAT"
-    assert not (corrupt_dir / "coverage.sqlite").exists()
-    assert not (corrupt_dir / "coverage.json").exists()
-    assert list(corrupt_dir.glob("*.booley-staged*")) == []
 
 
 def test_legacy_gzip_only_coverage_records_are_refused_with_actionable_directory(

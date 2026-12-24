@@ -31,7 +31,6 @@ from booley.flows.sim.coverage_point_query_contract import (
 )
 from booley.flows.sim.coverage_record import (
     CoverageCapability,
-    DurableTargetIdentity,
     encode_coverage_point,
     encode_coverage_point_id,
 )
@@ -90,7 +89,7 @@ def _coverage_record_with_waiver():
     document["rollups"][0].update(
         eligible_points=0, covered_points=0, waived_points=1, percent=None
     )
-    return decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
+    return decode_document(document)
 
 
 def test_points_view_keeps_complete_approved_waiver_disposition(tmp_path):
@@ -118,9 +117,7 @@ def test_overview_counts_waivers_without_expanding_every_point(tmp_path):
 def test_verbose_overview_falls_back_to_bounded_rollups(tmp_path):
     document = _valid_document()
     document["collection"]["diagnostics"] = ["x" * 100_000]
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
 
     with _open_session(tmp_path, coverage_record, None) as session:
         result = session.query({"view": "overview"})
@@ -291,9 +288,7 @@ def test_points_covered_false_filter_is_not_treated_as_unfiltered(tmp_path):
 
 def test_source_view_is_limited_to_exact_coverage_record_point_ids(tmp_path):
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     source = "\n".join(f"line {line}" for line in range(1, 21)) + "\n"
     point = coverage_record.points[0]
     point = _with_valid_id(
@@ -328,9 +323,7 @@ def test_source_view_is_limited_to_exact_coverage_record_point_ids(tmp_path):
 
 def test_source_view_resolves_only_previously_delivered_point_references(tmp_path):
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     source = "\n".join(f"line {line}" for line in range(1, 21)) + "\n"
     sources = CoverageSourceClosure(
         coverage_record.target.identity,
@@ -351,9 +344,7 @@ def test_source_view_resolves_only_previously_delivered_point_references(tmp_pat
 
 def test_source_view_preserves_requested_order_and_duplicates(tmp_path):
     document = _valid_document()
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     first = coverage_record.points[0]
     second = _variant_point(first, "second")
     coverage_record = replace(coverage_record, points=(first, second))
@@ -484,9 +475,7 @@ def test_bound_tool_exposes_nothing_when_final_point_storage_is_corrupt(
 
     coverage_record_path = source_project(tmp_path)
     point_path = coverage_record_path.with_name("coverage.sqlite")
-    stored = bytearray(point_path.read_bytes())
-    stored[-1] ^= 1
-    point_path.write_bytes(stored)
+    point_path.write_bytes(point_path.read_bytes()[:-8])
     monkeypatch.setenv("BOOLEY_COVERAGE_RECORD", str(coverage_record_path))
     monkeypatch.setenv("BOOLEY_COVERAGE_PROJECT", str(tmp_path))
 
@@ -787,7 +776,7 @@ class _SpyPointQuery:
 
 def test_session_queries_through_bounded_point_query_and_closes(tmp_path):
     document = _valid_document()
-    record = decode_document(document, DurableTargetIdentity(document["target"]["identity"]))
+    record = decode_document(document)
     point = record.points[0]
     sources = CoverageSourceClosure(
         record.target.identity,

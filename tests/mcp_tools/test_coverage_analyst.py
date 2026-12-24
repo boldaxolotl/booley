@@ -16,7 +16,7 @@ except ModuleNotFoundError:
 
 from booley.core.models import AgentResult
 from booley.flows.cli_selection import CliInvocation
-from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
+from booley.flows.sim.coverage_record import encode_coverage_point_id
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.runtime.agents import (
     AgentProviderError,
@@ -27,10 +27,7 @@ from booley.runtime.agents import (
 )
 from booley.specialists.coverage_analysis import CoverageAnalysisError
 from booley.specialists.coverage_analyst import CoverageAnalystSpecialist
-from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_invalid_thresholds,
-    decode_document,
-)
+from tests.flows.sim.coverage_record_test_support import decode_document, drop_manifest_member
 from tests.flows.sim.test_coverage_record import _valid_document
 
 
@@ -49,9 +46,7 @@ class AdapterAnalyst(CoverageAnalystSpecialist):
 
 def persist_coverage_record(root: Path, document: dict | None = None):
     document = _valid_document() if document is None else document
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     target_dir = root / "reports/sim/12/targets/sim_counter"
     path = publish_coverage_record(target_dir, coverage_record).coverage_record
     (target_dir / "simulation.json").write_text(
@@ -88,9 +83,9 @@ class Model:
         )
 
 
-def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> None:
+def test_cli_reports_an_unreadable_record_before_calling_model(tmp_path: Path) -> None:
     path = persist_coverage_record(tmp_path)
-    corrupt_coverage_record_with_invalid_thresholds(path)
+    drop_manifest_member(path)
     model = Model()
 
     outcome = AdapterAnalyst(model=model).execute_cli(
@@ -99,35 +94,9 @@ def test_cli_reports_invalid_findings_before_calling_model(tmp_path: Path) -> No
 
     assert outcome.exit_code == 2
     assert model.calls == []
-    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in outcome.outcome.report_text
-    assert (
-        "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in outcome.outcome.report_text
-    )
+    assert "COV_MANIFEST_FORMAT" in outcome.outcome.report_text
+    assert "restore the complete run directory" in outcome.outcome.report_text
     assert outcome.outcome.detail == {}
-
-
-def test_cli_invalid_report_is_bounded_and_control_safe(tmp_path: Path) -> None:
-    path = persist_coverage_record(tmp_path)
-    threshold_key = "run:bad\n\t\x1b[31m" + "x" * 2_000
-    corrupt_coverage_record_with_invalid_thresholds(path, threshold_key=threshold_key)
-    model = Model()
-
-    outcome = AdapterAnalyst(model=model).execute_cli(
-        ["--work-dir", str(tmp_path), "--record", str(path)]
-    )
-
-    assert outcome.exit_code == 2
-    assert model.calls == []
-    report_text = outcome.outcome.report_text
-    assert len(report_text) <= 1_100
-    assert "\\n" in report_text
-    assert "\\t" in report_text
-    assert "\\u001b" in report_text
-    assert "..." in report_text
-    assert "\n" not in report_text
-    assert "\r" not in report_text
-    assert "\t" not in report_text
-    assert "\x1b" not in report_text
 
 
 def _successful_claude_query(options_seen):
@@ -152,7 +121,7 @@ def _successful_claude_query(options_seen):
 
 
 def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) -> Path:
-    from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
+    from booley.flows.sim.coverage_record import encode_coverage_point_id
     from booley.flows.sim.coverage_sqlite import publish_coverage_record
 
     document = _valid_document()
@@ -171,9 +140,7 @@ def persist_large_current_coverage_record(root: Path, point_count: int = 2_000) 
     document["rollups"][0].update(
         total_points=point_count, eligible_points=point_count, covered_points=point_count
     )
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     target_dir = root / "reports/sim/12/targets/sim_counter"
     paths = publish_coverage_record(target_dir, coverage_record)
     (target_dir / "simulation.json").write_text(
@@ -263,9 +230,7 @@ def test_persisted_collector_error_rejects_before_provider_and_evidence_session(
     document["collection"]["status"] = "collector_error"
     document["normalization"]["status"] = "partial"
     document["rollups"] = []
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     target_dir = tmp_path / "reports/sim/12/targets/sim_counter"
     path = publish_coverage_record(target_dir, coverage_record).coverage_record
     model = Model()
@@ -1068,12 +1033,9 @@ def _track_point_query_lifecycle(monkeypatch) -> list[tuple[str, int]]:
 
 
 def test_in_memory_composition_stages_v2_evidence_for_the_scoped_tool(monkeypatch):
-    from booley.flows.sim.coverage_record import DurableTargetIdentity
     from booley.specialists.coverage_analyst import analyze_coverage_record
 
-    coverage_record = decode_document(
-        _valid_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
-    )
+    coverage_record = decode_document(_valid_document())
     staged_paths = []
     events = _track_point_query_lifecycle(monkeypatch)
 

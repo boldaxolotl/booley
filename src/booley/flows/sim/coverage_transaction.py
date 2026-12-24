@@ -19,13 +19,13 @@ from booley.flows.test_runs import TestRun, build_test_run
 from . import faults
 from .coverage_invocation import CoverageTargetPlan
 from .coverage_json import FrozenJson, coverage_mapping_document, freeze_coverage_mapping
+from .coverage_point_query_contract import CoverageRecordMetadata
 from .coverage_policy import coverage_metrics, evaluate_coverage_record, threshold_number
 from .coverage_provenance import coverage_digest
 from .coverage_record import (
     CoverageCollector,
     CoverageFinding,
     CoverageRecord,
-    CoverageRecordValidationError,
     CoverageRun,
     CoverageTarget,
     derive_coverage_rollups,
@@ -45,6 +45,8 @@ class CoverageTargetOutcome:
     coverage_record_path: Path
     detail: Mapping[str, FrozenJson]
     abort_remaining: bool = False
+    #: The published Coverage Record's metadata; ``None`` when nothing was published.
+    metadata: CoverageRecordMetadata | None = None
 
 
 @dataclass
@@ -266,11 +268,11 @@ def publish_coverage_target(
     """
     assert plan.invocation_dir is not None
     coverage_record = None
-    coverage_record_published = False
+    published: CoverageRecordMetadata | None = None
 
-    def record_coverage_record_publication() -> None:
-        nonlocal coverage_record_published
-        coverage_record_published = True
+    def record_coverage_record_publication(metadata: CoverageRecordMetadata) -> None:
+        nonlocal published
+        published = metadata
 
     try:
         _start_target(embedded_root)
@@ -283,16 +285,11 @@ def publish_coverage_target(
             result,
             embedded_root,
             coverage_record,
-            coverage_record_published=record_coverage_record_publication,
+            published=record_coverage_record_publication,
         )
     except (OSError, ValueError) as exc:
         return _transaction_error(
-            plan,
-            embedded_root,
-            result,
-            exc,
-            coverage_record,
-            coverage_record_published=coverage_record_published,
+            plan, embedded_root, result, exc, coverage_record, metadata=published
         )
 
 
@@ -322,12 +319,12 @@ def _publish(
     root: Path,
     coverage_record: CoverageRecord,
     *,
-    coverage_record_published: Callable[[], None],
+    published: Callable[[CoverageRecordMetadata], None],
 ) -> CoverageTargetOutcome:
     coverage_record_path = root / "coverage.json"
     faults.fault_point("before:coverage_record")
-    publish_coverage_record(root, coverage_record)
-    coverage_record_published()
+    metadata = publish_coverage_record(root, coverage_record).metadata
+    published(metadata)
     faults.fault_point("after:coverage_record")
     observed = _has_completed_run(result)
     passed = all(run.simulation_verdict == "pass" for run in result.runs) if observed else None
@@ -340,6 +337,7 @@ def _publish(
         coverage_record_path,
         freeze_coverage_mapping(detail),
         abort_remaining=result.infrastructure_error,
+        metadata=metadata,
     )
     return outcome
 
@@ -412,7 +410,7 @@ def _evaluate(plan: CoverageTargetPlan, coverage_record: CoverageRecord) -> Cove
 
 
 def _transaction_error(
-    plan, root, result, exc, coverage_record, *, coverage_record_published: bool
+    plan, root, result, exc, coverage_record, *, metadata: CoverageRecordMetadata | None
 ) -> CoverageTargetOutcome:
     detail = {
         "target": plan.handle.selector,
@@ -423,10 +421,6 @@ def _transaction_error(
         "error": str(exc),
         "abort_remaining": True,
     }
-    if isinstance(exc, CoverageRecordValidationError):
-        detail["findings"] = [
-            {"code": f.code, "pointer": f.pointer, "message": f.message} for f in exc.findings
-        ]
     if result is not None:
         observed = _has_completed_run(result)
         detail.update(
@@ -437,17 +431,22 @@ def _transaction_error(
             simulation=_simulation_status(result) if observed else "not_run",
         )
         if (
-            coverage_record_published
+            metadata is not None
             and coverage_record is not None
             and not result.infrastructure_error
         ):
             if coverage_record.collection["status"] != "collector_error":
                 detail["collection"] = coverage_record.collection["status"]
             detail["evaluation"] = coverage_record.evaluation["status"]
-    if coverage_record_published and coverage_record is not None:
+    if metadata is not None and coverage_record is not None:
         detail["coverage_metrics"] = coverage_metrics(coverage_record)
     return CoverageTargetOutcome(
-        plan.handle.selector, 2, root / "coverage.json", freeze_coverage_mapping(detail), True
+        plan.handle.selector,
+        2,
+        root / "coverage.json",
+        freeze_coverage_mapping(detail),
+        True,
+        metadata,
     )
 
 

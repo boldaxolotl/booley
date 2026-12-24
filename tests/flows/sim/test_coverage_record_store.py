@@ -28,7 +28,6 @@ from booley.flows.sim.coverage_policy import (
 from booley.flows.sim.coverage_record import (
     CoveragePoint,
     CoveragePointIdentity,
-    CoverageRecordValidationError,
     DurableTargetIdentity,
     derive_coverage_rollups,
     encode_coverage_point,
@@ -241,13 +240,14 @@ def test_publish_separates_summary_from_lossless_points(tmp_path: Path) -> None:
     assert paths.points.is_file()
 
     expected = _coverage_record()
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
         assert query.metadata.summary.document["source_rollups"][0]["source"] == "rtl/counter.sv"
         assert query.metadata == CoverageRecordMetadata.from_record(
             expected, len(expected.points), query.metadata.summary
         )
         assert tuple(item.point for item in query.points(limit=100).items) == expected.points
         assert not hasattr(query.metadata, "schema")
+        assert paths.metadata == query.metadata
 
 
 def test_invalid_scoring_summary_and_deep_load_retain_points(tmp_path: Path) -> None:
@@ -257,7 +257,7 @@ def test_invalid_scoring_summary_and_deep_load_retain_points(tmp_path: Path) -> 
     assert manifest["scoring"] == {"status": "invalid", "reason": "collector_error"}
     assert manifest["rollups"] == []
     assert manifest["source_rollups"] == []
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
         assert query.metadata.summary.document["scoring"] == {
             "reason": "collector_error",
             "status": "invalid",
@@ -323,7 +323,7 @@ def test_publish_decodes_nothing_it_just_encoded(tmp_path: Path, monkeypatch) ->
         paths = publish_coverage_record(tmp_path, _coverage_record())
 
     expected = _coverage_record()
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
         assert query.metadata == CoverageRecordMetadata.from_record(
             expected, len(expected.points), query.metadata.summary
         )
@@ -365,15 +365,6 @@ def test_publish_never_replaces_an_existing_coverage_record_file(
         assert not (tmp_path / "coverage.sqlite").exists()
 
 
-def test_deep_reader_rejects_truncated_point_storage(tmp_path: Path) -> None:
-    paths = publish_coverage_record(tmp_path, _coverage_record())
-    paths.points.write_bytes(paths.points.read_bytes()[:-8])
-
-    with pytest.raises(CoverageRecordStoreError) as error:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
-    assert error.value.code == "COV_POINT_FORMAT"
-
-
 def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     paths = publish_coverage_record(tmp_path, _coverage_record())
     retained = tmp_path / "retained.sqlite"
@@ -381,7 +372,7 @@ def test_deep_reader_rejects_linked_point_storage(tmp_path: Path) -> None:
     paths.points.symlink_to(retained.name)
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
+        open_coverage_sqlite_query(paths.coverage_record)
     assert error.value.code == "COV_PATH_UNSAFE"
 
 
@@ -392,61 +383,13 @@ def test_manifest_reader_rejects_linked_parent(tmp_path: Path) -> None:
     linked.symlink_to(retained, target_is_directory=True)
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        open_coverage_sqlite_query(linked / paths.coverage_record.name, TARGET)
+        open_coverage_sqlite_query(linked / paths.coverage_record.name)
 
     assert error.value.code == "COV_PATH_UNSAFE"
 
 
-def test_deep_load_validates_the_coverage_record_once(tmp_path: Path, monkeypatch) -> None:
-    import booley.flows.sim.coverage_record as codec
-
-    # Validation runs inside the one decode; no public seam can tell one validation from two.
-    paths = publish_coverage_record(tmp_path, _coverage_record())
-    structural = codec._structural_findings
-    calls = 0
-
-    def counted(document):
-        nonlocal calls
-        calls += 1
-        return structural(document)
-
-    monkeypatch.setattr(codec, "_structural_findings", counted)
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET):
-        pass
-    assert calls == 1
-
-
-@pytest.mark.parametrize(
-    ("honest", "forged"), [("not_requested", "pass"), ("blocked", "pass"), ("blocked", "fail")]
-)
-def test_deep_load_rejects_a_forged_verdict(tmp_path: Path, honest: str, forged: str) -> None:
-    coverage_record = (
-        _coverage_record()
-        if honest == "not_requested"
-        else _evaluated_coverage_record(1, 2, Fraction(50), scored=False)
-    )
-    assert coverage_record.evaluation["status"] == honest
-    paths = publish_coverage_record(tmp_path, coverage_record)
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    manifest["evaluation"]["status"] = forged
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
-
-    with pytest.raises(CoverageRecordValidationError) as caught:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
-
-    assert [
-        (finding.code, finding.pointer, finding.message) for finding in caught.value.findings
-    ] == [
-        (
-            "COV_EVALUATION_MISMATCH",
-            "/evaluation",
-            "Stored evaluation does not match the exact deterministic derivation.",
-        )
-    ]
-
-
-def _open_bytes(path: Path, target: DurableTargetIdentity):
-    return open_coverage_sqlite_query_bytes(path, path.read_bytes(), target)
+def _open_bytes(path: Path):
+    return open_coverage_sqlite_query_bytes(path, path.read_bytes())
 
 
 @pytest.mark.parametrize("reader", [open_coverage_sqlite_query, _open_bytes])
@@ -470,33 +413,11 @@ def test_readers_report_an_unknown_or_non_string_schema_as_unsupported(
     path.write_text(json.dumps(document), encoding="utf-8")
 
     with pytest.raises(CoverageRecordStoreError) as error:
-        reader(path, TARGET)
+        reader(path)
 
     assert error.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
     if schema == "booley.coverage-record/v2":
         assert "recollect coverage" in str(error.value)
-
-
-def test_unsupported_schema_is_rejected_before_coverage_record_decode(
-    tmp_path: Path, monkeypatch
-) -> None:
-    path = tmp_path / "coverage.json"
-    path.write_text(json.dumps(_valid_document()), encoding="utf-8")
-    decode = coverage_sqlite.decode_manifest
-    calls = 0
-
-    def counted_decode(manifest, expected_target):
-        nonlocal calls
-        calls += 1
-        return decode(manifest, expected_target)
-
-    monkeypatch.setattr(coverage_sqlite, "decode_manifest", counted_decode)
-
-    with pytest.raises(CoverageRecordStoreError) as error:
-        open_coverage_sqlite_query(path, TARGET)
-
-    assert error.value.code == "COV_SCHEMA_VERSION_UNSUPPORTED"
-    assert calls == 0
 
 
 def test_large_coverage_record_keeps_manifest_and_summary_work_constant(tmp_path: Path) -> None:
@@ -513,29 +434,91 @@ def test_large_coverage_record_keeps_manifest_and_summary_work_constant(tmp_path
     assert large.points.stat().st_size == point_store["bytes"]
 
 
-@pytest.mark.parametrize(
-    "dropped",
-    [
-        pytest.param(("test_run",), id="test_run"),
-        pytest.param(("variant",), id="variant"),
-        pytest.param(("test_run", "variant", "seed", "fingerprint"), id="all"),
-    ],
-)
-def test_a_run_without_its_test_run_identity_is_refused(
-    tmp_path: Path, dropped: tuple[str, ...]
-) -> None:
-    paths = publish_coverage_record(tmp_path, _coverage_record())
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    for field in dropped:
-        del manifest["tests"]["runs"][0][field]
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
+def _break_manifest(cjson: Path, damage) -> None:
+    manifest = json.loads(cjson.read_bytes())
+    damage(manifest)
+    cjson.write_bytes(json.dumps(manifest).encode())
 
-    with pytest.raises(CoverageRecordValidationError) as error:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
 
-    findings = {(finding.code, finding.pointer) for finding in error.value.findings}
-    for field in dropped:
-        assert ("COV_FIELD_REQUIRED", f"/tests/runs/0/{field}") in findings
+def _drop_run_identity(manifest: dict) -> None:
+    del manifest["tests"]["runs"][0]["test_run"]
+
+
+def _drop_member(manifest: dict) -> None:
+    del manifest["normalization"]
+
+
+def _wrong_type(manifest: dict) -> None:
+    manifest["tests"] = []
+
+
+def _damage_pages(store: Path) -> None:
+    raw = store.read_bytes()
+    store.write_bytes(raw[:4096] + bytes(len(raw) - 4096))
+
+
+# case -> (the damage, the file it names, the code of its refusal)
+_UNREADABLE = {
+    "not-json": (lambda cj: cj.write_bytes(b"{not json"), "coverage.json", "COV_MANIFEST_FORMAT"),
+    "not-an-object": (lambda cj: cj.write_bytes(b"[]"), "coverage.json", "COV_MANIFEST_FORMAT"),
+    "missing-member": (
+        lambda cj: _break_manifest(cj, _drop_member),
+        "coverage.json",
+        "COV_MANIFEST_FORMAT",
+    ),
+    "wrong-type": (
+        lambda cj: _break_manifest(cj, _wrong_type),
+        "coverage.json",
+        "COV_MANIFEST_FORMAT",
+    ),
+    "run-without-identity": (
+        lambda cj: _break_manifest(cj, _drop_run_identity),
+        "coverage.json",
+        "COV_MANIFEST_FORMAT",
+    ),
+    "truncated-store": (
+        lambda cj: (cj.parent / "coverage.sqlite").write_bytes(
+            (cj.parent / "coverage.sqlite").read_bytes()[:-8]
+        ),
+        "coverage.sqlite",
+        "COV_POINT_FORMAT",
+    ),
+    "not-sqlite": (
+        lambda cj: (cj.parent / "coverage.sqlite").write_bytes(
+            b"x" * (cj.parent / "coverage.sqlite").stat().st_size
+        ),
+        "coverage.sqlite",
+        "COV_POINT_FORMAT",
+    ),
+    "damaged-pages": (
+        lambda cj: _damage_pages(cj.parent / "coverage.sqlite"),
+        "coverage.sqlite",
+        "COV_POINT_FORMAT",
+    ),
+    "missing-store": (
+        lambda cj: (cj.parent / "coverage.sqlite").unlink(),
+        "coverage.sqlite",
+        "COV_PATH_UNSAFE",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(_UNREADABLE))
+def test_an_unreadable_record_names_its_file_and_the_remedy(tmp_path: Path, case: str) -> None:
+    """Damage found on open or by a query is one refusal: the file's path, then what to do."""
+    damage, name, code = _UNREADABLE[case]
+    cjson = publish_coverage_record(tmp_path, _large_coverage_record(400)).coverage_record
+    damage(cjson)
+
+    with (
+        pytest.raises(CoverageRecordStoreError) as error,
+        open_coverage_sqlite_query(cjson) as query,
+    ):
+        query.points(limit=100)
+
+    assert error.value.code == code
+    assert str(tmp_path / name) in str(error.value)
+    assert "recollect coverage" in str(error.value)
 
 
 # Pinned on the SQLite point-store cutover (#6733 / ADR 0103): the sha256 of the manifest
@@ -558,7 +541,7 @@ def test_a_scored_coverage_record_written_before_the_change_reloads_unchanged(
         del pinned["point_store"][volatile]
     assert content_digest(MANIFEST_JSON.encode(pinned)) == _PRE_CHANGE_MANIFEST_SHA256
 
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
         summary = coverage_mapping_document(query.metadata.summary.document)
         assert query.metadata == CoverageRecordMetadata.from_record(
             evaluated, len(evaluated.points), query.metadata.summary
@@ -570,80 +553,19 @@ def test_a_scored_coverage_record_written_before_the_change_reloads_unchanged(
 
 
 @pytest.mark.parametrize(
-    ("covered", "total", "minimum", "verdict"),
-    [
-        pytest.param(1, 2, "50", "pass", id="exact-hit"),
-        pytest.param(1, 3, "33.33", "pass", id="third-passes"),
-        pytest.param(2, 3, "66.67", "fail", id="two-thirds-fails"),
-        # Float 0.1 is above 1/10, so reading the stored value without str() would fail this.
-        pytest.param(1, 1000, "0.1", "pass", id="decimal-exact-hit"),
-    ],
-)
-def test_reload_rescores_threshold_edges_like_the_criterion(
-    tmp_path: Path, covered: int, total: int, minimum: str, verdict: str
-) -> None:
-    evaluated = _evaluated_coverage_record(covered, total, Fraction(minimum))
-    assert evaluated.evaluation["status"] == verdict
-    paths = publish_coverage_record(tmp_path, evaluated)
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    # Tamper with every stored derived value: rollup, row verdict and status.
-    manifest["rollups"][0]["covered_points"] = 0
-    manifest["rollups"][0]["percent"] = 0.0
-    flipped = "fail" if verdict == "pass" else "pass"
-    manifest["evaluation"]["metrics"][0]["verdict"] = flipped
-    manifest["evaluation"]["status"] = flipped
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
-
-    with open_coverage_sqlite_query(paths.coverage_record, TARGET) as query:
-        assert query.metadata.evaluation["status"] == verdict
-        assert query.metadata == CoverageRecordMetadata.from_record(
-            evaluated, len(evaluated.points), query.metadata.summary
-        )
-        assert query.overview().point_counts == {"eligible": total}
-        summary = coverage_mapping_document(query.metadata.summary.document)
-        assert summary["evaluation"]["status"] == verdict
-        assert summary["rollups"][0]["covered_points"] == covered
-
-
-def test_deep_load_rejects_a_malformed_stored_threshold(tmp_path: Path) -> None:
-    paths = publish_coverage_record(tmp_path, _evaluated_coverage_record(1, 2, Fraction(50)))
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    manifest["evaluation"]["thresholds"]["line"] = 150
-    paths.coverage_record.write_text(json.dumps(manifest), encoding="utf-8")
-
-    with pytest.raises(CoverageRecordValidationError) as caught:
-        open_coverage_sqlite_query(paths.coverage_record, TARGET)
-
-    assert [finding.code for finding in caught.value.findings] == ["COV_EVALUATION_MISMATCH"]
-
-
-@pytest.mark.parametrize(
     ("case", "code"),
-    [
-        ("missing-field", "COV_MANIFEST_FORMAT"),
-        ("extra-field", "COV_MANIFEST_FORMAT"),
-        ("oversized", "COV_MANIFEST_LIMIT"),
-        ("huge-integer", "COV_MANIFEST_FORMAT"),
-    ],
+    [("oversized", "COV_MANIFEST_LIMIT"), ("huge-integer", "COV_MANIFEST_FORMAT")],
 )
-def test_manifest_field_set_and_read_ceiling_keep_their_codes(
-    tmp_path: Path, case: str, code: str
-) -> None:
+def test_manifest_read_ceiling_keeps_its_codes(tmp_path: Path, case: str, code: str) -> None:
     paths = publish_coverage_record(tmp_path, _coverage_record())
-    manifest = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
-    if case == "missing-field":
-        del manifest["findings"]
-    elif case == "extra-field":
-        manifest["unexpected"] = 1
-    raw = json.dumps(manifest).encode()
     if case == "oversized":
         raw = b" " * (MAX_MANIFEST_BYTES + 1)
-    elif case == "huge-integer":
+    else:
         # Python refuses to convert an integer of more than 4,300 digits.
         raw = b'{"$schema": 1' + b"0" * 5_000 + b"}"
     paths.coverage_record.write_bytes(raw)
 
     for reader in (open_coverage_sqlite_query, _open_bytes):
         with pytest.raises(CoverageRecordStoreError) as error:
-            reader(paths.coverage_record, TARGET)
+            reader(paths.coverage_record)
         assert error.value.code == code

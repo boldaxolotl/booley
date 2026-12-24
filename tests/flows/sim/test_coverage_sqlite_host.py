@@ -72,8 +72,8 @@ def test_sqlite_query_and_evidence_session_across_record_states(
         assert sq_q.metadata.total_points == len(record.points)
         assert sq_q.metadata.findings == record.findings
         if fixture_name == "scored_pass_and_tampered_derived":
-            assert sq_q.metadata.rollups == record.rollups
-            assert sq_q.metadata.evaluation["status"] == "pass"
+            assert sq_q.metadata.rollups == ()
+            assert sq_q.metadata.evaluation["status"] == "fail"
         elif fixture_name == "incomplete_collection":
             assert sq_q.metadata.rollups == ()
         else:
