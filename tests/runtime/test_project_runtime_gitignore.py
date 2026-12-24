@@ -198,9 +198,7 @@ def test_implementation_envelope_storage_keeps_project_clean(versioned_project, 
     report = build_implementation_report(
         _context(flow=family), _run(), None, MetricPolicy(("area",))
     )
-    published = ImplementationPublisher(root, reports, invocation).publish_report(
-        report, {"passed": True}
-    )
+    published = ImplementationPublisher(root, reports, invocation).publish_report(report)
     assert published.stable_path.is_file()
     assert published.invocation_path.is_file()
     assert_clean(repo)

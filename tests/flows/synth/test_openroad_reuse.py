@@ -76,10 +76,10 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     _, first = bench.run_fresh()
     outcome, second = bench.run_hit()
 
-    producer = first["run_evidence"]["run_id"]
+    producer = first["provenance"]["producer"]["run_id"]
     assert _without_volatile(second) == _without_volatile(first)
-    assert second["openroad_reuse"]["producer_run_id"] == producer
-    assert second["run_evidence"]["run_id"] != producer
+    assert second["cache"]["openroad_reuse"]["producer_run_id"] == producer
+    assert second["identity"]["invocation_run_id"] != producer
     assert outcome.detail[TARGET]["openroad_reuse"]["producer_run_id"] == producer
     assert f"REUSED -- OpenROAD results reused from run {producer}" in outcome.report_text
     run_log = work_root_for(bench.root, "synth", TARGET) / "run.log"
@@ -319,7 +319,7 @@ def test_unusable_slot_is_a_fresh_run(bench: Bench, damage: str) -> None:
     outcome, report = bench.run_fresh()
 
     assert outcome.exit_code == EXIT_SUCCESS
-    assert report["infra_error"] == ""
+    assert report["status"]["infra_error"] is None
     bench.run_hit()
 
 
@@ -363,10 +363,11 @@ def test_stale_guard_still_rejects_old_openroad_outputs(bench: Bench, case: str)
         bench.sdc = SDC.replace("4.0", "5.0")
         _, report = bench.run()
 
-    assert "openroad_reuse" not in report
-    assert report["timing_complete"] is False
-    assert report["ppa_complete"] is False
-    assert report["termination"] == "infrastructure_error"
+    assert "openroad_reuse" not in bench.cache(report)
+    completion = report["status"]["completion"]
+    assert completion["timing"] is False
+    assert completion["ppa"] is False
+    assert report["status"]["termination"] == "infrastructure_error"
     assert not (bench.slot_root / "slot.json").exists()
 
 
@@ -389,9 +390,9 @@ def test_no_cache_runs_and_refreshes_slot(bench: Bench, surface: str) -> None:
     _, refreshed = bench.run_fresh("--no-cache")
     _, reused = bench.run_hit()
 
-    producer = refreshed["run_evidence"]["run_id"]
-    assert producer != first["run_evidence"]["run_id"]
-    assert reused["openroad_reuse"]["producer_run_id"] == producer
+    producer = refreshed["provenance"]["producer"]["run_id"]
+    assert producer != first["provenance"]["producer"]["run_id"]
+    assert reused["cache"]["openroad_reuse"]["producer_run_id"] == producer
 
 
 def test_screening_run_stops_after_yosys_and_keeps_the_openroad_slot(bench: Bench) -> None:
@@ -414,21 +415,22 @@ def test_screening_run_stops_after_yosys_and_keeps_the_openroad_slot(bench: Benc
 
     assert bench.openroad_calls == calls
     assert "openroad" not in [cmd[0] for cmd in bench.commands]
-    assert screen["synth_mode"] == "logical"
-    assert screen["area_source"] == "yosys_mapped"
+    assert screen["metrics"]["synth_mode"] == "logical"
+    assert screen["metrics"]["area_source"] == "yosys_mapped"
     override = {"declared": "physical", "effective": "logical"}
-    assert screen["synth_mode_override"] == override
-    recipe = screen["implementation"]["recipe"]
+    recipe = screen["recipe"]
     assert recipe["snapshot"]["synth_mode_override"] == override
-    assert recipe["fingerprint"] != physical["implementation"]["recipe"]["fingerprint"]
-    assert screen["run_evidence"]["recipe_sha256"] != physical["run_evidence"]["recipe_sha256"]
+    assert recipe["fingerprint"] != physical["recipe"]["fingerprint"]
+    screen_producer = screen["provenance"]["producer"]
+    physical_producer = physical["provenance"]["producer"]
+    assert screen_producer["recipe_sha256"] != physical_producer["recipe_sha256"]
     assert "logical estimate" in outcome.report_text
     assert "OVERRIDE" in outcome.report_text
-    assert "openroad_reuse" not in screen
+    assert "openroad_reuse" not in bench.cache(screen)
     assert slot == {p: p.read_bytes() for p in sorted(bench.slot_root.rglob("*")) if p.is_file()}
 
     _, hit = bench.run_hit()
-    assert hit["openroad_reuse"]["producer_run_id"] == physical["run_evidence"]["run_id"]
+    assert hit["cache"]["openroad_reuse"]["producer_run_id"] == physical_producer["run_id"]
 
 
 def test_logical_mode_creates_no_slot_and_never_reports_reuse(bench: Bench) -> None:
@@ -437,7 +439,7 @@ def test_logical_mode_creates_no_slot_and_never_reports_reuse(bench: Bench) -> N
 
     for _ in range(2):
         outcome, report = bench.run(target=LOGICAL_TARGET)
-        assert "openroad_reuse" not in report
+        assert "openroad_reuse" not in bench.cache(report)
         assert "REUSED" not in outcome.report_text
     assert not work_root_for(
         bench.root, "synth", LOGICAL_TARGET, variant="openroad_reuse"

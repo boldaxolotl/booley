@@ -85,6 +85,8 @@ def _run(metrics: SynthMetrics, *, fatal_timing: bool) -> ImplementationRun:
         "io_bound_critical": _io_bound(metrics),
         **synth_waivers.stored_judgement(metrics.synth_waivers, metrics.structural_findings),
     }
+    if metrics.unconstrained is not None:
+        conditions["unconstrained"] = metrics.unconstrained.to_detail()
     return ImplementationRun(
         passed=metrics.passed,
         tool_returncode=metrics.returncode,
@@ -107,6 +109,14 @@ def _run(metrics: SynthMetrics, *, fatal_timing: bool) -> ImplementationRun:
         recipe_fingerprint=metrics.recipe_fingerprint or None,
         recipe_snapshot=metrics.recipe_snapshot,
         provenance=metrics.run_evidence,
+        cache={
+            name: producer
+            for name, producer in (
+                ("yosys_reuse", metrics.yosys_reuse),
+                ("openroad_reuse", metrics.openroad_reuse),
+            )
+            if producer
+        },
         artifacts={
             **({"log": metrics.log_path} if metrics.log_path else {}),
             **({"dirs": dict(metrics.dirs)} if metrics.dirs else {}),

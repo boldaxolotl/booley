@@ -485,7 +485,6 @@ def _impl_area(ep: str, m: Mapping[str, Any], conds: Mapping[str, Any]) -> str:
             ("area_kge", " kGE"),
             ("area_um2", " µm²"),
             ("cell_count", " cells"),
-            ("cells", " cells"),
             ("wire_count", " wires"),
         )
         if ep == "synth"
@@ -498,12 +497,10 @@ def _impl_area(ep: str, m: Mapping[str, Any], conds: Mapping[str, Any]) -> str:
     )
     parts: list[str] = []
     for k, u in specs:
-        if k == "cells" and any(p.endswith(" cells") for p in parts):
-            continue
         if (val := _fmt(m.get(k), u)) is not None:
             parts.append(val)
     for ck in ("latches", "comb_loops", "multi_driven"):
-        v = _nint(conds.get(ck)) if _nint(conds.get(ck)) is not None else _nint(m.get(ck))
+        v = _nint(conds.get(ck))
         if v is not None and v > 0:
             parts.append(f"{v} {ck}")
     return _esc(" · ".join(parts)) if parts else _DASH

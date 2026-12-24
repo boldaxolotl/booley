@@ -179,50 +179,38 @@ def _run_flow(docker: str, container: str, report_dir: str) -> None:
     assert "RESULT: PASS" in combined
 
 
-def _normalized_metrics(metrics: dict[str, object]) -> dict[str, object]:
-    """Remove invocation telemetry while preserving implementation results."""
-    transient = {"elapsed_s", "cached", "log_path"}
-    normalized = {key: value for key, value in metrics.items() if key not in transient}
-    artifacts = normalized.pop("artifacts", None)
-    if isinstance(artifacts, dict):
-        evidence = {
-            key: value for key, value in artifacts.items() if key not in {"log", "live_dirs"}
-        }
-        if evidence:
-            normalized["artifacts"] = evidence
-    elif artifacts is not None:
-        normalized["artifacts"] = artifacts
-    return normalized
-
-
-def test_normalized_metrics_preserves_implementation_and_artifact_evidence() -> None:
-    original = {
-        "lut_count": 7,
-        "per_clock": {"clk": {"wns_ns": 7.462}},
-        "cache_fingerprint": "same-design",
-        "failure_output": "",
-        "artifacts": {"log": "report-1/run.log", "content_count": 2},
-        "cached": False,
-        "elapsed_s": 70,
+def _normalized_implementation(implementation: dict[str, object]) -> dict[str, object]:
+    """The implementation results, without invocation telemetry (timing, cache and log)."""
+    return {
+        "passed": implementation["status"]["passed"],  # type: ignore[index]
+        "metrics": implementation["metrics"],
+        "conditions": implementation["conditions"],
     }
-    resumed = {
+
+
+def test_normalized_implementation_keeps_results_and_drops_invocation_telemetry() -> None:
+    original: dict[str, object] = {
+        "status": {"passed": True, "elapsed_s": 70},
+        "metrics": {"lut_count": 7, "per_clock": {"clk": {"wns_ns": 7.462}}},
+        "conditions": {"latches": 0},
+        "cache": {"cached": False, "fingerprint": "same-design"},
+        "artifacts": {"log": "report-1/run.log"},
+    }
+    resumed: dict[str, object] = {
         **original,
-        "artifacts": {"live_dirs": {"build": "scratch"}, "content_count": 2},
-        "cached": True,
-        "elapsed_s": 0,
+        "status": {"passed": True, "elapsed_s": 0},
+        "cache": {"cached": True, "fingerprint": "same-design"},
+        "artifacts": {"live_dirs": {"build": "scratch"}},
     }
-    assert _normalized_metrics(original) == _normalized_metrics(resumed)
-    assert _normalized_metrics(resumed)["artifacts"] == {"content_count": 2}
-    assert _normalized_metrics({**resumed, "lut_count": 8}) != _normalized_metrics(original)
-    assert _normalized_metrics(
-        {**resumed, "artifacts": {"content_count": 3}}
-    ) != _normalized_metrics(original)
+    assert _normalized_implementation(original) == _normalized_implementation(resumed)
     for key, changed in (
-        ("cache_fingerprint", "different-design"),
-        ("failure_output", "implementation failed"),
-        ("per_clock", {"clk": {"wns_ns": -1.0}}),
+        ("metrics", {"lut_count": 8, "per_clock": {"clk": {"wns_ns": 7.462}}}),
+        ("conditions", {"latches": 1}),
+        ("status", {"passed": False, "elapsed_s": 0}),
     ):
-        assert _normalized_metrics({**resumed, key: changed}) != _normalized_metrics(original)
+        assert _normalized_implementation({**resumed, key: changed}) != _normalized_implementation(
+            original
+        )
 
 
 def _assert_headless_lifecycle(docker: str, workspace: Path) -> None:
@@ -254,20 +242,17 @@ def _assert_headless_lifecycle(docker: str, workspace: Path) -> None:
         for index in (1, 2):
             report_dir = f"/work/report-{index}"
             _run_flow(docker, container, report_dir)
-            report = json.loads(
+            saved = json.loads(
                 (workspace / f"report-{index}" / "fpga_fpga.json").read_text(encoding="utf-8")
             )
-            assert report["passed"] is True
-            metrics = report["metrics"]
-            assert metrics["lut_count"] > 0
-            assert metrics["ff_count"] > 0
-            assert metrics["cached"] is (index == 2)
+            report = saved["implementation"]
+            assert report["status"]["passed"] is True
+            assert report["metrics"]["lut_count"] > 0
+            assert report["metrics"]["ff_count"] > 0
+            assert report["cache"]["cached"] is (index == 2)
             if index == 1:
-                assert metrics["log_path"]
-                assert metrics["artifacts"]["log"]
-            normalized.append(
-                {"passed": report["passed"], "metrics": _normalized_metrics(metrics)}
-            )
+                assert report["artifacts"]["log"]
+            normalized.append(_normalized_implementation(report))
         assert normalized[0] == normalized[1]
     finally:
         session_runtime.down(workspace)

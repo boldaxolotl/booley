@@ -127,10 +127,16 @@ def _synth_metrics(stat: str = _SYNTH_STAT, openroad_log: str | None = _OPENROAD
 
 def _synth_detail(metrics: Any) -> Any:
     """The synth report detail, read back from JSON the way a caller does."""
-    # A public run needs Yosys; this writer builds the stored report from the parsed metrics.
-    from booley.flows.synth import flow as synth_flow
+    from booley.flows.implementation_report import (
+        ImplementationContext,
+        build_implementation_aggregate,
+    )
+    from booley.flows.synth.implementation_report import build_synth_implementation_report
 
-    return json.loads(json.dumps(synth_flow._aggregate_detail(["asic"], {"asic": metrics})))
+    context = ImplementationContext(flow="synth", target="asic", eda_tool="yosys")
+    report = build_synth_implementation_report(context, metrics, None, fatal_timing=False)
+    aggregate = build_implementation_aggregate({"asic": report})
+    return json.loads(json.dumps({"implementation": aggregate.detail}))
 
 
 def _fpga_metrics() -> Any:
@@ -263,23 +269,10 @@ def test_synth_report_yields_declared_metric_values() -> None:
     values = report_metric_values("synth", detail)
 
     assert set(values) == {"asic"}
-    assert "cells" not in detail["asic"] and detail["asic"]["cell_count"] == 12345
     want = {"area_um2": 52480.0, "area_kge": 65.8, "cell_count": 12345, "reg2reg_fmax_mhz": 410.5}
     assert values["asic"].plain == want
     assert values["asic"].clocks == ("clk_core", "clk_io", "jtag")
     assert values["asic"].per_clock["wns_ns"] == pytest.approx({"clk_core": 0.75, "clk_io": -1.0})
-
-
-def test_synth_report_reads_cell_count() -> None:
-    from booley.measurement.flow_metrics import report_metric_values
-
-    stored: dict[str, object] = {"area_kge": 65.8, "cell_count": 12345, "ppa_complete": True}
-    values = report_metric_values("synth", {"targets": ["asic"], "asic": stored})
-    assert values["asic"].plain == {"area_kge": 65.8, "cell_count": 12345}
-
-    older = {"area_kge": 65.8, "cells": 12345, "ppa_complete": True}
-    values = report_metric_values("synth", {"targets": ["asic"], "asic": older})
-    assert values["asic"].plain == {"area_kge": 65.8}
 
 
 def _fpga_detail(metrics: Any) -> Any:
@@ -337,8 +330,14 @@ def _fpga_incomplete(**state: Any) -> Any:
 
 _INFRA = "Vivado required reports lack usable utilization/timing evidence"
 _TIMEOUT = "the FPGA implementation timed out"
-_SYNTH_STUB = {"targets": ["asic"], "asic": {"ppa_complete": True, "infra_error": "synth timeout"}}
-_NO_TERMINATION = {"targets": ["asic"], "asic": {"cell_count": 3}}
+
+
+def _synth_entry(**entry: Any) -> dict[str, Any]:
+    return {"implementation": {"results": {"asic": {"metrics": {"cell_count": 3}, **entry}}}}
+
+
+_SYNTH_STUB = _synth_entry(status={"completion": {"ppa": True}, "infra_error": "synth timeout"})
+_NO_TERMINATION = _synth_entry()
 
 
 @pytest.mark.parametrize(
@@ -384,7 +383,7 @@ def test_report_without_declared_metrics_or_targets_yields_none() -> None:
 
     assert report_metric_values("lint", {"targets": ["asic"], "asic": {"cells": 3}}) == {}
     # A Target whose summary is missing or malformed is skipped, not guessed.
-    assert report_metric_values("synth", {"targets": ["a", "b"], "a": "oops"}) == {}
+    assert report_metric_values("synth", {"implementation": {"results": {"a": "oops"}}}) == {}
     assert report_metric_values("fpga", {"implementation": {"results": {"a": {}}}}) == {}
     assert report_metric_values("fpga", {}) == {}
 

@@ -187,7 +187,7 @@ def test_publication_writes_numbered_report_before_stable_alias(tmp_path: Path) 
     )
     publisher = ImplementationPublisher(tmp_path, report_dir, invocation)
 
-    published = publisher.publish_report(report, {"passed": True})
+    published = publisher.publish_report(report, {"timing": "reports/synth/1/timing"})
 
     stable = target_report_path("synth", "vendor:core#asic", report_dir)
     numbered = invocation / "targets" / f"{target_report_slug('vendor:core#asic')}.json"
@@ -195,7 +195,8 @@ def test_publication_writes_numbered_report_before_stable_alias(tmp_path: Path) 
     assert published.invocation_path == numbered
     assert stable.read_bytes() == numbered.read_bytes()
     payload = json.loads(stable.read_text(encoding="utf-8"))
-    assert payload["passed"] is True
+    assert list(payload) == [ENVELOPE_KEY]
+    assert payload[ENVELOPE_KEY]["artifacts"]["timing"] == "reports/synth/1/timing"
     assert payload[ENVELOPE_KEY]["artifacts"]["report"].endswith(
         numbered.relative_to(tmp_path).as_posix()
     )
@@ -252,7 +253,7 @@ def test_publication_paths_and_artifacts_follow_the_folders_given(
         tmp_path,
         tmp_path / report_dir if report_dir else None,
         tmp_path / invocation if invocation else None,
-    ).publish_report(report, {"passed": True})
+    ).publish_report(report)
 
     assert published.stable_path == (tmp_path / stable if stable else None)
     assert published.invocation_path == (tmp_path / numbered if numbered else None)
@@ -280,9 +281,7 @@ def test_failed_stable_refresh_preserves_previous_alias(
     monkeypatch.setattr(Path, "replace", fail_stable_refresh)
 
     with pytest.raises(OSError, match="stable refresh failure"):
-        ImplementationPublisher(tmp_path, report_dir, invocation).publish_report(
-            report, {"passed": True}
-        )
+        ImplementationPublisher(tmp_path, report_dir, invocation).publish_report(report)
 
     assert stable.read_text(encoding="utf-8") == "previous stable report\n"
     assert (invocation / "targets" / "asic.json").is_file()
