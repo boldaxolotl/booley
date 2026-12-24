@@ -813,7 +813,7 @@ function boot() {
   const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
   const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
-  let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
+  let requestedWidth = 0, requestedSeq = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let columnPrefs = readColumns(), colDrag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
@@ -1072,35 +1072,45 @@ function boot() {
     const activeSel = committed ? committed.sel : selection;
     copyText(activeSel.trace).then((outcome) => { traceCopyEl.textContent = outcome; });
   });
+  // Asks for the newest wanted window, viewStart to viewEnd. One request runs per selection: while it does, a
+  // pan, zoom or resize only moves what is wanted, and the answer (or the failure) then asks for that.
   function fetchWindow(width) {
-    if (windowController) windowController.abort();
-    const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
     const target = queryTarget();
-    requestedWidth = width; windowBusy = true;
-    fetch(buildRequests(target.sel, width, viewId, { start: viewStart, end: viewEnd }, target.recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
+    if (windowBusy && target.seq === requestedSeq) return;
+    if (windowBusy) windowController.abort();
+    const ctrl = (windowController = new AbortController()), seq = ++windowSeq, asked = { start: viewStart, end: viewEnd };
+    const moved = () => viewStart !== asked.start || viewEnd !== asked.end;
+    // A width still being dragged is fetched once, on release.
+    const outdated = () => moved() || (!colDrag && currentWidth() !== width);
+    requestedWidth = width; requestedSeq = target.seq; windowBusy = true;
+    fetch(buildRequests(target.sel, width, viewId, asked, target.recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
         if (fatal || seq !== windowSeq) return;
-        windowBusy = false; latestWindow = data; viewStart = BigInt(data.start); viewEnd = BigInt(data.end);
+        const more = outdated();
+        if (!moved()) { viewStart = BigInt(data.start); viewEnd = BigInt(data.end); }
+        windowBusy = false; latestWindow = data;
         const sameCommit = Boolean(committed && committed.seq === target.seq);
         if (!sameCommit) { cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1; }
         const nextRec = target.seq === selSeq ? activeRecordId : target.recordId;
         const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
         const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
         committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
+        // Before the drawing, which asks for more only when no window request runs.
+        if (more) fetchWindow(currentWidth());
         clearTransientError(); redraw();
-        if (jumpLanding) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
+        if (jumpLanding && !more) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
         flushLinkRefresh();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
-        windowBusy = false; jumpLanding = null;
+        windowBusy = false;
+        if (outdated()) { fetchWindow(currentWidth()); return; }
+        jumpLanding = null;
         if (isReady()) {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
-          // A width released while this request ran was deferred: fetch it now (never the failed width again).
-          if (currentWidth() !== requestedWidth && !colDrag) fetchWindow(currentWidth());
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
