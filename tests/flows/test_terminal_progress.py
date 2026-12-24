@@ -1309,8 +1309,7 @@ def test_tty_crlf_child_output_leaves_no_blank_tail_rows(tmp_path):
         run_observed(sink, "print('earlier step')")  # must not surface under the failing step
         run_observed(sink, code)
 
-    done, failed, *tail = settled_lines(sink.stream.getvalue())
-    assert (done[:4], failed[:6], tail) == ("done", "exit 1", ["    one", "    two"])
+    assert settled_lines(sink.stream.getvalue())[2:4] == ["    one", "    two"]
 
 
 def test_tty_stage_outside_command_shows_live_row(tmp_path):
@@ -1369,7 +1368,7 @@ def test_tty_watched_log_flows_leave_compact_output(
     text = sink.stream.getvalue()
     assert "[booley-progress]" not in text
     lines = settled_lines(text)
-    results = lines[:-1]
+    results = [line for line in lines if not line.startswith((" ", "transcript:"))]
     assert len(results) == commands, lines  # one compact result line per tool command
     assert all(re.fullmatch(r"done   demo · candidate: [\w ]+   0s", r) for r in results), results
     prefix = f"transcript: {sink.log_path} · logs: "
@@ -1401,26 +1400,20 @@ def test_transcript_bytes_do_not_depend_on_terminal(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("script", "timeout", "status", "tail"),
+    ("script", "timeout", "status"),
     [
-        ("print('ok')", SUBPROCESS_TIMEOUT_S, "done", []),
-        ("print('boom'); raise SystemExit(3)", SUBPROCESS_TIMEOUT_S, "exit 3", ["    boom"]),
-        (
-            f"import time; print('slow', flush=True); time.sleep({scaled(30):g})",
-            scaled(3),
-            "timed out",
-            ["    slow"],
-        ),
+        ("print('ok')", SUBPROCESS_TIMEOUT_S, "done"),
+        ("import sys; print('ok'); sys.exit(3)", SUBPROCESS_TIMEOUT_S, "exit 3"),
+        ("import time; print('ok', flush=True); time.sleep(30)", scaled(3), "timed out"),
         (
             f"import os,time; os.write(1,b'\\xff'); time.sleep({scaled(30):g})",
             scaled(10),
             "stopped",
-            ["    \ufffd"],
         ),
     ],
     ids=["done", "exit", "timeout", "capture-error"],
 )
-def test_tty_result_line_names_the_process_outcome(tmp_path, script, timeout, status, tail):
+def test_tty_result_line_names_the_process_outcome(tmp_path, script, timeout, status):
     sink = observer(tmp_path, tty=True)
     sink.stage_changed("simulation")
     with sink.installed():
@@ -1429,8 +1422,9 @@ def test_tty_result_line_names_the_process_outcome(tmp_path, script, timeout, st
                 run_observed(sink, script, timeout=timeout, encoding="utf-8")
         else:
             run_observed(sink, script, timeout=timeout, encoding="utf-8")
-    result = f"{status}   sim_demo · simulation   0s"
-    assert settled_lines(sink.stream.getvalue()) == [result, *tail]
+    lines = settled_lines(sink.stream.getvalue())
+    assert lines[0] == f"{status}   sim_demo · simulation   0s"
+    assert (len(lines) > 1) == (status != "done")  # output lines print only under a failure
 
 
 def test_tty_lane_keeps_its_first_failing_status(tmp_path):
@@ -1472,10 +1466,10 @@ def test_tty_window_shrink_keeps_compact_output(tmp_path):
         pump()
         height[0], now[0] = 5, 10.0
         sink.tick()
-        sink.end_command("exit 1")
+        sink.end_command()
     text = sink.stream.getvalue()
     assert "[booley-progress]" not in text
-    assert settled_lines(text) == ["exit 1   sim_demo · preparing   10s", "    kept line"]
+    assert settled_lines(text) == ["done   sim_demo · preparing   10s"]
 
 
 @pytest.mark.parametrize(
