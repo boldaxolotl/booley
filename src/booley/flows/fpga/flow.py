@@ -461,9 +461,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
 
     def _prepare_fpga_command(self, target: str) -> _PreparedFpgaCommand:
         """Materialize the validated Vivado recipe and return its executable command."""
-        from booley.flows.terminal_progress import announce_unit
-
-        announce_unit(f"{getattr(self, '_execution_role', 'candidate')}: configure", target=target)
+        self._announce_step("configure", target)
         work_dir = Path(self.args.work_dir)
         recipe = self._resolve_fpga_recipe(target)
         work_root = work_root_for(work_dir, "fpga", target)
@@ -563,12 +561,12 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         )
 
     def _announce_vivado_run(self, prepared, target: str) -> None:
-        from booley.flows.terminal_progress import announce_unit, observe_logs
+        from booley.flows.terminal_progress import observe_logs
 
         role = getattr(self, "_execution_role", "candidate")
         observe_source_names(prepared.project_paths)
         self._open_run_log(target, prepared.work_root)
-        announce_unit(f"{role}: Vivado running", target=target)
+        self._announce_step("Vivado running", target)
         observe_logs(
             list(getattr(prepared, "console_logs", ())),
             target=target,
@@ -855,9 +853,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         metrics.cache_fingerprint = hit.fingerprint
         metrics.run_evidence = hit.producer_evidence
         metrics.dirs = self._artifact_dirs(work_root)
-        from booley.flows.terminal_progress import announce_unit
-
-        announce_unit("verified build reuse", target=target)
+        self._announce_step("verified build reuse", target)
         return metrics
 
     def _publish_numbered_fpga_log(self, target: str, text: str) -> str:
