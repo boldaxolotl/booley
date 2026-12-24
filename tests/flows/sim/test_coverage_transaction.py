@@ -10,6 +10,7 @@ import pytest
 
 from booley.flows.base import SubprocessResult
 from booley.flows.sim import coverage_source_gaps as gaps
+from booley.flows.sim import coverage_transaction
 from booley.flows.sim.build_session import SimulationBuildSlotError
 from booley.flows.sim.coverage_evidence import CoverageEvidenceSession
 from booley.flows.sim.coverage_invocation import (
@@ -21,14 +22,14 @@ from booley.flows.sim.coverage_policy import CoverageCriterion, CoverageThreshol
 from booley.flows.sim.coverage_record import NO_DECLARED_INPUTS_FINGERPRINT, DurableTargetIdentity
 from booley.flows.sim.coverage_source_gaps import GAP_CODE
 from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
-from booley.flows.sim.coverage_transaction import CoverageTargetOutcome, run_coverage_target
+from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
 from booley.flows.sim.coverage_waivers import CoverageWaiverConfig, load_approved_waiver_set
 from booley.flows.sim.execution.contract import PreSimEvidence, SimulationOptions
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     SimulationBuildResult,
-    SimulationCommandResult,
     SimulationRunResult,
+    collect,
 )
 from booley.flows.sim.verilator_coverage_execution import VerilatorCoverageExecution
 from tests.flows.sim.fault_point_support import inject_faults
@@ -37,14 +38,13 @@ from tests.flows.sim.test_coverage_invocation import project
 
 
 class NativeExecution:
-    """Only the external simulator/native-merge port is substituted."""
+    """Only the external simulator port is substituted."""
 
     def __init__(self, *, verdict="pass", hits=2, missing=False, cycles=None):
         self.verdict, self.hits, self.missing = verdict, hits, missing
         self.cycles = cycles
         self.builds = 0
         self.runs = []
-        self.commands: list = []
         self.build_root = Path(tempfile.mkdtemp(prefix="booley-coverage-test-"))
         self.executable = self.build_root / "simv"
         self.executable.write_bytes(b"authenticated simulator image")
@@ -145,18 +145,6 @@ class NativeExecution:
             request.raw_path.write_text(self.payload(self.hits))
         return SimulationRunResult(self.verdict, cycles=self.cycles)
 
-    def command(self, request):
-        self.commands.append(request)
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        inputs = [
-            arg
-            for arg in request.argv[1:]
-            if arg.endswith(".dat") and Path(arg) != request.output_path
-        ]
-        count = len(inputs) if inputs else len(self.runs)
-        request.output_path.write_text(self.payload(self.hits * count))
-        return SimulationCommandResult(0)
-
     def authenticated_image(self):
         return self.build_root, (self.executable,)
 
@@ -184,12 +172,16 @@ def target_plan(context, root, *, tests=None, no_waivers=False, invocation="1"):
     return replace(prepared.plan.targets[0], invocation_dir=root / "reports/sim" / invocation)
 
 
-def run_target(plan, execution, **options):
-    """Run one Target transaction under the attempt-owned root the Simulation Record executor uses."""
-    return run_coverage_target(
+def run_target(plan, execution, *, collected_in="test-runs", **options):
+    """Collect a Target, then publish it under the attempt-owned root the Record executor uses."""
+    attempt = plan.invocation_dir / "attempt"
+    request = replace(plan.collection_request, artifact_root=attempt / collected_in)
+    result = collect(request, execution)
+    return coverage_transaction.publish_coverage_target(
         plan,
-        execution,
-        embedded_root=plan.invocation_dir / "attempt" / "coverage-record",
+        result,
+        embedded_root=attempt / "coverage-record",
+        artifact_sources={a.path: request.artifact_root / a.path for a in result.artifacts},
         **options,
     )
 
@@ -242,9 +234,6 @@ def test_simulation_projection_preserves_pre_sim_failure_detail(tmp_path: Path):
             )
             return SimulationRunResult("elab_error", evidence.detail, evidence)
 
-        def command(self, request):
-            raise AssertionError("merge must not run after a Pre-Sim failure")
-
     outcome = run_target(plan, PreSimFailure())
 
     assert outcome.exit_code == 2
@@ -274,9 +263,6 @@ def test_missing_input_is_a_design_failure_with_structured_abort_projection(
                 failure_kind="missing_input",
                 simulator_returncode=3,
             )
-
-        def command(self, request):
-            raise AssertionError("merge must not run after a design abort")
 
     outcome = run_target(plan, MissingInput())
 
@@ -621,18 +607,14 @@ def test_unknown_native_records_remain_in_canonical_coverage_record(tmp_path):
     assert "native_key" in records[0]
 
 
-@pytest.mark.parametrize("failure_at", ["merge", "second_run"])
-def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path, failure_at):
+def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path):
     plan = target_plan(project(tmp_path), tmp_path)
 
     class Interrupted(NativeExecution):
         def run(self, request):
-            if failure_at == "second_run" and self.runs:
+            if self.runs:
                 raise FileNotFoundError("runner unavailable")
             return super().run(request)
-
-        def command(self, request):
-            raise FileNotFoundError("merge executable unavailable")
 
     outcome = run_target(plan, Interrupted())
     assert outcome.exit_code == 2
@@ -641,36 +623,14 @@ def test_infrastructure_failure_preserves_completed_simulation_truth(tmp_path, f
         outcome.coverage_record_path, DurableTargetIdentity(plan.handle.identity)
     ) as query:
         meta = query.metadata
-    expected = ["pass", "pass"] if failure_at == "merge" else ["pass", "inconclusive"]
+    expected = ["pass", "inconclusive"]
     assert [run.simulation_verdict for run in meta.runs] == expected
     assert meta.collection["status"] == "collector_error"
     assert meta.evaluation["status"] == "not_requested"
     simulation = coverage_mapping_document(outcome.detail)
     assert [run["verdict"] for run in simulation["tests"]] == expected
-    assert simulation["passed"] is (failure_at == "merge")
-    assert simulation["simulation"] == ("pass" if failure_at == "merge" else "inconclusive")
-
-
-def test_merge_failure_keeps_simulation_truth_when_later_publication_fails(tmp_path):
-    plan = target_plan(project(tmp_path), tmp_path)
-
-    class MergeUnavailable(NativeExecution):
-        def command(self, request):
-            return SimulationCommandResult(1, stderr="merge executable unavailable")
-
-    def checkpoint(boundary):
-        if boundary == "after:coverage_record":
-            raise OSError("injected post-merge publication failure")
-
-    with inject_faults(checkpoint):
-        outcome = run_target(plan, MergeUnavailable())
-
-    assert outcome.exit_code == 2
-    assert outcome.detail["passed"] is True
-    assert outcome.detail["simulation"] == "pass"
-    assert outcome.detail["collection"] == "infrastructure_error"
-    assert outcome.detail["evaluation"] == "not_requested"
-    assert outcome.detail["error"] == "injected post-merge publication failure"
+    assert simulation["passed"] is False
+    assert simulation["simulation"] == "inconclusive"
 
 
 def test_build_infrastructure_failure_does_not_invent_a_simulation_verdict(tmp_path):
@@ -710,10 +670,8 @@ def test_target_transaction_never_resumes_existing_native_state(tmp_path):
     plan = target_plan(project(tmp_path), tmp_path)
     original = run_target(plan, NativeExecution())
     before = original.coverage_record_path.read_bytes()
-    second = NativeExecution(verdict="fail")
-    outcome = run_target(plan, second)
+    outcome = run_target(plan, NativeExecution(verdict="fail"), collected_in="second")
     assert outcome.exit_code == 2
-    assert second.runs == []
     assert original.coverage_record_path.read_bytes() == before
 
 

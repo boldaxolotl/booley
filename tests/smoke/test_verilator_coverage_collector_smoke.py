@@ -161,16 +161,15 @@ def test_real_target_collects_through_simulation_execution_path(
     window: str,
     hooks: tuple[str, ...],
 ) -> None:
-    """A real native database per harness, merged and windowed through the packaged hooks."""
+    """A real native database per harness, windowed through the packaged hooks."""
     write_target(tmp_path)
     result = _collect_target(tmp_path, test)
     assert result.status == "complete", [
         (finding.code, finding.message) for finding in result.findings
     ]
     assert result.runs[0].simulation_verdict == "pass"
-    assert result.merge.status == "equivalent"
     assert any(point.identity.metric == "line" for point in result.points)
-    assert {"raw_native", "merged_native"} <= {artifact.kind for artifact in result.artifacts}
+    assert "raw_native" in {artifact.kind for artifact in result.artifacts}
     assert result.coverage_window.mode == window
     assert result.coverage_window.hook_artifacts == hooks
 

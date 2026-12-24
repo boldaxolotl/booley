@@ -336,13 +336,6 @@ def unfinished_simulation_record_result(
     return checkout_result(tmp_path / "out", "sim", reported.exit_code)
 
 
-class _MergeFailsExecution(_MixedCoverageExecution):
-    def command(self, *args: Any, **kwargs: Any) -> Any:
-        from booley.flows.sim.verilator_coverage import SimulationCommandResult
-
-        return SimulationCommandResult(1)
-
-
 def test_target_whose_values_cannot_be_produced_returns_the_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -372,8 +365,8 @@ def test_target_whose_values_cannot_be_produced_returns_the_reason(
         "running out of memory": lint_result(
             tmp_path / "e", monkeypatch, linter_output(LINT_ERROR, returncode=2, oom_killed=True)
         ),
-        "native merge failed": coverage_result(
-            tmp_path / "f", monkeypatch, _MergeFailsExecution()
+        "produced no native coverage database": coverage_result(
+            tmp_path / "f", monkeypatch, _MixedCoverageExecution(missing=True)
         ),
         "COV_WAIVER_DIRECTORY_INVALID": coverage_result(
             tmp_path / "g", monkeypatch, _MixedCoverageExecution(), booley_toml=_BLOCKED_WAIVERS

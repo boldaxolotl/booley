@@ -34,7 +34,7 @@ from booley.flows.sim.record.flow_planning import plan_coarse_simulation_record
 from booley.flows.sim.record.model import SimulationResult, create_simulation_record_plan
 from booley.flows.sim.record.projection import SIMULATION_CHECKPOINT_SCHEMA
 from booley.flows.sim.record_presentation import simulation_record_report
-from booley.flows.sim.verilator_coverage import SimulationCommandResult, SimulationRunResult
+from booley.flows.sim.verilator_coverage import SimulationRunResult
 from booley.flows.test_runs import TestRunLimitError
 from booley.runtime.endpoint_execution import (
     ExecutionResult,
@@ -783,7 +783,7 @@ def test_unfiltered_cocotb_shared_build_failure_has_one_unnamed_observation(
 
 
 class _HitsPerTest(NativeExecution):
-    """Each Test leaves its own hit count, and the native merge sums them.
+    """Each Test leaves its own hit count.
 
     With *lease_busy_once*, the first build's slot lease wait times out: that
     Test Run item ends without a result and the next one builds.
@@ -793,7 +793,6 @@ class _HitsPerTest(NativeExecution):
         super().__init__(missing=missing)
         self.hits_by_test = {"reset": 2, "wrap": 5}
         self.lease_busy = lease_busy_once
-        self.total = 0
 
     def build(self, request):
         if self.lease_busy:
@@ -804,13 +803,7 @@ class _HitsPerTest(NativeExecution):
 
     def run(self, request):
         self.hits = self.hits_by_test[request.test.name]
-        self.total += self.hits
         return super().run(request)
-
-    def command(self, request):
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(self.payload(self.total))
-        return SimulationCommandResult(0)
 
 
 def _merged(store: SimulatorBundleStore):
@@ -843,11 +836,13 @@ def test_flagged_test_runs_share_one_build_and_name_their_data(
         (kept,) = [e for e in item["result"]["evidence"] if e["kind"] == "coverage_test_run"]
         raw = list(store.root.rglob(f"coverage-test-run/native/raw/{stem}.dat"))
         if missing:
-            assert raw == [] and kept["native_sha256"] is None
-            assert kept["missing_reason"].startswith("COV_RAW_FILE_MISSING: ")
+            assert raw == [] and kept["artifacts"] == []
+            assert [f["code"] for f in kept["findings"]] == ["COV_RAW_FILE_MISSING"]
         else:
-            assert kept["native_sha256"] == "sha256:" + file_sha256(raw[0])
-            assert kept["missing_reason"] is None
+            (artifact,) = kept["artifacts"]
+            assert artifact["kind"] == "raw_native"
+            assert artifact["sha256"] == "sha256:" + file_sha256(raw[0])
+            assert kept["findings"] == []
     assert (_merged(store)[0].collection["status"] == "complete") is not missing
 
 
