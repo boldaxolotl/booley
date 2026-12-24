@@ -41,8 +41,11 @@ def test_retired_hook_modules_are_gone(module: str) -> None:
 
 
 def _imported_names(path: Path) -> list[str]:
+    raw = path.read_bytes()
+    if not any(token.encode("ascii") in raw for token in _RETIRED):
+        return []
     names: list[str] = []
-    for node in ast.walk(ast.parse(path.read_bytes(), filename=str(path))):
+    for node in ast.walk(ast.parse(raw, filename=str(path))):
         if isinstance(node, ast.Import):
             names.extend(alias.name for alias in node.names)
         elif isinstance(node, ast.ImportFrom):

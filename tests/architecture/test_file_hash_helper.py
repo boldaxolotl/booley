@@ -92,6 +92,8 @@ def _chunks_only(function: ast.AST) -> bool:
 
 
 def _file_hash_functions(source: str) -> list[str]:
+    if "hashlib" not in source:
+        return []
     tree = ast.parse(source)
     functions = [
         node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)

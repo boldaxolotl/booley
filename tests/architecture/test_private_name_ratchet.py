@@ -7,6 +7,7 @@ imported source module. The count may only shrink.
 from __future__ import annotations
 
 import ast
+import functools
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -139,7 +140,8 @@ def _ceiling_failure(sites: list[str], ceiling: int) -> str | None:
     return None
 
 
-def _source_sites() -> list[tuple[str, int, str, str]]:
+@functools.cache
+def _source_sites() -> tuple[tuple[str, int, str, str], ...]:
     """Every site in the source tree: (user module, line, name, owner module)."""
     paths = {
         path.relative_to(_SOURCE_ROOT).as_posix(): path
@@ -151,7 +153,7 @@ def _source_sites() -> list[tuple[str, int, str, str]]:
         module = _Module(relative, modules)
         module.visit(ast.parse(path.read_text(encoding="utf-8")), {})
         sites.extend((module.name, line, name, owner) for line, name, owner in module.sites)
-    return sites
+    return tuple(sites)
 
 
 def test_private_names_across_modules_stay_at_the_ceiling() -> None:

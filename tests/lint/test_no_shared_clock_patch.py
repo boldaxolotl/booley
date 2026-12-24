@@ -81,6 +81,8 @@ def _is_clock_attribute_target(call: ast.Call, time_names: set[str]) -> bool:
 
 def _shared_clock_patches(source: str, path: str) -> list[str]:
     """Return ``"<path>:<line>"`` for each patch of the shared clock in *source*."""
+    if "time" not in source or not any(callee in source for callee in _PATCH_CALLEES):
+        return []
     tree = ast.parse(source, filename=path)
     time_names = _time_module_names(tree)
     hits: list[str] = []

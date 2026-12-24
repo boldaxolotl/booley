@@ -79,6 +79,28 @@ _RETIRED_SHIM_TEXT_PATTERN = re.compile(
 _RETIRED_SHIM_SHORT_PATTERN = re.compile(
     r"\b(?:" + "|".join(re.escape(s) for s in _RETIRED_SHIM_SHORTS) + r")\b"
 )
+_RETIRED_SHIM_LEAF_PATTERN = re.compile(
+    "|".join(re.escape(s.rsplit(".", 1)[-1]) for s in _RETIRED_SHIM_SHORTS)
+)
+
+
+@functools.lru_cache(maxsize=4)
+def _cached_repo_py_texts(root: Path) -> tuple[tuple[Path, str], ...]:
+    """Read every Python file under an immutable repository root once per worker."""
+    return tuple((path, path.read_text(encoding="utf-8")) for path in sorted(root.rglob("*.py")))
+
+
+def _py_texts_under(root: Path) -> tuple[tuple[Path, str], ...]:
+    if root in (_SOURCE_ROOT, _TESTS_ROOT, _SOURCE_ROOT.parents[1] / ".github" / "scripts"):
+        return _cached_repo_py_texts(root)
+    return tuple((path, path.read_text(encoding="utf-8")) for path in sorted(root.rglob("*.py")))
+
+
+def _test_module_info(path: Path) -> tuple[str, bool]:
+    rel = path.relative_to(_TESTS_ROOT.parent).with_suffix("")
+    is_package = rel.name == "__init__"
+    parts = rel.parts[:-1] if is_package else rel.parts
+    return ".".join(parts), is_package
 
 
 @pytest.fixture(scope="module")
@@ -696,14 +718,16 @@ def test_simulation_record_package_exports_only_names_something_imports(
     production_source: SourceTreeAnalysis,
 ) -> None:
     """D31 makes the package the public interface: an export no importer uses only widens it."""
-    tests = analyze_source_tree(
-        _SOURCE_ROOT.parents[1] / "tests",
-        {_RECORD_PACKAGE_IMPORT_SCAN: _simulation_record_package_imports},
-    )
-    imported = {
-        *production_source.findings(_RECORD_PACKAGE_IMPORT_SCAN),
-        *tests.findings(_RECORD_PACKAGE_IMPORT_SCAN),
-    }
+    test_imported: list[str] = []
+    for path, text in _py_texts_under(_TESTS_ROOT):
+        if "record" not in text:
+            continue
+        mod_name, is_package = _test_module_info(path)
+        tree = ast.parse(text, filename=str(path))
+        test_imported.extend(
+            _simulation_record_package_imports(SourceModule(mod_name, path, is_package), tree)
+        )
+    imported = {*production_source.findings(_RECORD_PACKAGE_IMPORT_SCAN), *test_imported}
 
     assert sorted(set(record.__all__) - imported) == []
 
@@ -766,11 +790,13 @@ def _retired_shim_text_references() -> list[str]:
     repo_root = _SOURCE_ROOT.parents[1]
     hits: list[str] = []
     for root in (_SOURCE_ROOT, _TESTS_ROOT):
-        for path in sorted(root.rglob("*.py")):
+        for path, text in _py_texts_under(root):
             if path.resolve() == this_file:
                 continue
+            if not _RETIRED_SHIM_LEAF_PATTERN.search(text):
+                continue
             in_arch = path.resolve().is_relative_to(arch_root)
-            for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            for lineno, line in enumerate(text.splitlines(), 1):
                 if _RETIRED_SHIM_TEXT_PATTERN.search(line) or (
                     in_arch and _RETIRED_SHIM_SHORT_PATTERN.search(line)
                 ):
@@ -797,11 +823,13 @@ def test_retired_reexport_shims_are_deleted() -> None:
 
 def test_retired_reexport_shims_have_no_references(production_source: SourceTreeAnalysis) -> None:
     prod_imports = list(production_source.findings(_RETIRED_REEXPORT_SHIM_SCAN))
-    test_imports = list(
-        analyze_source_tree(
-            _TESTS_ROOT, {_RETIRED_REEXPORT_SHIM_SCAN: _retired_shim_import_scan}
-        ).findings(_RETIRED_REEXPORT_SHIM_SCAN)
-    )
+    test_imports: list[str] = []
+    for path, text in _py_texts_under(_TESTS_ROOT):
+        if not _RETIRED_SHIM_LEAF_PATTERN.search(text):
+            continue
+        mod_name, is_package = _test_module_info(path)
+        tree = ast.parse(text, filename=str(path))
+        test_imports.extend(_retired_shim_import_violations(tree, mod_name, is_package))
     text_hits = _retired_shim_text_references()
     assert not prod_imports, "Production code imports retired shims:\n" + "\n".join(prod_imports)
     assert not test_imports, "Tests import retired shims:\n" + "\n".join(test_imports)
@@ -852,35 +880,9 @@ def _resolved_import_from_module(
     return ".".join(base_parts)
 
 
-def _extract_import_nodes(
-    root: Path,
-) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
-    """Parse every Python file under *root* and retain only its import statements."""
-    entries: list[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]]] = []
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
-        imports = tuple(
-            node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom))
-        )
-        entries.append((path, imports))
-    return tuple(entries)
-
-
-@functools.lru_cache(maxsize=4)
-def _cached_repo_import_nodes(
-    root: Path,
-) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
-    """Cache parsed import nodes for immutable repository roots."""
-    return _extract_import_nodes(root)
-
-
-def _import_nodes_under(
-    root: Path,
-) -> tuple[tuple[Path, tuple[ast.Import | ast.ImportFrom, ...]], ...]:
-    """Return parsed import nodes per Python file, caching repository roots only."""
-    if root in (_SOURCE_ROOT, _TESTS_ROOT):
-        return _cached_repo_import_nodes(root)
-    return _extract_import_nodes(root)
+def _import_nodes_of(path: Path, text: str) -> tuple[ast.Import | ast.ImportFrom, ...]:
+    tree = ast.parse(text, filename=str(path))
+    return tuple(node for node in ast.walk(tree) if isinstance(node, (ast.Import, ast.ImportFrom)))
 
 
 def _files_importing_retired_runtime_module(
@@ -888,8 +890,10 @@ def _files_importing_retired_runtime_module(
 ) -> list[str]:
     retired = f"booley.runtime.{short_name}"
     importers: list[str] = []
-    for path, imports in _import_nodes_under(root):
-        for node in imports:
+    for path, text in _py_texts_under(root):
+        if short_name not in text:
+            continue
+        for node in _import_nodes_of(path, text):
             if isinstance(node, ast.Import) and any(
                 alias.name == retired or alias.name.startswith(f"{retired}.")
                 for alias in node.names
@@ -1016,8 +1020,8 @@ def _files_importing_internal_subpackage_submodules(root: Path, prefix: str) -> 
     """Return test files relative to *root* that import an internal *prefix* submodule."""
     return {
         path.relative_to(root).as_posix()
-        for path, imports in _import_nodes_under(root)
-        if _has_internal_subpackage_import(imports, prefix)
+        for path, text in _py_texts_under(root)
+        if prefix in text and _has_internal_subpackage_import(_import_nodes_of(path, text), prefix)
     }
 
 
@@ -1227,8 +1231,9 @@ def _files_importing_internal_images_submodules(
     """Return test files relative to *root* that import an internal images submodule."""
     return {
         path.relative_to(root).as_posix()
-        for path, imports in _import_nodes_under(root)
-        if _has_internal_images_import(imports, public_names)
+        for path, text in _py_texts_under(root)
+        if _IMAGES_PREFIX in text
+        and _has_internal_images_import(_import_nodes_of(path, text), public_names)
     }
 
 
@@ -1767,8 +1772,10 @@ def _files_importing_internal_session_submodules(
 ) -> set[str]:
     """Return test files relative to *root* that import an internal session submodule."""
     importers: set[str] = set()
-    for path in sorted(root.rglob("*.py")):
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for path, text in _py_texts_under(root):
+        if _SESSION_PREFIX not in text:
+            continue
+        tree = ast.parse(text, filename=str(path))
         if _imports_internal_session_submodule(tree, public_names):
             importers.add(path.relative_to(root).as_posix())
     return importers
@@ -1914,9 +1921,10 @@ _RETIRED_GIT_SCOPE_REF_PATTERN = re.compile(
 )
 
 
-def _retired_git_scope_refs(path: Path, repo_root: Path) -> list[str]:
+def _retired_git_scope_refs(path: Path, text: str, repo_root: Path) -> list[str]:
+    if "scope_matching" not in text and "runtime.git" not in text:
+        return []
     rel = path.relative_to(repo_root).as_posix()
-    text = path.read_text(encoding="utf-8")
     tree = ast.parse(text, filename=str(path))
     hits: list[str] = []
     for node in ast.walk(tree):
@@ -1958,9 +1966,9 @@ def test_retired_git_scope_helpers_and_scope_matching_are_deleted() -> None:
     hits = [
         hit
         for root in (_SOURCE_ROOT, repo_root / ".github" / "scripts", _TESTS_ROOT)
-        for path in sorted(root.rglob("*.py"))
+        for path, text in _py_texts_under(root)
         if path.resolve() != this_file
-        for hit in _retired_git_scope_refs(path, repo_root)
+        for hit in _retired_git_scope_refs(path, text, repo_root)
     ]
     assert not hits, (
         "References to retired Git scope helpers or scope_matching remain:\n" + "\n".join(hits)

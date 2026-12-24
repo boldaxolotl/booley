@@ -25,7 +25,9 @@ Blind spots:
 from __future__ import annotations
 
 import ast
+import re
 from collections.abc import Callable, Mapping
+from functools import cache
 
 from tests.architecture.import_graph import SourceModule, analyze_source_tree
 from tests.architecture.sandbox_reach import REPOSITORY_ROOT, SOURCE_ROOT, TESTS_ROOT
@@ -110,11 +112,22 @@ def platform_evidence(tree: ast.Module) -> str | None:
     return None
 
 
+_PLATFORM_PREFILTER = re.compile(
+    r"\b(?:"
+    + "|".join(re.escape(name) for name in (*sorted(PLATFORM_MODULES), _FLAG))
+    + r"|getwindowsversion|windll|WinDLL)\b|\b(?:sys\s*\.\s*platform|os\s*\.\s*name)\b"
+)
+
+
+@cache
 def test_module_branches() -> dict[str, str]:
     """Map each test module that branches on the platform to its evidence."""
     branching: dict[str, str] = {}
     for path in sorted(TESTS_ROOT.rglob("test_*.py")):
-        evidence = platform_evidence(ast.parse(path.read_text(encoding="utf-8")))
+        text = path.read_text(encoding="utf-8")
+        if not _PLATFORM_PREFILTER.search(text):
+            continue
+        evidence = platform_evidence(ast.parse(text))
         if evidence is not None:
             branching[path.relative_to(REPOSITORY_ROOT).as_posix()] = evidence
     return branching
@@ -125,6 +138,7 @@ def _platform_scan(source: SourceModule, tree: ast.Module) -> list[str]:
     return [] if evidence is None else [f"{source.name}|{evidence}"]
 
 
+@cache
 def source_module_branches() -> dict[str, str]:
     """Map each production module that branches on the platform to its evidence."""
     analysis = analyze_source_tree(SOURCE_ROOT, {"platform": _platform_scan})
@@ -167,14 +181,17 @@ def guard_problems(
 
 def marker_writers(marker: str) -> list[str]:
     """Return the test files that write ``pytest.mark.<marker>`` or ``mark.<marker>``."""
-    return sorted(
-        path.relative_to(REPOSITORY_ROOT).as_posix()
-        for path in TESTS_ROOT.rglob("*.py")
+    writers: list[str] = []
+    for path in TESTS_ROOT.rglob("*.py"):
+        text = path.read_text(encoding="utf-8")
+        if marker not in text or "mark" not in text:
+            continue
         if any(
             isinstance(node, ast.Attribute)
             and node.attr == marker
             and isinstance(node.value, ast.Attribute | ast.Name)
             and getattr(node.value, "attr", getattr(node.value, "id", "")) == "mark"
-            for node in ast.walk(ast.parse(path.read_text(encoding="utf-8")))
-        )
-    )
+            for node in ast.walk(ast.parse(text))
+        ):
+            writers.append(path.relative_to(REPOSITORY_ROOT).as_posix())
+    return sorted(writers)
