@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import functools
 import os
 from dataclasses import dataclass
 
 from booley.core.timefmt import format_human_datetime
+from booley.runtime.version_attribution import VersionAttribution
 
 
 @dataclass(frozen=True)
@@ -36,6 +38,12 @@ def embedded_payload_fingerprint() -> str | None:
     return PAYLOAD_FINGERPRINT or None
 
 
+@functools.lru_cache(maxsize=16)
+def _cached_source_git_metadata(attribution: VersionAttribution) -> tuple[str, str]:
+    """Cache Git metadata for the source checkout imported by this process."""
+    return attribution.source_git_metadata()
+
+
 def current_build_metadata() -> BuildMetadata:
     """Return provenance for the code actually imported by this process.
 
@@ -45,7 +53,7 @@ def current_build_metadata() -> BuildMetadata:
     import booley
 
     attribution = booley.version_attribution
-    checkout_revision, checkout_updated_at = attribution.source_git_metadata()
+    checkout_revision, checkout_updated_at = _cached_source_git_metadata(attribution)
     image_version = os.environ.get("BOOLEY_VERSION", "")
     package_matches_image = not image_version or image_version == booley.__version__
     image_revision = os.environ.get("BOOLEY_SOURCE_REVISION", "")
