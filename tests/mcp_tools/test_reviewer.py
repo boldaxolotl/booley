@@ -1130,6 +1130,13 @@ def test_summary_line(
 # ---------------------------------------------------------------------------
 
 
+def _blocks_section(blocks: dict[str, Any] | None, title: str) -> list[dict[str, Any]]:
+    """The stored blocks of the section named *title*."""
+    assert blocks is not None
+    (section,) = [item for item in blocks["sections"] if item["title"] == title]
+    return section["blocks"]
+
+
 @pytest.mark.parametrize("argv", [BUGS, _argv("tb", "quality")], ids=["rtl", "tb"])
 def test_clean_review(agent: ScriptedAgent, argv: list[str]) -> None:
     """No issues => PASS, exit 0, _done met."""
@@ -1137,6 +1144,11 @@ def test_clean_review(agent: ScriptedAgent, argv: list[str]) -> None:
 
     assert outcome.exit_code == 0
     assert "RESULT: REVIEWED — NO FINDINGS" in outcome.report_text
+    assert outcome.report_blocks is not None
+    assert outcome.report_blocks["headline"] == "Review: no_findings"
+    assert _blocks_section(outcome.report_blocks, "Findings") == [
+        {"text": "No findings.", "tone": None}
+    ]
 
 
 def test_clean_interactive_review_tracks_explicit_spec(
@@ -1175,7 +1187,13 @@ def test_clean_interactive_review_needs_no_ticket_snapshot(
 
 def test_corrective_issues_complete_done(agent: ScriptedAgent) -> None:
     agent.answer(
-        {"issues": [finding(severity="CRITICAL"), finding(severity="MINOR", summary="Separate")]}
+        {
+            "issues": [
+                finding(severity="MINOR", summary="Separate"),
+                finding(severity="CRITICAL"),
+                finding(severity="MAJOR", summary="Middle"),
+            ]
+        }
     )
 
     outcome, _ = run_review(BUGS)
@@ -1183,6 +1201,21 @@ def test_corrective_issues_complete_done(agent: ScriptedAgent) -> None:
     assert outcome.exit_code == 0
     assert "RESULT: REVIEWED WITH FINDINGS" in outcome.report_text
     assert "critical" in outcome.report_text
+    blocks = outcome.report_blocks
+    assert blocks is not None
+    assert blocks["headline"] == "Review: corrective"
+    assert blocks["highlights"] == [
+        {"label": "Verdict", "value": "corrective", "tone": "met"},
+        {"label": "Gate", "value": "passed", "tone": "met"},
+        {"label": "Critical", "value": "1", "tone": "fail"},
+        {"label": "Major", "value": "1", "tone": "warn"},
+        {"label": "Minor", "value": "1", "tone": None},
+    ]
+    (table,) = _blocks_section(blocks, "Findings")
+    # Sorted by severity whatever the order the model gave.
+    assert [row[0] for row in table["rows"]] == ["CRITICAL", "MAJOR", "MINOR"]
+    assert table["tones"] == ["fail", "warn", "warn"]  # a current MINOR still warns
+    assert [section["title"] for section in blocks["sections"]][-1] == "Review Contract"
 
 
 class _Rerun(NamedTuple):
@@ -1312,6 +1345,8 @@ def test_unbound_done_findings_do_not_claim_goal_approval(
         assert "RESULT: REVIEWED WITH FINDINGS" in result.outcome.report_text
         report = json.loads((endpoint.args.report_dir / "reviewer.json").read_text("utf-8"))
         assert "criterion_key" not in report and "criterion_met" not in report
+        (table,) = _blocks_section(report["report_blocks"], "Findings")
+        assert [row[0] for row in table["rows"]] == ["CRITICAL"]
     assert not (directory / "reviewer-state").exists()
 
 
