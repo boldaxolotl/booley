@@ -16,6 +16,7 @@ from urllib.parse import parse_qs, urlparse
 import pytest
 
 from booley.runtime import job_records
+from tests.flows.implementation_blocks_support import implementation_report, target_run
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import STARTED, _client, _job, _snapshot
 from tests.subprocess_budget import run_bounded_child
@@ -394,6 +395,21 @@ def _write_specialist(
     )
 
 
+def _write_implementation(
+    world_obj: Any, run_id: str, flow: str, runs: dict[str, Any], *, exit_code: int = 0, **kwargs
+) -> None:
+    """A synth or fpga Job whose report holds what the Flow stores for these Target runs."""
+    report = implementation_report(flow, runs, **kwargs)
+    _write_flow(
+        world_obj,
+        run_id,
+        flow,
+        report["detail"],
+        exit_code=exit_code,
+        blocks=report["report_blocks"],
+    )
+
+
 def _fetch_reports(world_obj: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     with _client(world_obj, monkeypatch) as client:
         rows = {
@@ -507,29 +523,27 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
             ],
         ),
     )
-    st_row = {
-        "status": {
-            "grade": "error",
-            "infra_error": xss,
-            "failure_reasons": [xss],
-            "warning_reasons": [xss],
-        },
-        "metrics": {"area_kge": 1.2, "per_clock": {f"clk-{xss}": {"wns_ns": -0.5}}},
-        "comparison": {"basis_errors": [f"basis-{xss}"]},
-    }
-    _write_flow(
+    clock = {"period_ns": None, "wns_ns": -0.5, "whs_ns": None}
+    _write_implementation(
         world,
         "run-synth-xss",
         "synth",
-        {"implementation": {"results": {f"s-{xss}": st_row}}},
+        {
+            f"s-{xss}": target_run(
+                {"area_kge": 1.2, "per_clock": {f"clk-{xss}": {**clock, "fmax_mhz": None}}},
+                passed=False,
+                infra_error=xss,
+                failure_reasons=(xss,),
+            )
+        },
         exit_code=1,
+        baselines={f"s-{xss}": target_run(passed=False, infra_error=f"basis-{xss}")},
     )
-    ft_row = {"status": {"grade": "fail", "failure_reasons": [xss]}, "metrics": {"lut_count": 10}}
-    _write_flow(
+    _write_implementation(
         world,
         "run-fpga-xss",
         "fpga",
-        {"implementation": {"results": {f"f-{xss}": ft_row}}},
+        {f"f-{xss}": target_run({"lut_count": 10}, passed=False, failure_reasons=(xss,))},
         exit_code=1,
     )
     mut = {
@@ -957,96 +971,98 @@ def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
         "fmax_mhz": 229.8,
         "critical_path_ps": 4350,
     }
-    s_res = {
-        "core_ok": {
-            "status": {"grade": "pass"},
-            "metrics": {
-                "area_kge": 14.5,
-                "cell_count": 3200,
-                "wns_ns": 0.4,
-                "reg2reg_fmax_mhz": 250.0,
-            },
-            "conditions": {"latches": 0, "comb_loops": 0},
+    _write_implementation(
+        world,
+        "synth-full",
+        "synth",
+        {
+            "core_ok": target_run(
+                {"area_kge": 14.5, "cell_count": 3200, "wns_ns": 0.4, "reg2reg_fmax_mhz": 250.0}
+            ),
+            "core_fail": target_run(
+                {
+                    "area_kge": 22.0,
+                    "wns_ns": -0.35,
+                    "whs_ns": 0.1,
+                    "per_clock": {"sys_clk": s_clk},
+                },
+                {
+                    "latches": 2,
+                    "unexpected_latches": 2,
+                    "comb_loops": 1,
+                    "unexpected_comb_loops": 0,
+                },
+                passed=False,
+                infra_error="license expired",
+                failure_reasons=("timing failed",),
+            ),
+            "core_basis": target_run({"area_kge": 15.0}),
         },
-        "core_fail": {
-            "status": {
-                "grade": "fail",
-                "infra_error": "license expired",
-                "failure_reasons": ["timing failed"],
-            },
-            "metrics": {
-                "area_kge": 22.0,
-                "wns_ns": -0.35,
-                "whs_ns": 0.1,
-                "per_clock": {"sys_clk": s_clk},
-            },
-            "conditions": {"latches": 2, "comb_loops": 1},
-        },
-        "core_basis": {
-            "status": {"grade": "error", "failure_reasons": []},
-            # Only envelope fields show: a flat ``cells`` or ``latches`` metric does not.
-            "metrics": {"area_kge": 15.0, "cells": 77, "latches": 88},
-            "comparison": {"basis_errors": ["PDK mismatch vs baseline"]},
-        },
-    }
-    _write_flow(world, "synth-full", "synth", {"implementation": {"results": s_res}}, exit_code=1)
+        exit_code=1,
+        baselines={"core_basis": target_run(passed=False, infra_error="PDK mismatch vs baseline")},
+    )
     f_clk = {
-        "wns_ns": 0.25,
-        "tns_ns": 0.0,
-        "fmax_mhz": 102.5,
-        "target_mhz": 100.0,
         "period_ns": 10.0,
+        "wns_ns": 0.25,
+        "whs_ns": None,
+        "fmax_mhz": 102.5,
+        "critical_path_ps": None,
     }
-    f_res = {
-        "arty": {
-            "status": {"grade": "warn", "warning_reasons": ["high BRAM"]},
-            "metrics": {
-                "lut_count": 1200,
-                "ff_count": 800,
-                "bram_count": 4,
-                "dsp_count": 2,
-                "wns_ns": 0.25,
-                "tns_ns": 0.0,
-                "per_clock": {"clk_100": f_clk},
-            },
-        }
-    }
-    _write_flow(world, "fpga-full", "fpga", {"implementation": {"results": f_res}})
+    _write_implementation(
+        world,
+        "fpga-full",
+        "fpga",
+        {
+            "arty": target_run(
+                {
+                    "lut_count": 1200,
+                    "ff_count": 800,
+                    "bram_count": 4,
+                    "dsp_count": 2,
+                    "wns_ns": 0.25,
+                    "per_clock": {"clk_100": f_clk},
+                },
+                warning_reasons=("high BRAM",),
+            ),
+            "bare": target_run({"lut_count": 3, "ff_count": 4}),
+        },
+    )
 
     pages = _fetch_reports(world, monkeypatch)
     synth = pages["synth-full"].text
     for tok in (
         "<h2>ASIC Synthesis Targets</h2>",
+        "<h2>Failure and Warning Reasons</h2>",
+        "<h2>Timing</h2>",
         "<h2>Per-Clock Timing</h2>",
-        "14.5 kGE",
-        "3200 cells",
-        "2 latches",
-        "1 comb_loops",
+        "<td>14.5 kGE · 3200 cells</td>",
+        "2 latches (2 unwaived) · 1 combinational loops (0 unwaived)",
         "license expired",
         "timing failed",
-        "PDK mismatch vs baseline",
-        "sys_clk",
-        "-0.35 ns",
-        "4350 ps",
-        "row-fail",
+        "baseline infrastructure error: PDK mismatch vs baseline",
+        "<td>sys_clk</td>",
+        "<td>-0.35 ns</td>",
+        "<td>4350 ps</td>",
+        '<span class="pill pill-destructive">violated</span>',
     ):
         assert tok in synth, tok
     assert "<h2>Details</h2>" not in synth
-    assert "77 cells" not in synth and "88 latches" not in synth
+    # The gravest rows come first: a failing Target is listed before a passing one.
+    assert synth.index('<tr class="row-fail"><td>core_fail</td>') < synth.index(
+        "<tr><td>core_ok</td>"
+    )
 
     fpga = pages["fpga-full"].text
     for tok in (
         "<h2>FPGA Targets</h2>",
         "<h2>Per-Clock Timing</h2>",
-        "1200 LUTs",
-        "800 FFs",
-        "4 BRAMs",
-        "2 DSPs",
+        "<td>1200 LUTs · 800 FFs · 4 BRAMs · 2 DSPs</td>",
         "high BRAM",
-        "clk_100",
-        "102.5 MHz",
-        "100 MHz",
-        "row-warn",
+        "<td>clk_100</td>",
+        "<td>102.5 MHz</td>",
+        "<td>10.0 ns</td>",
+        '<span class="pill pill-success">met</span>',
+        '<tr class="row-warn"><td>arty</td>',
     ):
         assert tok in fpga, tok
     assert "<h2>Details</h2>" not in fpga
@@ -1364,7 +1380,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     cases = [
         ("part-sim", "sim", part_sim, "<h2>Simulation Targets</h2>", True),
         ("part-lint", "lint", part_lint, "<h2>Details</h2>", False),
-        ("part-synth", "synth", part_synth, "<h2>ASIC Synthesis Targets</h2>", True),
+        ("part-synth", "synth", part_synth, "<h2>Details</h2>", False),
         ("part-mut", "mutation", part_mut, "<h2>Mutants</h2>", True),
         ("unrec-sim", "sim", {"error": "prep failed"}, "<h2>Details</h2>", False),
         (

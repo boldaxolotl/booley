@@ -55,9 +55,10 @@ A block is `{"text", "tone"}`, `{"headers", "rows", "tones"}` (one tone per
 row), or `{"code"}`; a `tone` is `met`, `warn`, `fail`, or `null`. The Dashboard
 report page renders the sections, the result card takes its headline, facts, and
 highlights from them, and the Job notice its headline. A missing or malformed
-value is ignored, and the page opens with the `detail` section instead. Only
-`lint` writes it, once its linter has run; a run that failed in preparation has
-none. The structured MCP result leaves it out.
+value is ignored, and the page opens with the `detail` section instead. `lint`
+writes it once its linter has run, and `synth` and `fpga` once they have Target
+results; a dry run or a run that failed in preparation has none. The
+structured MCP result leaves it out.
 
 ## Progress
 

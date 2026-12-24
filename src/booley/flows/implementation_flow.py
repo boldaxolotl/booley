@@ -51,6 +51,7 @@ from .implementation_report import (
     build_implementation_aggregate,
     implementation_context,
 )
+from .implementation_report_blocks import implementation_report_blocks
 from .invocation import BudgetPlan
 from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
@@ -547,6 +548,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             detail=self._result_detail(
                 targets, current_results, baseline_results, short_sha, reports, aggregate
             ),
+            report_blocks=implementation_report_blocks(self.name, aggregate.detail).as_json(),
         )
 
     # -- Target lookup --------------------------------------------------------

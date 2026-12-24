@@ -43,7 +43,9 @@ from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import launcher_command
 from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation.report_results import present_report
 from booley.runtime import resource_history
+from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
 from tests.adapter_call_support import adapter_call
@@ -615,6 +617,7 @@ def test_source_inspection_fault_stops_dry_and_real_runs(
     for leaked in ("target=default", "part=", "top=", "xdc=", "sv_files=", "v_files="):
         assert leaked not in outcome.report_text
     assert len(vivado.calls()) == 0
+    assert outcome.report_blocks is None
     if args:
         assert outcome.detail["work_units"] == []
         assert outcome.detail["aggregate_errors"] == [
@@ -2015,6 +2018,37 @@ def test_summary_table_aligns_targets_and_colors_only_the_console(
     assert "RESULT:" not in capsys.readouterr().out
 
 
+def _assert_baseline_summary_blocks(outcome: EndpointOutcome) -> None:
+    """What the run stores for its report page, result card and Job notice."""
+    blocks = outcome.report_blocks
+    assert blocks is not None
+    assert blocks["headline"] == "FPGA: 3 Targets · 0/3 Targets passed"
+    tables = {section["title"]: section["blocks"][0] for section in blocks["sections"]}
+    assert list(tables) == [
+        "FPGA Targets",
+        "Failure and Warning Reasons",
+        "Timing",
+        "Per-Clock Timing",
+    ]
+    utilization = {row[0]: row[1] for row in tables["FPGA Targets"]["rows"]}
+    assert utilization["tight"] == "1010 LUTs · 200 FFs · 4.0 BRAMs · 2 DSPs"
+    clocks = {row[1]: row for row in tables["Per-Clock Timing"]["rows"]}
+    assert set(clocks) == {"fast", "slow"}
+    assert clocks["slow"][2:4] == ["0.123 ns", "0.01 ns"] and clocks["slow"][-1] == "met"
+    assert [
+        (label, tone)
+        for label, value, tone in (
+            (item["label"], item["value"], item["tone"]) for item in blocks["highlights"]
+        )
+        if value.startswith(("timing", "critical"))
+    ] == [("default · Failure reason", "fail"), ("tight · Failure reason", "fail")]
+    card = present_report({"report_blocks": blocks, "exit_code": EXIT_ERROR})
+    assert card.headline == "FPGA: 3 Targets · 0/3 Targets passed"
+    assert {"default", "tight", "design"} <= {
+        row.label for row in card.result_rows if row.semantic == "fail"
+    }
+
+
 def test_baseline_summary_rows_notes_and_result(
     tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2114,6 +2148,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert any("tight: CRITICAL --" in note for note in notes)
     assert any("baseline default: ERROR --" in note for note in notes)
     assert any(note.strip().startswith("tight: log:") for note in notes)
+    _assert_baseline_summary_blocks(outcome)
     printed = err.getvalue()
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
