@@ -587,7 +587,9 @@ def test_git_shas_come_from_the_given_checkout(tmp_path: Path, monkeypatch) -> N
     head = _git(tmp_path, "rev-parse", "HEAD")
     monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
     assert git_full_sha("HEAD", tmp_path) == head
-    assert git_short_sha("HEAD", tmp_path) == head[:7]
+    short = git_short_sha("HEAD", tmp_path)
+    assert head.startswith(short)
+    assert len(short) >= 7
     # An unresolvable ref degrades instead of raising.
     assert git_full_sha("no-such-ref", tmp_path) is None
     assert git_short_sha("no-such-ref", tmp_path) == "no-such-"
