@@ -837,7 +837,7 @@ function boot() {
   findBtn.setAttribute('aria-label', 'Find value'); findBtn.title = 'Find a value, x or z on the selected row';
   findBtn.replaceChildren(
     Object.assign(document.createElement('span'), { textContent: 'Find' }),
-    Object.assign(document.createElement('span'), { className: 'wave-wide-only', textContent: ' value' }),
+    Object.assign(document.createElement('span'), { className: 'wave-wide-only', textContent: '\u00a0value' }),
   );
   if (controlsEl) controlsEl.appendChild(findBtn);
   const picker = createHierarchyPicker({
