@@ -289,6 +289,26 @@ def test_a_published_record_is_not_proved_again_on_read(tmp_path: Path, case: st
         assert query.metadata.rollups[0].percent == percent
 
 
+def test_stored_extra_members_cannot_replace_the_authoritative_columns(tmp_path: Path) -> None:
+    """A hand-edited extra document never overrides a point's kind, record type or native key."""
+    from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+
+    record = _rec((_pt("rtl/a.sv", 1),), rtl=("rtl/a.sv",))
+    cjson = publish_coverage_record(tmp_path / "rec", record).coverage_record
+    _sql(
+        cjson,
+        'UPDATE points SET collector_extra_json=\'{"record_type":"forged","native_key":"forged"}\', '
+        'disposition_extra_json=\'{"kind":"waived"}\';',
+    )
+
+    with open_coverage_sqlite_query(cjson) as query:
+        (item,) = query.points(limit=10).items
+
+    assert item.point.disposition["kind"] == "eligible"
+    assert item.point.identity.collector["record_type"] == "v_line"
+    assert item.point.identity.collector["native_key"] != "forged"
+
+
 def test_sqlite_schema_stores_lossless_points_waivers_staleness_and_gaps(tmp_path: Path) -> None:
     from booley.flows.sim import coverage_sqlite as sq
 
