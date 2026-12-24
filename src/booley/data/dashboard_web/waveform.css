@@ -1,5 +1,6 @@
 :root {
   --wave-bg: #000;
+  --wave-selected-bg: var(--info-surface);
   --wave-grid: #ffffff14;
   --wave-axis: oklch(70.8% 0 0);
   --wave-text: oklch(97% 0 0);
@@ -104,8 +105,9 @@
 .wave-label[data-color="blue"] { border-left-color: var(--wave-color-blue); }
 .wave-label[data-color="green"] { border-left-color: var(--wave-color-green); }
 .wave-name { overflow: hidden; text-overflow: ellipsis; }
-.wave-label { cursor: pointer; user-select: none; }
-.wave-label[data-selected="true"] { background: var(--info-surface); color: var(--info-foreground); }
+.wave-label, .wave-value { cursor: pointer; }
+.wave-label { user-select: none; }
+.wave-label[data-selected="true"], .wave-value[data-selected="true"] { background: var(--wave-selected-bg); color: var(--info-foreground); }
 .wave-row-menu { position: fixed; z-index: 10; padding: 0.2rem; border: 1px solid var(--border); border-radius: var(--radius); background: var(--card); }
 .wave-row-menu { display: flex; flex-direction: column; }
 .wave-row-menu[hidden] { display: none; }

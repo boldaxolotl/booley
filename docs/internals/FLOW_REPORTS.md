@@ -49,6 +49,16 @@ resuming process); a missing field means unknown, never zero. `synth` and `fpga`
 add an `implementation` envelope with the grade, QoR metrics, deltas, and
 artifacts.
 
+`report.json` may hold `report_blocks`: a `headline`, `highlights` (each with
+`label`, `value`, and `tone`), and `sections` (each with `title` and `blocks`).
+A block is `{"text", "tone"}`, `{"headers", "rows", "tones"}` (one tone per
+row), or `{"code"}`; a `tone` is `met`, `warn`, `fail`, or `null`. The Dashboard
+report page renders the sections, the result card takes its headline, facts, and
+highlights from them, and the Job notice its headline. A missing or malformed
+value is ignored, and the page opens with the `detail` section instead. Only
+`lint` writes it, once its linter has run; a run that failed in preparation has
+none. The structured MCP result leaves it out.
+
 ## Progress
 
 `sim`, `synth`, and `fpga` keep `<flow>/<N>/progress.json` current while they

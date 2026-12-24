@@ -106,9 +106,11 @@ def _read(run_id: str) -> jobrec.JobRecord:
     return rec
 
 
-def _report(run_id: str | None, report: dict[str, Any], index: int = 1) -> None:
-    """Write a ``sim`` report; stamped with *run_id* it is fresh for exactly that Job."""
-    directory = session_jobs_dir().parent / "flow-reports" / "sim" / str(index)
+def _report(
+    run_id: str | None, report: dict[str, Any], index: int = 1, endpoint: str = "sim"
+) -> None:
+    """Write a Flow report; stamped with *run_id* it is fresh for exactly that Job."""
+    directory = session_jobs_dir().parent / "flow-reports" / endpoint / str(index)
     directory.mkdir(parents=True)
     stamp = {} if run_id is None else {"run_id": run_id}
     (directory / "report.json").write_bytes(json.dumps({**stamp, **report}).encode())
@@ -230,6 +232,28 @@ async def test_notice_line_facts():
         "killed-job", status=jobrec.STATUS_FAILED, exit_code=-9, ended_at="2026-01-01T00:04:00Z"
     )
     _write("measure-job", endpoint="measure", argv=[], ended_at="2026-01-01T00:05:00Z")
+    # A lint Job takes its headline from the blocks its report stores.
+    _write(
+        "lint-job",
+        endpoint="lint",
+        ended_at="2026-01-01T00:06:00Z",
+        argv=["python", "-m", "booley.flows.lint.flow", "--target", "lint_top"],
+    )
+    _report(
+        "lint-job",
+        {
+            "flow": "lint",
+            "detail": {"total_warnings": 3},
+            "report_blocks": {
+                "headline": "Lint: 3 warnings · verilator",
+                "highlights": [{"label": "Warnings", "value": "3", "tone": "warn"}],
+                "sections": [
+                    {"title": "Lint Findings", "blocks": [{"text": "none", "tone": None}]}
+                ],
+            },
+        },
+        endpoint="lint",
+    )
     measure_result = session_jobs_dir() / "measure-job" / "result.json"
     measure_result.parent.mkdir(parents=True, exist_ok=True)
     measure_result.write_bytes(
@@ -258,6 +282,9 @@ async def test_notice_line_facts():
         " · call 'booley_poll' with run_id=killed-job for the full result.",
         f"{NOTICE} measure-job · measure · Target default · PASSED · 5 of 5 enforced met · measured"
         " · call 'booley_poll' with run_id=measure-job for the full result.",
+        f"{NOTICE} lint-job · lint · Target lint_top · PASSED with warnings"
+        " · Lint: 3 warnings · verilator"
+        " · call 'booley_poll' with run_id=lint-job for the full result.",
     ]
 
 

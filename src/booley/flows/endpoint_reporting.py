@@ -280,6 +280,8 @@ def _report_document(endpoint: ReportingEndpoint, result: EndpointOutcome) -> di
     if result.report_text:
         report["report_text"] = result.report_text
     report.update(json.loads(result.cycle_report_json))
+    if result.report_blocks is not None:
+        report["report_blocks"] = result.report_blocks
     return report
 
 
