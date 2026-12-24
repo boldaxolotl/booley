@@ -10,6 +10,7 @@ modules are imported inside the test bodies so a missing one fails the test, not
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -462,7 +463,7 @@ def test_synth_and_fpga_checkout_runs_capture_implementation_baseline_payload(
     from booley.flows.synth import implementation_report as synth_impl_report
     from booley.flows.synth.mode import SynthMode
     from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
-    from tests.flows.test_implementation_report import _sample_synth_metrics
+    from tests.flows.test_implementation_report import _UNWAIVED, _sample_synth_metrics
 
     monkeypatch.setenv("BOOLEY_RUN_ID", RUN_ID)
     fpga_proj = write_fpga_project(tmp_path / "fpga_proj")
@@ -515,6 +516,13 @@ def test_synth_and_fpga_checkout_runs_capture_implementation_baseline_payload(
     assert restored_synth.qor_detail() == synth_metrics.qor_detail()
     assert restored_synth.recipe_fingerprint == synth_metrics.recipe_fingerprint
     assert restored_synth.recipe_snapshot == synth_metrics.recipe_snapshot
+
+    unwaived_outer = tmp_path / "unwaived_out"
+    unwaived = replace(synth_metrics, **_UNWAIVED)
+    _write_synth_checkout_reports(unwaived_outer, unwaived, exit_code=1)
+    stored = checkout_result(unwaived_outer, "synth", 1).implementation_baselines["asic"]
+    restored = synth_impl_report.synth_metrics_from_baseline_payload(stored)
+    assert restored.synth_waiver_match == unwaived.synth_waiver_match
 
 
 def test_errored_and_incomplete_implementation_checkout_runs_omit_baseline_payload(

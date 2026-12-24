@@ -5506,7 +5506,6 @@ def test_synth_baseline_reuses_stored_measurement_run(
     from booley.measurement.run_document import Verdict
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
-        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -5529,7 +5528,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
         flow="synth",
         target="lite",
         identity=fresh_report["baseline_target_identity"],
-        payload=unmarked_payload(baseline_payload_from_report(fresh_report, flow="synth")),
+        payload=baseline_payload_from_report(fresh_report, flow="synth"),
         run_id=run_id,
         verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
     )
@@ -5570,16 +5569,17 @@ def test_synth_baseline_reuses_stored_measurement_run(
         "toolchain_mismatch",
         "liberty_mismatch",
         "corrupt_store",
+        "counts_only",
+        "judged_counts_only",
+        "no_waivers",
+        "malformed_findings",
+        "malformed_waivers",
     ],
 )
 def test_synth_baseline_falls_back_to_fresh_worktree(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reason: str
 ) -> None:
-    from tests.flows.baseline_reuse_helpers import (
-        baseline_payload_from_report,
-        seed_fallback_case,
-        unmarked_payload,
-    )
+    from tests.flows.baseline_reuse_helpers import baseline_payload_from_report, seed_fallback_case
 
     _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
@@ -5595,7 +5595,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
         flow="synth",
         target="lite",
         identity=seed_report["baseline_target_identity"],
-        payload=unmarked_payload(baseline_payload_from_report(seed_report, flow="synth")),
+        payload=baseline_payload_from_report(seed_report, flow="synth"),
         reason=reason,
     )
     runs.clear()
@@ -5613,7 +5613,6 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
 ) -> None:
     from tests.flows.baseline_reuse_helpers import (
         baseline_payload_from_report,
-        unmarked_payload,
         write_stored_baseline_run,
     )
 
@@ -5623,7 +5622,7 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
     )
     assert seed.exit_code == EXIT_SUCCESS, seed.report_text
     seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
-    payload = unmarked_payload(baseline_payload_from_report(seed_report, flow="synth"))
+    payload = baseline_payload_from_report(seed_report, flow="synth")
     payload["metrics"]["synth_mode"] = "physical"
     payload["metrics"]["area_source"] = "openroad_post_optimization"
     payload["status"]["completion"]["timing"] = True
@@ -5666,30 +5665,41 @@ _ICG_WAIVED = _waiver("icg_wrap", "latch")
 
 
 @pytest.mark.parametrize(
-    ("toml", "marked"),
+    ("capture", "keep", "waivers", "passed"),
     [
-        pytest.param((_ICG_WAIVED, _ICG_WAIVED + _waiver("spare", "latch")), True, id="waived"),
-        pytest.param((_ICG_WAIVED, ""), True, id="unwaived"),
-        pytest.param((_ICG_WAIVED, _ICG_WAIVED), False, id="unmarked"),
+        pytest.param(_SV2V_STRUCTURE, "icg_wrap/", _ICG_WAIVED, True, id="waived-latch"),
+        pytest.param(_SV2V_STRUCTURE, "icg_wrap/", "", False, id="unwaived-latch"),
+        pytest.param(
+            _LOOPS_STRUCTURE, "u_g.", _waiver("gated", "comb_loop"), True, id="waived-loop"
+        ),
+        pytest.param(_LOOPS_STRUCTURE, "u_i0.", "", False, id="unwaived-loop"),
+        pytest.param(_SV2V_STRUCTURE, "dead.", "", False, id="multi-driven"),
+        pytest.param(
+            _SV2V_STRUCTURE,
+            "icg_wrap/",
+            _ICG_WAIVED + _waiver("spare", "latch"),
+            True,
+            id="unused",
+        ),
     ],
 )
 def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli: SynthCli,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    toml: tuple[str, str],
-    marked: bool,
+    capture: tuple[str, str],
+    keep: str,
+    waivers: str,
+    passed: bool,
 ) -> None:
     from tests.flows import baseline_reuse_helpers as reuse
 
-    # The stored payload keeps 8 latches and no waivers, so its counts cannot give the verdict
-    # of a run that waives them: a judged one, or an older unmarked one, runs fresh.
-    baseline, candidate = toml
     _, project, revision, runs = _setup_synth_reuse_project(
-        synth_cli, tmp_path, monkeypatch, _REUSE_TOML + baseline
+        synth_cli, tmp_path, monkeypatch, _REUSE_TOML + waivers
     )
-    (project / ".booley/config/booley.toml").write_bytes((_REUSE_TOML + candidate).encode("utf-8"))
-    structure = {"structure_dut.txt": _only_structure(_SV2V_STRUCTURE, "icg_wrap/")}
+    # The candidate's own waivers must not judge the baseline.
+    (project / ".booley/config/booley.toml").write_bytes(_REUSE_TOML.encode("utf-8"))
+    structure = {"structure_dut.txt": _only_structure(capture, keep)}
 
     def run(argv: list[str]) -> _Run:
         if argv[-1] == "structure.ys":
@@ -5703,17 +5713,17 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
     seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
-    stored = payload if marked else reuse.unmarked_payload(payload)
     ident = seed["baseline_target_identity"]
     reuse.write_stored_baseline_run(
-        project, revision, flow="synth", target="lite", identity=ident, payload=stored, run_id="r"
+        project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
     )
     runs.clear()
     synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
     rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
-    status = [r["implementation"]["comparison"]["baseline"]["status"] for r in (seed, rerun)]
-    assert [(s["passed"], s["failure_reasons"]) for s in status] == [(True, [])] * 2
-    assert (rerun["baseline"]["reused"], len(runs)) == (False, 2)
+    assert (rerun["baseline"]["reused"], len(runs)) == (True, 1)
+    fresh, reused = (r["implementation"]["comparison"]["baseline"] for r in (seed, rerun))
+    assert fresh["status"]["passed"] is passed
+    assert {**reused, "provenance": None} == {**fresh, "provenance": None}
 
 
 def test_synth_baseline_old_layout_config_and_cores_refusal(

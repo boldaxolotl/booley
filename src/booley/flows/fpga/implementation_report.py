@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from booley.evidence.timing import CLOCK_TIMING_FIELDS, ClockTiming, per_clock_to_json
+from booley.flows import synth_waivers
 from booley.flows.implementation_report import (
     ImplementationContext,
     ImplementationReport,
@@ -62,8 +63,7 @@ def _run(metrics: FpgaMetrics) -> ImplementationRun:
             "comb_loops": metrics.comb_loops,
             "unexpected_comb_loops": metrics.unexpected_comb_loops,
             "multi_driven": metrics.multi_driven,
-            # A stored baseline keeps only the counts, which cannot reproduce this verdict.
-            **({"synth_waivers_judged": True} if metrics.judged else {}),
+            **synth_waivers.stored_judgement(metrics.synth_waivers, metrics.structural_findings),
         },
         completion={
             "primary_metrics": metrics.has_primary_metrics,
@@ -105,6 +105,7 @@ def fpga_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> FpgaMetric
     data = validate_implementation_baseline(payload, expected_flow="fpga")
     status, metrics, conditions = data["status"], data["metrics"], data["conditions"]
     recipe, provenance, cache = data["recipe"], data["provenance"], data["cache"]
+    waivers, findings = synth_waivers.read_stored_judgement(conditions)
     per_clock = {
         name: ClockTiming(
             clock=name,
@@ -138,4 +139,6 @@ def fpga_metrics_from_baseline_payload(payload: Mapping[str, Any]) -> FpgaMetric
         cache_consumer_run_id=(
             str(provenance["consumer_run_id"]) if provenance.get("consumer_run_id") else ""
         ),
+        structural_findings=findings,
+        synth_waivers=waivers,
     )
