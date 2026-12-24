@@ -284,8 +284,8 @@ Inside the Waveform Viewer:
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **See where you are:** the scroll bar under the waveform stands for the
-  whole trace. Its thumb is the part you see, and its ticks are the cursor and
-  the markers. Drag the thumb to pan, or click the bar to center the view there.
+  whole trace. Its thumb is the part you see, and its marks show the Cursor and
+  the Markers. Drag the thumb to pan, or click the bar to center the view there.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time.
 - **Jump to a change:** select one row, then press `.` for its next change or

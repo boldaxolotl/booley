@@ -12,7 +12,7 @@ const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
 const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
-// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css.
+// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css, and SCROLL_TICK_WIDTH the width of .wave-scroll-tick.
 const NAMES_MIN = 80, VALUES_MIN = 48, PLOT_MIN = 160, NAMES_AUTO_MIN = 160, VALUES_DEFAULT = 128;
 const COLUMNS_KEY = 'booley-waveform-columns';
 const SCROLL_THUMB_MIN = 24, SCROLL_TICK_WIDTH = 2;
@@ -644,7 +644,7 @@ const SHORTCUTS = [
   { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
   { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
   { gesture: 'Drag the waveform', does: 'Pan' },
-  { gesture: 'Drag or click the scroll bar under the waveform', does: 'Pan, or center the view there; ticks show the cursor and the markers' },
+  { gesture: 'Drag or click the scroll bar under the waveform', does: 'Pan, or center the view there; marks show the Cursor and the Markers' },
   { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
   { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
