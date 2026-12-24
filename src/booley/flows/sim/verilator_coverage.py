@@ -13,9 +13,7 @@ from types import MappingProxyType
 from typing import Literal, Protocol
 
 from booley.core.boundary import as_positive_int
-from booley.flows.job_resources import judged_commands_failing_on_error
 from booley.flows.test_runs import TestRun
-from booley.runtime.endpoint_execution import LimitOomContext, oom_kill_reason
 
 from .backends.shared import RunTerminationKind, SimulationFailureKind
 from .coverage_json import FrozenJson, content_digest, freeze_coverage_mapping
@@ -88,17 +86,6 @@ class _HookEvidenceError(ValueError):
 
     def __init__(self, code: str, message: str) -> None:
         self.code = code
-        super().__init__(message)
-
-
-class _MergeError(RuntimeError):
-    """The native merge could not establish equivalent complete evidence."""
-
-    def __init__(
-        self, code: str, message: str, *, artifact: CoverageArtifact | None = None
-    ) -> None:
-        self.code = code
-        self.artifact = artifact
         super().__init__(message)
 
 
@@ -233,38 +220,14 @@ class SimulationRunResult:
     diagnostics: tuple[CoverageFinding, ...] = ()
     cycles: int | None = None
     custom_metrics: Mapping[str, CustomMetricObservation] = field(default_factory=dict)
-    raw_failure: ArtifactFailure | None = None
-
-
-@dataclass(frozen=True)
-class SimulationCommandRequest:
-    """One collector-selected native utility command."""
-
-    argv: tuple[str, ...]
-    cwd: Path
-    output_path: Path
-
-
-@dataclass(frozen=True)
-class SimulationCommandResult:
-    """Captured result of one native utility command."""
-
-    returncode: int
-    stdout: str = ""
-    stderr: str = ""
-    oom_killed: bool = False
-    host_oom_kill: bool = False
-    oom_context: LimitOomContext | None = None
 
 
 class SimulationExecutionPort(Protocol):
-    """Substitutable Simulation build/run/command execution seam."""
+    """Substitutable Simulation build/run execution seam."""
 
     def build(self, request: SimulationBuildRequest) -> SimulationBuildResult: ...
 
     def run(self, request: SimulationRunRequest) -> SimulationRunResult: ...
-
-    def command(self, request: SimulationCommandRequest) -> SimulationCommandResult: ...
 
 
 class AuthenticatedSimulationExecutionPort(SimulationExecutionPort, Protocol):
@@ -335,14 +298,6 @@ class CoverageBuildEvidence:
 
 
 @dataclass(frozen=True)
-class NativeMergeEvidence:
-    """Independent comparison between native merge and per-run normalization."""
-
-    status: Literal["equivalent", "not_run", "failed", "mismatch"]
-    artifact: str | None = None
-
-
-@dataclass(frozen=True)
 class NativeFormatEvidence:
     """Observed compatibility with the pinned Verilator native format."""
 
@@ -369,7 +324,6 @@ class CoverageCollectionResult:
     points: tuple[CoveragePoint, ...]
     capabilities: tuple[CoverageCapability, ...]
     findings: tuple[CoverageFinding, ...]
-    merge: NativeMergeEvidence
     native_format: NativeFormatEvidence
     coverage_window: CoverageWindowEvidence
     collector: VerilatorCollectorIdentity
@@ -386,15 +340,20 @@ class _NativeEntry:
 
 
 @dataclass(frozen=True)
-class _CollectedRun:
+class CollectedTestRun:
+    """What one Test Run's process left for its Coverage Record, before its raw data is parsed."""
+
     run: CoverageRun
-    artifact: CoverageArtifact | None
-    records: tuple[_NativeEntry, ...]
+    artifact: CoverageArtifact | None = None
     findings: tuple[CoverageFinding, ...] = ()
     hook_artifact: CoverageArtifact | None = None
     infrastructure_error: bool = False
     infrastructure_detail: str = ""
-    raw_failure: ArtifactFailure | None = None
+
+
+@dataclass(frozen=True)
+class _CollectedRun(CollectedTestRun):
+    records: tuple[_NativeEntry, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -466,10 +425,10 @@ def _validate_record_attributes(attributes: Mapping[str, str]) -> None:
             )
 
 
-def _parse_native(path: Path) -> tuple[_NativeEntry, ...]:
+def _parse_native(data: bytes) -> tuple[_NativeEntry, ...]:
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError) as exc:
+        lines = data.decode("utf-8").splitlines()
+    except UnicodeError as exc:
         raise _NativeEntryError("native coverage database is not readable UTF-8") from exc
     if not lines or lines[0] != _NATIVE_HEADER:
         raise _NativeFormatError("incompatible Verilator native coverage header")
@@ -511,13 +470,15 @@ def _artifact(
     )
 
 
-def _collect_one_run(
-    request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
-    index: int,
-    selected: SelectedCoverageRun,
-) -> _CollectedRun:
-    context = _prepare_run(request, index, selected)
+def collect_test_run(
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort, index: int
+) -> CollectedTestRun:
+    """Run the *index*-th selected Test Run (1-based) and keep what its process left.
+
+    Its raw data is checked for freshness and hashed, not parsed: :func:`assemble_collection`
+    parses it.
+    """
+    context = _prepare_run(request, index, request.selected_tests[index - 1])
     result = execution.run(_run_request(request, context))
     try:
         collected = _collect_run_result(request, context, result)
@@ -541,7 +502,7 @@ def _collect_one_run(
 
 def _collect_run_result(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
-) -> _CollectedRun:
+) -> CollectedTestRun:
     if result.infrastructure_error and result.verdict != "elab_error":
         return _collected_infrastructure_failure(request, context, result)
     if result.pre_sim is not None and result.pre_sim.status != "passed":
@@ -555,34 +516,37 @@ def _collect_run_result(
 
 def _collect_run_evidence(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
-) -> _CollectedRun:
+) -> CollectedTestRun:
     hook_artifact, hook_error = _load_hook_evidence(request, context)
-    raw_result = _read_raw_artifact(
-        request, context, result.verdict, raw_failure=result.raw_failure
-    )
-    if isinstance(raw_result, _CollectedRun):
-        if hook_error is not None and _hook_error_precedes(hook_error, raw_result):
-            raw_artifact = raw_result.artifact
-            if raw_artifact is not None and raw_artifact.state in {"incompatible", "unqueryable"}:
-                raw_artifact = replace(raw_artifact, state="write_failed")
+    failure = _check_raw_freshness(request, context)
+    if failure is not None:
+        code, message, state = _raw_failure(context.test.run_name, failure)
+        failed = _run_failure(
+            request, context, result.verdict, code=code, message=message, state=state
+        )
+        # A missing or stale database is explained by a hook that did not run correctly; an
+        # unsafe one exists and is wrong for a reason no hook call explains.
+        if hook_error is not None and (
+            hook_error.code == "COV_WRITE_HOOK_FAILED"
+            or code in {"COV_RAW_FILE_MISSING", "COV_RAW_FILE_STALE"}
+        ):
             return _hook_failure_run(
-                request,
-                context,
-                result.verdict,
-                raw_artifact,
-                raw_result.records,
-                hook_artifact,
-                hook_error,
-                raw_failure=raw_result.raw_failure,
+                request, context, result.verdict, failed.artifact, hook_artifact, hook_error
             )
-        return replace(raw_result, hook_artifact=hook_artifact)
-    raw_artifact, records = raw_result
+        return replace(failed, hook_artifact=hook_artifact)
+    raw_artifact = _artifact(
+        context.raw_path,
+        request.artifact_root,
+        artifact_id=f"artifact:raw:{context.index:03d}",
+        kind="raw_native",
+        run_id=context.run_id,
+    )
     if hook_error is not None:
         return _hook_failure_run(
-            request, context, result.verdict, raw_artifact, records, hook_artifact, hook_error
+            request, context, result.verdict, raw_artifact, hook_artifact, hook_error
         )
     return _finish_run(
-        context, result.verdict, raw_artifact, records, hook_artifact, pre_sim=result.pre_sim
+        context, result.verdict, raw_artifact, hook_artifact, pre_sim=result.pre_sim
     )
 
 
@@ -591,12 +555,9 @@ def _hook_failure_run(
     context: _RunContext,
     verdict: SimulationVerdict,
     raw_artifact: CoverageArtifact | None,
-    records: tuple[_NativeEntry, ...],
     hook_artifact: CoverageArtifact | None,
     error: _HookEvidenceError,
-    *,
-    raw_failure: ArtifactFailure | None = None,
-) -> _CollectedRun:
+) -> CollectedTestRun:
     return _run_failure(
         request,
         context,
@@ -604,16 +565,14 @@ def _hook_failure_run(
         code=error.code,
         message=str(error),
         artifact=raw_artifact,
-        records=records,
         hook_artifact=hook_artifact,
         pointer="hook_evidence",
-        raw_failure=raw_failure,
     )
 
 
 def _collected_infrastructure_failure(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
-) -> _CollectedRun:
+) -> CollectedTestRun:
     failed = _run_failure(
         request,
         context,
@@ -640,7 +599,7 @@ def _collected_infrastructure_failure(
 
 def _collected_simulation_abort(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
-) -> _CollectedRun:
+) -> CollectedTestRun:
     """Retain a design-caused abort without treating it as collector evidence."""
     return _run_failure(
         request,
@@ -687,7 +646,7 @@ def _pre_sim_attributes(evidence: PreSimEvidence | None) -> Mapping[str, FrozenJ
 
 def _pre_sim_failure(
     request: CoverageCollectionRequest, context: _RunContext, result: SimulationRunResult
-) -> _CollectedRun:
+) -> CollectedTestRun:
     evidence = result.pre_sim
     assert evidence is not None
     message = pre_sim_failure_message(evidence.status, evidence.detail)
@@ -758,49 +717,6 @@ def _check_raw_freshness(
     return None
 
 
-def _read_raw_artifact(
-    request: CoverageCollectionRequest,
-    context: _RunContext,
-    verdict: SimulationVerdict,
-    *,
-    raw_failure: ArtifactFailure | None = None,
-) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]] | _CollectedRun:
-    failure = _check_raw_freshness(request, context) if raw_failure is None else raw_failure
-    if failure is not None:
-        code, message, state = _raw_failure(context.test.run_name, failure)
-        return _run_failure(
-            request, context, verdict, code=code, message=message, state=state, raw_failure=failure
-        )
-    try:
-        records = _parse_native(context.raw_path)
-    except _NativeFormatError:
-        return _run_failure(
-            request,
-            context,
-            verdict,
-            code="COV_NATIVE_FORMAT_INCOMPATIBLE",
-            message=f"Test {context.test.run_name!r} produced an incompatible native database.",
-            state="incompatible",
-        )
-    except _NativeEntryError:
-        return _run_failure(
-            request,
-            context,
-            verdict,
-            code="COV_RAW_NOT_QUERYABLE",
-            message=f"Test {context.test.run_name!r} produced an unqueryable native database.",
-            state="unqueryable",
-        )
-    artifact = _artifact(
-        context.raw_path,
-        request.artifact_root,
-        artifact_id=f"artifact:raw:{context.index:03d}",
-        kind="raw_native",
-        run_id=context.run_id,
-    )
-    return artifact, records
-
-
 def _raw_failure(test: str, cause: ArtifactFailure) -> tuple[str, str, str | None]:
     """Map a validator cause to the finding code, message, and retained artifact state."""
     match cause:
@@ -828,12 +744,11 @@ def _finish_run(
     context: _RunContext,
     verdict: SimulationVerdict,
     raw_artifact: CoverageArtifact,
-    records: tuple[_NativeEntry, ...],
     hook_artifact: CoverageArtifact | None,
     *,
     pre_sim: PreSimEvidence | None = None,
-) -> _CollectedRun:
-    return _CollectedRun(
+) -> CollectedTestRun:
+    return CollectedTestRun(
         run=_coverage_run(
             context.index,
             context.test,
@@ -843,7 +758,6 @@ def _finish_run(
             _pre_sim_attributes(pre_sim),
         ),
         artifact=raw_artifact,
-        records=records,
         hook_artifact=hook_artifact,
     )
 
@@ -857,12 +771,10 @@ def _run_failure(
     message: str,
     state: str | None = None,
     artifact: CoverageArtifact | None = None,
-    records: tuple[_NativeEntry, ...] = (),
     hook_artifact: CoverageArtifact | None = None,
     pointer: str = "raw_artifact",
     attributes: Mapping[str, FrozenJson] | None = None,
-    raw_failure: ArtifactFailure | None = None,
-) -> _CollectedRun:
+) -> CollectedTestRun:
     artifact_id = f"artifact:raw:{context.index:03d}" if state else None
     if state is not None:
         artifact = _artifact(
@@ -882,20 +794,7 @@ def _run_failure(
         attributes or MappingProxyType({}),
     )
     finding = CoverageFinding("error", code, f"/tests/runs/{context.index - 1}/{pointer}", message)
-    return _CollectedRun(
-        run, artifact, records, (finding,), hook_artifact, raw_failure=raw_failure
-    )
-
-
-def _hook_error_precedes(hook_error: _HookEvidenceError, raw_failure: _CollectedRun) -> bool:
-    """Whether the hook error, not the raw-database failure, is the run's diagnostic.
-
-    A missing or stale database is explained by a hook that did not run correctly; an unsafe,
-    incompatible, or unreadable one exists and is wrong for a reason no hook call explains.
-    """
-    if hook_error.code == "COV_WRITE_HOOK_FAILED":
-        return True
-    return raw_failure.findings[0].code in {"COV_RAW_FILE_MISSING", "COV_RAW_FILE_STALE"}
+    return CollectedTestRun(run, artifact, (finding,), hook_artifact)
 
 
 def _load_hook_evidence(
@@ -1200,99 +1099,6 @@ def _capabilities_and_findings(
     return tuple(capabilities), tuple(findings)
 
 
-def _merge(
-    request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
-    collected: tuple[_CollectedRun, ...],
-) -> tuple[CoverageArtifact, tuple[_NativeEntry, ...]]:
-    merged_path = request.artifact_root / "native" / "merged" / "coverage.dat"
-    before = snapshot_artifact(merged_path)
-    raw_paths = tuple(
-        request.artifact_root / item.artifact.path
-        for item in collected
-        if item.artifact is not None
-    )
-    command = SimulationCommandRequest(
-        argv=(
-            "verilator_coverage",
-            "--write",
-            str(merged_path),
-            *(str(path) for path in raw_paths),
-        ),
-        cwd=request.artifact_root,
-        output_path=merged_path,
-    )
-    result = execution.command(command)
-    if result.returncode != 0:
-        kill = (
-            oom_kill_reason(host=result.host_oom_kill, context=result.oom_context)
-            if result.oom_killed
-            else ""
-        )
-        message = (
-            f"{kill}\nVerilator native merge failed." if kill else "Verilator native merge failed."
-        )
-        raise _MergeError("COV_NATIVE_MERGE_FAILED", message)
-    _validate_merged_freshness(request, merged_path, before)
-    try:
-        records = _parse_native(merged_path)
-    except (_NativeFormatError, _NativeEntryError):
-        raise _MergeError(
-            "COV_NATIVE_MERGE_NOT_QUERYABLE",
-            "Verilator native merge output was not queryable.",
-            artifact=_merged_artifact(request, merged_path, state="unqueryable"),
-        ) from None
-    return _merged_artifact(request, merged_path), records
-
-
-def _validate_merged_freshness(
-    request: CoverageCollectionRequest, path: Path, before: ArtifactStamp | None
-) -> None:
-    try:
-        validate_fresh_artifact(path, roots=(request.artifact_root,), before=before)
-    except ArtifactFreshnessError as exc:
-        match exc.cause:
-            case ArtifactFailure.MISSING:
-                raise _MergeError(
-                    "COV_NATIVE_MERGE_MISSING",
-                    "Verilator native merge produced no output database.",
-                ) from None
-            case ArtifactFailure.STALE:
-                raise _MergeError(
-                    "COV_NATIVE_MERGE_STALE",
-                    "Verilator native merge output was not freshly written.",
-                    artifact=_merged_artifact(request, path, state="stale"),
-                ) from None
-            case ArtifactFailure.OUTSIDE_ROOTS:
-                detail = "escapes the coverage artifact root"
-            case ArtifactFailure.NOT_REGULAR_FILE:
-                detail = "is not a regular file"
-        # Unsafe output is never read or hashed, so no merged artifact is retained.
-        raise _MergeError(
-            "COV_NATIVE_MERGE_UNSAFE", f"Verilator native merge output {detail}."
-        ) from None
-
-
-def _merged_artifact(
-    request: CoverageCollectionRequest, path: Path, *, state: str = "fresh_queryable"
-) -> CoverageArtifact:
-    return _artifact(
-        path,
-        request.artifact_root,
-        artifact_id="artifact:merged",
-        kind="merged_native",
-        run_id=None,
-        state=state,
-    )
-
-
-def _record_totals(records: tuple[_NativeEntry, ...]) -> dict[str, int]:
-    totals: dict[str, int] = {}
-    for record in records:
-        totals[record.identity] = totals.get(record.identity, 0) + record.hits
-    return totals
-
-
 def _result_artifacts(collected: tuple[_CollectedRun, ...]) -> tuple[CoverageArtifact, ...]:
     artifacts: list[CoverageArtifact] = []
     for item in collected:
@@ -1380,7 +1186,6 @@ def _preflight_error_result(
         points=(),
         capabilities=(),
         findings=(finding,),
-        merge=NativeMergeEvidence("not_run"),
         native_format=NativeFormatEvidence("verilator-coverage", "unknown"),
         coverage_window=_window_evidence(request, ()),
         collector=PINNED_VERILATOR,
@@ -1483,7 +1288,6 @@ def _build_error_result(
         points=(),
         capabilities=(),
         findings=(finding,),
-        merge=NativeMergeEvidence("not_run"),
         native_format=NativeFormatEvidence("verilator-coverage", "unknown"),
         coverage_window=_window_evidence(request, ()),
         collector=PINNED_VERILATOR,
@@ -1544,20 +1348,17 @@ def _result(
     status: CoverageCollectionStatus,
     capabilities: tuple[CoverageCapability, ...] = (),
     findings: tuple[CoverageFinding, ...] = (),
-    merge: NativeMergeEvidence,
     compatibility: Literal["compatible", "incompatible", "unknown"],
-    extra_artifacts: tuple[CoverageArtifact, ...] = (),
 ) -> CoverageCollectionResult:
     return CoverageCollectionResult(
         native_sources=_native_source_presence(request, collected),
         status=status,
         build=build,
         runs=tuple(item.run for item in collected),
-        artifacts=(*_result_artifacts(collected), *extra_artifacts),
+        artifacts=_result_artifacts(collected),
         points=() if compatibility == "incompatible" else _normalize_points(request, collected),
         capabilities=capabilities,
         findings=(*findings, *_unknown_findings(collected)),
-        merge=merge,
         native_format=NativeFormatEvidence("verilator-coverage", compatibility),
         coverage_window=_window_evidence(request, collected),
         collector=PINNED_VERILATOR,
@@ -1565,25 +1366,26 @@ def _result(
     )
 
 
-def build_collection(
-    request: CoverageCollectionRequest, execution: SimulationExecutionPort
-) -> tuple[CoverageBuildEvidence, CoverageCollectionResult | None]:
-    """Build the instrumented simulator; the failed collection when no run may start."""
+def coverage_build_request(request: CoverageCollectionRequest) -> SimulationBuildRequest:
+    """The collector-selected instrumented build of *request*."""
     variant = SimulationBuildVariant(trace=request.trace, coverage=True)
-    build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
-    request_finding = coverage_request_finding(request)
-    if request_finding is not None:
-        return build, _preflight_error_result(request, build, request_finding)
-    try:
-        build_result = execution.build(
-            SimulationBuildRequest(request.target, variant, VERILATOR_COVERAGE_INSTRUMENTATION)
-        )
-    except OSError as exc:
-        return build, _infrastructure_failure(request, build, (), str(exc))
+    return SimulationBuildRequest(request.target, variant, VERILATOR_COVERAGE_INSTRUMENTATION)
+
+
+def _build_evidence(request: CoverageCollectionRequest) -> CoverageBuildEvidence:
+    variant = SimulationBuildVariant(trace=request.trace, coverage=True)
+    return CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
+
+
+def failed_build_collection(
+    request: CoverageCollectionRequest, build_result: SimulationBuildResult
+) -> CoverageCollectionResult | None:
+    """The failed collection when no run may start on *build_result*; ``None`` when one may."""
+    build = _build_evidence(request)
     if build_result.infrastructure_error:
-        return build, _infrastructure_failure(request, build, (), build_result.output)
+        return _infrastructure_failure(request, build, (), build_result.output)
     if not build_result.success:
-        return build, _build_error_result(
+        return _build_error_result(
             request,
             build,
             build_result.output,
@@ -1591,125 +1393,74 @@ def build_collection(
             warning_hint=build_result.warning_hint,
         )
     if build_result.collector != PINNED_VERILATOR:
-        finding = CoverageFinding(
-            "error",
-            "COV_VERILATOR_IDENTITY_MISMATCH",
-            "/collector/version",
-            "Coverage collection requires the exact pinned stable Verilator identity.",
-        )
-        return build, _infrastructure_failure(
-            request, build, (), finding.message, code=finding.code
-        )
-    return build, None
-
-
-def _merge_collection(
-    request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
-    build: CoverageBuildEvidence,
-    collected: tuple[_CollectedRun, ...],
-) -> CoverageCollectionResult:
-    capabilities, normalization_findings = _capabilities_and_findings(collected)
-    normalization_findings = (
-        *(finding for item in collected for finding in item.findings),
-        *normalization_findings,
-    )
-    try:
-        merged_artifact, merged_records = _merge(request, execution, collected)
-    except _MergeError as exc:
-        finding = CoverageFinding("error", exc.code, "/collection/merge", str(exc))
-        extra = (exc.artifact,) if exc.artifact is not None else ()
-        return _result(
+        return _infrastructure_failure(
             request,
             build,
-            collected,
-            status="collector_error",
-            capabilities=capabilities,
-            findings=(*normalization_findings, finding),
-            merge=NativeMergeEvidence("failed"),
-            compatibility="compatible",
-            extra_artifacts=extra,
+            (),
+            "Coverage collection requires the exact pinned stable Verilator identity.",
+            code="COV_VERILATOR_IDENTITY_MISMATCH",
         )
-    if not _merge_is_equivalent(collected, merged_records):
-        return _merge_mismatch_result(
-            request, build, collected, capabilities, normalization_findings, merged_artifact
-        )
-    return _result(
-        request,
-        build,
-        collected,
-        status="complete",
-        capabilities=capabilities,
-        findings=normalization_findings,
-        merge=NativeMergeEvidence("equivalent", merged_artifact.id),
-        compatibility="compatible",
-        extra_artifacts=(merged_artifact,),
+    return None
+
+
+def _with_records(item: CollectedTestRun, records: tuple[_NativeEntry, ...] = ()) -> _CollectedRun:
+    return _CollectedRun(
+        item.run,
+        item.artifact,
+        item.findings,
+        item.hook_artifact,
+        item.infrastructure_error,
+        item.infrastructure_detail,
+        records,
     )
 
 
-def _merge_is_equivalent(
-    collected: tuple[_CollectedRun, ...], merged: tuple[_NativeEntry, ...]
-) -> bool:
-    raw = tuple(record for item in collected for record in item.records)
-    return _record_totals(raw) == _record_totals(merged)
-
-
-def _merge_mismatch_result(
-    request: CoverageCollectionRequest,
-    build: CoverageBuildEvidence,
-    collected: tuple[_CollectedRun, ...],
-    capabilities: tuple[CoverageCapability, ...],
-    findings: tuple[CoverageFinding, ...],
-    artifact: CoverageArtifact,
-) -> CoverageCollectionResult:
-    mismatch = CoverageFinding(
-        "error",
-        "COV_NATIVE_MERGE_MISMATCH",
-        "/collection/merge",
-        "Native merge disagrees with independently normalized per-run counts.",
-    )
-    return _result(
-        request,
-        build,
-        collected,
-        status="collector_error",
-        capabilities=capabilities,
-        findings=(*findings, mismatch),
-        merge=NativeMergeEvidence("mismatch", artifact.id),
-        compatibility="compatible",
-        extra_artifacts=(artifact,),
-    )
-
-
-def collect(
-    request: CoverageCollectionRequest, execution: SimulationExecutionPort
-) -> CoverageCollectionResult:
-    """Collect and normalize one Verilator-native database per selected test."""
-    build, failure = build_collection(request, execution)
-    if failure is not None:
-        return failure
-    completed: list[_CollectedRun] = []
+def _parsed_run(
+    index: int, item: CollectedTestRun, read: Callable[[CoverageArtifact], bytes]
+) -> _CollectedRun:
+    """*item* with the records of its raw data; a parse failure is the run's collector error."""
+    artifact = item.artifact
+    if artifact is None or artifact.state != "fresh_queryable":
+        return _with_records(item)
     try:
-        for index, selected in enumerate(request.selected_tests, start=1):
-            collected = _collect_one_run(request, execution, index, selected)
-            completed.append(collected)
-            if collected.infrastructure_error:
-                return _infrastructure_failure(
-                    request,
-                    build,
-                    tuple(completed),
-                    collected.infrastructure_detail,
-                    code=collected.findings[0].code,
-                )
-        return _finish_collection(request, execution, build, tuple(completed))
-    except OSError as exc:
-        return _infrastructure_failure(request, build, tuple(completed), str(exc))
+        return _with_records(item, _parse_native(read(artifact)))
+    except _NativeFormatError:
+        code, kind, state = "COV_NATIVE_FORMAT_INCOMPATIBLE", "an incompatible", "incompatible"
+    except _NativeEntryError:
+        code, kind, state = "COV_RAW_NOT_QUERYABLE", "an unqueryable", "unqueryable"
+    if any(finding.code == "COV_WRITE_HOOK_FAILED" for finding in item.findings):
+        # The failed write hook explains the database; its finding stays the run's diagnostic.
+        return _with_records(replace(item, artifact=replace(artifact, state="write_failed")))
+    message = f"Test {item.run.test_run!r} produced {kind} native database."
+    finding = CoverageFinding("error", code, f"/tests/runs/{index - 1}/raw_artifact", message)
+    return _with_records(
+        replace(
+            item,
+            run=replace(item.run, collection="collector_error"),
+            artifact=replace(artifact, state=state),
+            findings=(
+                finding,
+                *(f for f in item.findings if not f.pointer.endswith("/hook_evidence")),
+            ),
+        )
+    )
 
 
-def _finish_collection(request, execution, build, collected) -> CoverageCollectionResult:
-    findings = tuple(finding for item in collected for finding in item.findings)
+def assemble_collection(
+    request: CoverageCollectionRequest,
+    collected: Sequence[CollectedTestRun],
+    read: Callable[[CoverageArtifact], bytes],
+) -> CoverageCollectionResult:
+    """Normalize the collected Test Runs, in plan order, into one collection.
+
+    *read* returns the bytes of a raw artifact; each is parsed once. Nothing is launched or
+    written here.
+    """
+    runs = tuple(_parsed_run(index, item, read) for index, item in enumerate(collected, start=1))
+    build = _build_evidence(request)
+    findings = tuple(finding for item in runs for finding in item.findings)
+    capabilities, capability_findings = _capabilities_and_findings(runs)
     if any(finding.severity not in {"warning", "info"} for finding in findings):
-        capabilities, capability_findings = _capabilities_and_findings(collected)
         compatibility = (
             "incompatible"
             if any(item.code == "COV_NATIVE_FORMAT_INCOMPATIBLE" for item in findings)
@@ -1718,44 +1469,56 @@ def _finish_collection(request, execution, build, collected) -> CoverageCollecti
         return _result(
             request,
             build,
-            collected,
+            runs,
             status="collector_error",
             findings=(*findings, *capability_findings),
             capabilities=capabilities,
-            merge=NativeMergeEvidence("not_run"),
             compatibility=compatibility,
         )
-    with judged_commands_failing_on_error() as commands:
-        result = _merge_collection(request, execution, build, collected)
-        commands.judge(result.merge.status == "equivalent")
-    return result
-
-
-@dataclass(frozen=True)
-class CollectedTestRun:
-    """What one Test Run's process left for its Coverage Record."""
-
-    run: CoverageRun
-    artifact: CoverageArtifact | None
-    findings: tuple[CoverageFinding, ...]
-    infrastructure_error: bool
-    hook_artifact: CoverageArtifact | None = None
-    raw_failure: ArtifactFailure | None = None
-
-
-def collect_test_run(
-    request: CoverageCollectionRequest, execution: SimulationExecutionPort, index: int
-) -> CollectedTestRun:
-    """Run the *index*-th selected Test Run (1-based) as :func:`collect` runs it."""
-    collected = _collect_one_run(request, execution, index, request.selected_tests[index - 1])
-    return CollectedTestRun(
-        collected.run,
-        collected.artifact,
-        collected.findings,
-        collected.infrastructure_error,
-        collected.hook_artifact,
-        collected.raw_failure,
+    return _result(
+        request,
+        build,
+        runs,
+        status="complete",
+        capabilities=capabilities,
+        findings=(*findings, *capability_findings),
+        compatibility="compatible",
     )
+
+
+def collect(
+    request: CoverageCollectionRequest, execution: SimulationExecutionPort
+) -> CoverageCollectionResult:
+    """Build, run every selected Test Run and normalize one Verilator-native database per run.
+
+    The run files are read from ``request.artifact_root``. The first infrastructure failure
+    ends the collection.
+    """
+    finding = coverage_request_finding(request)
+    if finding is not None:
+        return _preflight_error_result(request, _build_evidence(request), finding)
+    try:
+        build_result = execution.build(coverage_build_request(request))
+    except OSError as exc:
+        build_result = SimulationBuildResult(False, str(exc), infrastructure_error=True)
+    failure = failed_build_collection(request, build_result)
+    if failure is not None:
+        return failure
+
+    def read(artifact: CoverageArtifact) -> bytes:
+        return (request.artifact_root / artifact.path).read_bytes()
+
+    collected: dict[int, CollectedTestRun] = {}
+    try:
+        for index in range(1, len(request.selected_tests) + 1):
+            collected[index] = collect_test_run(request, execution, index)
+            if collected[index].infrastructure_error:
+                break
+    except OSError as exc:
+        return aborted_collection(request, collected, read, message=str(exc))
+    if any(item.infrastructure_error for item in collected.values()):
+        return aborted_collection(request, collected, read)
+    return assemble_collection(request, tuple(collected.values()), read)
 
 
 def not_run_test_run(request: CoverageCollectionRequest, index: int) -> CoverageRun:
@@ -1776,39 +1539,34 @@ def not_run_test_run(request: CoverageCollectionRequest, index: int) -> Coverage
     )
 
 
-def collect_aborted_snapshot(
+def coverage_run_id(request: CoverageCollectionRequest, index: int) -> str:
+    """The id the *index*-th (1-based) selected Test Run has in its Coverage Record."""
+    return _run_id(index, request.selected_tests[index - 1])
+
+
+def aborted_collection(
     request: CoverageCollectionRequest,
-    execution: SimulationExecutionPort,
+    collected: Mapping[int, CollectedTestRun],
+    read: Callable[[CoverageArtifact], bytes],
     *,
-    committed_indices: Sequence[int],
-    aborted_index: int | None,
-    abort_message: str = "infrastructure error",
-    abort_code: str = "COV_INFRASTRUCTURE_ERROR",
+    message: str = "infrastructure error",
+    code: str = "COV_INFRASTRUCTURE_ERROR",
 ) -> CoverageCollectionResult:
-    """Build an infrastructure-abort collection snapshot in frozen plan order."""
-    variant = SimulationBuildVariant(trace=request.trace, coverage=True)
-    build = CoverageBuildEvidence(variant, VERILATOR_COVERAGE_INSTRUMENTATION)
-    committed = set(committed_indices)
-    collected: list[_CollectedRun] = []
-    message = abort_message
-    code = abort_code
-    for index, selected in enumerate(request.selected_tests, start=1):
-        if index in committed:
-            collected.append(_collect_one_run(request, execution, index, selected))
-        elif aborted_index is not None and index == aborted_index:
-            try:
-                item = _collect_one_run(request, execution, index, selected)
-            except OSError as exc:
-                collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
-                message = str(exc)
-            else:
-                collected.append(item)
-                message = item.infrastructure_detail or message
-                if item.findings:
-                    code = item.findings[0].code
-        else:
-            collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
-    return _infrastructure_failure(request, build, tuple(collected), message, code=code)
+    """An infrastructure-abort collection in plan order.
+
+    *collected* maps 1-based run indices to what those runs left; a missing index is not run.
+    An item with ``infrastructure_error`` supplies the message and, from its first finding, the
+    code; *message* and *code* are used otherwise.
+    """
+    runs: list[CollectedTestRun] = []
+    for index in range(1, len(request.selected_tests) + 1):
+        item = collected.get(index) or CollectedTestRun(not_run_test_run(request, index))
+        if item.infrastructure_error:
+            message = item.infrastructure_detail or message
+            code = item.findings[0].code if item.findings else code
+        runs.append(item)
+    parsed = tuple(_parsed_run(index, item, read) for index, item in enumerate(runs, start=1))
+    return _infrastructure_failure(request, _build_evidence(request), parsed, message, code=code)
 
 
 def _infrastructure_failure(
@@ -1816,7 +1574,7 @@ def _infrastructure_failure(
 ) -> CoverageCollectionResult:
     collected = list(completed)
     for index in range(len(completed) + 1, len(request.selected_tests) + 1):
-        collected.append(_CollectedRun(not_run_test_run(request, index), None, ()))
+        collected.append(_CollectedRun(not_run_test_run(request, index)))
     observations = tuple(collected)
     capabilities, capability_findings = _capabilities_and_findings(observations)
     findings = tuple(f for item in observations for f in item.findings)
@@ -1828,7 +1586,6 @@ def _infrastructure_failure(
         status="collector_error",
         capabilities=capabilities,
         findings=(*findings, *capability_findings, finding),
-        merge=NativeMergeEvidence("not_run"),
         compatibility="incompatible"
         if any(f.code == "COV_NATIVE_FORMAT_INCOMPATIBLE" for f in findings)
         else "unknown",

@@ -39,8 +39,8 @@ reading.
   instrumented build per Target, then one merge-and-publish item once every
   Test Run has a terminal result. Each Test Run result keeps its raw coverage
   data's digest or why it has none; failures are kept.
-- The merge replays the kept Test Runs, in frozen plan order, through the
-  collector and Coverage Record publication. `coverage.json` is the commit
+- The merge builds the Coverage Record from the committed Test Run results and
+  their raw data, in frozen plan order. `coverage.json` is the commit
   marker: a partial merge is never published, and an interrupted merge is
   redone from kept data.
 - Resume launches every remaining work item on the build its variant pinned

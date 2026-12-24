@@ -887,27 +887,8 @@ def _as_coverage_test_run(manifest: SimulationRecordManifest, item: dict) -> tup
     return manifest, {**item, "kind": "coverage_test_run"}
 
 
-def _under_coverage_and_trace(
-    manifest: SimulationRecordManifest, item: dict
-) -> tuple[object, dict]:
-    traced = json.loads(canonical_json_bytes(manifest.document))
-    traced.pop("fingerprints")
-    traced["workload"].update(coverage=True, trace=True)
-    return finalize_manifest(traced), item
-
-
-@pytest.mark.parametrize(
-    "variant",
-    [
-        pytest.param(_as_coverage_test_run, id="coverage-test-run-builds"),
-        # Built already, but its unmeasured coverage merge stands in on the build (#8020).
-        pytest.param(_under_coverage_and_trace, id="coverage-merge-stand-in"),
-    ],
-)
 def test_varied_item_reserves_the_build_estimate_after_the_shared_build(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    variant: Callable[[SimulationRecordManifest, dict], tuple[object, dict]],
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     manifest = _manifest_for(NAMES)
     (item, *_) = manifest.document["work_items"]
@@ -915,7 +896,7 @@ def test_varied_item_reserves_the_build_estimate_after_the_shared_build(
         claim = _flow_claim(scenario)
         claim.settle(tmp_path, item)  # the shared build is settled
         plain = claim.item_claim(tmp_path, manifest, item)
-        varied_manifest, varied_item = variant(manifest, item)
+        varied_manifest, varied_item = _as_coverage_test_run(manifest, item)
         varied = claim.item_claim(tmp_path, varied_manifest, varied_item)  # type: ignore[arg-type]
 
     assert plain is not None and plain.claim.reservation_mb == 125.0

@@ -101,13 +101,7 @@ def _invalid_coverage_record():
         coverage_record,
         normalization=freeze_coverage_mapping({"status": "partial", "unrecognized_records": []}),
         rollups=(),
-        collection=freeze_coverage_mapping(
-            {
-                "status": "collector_error",
-                "merge": {"status": "not_run", "artifact": None},
-                "diagnostics": [],
-            }
-        ),
+        collection=freeze_coverage_mapping({"status": "collector_error", "diagnostics": []}),
     )
 
 

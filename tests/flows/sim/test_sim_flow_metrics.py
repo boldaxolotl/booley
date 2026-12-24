@@ -218,7 +218,7 @@ class _MixedCoverageExecution(NativeExecution):
     """Hits chosen so every metric has a different, known percentage.
 
     line 1/2, branch 3/4, expression 1/1, toggle 2/3 and user (cover property) 1/5. A
-    point's hits scale with *hits* so the merged database equals the sum of the runs.
+    point's hits scale with *hits*.
     """
 
     def payload(self, hits: int) -> str:
