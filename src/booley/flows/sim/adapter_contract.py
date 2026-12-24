@@ -17,9 +17,12 @@ from booley.core.boundary import (
     require_str_value,
 )
 from booley.flows.sim.backends.shared import BOOLEY_DUMP_VCD_NAME
-from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import format_infra_error
-from booley.flows.sim.trace_recipe import TraceMode, require_cocotb_trace_mode
+from booley.flows.sim.trace_recipe import (
+    DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S,
+    TraceMode,
+    require_cocotb_trace_mode,
+)
 from booley.flows.test_runs import TestRun, test_run_document, test_run_from_document
 
 AdapterKind = Literal["verilator", "icarus", "cocotb"]
