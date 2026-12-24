@@ -238,8 +238,13 @@ def _install_in_process_bridge(
 ) -> None:
     """Serve non-hanging ``PathToolFake`` invocations in-process on POSIX."""
     real = subprocess.Popen
+    base = (
+        real
+        if issubclass(real, _InProcessPopenMixin)
+        else type("PopenBase", (_InProcessPopenMixin, real), {})
+    )
 
-    class Popen(_InProcessPopenMixin, real):
+    class Popen(base):  # type: ignore[valid-type, misc]
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
             if not rest and _matches_tool_target(args, kwargs, name, fake.executable):
                 tool_args = [os.fsdecode(word) for word in args[1:]]

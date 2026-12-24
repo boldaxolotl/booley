@@ -1097,8 +1097,13 @@ class _InProcessPopenMixin:
 def _install_popen_bridge(monkeypatch: pytest.MonkeyPatch, launcher: Path) -> None:
     """Serve fake ``docker`` calls in-process on POSIX and resolve the launcher on Windows."""
     real = subprocess.Popen
+    base = (
+        real
+        if issubclass(real, _InProcessPopenMixin)
+        else type("PopenBase", (_InProcessPopenMixin, real), {})
+    )
 
-    class Popen(_InProcessPopenMixin, real):
+    class Popen(base):  # type: ignore[valid-type, misc]
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
             if not rest and _resolve_docker_target(args, kwargs, launcher):
                 docker_args = [os.fsdecode(word) for word in args[1:]]
