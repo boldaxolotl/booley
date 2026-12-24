@@ -60,9 +60,10 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    inventories for completed and unfinished items.
 3. Run `booley flow sim --resume-from <...>/targets/sim_toggle/simulation.json
    --dry-run`. It must exit 0, launch no simulator builds or Test Runs (only
-   the read-only `verilator --version` collector probe runs when work remains), leave `simulation.json`
-   byte-identical, and print `mismatches: 0` with `upper@1` listed as
-   interrupted.
+   the read-only `verilator --version` collector probe runs when work
+   remains), leave `simulation.json`
+   byte-identical, and print `mismatches: 0` with `upper@1`
+   listed as interrupted.
 4. Confirm `booley flow sim --resume-from
    <...>/targets/sim_toggle/simulation.json --coverage` exits 2 without
    launching EDA (`simulation.json` restores the frozen coverage and waiver
