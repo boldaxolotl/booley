@@ -117,7 +117,7 @@ python3 -c 'import json,sys,pathlib; r=pathlib.Path(sys.argv[1]); print(r.parent
 that wrote the reference. The result is
 `.../record/work-items/<item>/attempts/<attempt>/coverage-record/coverage.json`.
 That Coverage Record directory holds `coverage.sqlite`, `native/raw/`,
-`native/merged/` and `hooks/`. Run IDs are the manifest's `tests.runs[].id`: the
+and `hooks/`. Run IDs are the manifest's `tests.runs[].id`: the
 run ordinal plus the [Test Run](../../../docs/GLOSSARY.md) name, not the bare
 test name. Every Verilator Target here uses Default Seed 1, so test `half` is
 `run:001:half@1`. Each run's raw database is the `artifacts[]` entry whose
@@ -344,16 +344,8 @@ aside, and run a fresh `sim_custom` `gap` Coverage Record.
 
 Tool faults use `faults/native_tool.py` behind a run-owned launcher placed
 first on the Flow process's `PATH` only. Set `QA_REAL_EDA` to the recorded real
-executable, `QA_EDA_OWNED` to the owned root, and `QA_EDA_FAULT`:
+executable, and `QA_EDA_FAULT`:
 
-- `merge`, with a launcher named `verilator_coverage`: after a successful
-  `--write <merged> ...` call, it adds 1 to the first native count in that
-  merged file, which must sit inside `QA_EDA_OWNED`; raw databases stay
-  unchanged.
-- `merge-unsafe`, with a launcher named `verilator_coverage`: after a
-  successful `--write <merged> ...` call, it moves the merged file to
-  `<merged>.qa-merged` and leaves a directory at `<merged>`. Booley must report
-  `COV_NATIVE_MERGE_UNSAFE` and keep no merged artifact.
 - `version`, with a launcher named `verilator`: it forwards every call except
   `--version`, which prints Verilator 5.050.
 

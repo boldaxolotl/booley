@@ -19,8 +19,8 @@ coverage run writes, under `<reports>/sim/<N>/targets/sim_toggle/`:
 |---|---|
 | `simulation.json` | The Simulation Record's checkpoint; the `--resume-from` input |
 | `record/build-variants/<digest>/attempts/<attempt>/` | Build documents and hashes of the pinned instrumented build |
-| `record/work-items/<item>/attempts/<attempt>/coverage-test-run/` | One `coverage_test_run` attempt's `kept-run.json` and raw `.dat` file |
-| `record/work-items/<item>/attempts/<attempt>/coverage-record/` | One `coverage_merge` attempt's merged nested Coverage Record |
+| `record/work-items/<item>/attempts/<attempt>/coverage-test-run/` | One `coverage_test_run` attempt's raw `.dat` file |
+| `record/work-items/<item>/attempts/<attempt>/coverage-record/` | One `coverage_merge` attempt's nested Coverage Record |
 
 A coverage Simulation Record for `N` selected Test Runs plans `N`
 `coverage_test_run` work items followed by one trailing `coverage_merge` work
@@ -59,9 +59,8 @@ PYTHONPATH=<asset>/simulation-record python3 -c \
    byte-exact copy of the interrupted `simulation.json` and record the attempt
    inventories for completed and unfinished items.
 3. Run `booley flow sim --resume-from <...>/targets/sim_toggle/simulation.json
-   --dry-run`. It must exit 0, launch no simulator builds, Test Runs, or
-   `verilator_coverage` merges (only the read-only `verilator --version`
-   collector probe runs when work remains), leave `simulation.json`
+   --dry-run`. It must exit 0, launch no simulator builds or Test Runs (only
+   the read-only `verilator --version` collector probe runs when work remains), leave `simulation.json`
    byte-identical, and print `mismatches: 0` with `upper@1` listed as
    interrupted.
 4. Confirm `booley flow sim --resume-from

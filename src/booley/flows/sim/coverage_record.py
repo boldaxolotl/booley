@@ -621,14 +621,9 @@ def _validate_collection_shape(
     collection: Mapping[str, object], findings: list[CoverageFinding]
 ) -> None:
     _check_field(collection, "status", "string", "/collection", findings)
-    merge = _check_field(collection, "merge", "object", "/collection", findings)
     diagnostics = _check_field(collection, "diagnostics", "array", "/collection", findings)
     if isinstance(diagnostics, list):
         _validate_diagnostic_shapes(diagnostics, "/collection/diagnostics", findings)
-    if isinstance(merge, Mapping):
-        _check_field(merge, "status", "string", "/collection/merge", findings)
-        if "artifact" in merge:
-            _check_field(merge, "artifact", "string_or_null", "/collection/merge", findings)
 
 
 def _validate_suite_shape(suite: Mapping[str, object], findings: list[CoverageFinding]) -> None:
@@ -1331,17 +1326,42 @@ def encode_coverage_record(coverage_record: CoverageRecord) -> dict[str, object]
         "points": [_encode_point(point) for point in coverage_record.points],
         "rollups": [_encode_rollup(rollup) for rollup in coverage_record.rollups],
         "collection": coverage_mapping_document(coverage_record.collection),
-        "findings": [
-            {
-                "severity": finding.severity,
-                "code": finding.code,
-                "pointer": finding.pointer,
-                "message": finding.message,
-            }
-            for finding in coverage_record.findings
-        ],
+        "findings": [_encode_finding(finding) for finding in coverage_record.findings],
         "evaluation": coverage_mapping_document(coverage_record.evaluation),
     }
+
+
+def _encode_finding(finding: CoverageFinding) -> dict[str, object]:
+    return {
+        "severity": finding.severity,
+        "code": finding.code,
+        "pointer": finding.pointer,
+        "message": finding.message,
+    }
+
+
+def encode_run_evidence(
+    run: CoverageRun, artifacts: Sequence[CoverageArtifact], findings: Sequence[CoverageFinding]
+) -> dict[str, object]:
+    """Encode one run, its artifacts and findings in the Coverage Record's own formats."""
+    return {
+        "run": _encode_run(run),
+        "artifacts": [_encode_artifact(artifact) for artifact in artifacts],
+        "findings": [_encode_finding(finding) for finding in findings],
+    }
+
+
+def decode_run_evidence(
+    document: Mapping[str, object],
+) -> tuple[CoverageRun, tuple[CoverageArtifact, ...], tuple[CoverageFinding, ...]]:
+    """Decode what :func:`encode_run_evidence` wrote; a malformed member raises an error."""
+    artifacts = cast(Sequence[Mapping[str, object]], document["artifacts"])
+    findings = cast(Sequence[Mapping[str, object]], document["findings"])
+    return (
+        _decode_run(cast(Mapping[str, object], document["run"])),
+        tuple(_decode_artifact(item) for item in artifacts),
+        tuple(_decode_finding(item) for item in findings),
+    )
 
 
 def derive_coverage_rollups(points: Iterable[CoveragePoint]) -> tuple[CoverageRollup, ...]:

@@ -6,7 +6,6 @@ import functools
 import os
 import posixpath
 import re
-import shlex
 import stat
 import uuid
 from collections.abc import Callable, Iterator, Mapping
@@ -22,7 +21,6 @@ from booley.core.directories import make_directories
 from booley.flows import source_paths
 from booley.flows.base import DEFAULT_TIMEOUT_S, SubprocessResult
 from booley.flows.job_estimates import sim_resource_flags
-from booley.flows.job_resources import resolved_source_bytes
 from booley.flows.sim.adapter_contract import PreparedSimulationWork
 from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPreparationError
 from booley.flows.sim.build_session import (
@@ -61,7 +59,6 @@ from booley.flows.sim.execution.freshness import (
 from booley.flows.sim.execution.pre_sim import run_immutable_pre_sim, run_pre_sim_commands
 from booley.flows.sim.live_progress import observe_stage
 from booley.flows.target_test_plan_loading import simulation_adapter_kind
-from booley.flows.terminal_progress import announce_unit
 from booley.flows.test_runs import TestRun
 from booley.fusesoc.core_schema import core_target_coverage_errors, coverage_target_metadata_errors
 from booley.fusesoc.target_sources import canonical_project_path
@@ -82,8 +79,6 @@ from .verilator_coverage import (
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationBuildVariant,
-    SimulationCommandRequest,
-    SimulationCommandResult,
     SimulationRunRequest,
     SimulationRunResult,
     VerilatorCollectorIdentity,
@@ -145,8 +140,6 @@ class VerilatorCoverageExecution:
         self._attempt_bound = False
         self._evidence_root: Path | None = None
         self._before_launch: Callable[[], None] | None = None
-        # Size of the resolved Target's files, labelled on every later command.
-        self._source_bytes: int | None = None
         # Set by ``retaining_build_lease``; ``build`` then enters its group here.
         self._retained_lease: ExitStack | None = None
         # Whether the successful build's slot lease is still held for an unbound run.
@@ -180,7 +173,6 @@ class VerilatorCoverageExecution:
         self._attempt_bound = False
         self._evidence_root = None
         self._before_launch = None
-        self._source_bytes = None
         if request.target.identity != self._handle.identity:
             return SimulationBuildResult(False, "coverage Target identity does not match handle")
         identity, version_output = self._collector_identity()
@@ -223,7 +215,6 @@ class VerilatorCoverageExecution:
         self._prepared = prepared
         self._artifact_paths = group.artifact_paths
         self._group = group
-        self._source_bytes = resolved_source_bytes(prepared.resolved)
         self._lease_held = self._retained_lease is not None
         return SimulationBuildResult(True, build.output or build.reason, collector)
 
@@ -295,7 +286,6 @@ class VerilatorCoverageExecution:
         self._group = group
         self._prepared = group.prepared
         self._artifact_paths = tuple(group.prepared.build_root / path for path in launch_paths)
-        self._source_bytes = resolved_source_bytes(group.prepared.resolved)
         self._lease_held = False
         self._attempt_bound = False
         return checked
@@ -384,22 +374,6 @@ class VerilatorCoverageExecution:
         if self._pre_sim_commands is not None:
             return self._pre_sim_commands
         return tuple(resolve_pre_sim_commands(self._handle.project_root))
-
-    def command(self, request: SimulationCommandRequest) -> SimulationCommandResult:
-        """Run one collector utility in its requested artifact directory."""
-        observe_stage(self._handle.selector, "postprocessing", source_bytes=self._source_bytes)
-        announce_unit(f"coverage: {request.argv[0]}", target=self._handle.selector)
-        make_directories(request.output_path.parent)
-        script = f"cd {shlex.quote(str(request.cwd))}\nexec {shlex.join(request.argv)}"
-        result = self._invoke(["sh", "-c", script], timeout=DEFAULT_TIMEOUT_S)
-        return SimulationCommandResult(
-            result.returncode,
-            result.stdout,
-            result.stderr,
-            oom_killed=result.oom_killed,
-            host_oom_kill=result.host_oom_kill,
-            oom_context=result.oom_context,
-        )
 
     def authenticated_image(self) -> tuple[Path, tuple[Path, ...]]:
         """Expose only the exact leased image authorized by the successful build."""

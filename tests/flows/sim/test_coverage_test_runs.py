@@ -10,7 +10,6 @@ from __future__ import annotations
 import json
 import re
 import shlex
-from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -24,18 +23,16 @@ from booley.flows.sim.coverage_json import coverage_mapping_document
 from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_record import CoveragePoint
 from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
+from booley.flows.sim.execution.contract import PreSimEvidence
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.verilator_coverage import (
     SelectedCoverageRun,
     SimulationBuildResult,
-    SimulationCommandResult,
     SimulationRunResult,
 )
 from booley.flows.target_test_plan import MAX_TEST_RUNS_PER_REQUEST
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.flows.test_runs import TestRun, build_test_run, test_run_document
-from booley.runtime.endpoint_execution import note_job_oom_kill
-from booley.runtime.runtime_context import RuntimeLocation
 from tests.conftest import running_as_root, symlink_or_skip
 from tests.flows.sim.leased_session import FAKE_GENERATION
 from tests.flows.sim.test_coverage_flow import (
@@ -47,7 +44,6 @@ from tests.flows.sim.test_coverage_flow import (
 )
 from tests.flows.sim.test_coverage_invocation import project
 from tests.flows.sim.test_coverage_transaction import NativeExecution, run_target
-from tests.sandbox_venue_fake import place
 
 _TESTS_TOML = """\
 [sim_0]
@@ -58,6 +54,7 @@ default = "short"
 short = []
 soak = { args = ["+iters=9"], env = { SOAK = "1" } }
 """
+_NATIVE_HEADER = "# SystemC::Coverage-3\n"
 # Characters a file name may hold on Windows as well as POSIX.
 _WINDOWS_SAFE_NAME = re.compile(r"[A-Za-z0-9_.+@-]+\Z")
 
@@ -419,6 +416,8 @@ class _SecondRunCase(NativeExecution):
             )
         if self.case == "infrastructure-abort":
             return SimulationRunResult("inconclusive", "simulator lost", infrastructure_error=True)
+        if self.case == "launch-oserror":
+            raise OSError("simulator could not be launched")
         return result
 
 
@@ -457,6 +456,7 @@ def _published(
         "failing-run",
         "missing-input",
         "infrastructure-abort",
+        "launch-oserror",
         "build-failure",
         "build-failure-long",
         "build-failure-empty",
@@ -469,7 +469,8 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(tmp_path, monke
     _project(root, monkeypatch)
     execution = _SecondRunCase(case)
     result = _coverage(root, execution, test=("reset+short", "reset+soak", "wrap@5"))
-    expect_record = case != "infrastructure-abort"
+    aborts = case in {"infrastructure-abort", "launch-oserror"}
+    expect_record = not aborts
     published = _published(root, result, execution, expect_record=expect_record)
     checkpoint = json.loads(next((root / "reports").rglob("simulation.json")).read_text())[
         "checkpoint"
@@ -480,8 +481,10 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(tmp_path, monke
         "coverage_test_run",
         "coverage_merge",
     ]
-    if case == "infrastructure-abort":
+    if aborts:
         assert list((root / "reports").rglob("coverage-record/coverage.json")) == []
+        if case == "launch-oserror":
+            assert "simulator could not be launched" in result.outcome.report_text
         assert _checkpoint_states(next((root / "reports").rglob("simulation.json"))) == [
             "complete",
             "interrupted",
@@ -502,105 +505,6 @@ def test_flagged_coverage_publishes_what_the_aggregate_publishes(tmp_path, monke
     else:
         assert published["exit_code"] == 2
         assert published["processes"] == ["reset+short@1", "reset+soak@1", "wrap@5"]
-
-
-class _OomMergeExecution(NativeExecution):
-    """Test Runs pass; the native merge is OOM-killed unless *kill* is ``"none"``."""
-
-    def __init__(self, kill: str) -> None:
-        super().__init__()
-        self._kill = kill
-
-    def command(self, request):
-        from booley.runtime.endpoint_execution import LimitOomContext
-
-        if self._kill == "none":
-            return super().command(request)
-        host = self._kill == "host"
-        context = (
-            None
-            if host
-            else LimitOomContext(
-                limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
-            )
-        )
-        note_job_oom_kill("verilator_coverage", host=host, context=context)
-        return SimulationCommandResult(
-            returncode=-9, oom_killed=True, host_oom_kill=host, oom_context=context
-        )
-
-
-@pytest.mark.parametrize(
-    "kill",
-    [
-        pytest.param("sandbox_limit", id="coverage_merge-sandbox_limit"),
-        pytest.param("host", id="coverage_merge-host"),
-        pytest.param("none", id="coverage_merge-none"),
-    ],
-)
-def test_oom_killed_coverage_merge_names_kill_on_job_and_item_result(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    pin_memory_budget: Callable[[int], None],
-    kill: str,
-) -> None:
-    _project(tmp_path, monkeypatch)
-    place(monkeypatch, RuntimeLocation.ISSUED_SANDBOX)
-    pin_memory_budget(1000)
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    monkeypatch.delenv("BOOLEY_SLOTS_DIR", raising=False)
-
-    result = _coverage(tmp_path, _OomMergeExecution(kill), test=("reset", "wrap"))
-
-    sim_json = next((tmp_path / "reports").rglob("sim_0/simulation.json"))
-    checkpoint = json.loads(sim_json.read_text(encoding="utf-8"))["checkpoint"]
-    (item,) = [
-        plan | state
-        for plan, state in zip(
-            checkpoint["work_items"], checkpoint["work_item_states"], strict=True
-        )
-        if plan["kind"] == "coverage_merge"
-    ]
-    cov_doc = json.loads(
-        next((tmp_path / "reports").rglob("coverage-record/coverage.json")).read_text(
-            encoding="utf-8"
-        )
-    )
-    if kill == "none":
-        assert result.exit_code == 0, result.outcome.report_text
-        assert "Killed for " not in result.outcome.report_text
-        assert "OOM-killed" not in result.outcome.report_text
-        assert item["result"]["diagnostics"] == []
-        assert cov_doc["collection"]["status"] == "complete"
-        return
-
-    assert result.exit_code == 2, result.outcome.report_text
-    item_name = "coverage merge"
-    if kill == "sandbox_limit":
-        expected_lead = (
-            "Killed for out-of-memory: the Sandbox reached its 8 GiB + 2 GiB swap limit "
-            f"([sandbox].memory) and the OOM killer took work item {item_name}; "
-            "the next run reserves 750 MiB. "
-        )
-        expected_diag = (
-            "OOM-killed at the Sandbox's 8 GiB + 2 GiB swap limit ([sandbox].memory); "
-            "the next run reserves 750 MiB. "
-        )
-    else:
-        expected_lead = (
-            "Killed for host out-of-memory: the host ran out of memory while the Sandbox "
-            f"stayed within its [sandbox].memory limit, so work item {item_name} is not retried."
-        )
-        expected_diag = "OOM-killed: the host ran out of memory"
-    assert result.outcome.report_text.startswith(expected_lead)
-    assert expected_diag in result.outcome.report_text
-    err_diags = [d for d in item["result"]["diagnostics"] if d["severity"] == "error"]
-    assert len(err_diags) == 1 and err_diags[0]["code"] == "COV_NATIVE_MERGE_FAILED"
-    assert err_diags[0]["message"].startswith(expected_diag)
-    assert cov_doc["collection"]["status"] == "collector_error"
-    (cov_diag,) = cov_doc["collection"]["diagnostics"]
-    assert cov_diag["code"] == "COV_NATIVE_MERGE_FAILED"
-    assert cov_diag["message"].startswith(expected_diag)
 
 
 class _StopAfterRuns(NativeExecution):
@@ -1315,10 +1219,6 @@ def test_flagged_coverage_merge_resume_recovers_every_publication_point(
     resumed = _coverage(resumed_root, resume_exec, resume_from=sim_json)
     assert resumed.exit_code == 0, resumed.outcome.report_text
     assert resume_exec.builds == 0 and resume_exec.runs == []
-    expected_merges = (
-        0 if point in {"before:coverage_reference", "before:compatibility_projection"} else 1
-    )
-    assert len(resume_exec.commands) == expected_merges
     assert len(list((sim_json.parent / "record" / "work-items").rglob("coverage-record"))) == 1
     with open_coverage_point_query(public_cov) as query:
         assert query.metadata.coverage_record_id
@@ -1369,7 +1269,7 @@ def test_flagged_coverage_merge_resume_accepts_valid_publication_and_guards_inpu
         exec_ = _UnpinnedCollector(cycles=7)
         res = _coverage(done_root, exec_, resume_from=done_sim, dry_run=dry_run)
         assert res.exit_code == 0, res.outcome.report_text
-        assert exec_.builds == 0 and exec_.runs == [] and exec_.commands == [] and snap() == before
+        assert exec_.builds == 0 and exec_.runs == [] and snap() == before
 
     # Completed record with a failed Test Run skips execution/merge and preserves exit code 1.
     monkeypatch.undo()
@@ -1382,11 +1282,11 @@ def test_flagged_coverage_merge_resume_accepts_valid_publication_and_guards_inpu
     dry_res = _coverage(fail_root, dry_exec, resume_from=fail_sim, dry_run=True)
     assert dry_res.exit_code == 0 and "interrupted: 0" in dry_res.outcome.report_text
     assert "pending: 0" in dry_res.outcome.report_text
-    assert dry_exec.builds == 0 and dry_exec.runs == [] and dry_exec.commands == []
+    assert dry_exec.builds == 0 and dry_exec.runs == []
     res_exec = _UnpinnedCollector(cycles=7)
     fail_res = _coverage(fail_root, res_exec, resume_from=fail_sim)
     assert fail_res.exit_code == 1
-    assert res_exec.builds == 0 and res_exec.runs == [] and res_exec.commands == []
+    assert res_exec.builds == 0 and res_exec.runs == []
     assert fail_sim.read_bytes() == fail_before
 
 
@@ -1468,6 +1368,19 @@ def test_flagged_coverage_merge_resume_freezes_waiver_set_and_in_flight_edits(
     assert _coverage(waiver_root, NativeExecution(cycles=7), test=("reset", "wrap")).exit_code == 0
     _, waived_base_points = _assert_single_coverage_record(_sim_json(waiver_root))
     point_id = waived_base_points[0].id
+    # Literals from before the record path changed: the ID and counts a raw file yields.
+    assert point_id == (
+        "cp1:eyJjb2xsZWN0b3IiOnsibmF0aXZlX2tleSI6Ilx1MDAwMWZcdTAwMDJydGwvY291bnRlci5zdlx1MDAwMWxc"
+        "dTAwMDIxXHUwMDAxblx1MDAwMjFcdTAwMDFoXHUwMDAyVE9QLmNvdW50ZXJcdTAwMDF0XHUwMDAybGluZVx1MDAw"
+        "MW9cdTAwMDJibG9jayIsInJlY29yZF90eXBlIjoibGluZSJ9LCJoaWVyYXJjaHkiOiJUT1AuY291bnRlciIsImxv"
+        "Y2F0aW9uIjp7ImVuZCI6eyJjb2x1bW4iOjEsImxpbmUiOjF9LCJzb3VyY2UiOiJydGwvY291bnRlci5zdiIsInN0"
+        "YXJ0Ijp7ImNvbHVtbiI6MSwibGluZSI6MX19LCJtZXRyaWMiOiJsaW5lIiwic3ViamVjdCI6eyJiYXNpY19ibG9j"
+        "ayI6ImJsb2NrIn19"
+    )
+    assert dict(waived_base_points[0].hits_by_run) == {
+        "run:001:reset+short@1": 2,
+        "run:002:wrap@1": 2,
+    }
     booley_toml = waiver_root / ".booley/config/booley.toml"
     booley_toml.write_bytes(
         (booley_toml.read_bytes() if booley_toml.exists() else b"")
@@ -1600,6 +1513,11 @@ class _RawFailureExecution(NativeExecution):
         elif self._mode == "unreadable":
             request.raw_path.write_bytes(raw_bytes)
             request.raw_path.chmod(0o000)
+        elif self._mode in {"malformed", "incompatible"}:
+            header = "# SystemC::Coverage-4\n" if self._mode == "incompatible" else _NATIVE_HEADER
+            request.raw_path.write_text(header + "not a native counter entry\n", encoding="utf-8")
+            passed = PreSimEvidence(("prepare",), (request.test.name,), "passed", 0.25, "")
+            return replace(result, pre_sim=passed)
         elif self._mode == "outside-hook-symlink":
             assert self._outside is not None and request.hook_evidence_path is not None
             request.raw_path.write_bytes(raw_bytes)
@@ -1664,13 +1582,45 @@ def test_coverage_merge_preserves_raw_file_failure_classification(
     kept_ref = next(
         e for e in test_state["result"]["evidence"] if e["kind"] == "coverage_test_run"
     )
-    assert kept_ref["missing_reason"].startswith(f"{code}: ")
-    kept_doc = json.loads(
-        next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
-    )
-    assert kept_doc["files"] == {}
+    assert kept_ref["artifacts"] == []
+    assert kept_ref["findings"][0]["code"] == code
+    assert list((root / "reports").rglob("kept-run.json")) == []
     if mode == "outside-symlink":
         assert list((cov_json.parent / "native/raw").glob("*")) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "code", "state"),
+    [
+        pytest.param("malformed", "COV_RAW_NOT_QUERYABLE", "unqueryable", id="malformed"),
+        pytest.param(
+            "incompatible", "COV_NATIVE_FORMAT_INCOMPATIBLE", "incompatible", id="incompatible"
+        ),
+    ],
+)
+def test_coverage_merge_reports_a_raw_database_it_cannot_parse(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, code: str, state: str
+) -> None:
+    root = tmp_path / "project"
+    root.mkdir()
+    _project(root, monkeypatch)
+
+    result = _coverage(root, _RawFailureExecution(mode), test=("reset",))
+
+    assert result.exit_code == 2 and code in result.outcome.report_text
+    sim_json = next((root / "reports").rglob("sim_0/simulation.json"))
+    test_state = json.loads(sim_json.read_text("utf-8"))["checkpoint"]["work_item_states"][0]
+    (row,) = [e for e in test_state["result"]["evidence"] if e["kind"] == "coverage_test_run"]
+    # The Test Run could not tell: it hashed the file and the merge parsed it.
+    assert [a["state"] for a in row["artifacts"]] == ["fresh_queryable"]
+    assert row["run"]["collection"] == "included"
+    cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
+    document = json.loads(cov_json.read_text("utf-8"))
+    (run,) = document["tests"]["runs"]
+    assert run["collection"] == "collector_error"
+    assert run["pre_sim"]["status"] == "passed"
+    assert [a["state"] for a in document["artifacts"]] == [state]
+    assert [f["code"] for f in document["findings"]] == [code]
 
 
 def test_coverage_replay_preserves_unreadable_raw(
@@ -1713,10 +1663,79 @@ def test_coverage_replay_rejects_outside_hook_symlink(
     cov_json = next((root / "reports").rglob("coverage-record/coverage.json"))
     with open_coverage_sqlite_query(cov_json) as query:
         assert any(f.code == "COV_WINDOW_HOOK_MISSING" for f in query.metadata.findings)
-    kept_doc = json.loads(
-        next((root / "reports").rglob("coverage-test-run/kept-run.json")).read_text("utf-8")
-    )
-    assert all("hook" not in path for path in kept_doc["files"])
+    test_state = json.loads(sim_json.read_text("utf-8"))["checkpoint"]["work_item_states"][0]
+    (row,) = [e for e in test_state["result"]["evidence"] if e["kind"] == "coverage_test_run"]
+    assert all(a["kind"] != "coverage_hook_evidence" for a in row["artifacts"])
+
+
+def _tamper_with_kept_test_run(tamper: str, sim_json: Path, kept_raw: Path) -> None:
+    """Damage a committed Test Run's raw file or its row in ``simulation.json``."""
+    if tamper == "bytes":
+        kept_raw.write_bytes(kept_raw.read_bytes() + b"\n")
+    elif tamper == "missing":
+        kept_raw.unlink()
+    elif tamper == "unreadable":
+        kept_raw.chmod(0o000)
+    else:
+        document = json.loads(sim_json.read_bytes())
+        state = document["checkpoint"]["work_item_states"][0]
+        (row,) = [e for e in state["result"]["evidence"] if e["kind"] == "coverage_test_run"]
+        if tamper == "run-id":
+            row["run"]["id"] = "run:009:other"
+        elif tamper == "row":
+            del row["run"]
+        else:
+            row["artifacts"][0]["path"] = "../escape.dat"
+        sim_json.write_text(json.dumps(document), encoding="utf-8")
+
+
+@pytest.mark.parametrize(
+    ("tamper", "fragment"),
+    [
+        pytest.param("bytes", "kept coverage data changed", id="changed-bytes"),
+        pytest.param("missing", "kept coverage data changed", id="missing-file"),
+        pytest.param("unreadable", "cannot read kept coverage data", id="unreadable-file"),
+        pytest.param("run-id", "is another run's row", id="row-of-another-run"),
+        pytest.param("row", "does not decode", id="row-without-its-run"),
+        pytest.param("path", "does not decode", id="row-with-escaping-path"),
+    ],
+)
+def test_coverage_merge_resume_refuses_a_kept_row_or_file_that_changed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tamper: str, fragment: str
+) -> None:
+    if tamper == "unreadable" and running_as_root():
+        pytest.skip("chmod 0o000 does not prevent root from reading the raw coverage file")
+    root = tmp_path / "resume-tamper"
+    _setup_flagged_project(root, monkeypatch)
+
+    def stop_before_merge(boundary: str) -> None:
+        if boundary == "before:simulation_attempt" and _checkpoint_states(_sim_json(root)) == [
+            "complete",
+            "pending",
+        ]:
+            raise KeyboardInterrupt("stop before merge")
+
+    with pytest.raises(KeyboardInterrupt):
+        _coverage(root, NativeExecution(cycles=7), checkpoint=stop_before_merge, test=("reset",))
+    sim_json = _sim_json(root)
+    original_sim = sim_json.read_bytes()
+    kept_raw = next((root / "reports").rglob("coverage-test-run/native/raw/*.dat"))
+    original_raw = kept_raw.read_bytes()
+    _tamper_with_kept_test_run(tamper, sim_json, kept_raw)
+
+    try:
+        refused = _coverage(root, NativeExecution(cycles=7), resume_from=sim_json)
+    finally:
+        kept_raw.parent.mkdir(parents=True, exist_ok=True)
+        if tamper == "unreadable":
+            kept_raw.chmod(0o600)
+        kept_raw.write_bytes(original_raw)
+        sim_json.write_bytes(original_sim)
+
+    assert refused.exit_code == 2 and fragment in refused.outcome.report_text
+    assert list((root / "reports").rglob("coverage-record/coverage.json")) == []
+    # Nothing was published, so the merge resumes once the kept data is whole again.
+    assert _coverage(root, NativeExecution(cycles=7), resume_from=sim_json).exit_code == 0
 
 
 def test_coverage_merge_resume_rejects_kept_file_replaced_with_outside_symlink(

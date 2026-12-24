@@ -90,7 +90,6 @@ def test_real_coverage_merges_two_variants_and_two_seeds_of_one_test(tmp_path: P
     assert [run.id for run in result.runs] == ids
     for index, name in enumerate(names, start=1):
         assert (tmp_path / "record/native/raw" / f"{index:03d}-{name}.dat").is_file()
-    assert result.merge.status == "equivalent"
     hit_by = {frozenset(point.hits_by_run) for point in result.points if point.hits_by_run}
     # The union keeps what only one Test Variant reached, per run.
     assert frozenset(ids[1:]) in hit_by, "no point is covered by the deep runs alone"

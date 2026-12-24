@@ -40,7 +40,6 @@ from booley.flows.sim.verilator_coverage import (
     SimulationBuildRequest,
     SimulationBuildResult,
     SimulationBuildVariant,
-    SimulationCommandRequest,
     SimulationRunRequest,
     collect,
 )
@@ -924,9 +923,6 @@ def _fake_invoke(captured):
                 stdout=f"Verilator {PINNED_VERILATOR.tag.removeprefix('v')} 2026-09-05\n",
             )
         script = command[2]
-        if "\nexec verilator_coverage " in script:
-            # The collector's native merge, which no test here drives to success.
-            return SubprocessResult(returncode=1)
         if "BOOLEY_BUILD_STAGE" in script:
             token = re.search(r"token=([0-9a-f]+)", script).group(1)
             image = captured["prepare"]["build_root"] / (
@@ -1658,7 +1654,6 @@ def test_collected_run_status_and_finding_per_outcome(
 
     run = result.runs[0]
     assert (run.simulation_verdict, run.collection) == first
-    # The fake merge fails by design, so only the first run's and the aggregate's findings count.
     assert {
         finding.code
         for finding in result.findings
@@ -1687,7 +1682,7 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     tmp_path: Path, monkeypatch
 ) -> None:
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
-    fixture, _target, _raw_path, _captured = _execution_fixture(tmp_path, monkeypatch)
+    fixture, _target, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
     data = tmp_path / ".booley"
     (data / "config").mkdir(parents=True, exist_ok=True)
     (data / "config" / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
@@ -1706,8 +1701,14 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     )
 
     card = outcome.outcome.report_text
+    assert outcome.exit_code == 0, card
     assert not any(name in card for name in ("run.log", ".fst", ".vcd"))
+    # No merge process runs, and no kept-run sidecar is written.
+    assert not any(
+        "verilator_coverage" in " ".join(command) for command, _ in captured["timeouts"]
+    )
     invocation = tmp_path / "reports" / "sim" / "1"
+    assert list(invocation.rglob("kept-run.json")) == []
     report = json.loads((invocation / "report.json").read_text(encoding="utf-8"))
     observations = _observations(report)
     assert observations
@@ -1923,45 +1924,6 @@ def test_exported_header_collisions_and_provider_cores(tmp_path: Path) -> None:
         "src/acme_demo_prov_1/inc/prov.svh",
         "rtl/inc/dir_hdr.svh",
     }
-
-
-@pytest.mark.parametrize("host_oom_kill", [False, True], ids=["sandbox_limit", "host"])
-def test_command_forwards_oom_kill_flags_to_command_result(
-    tmp_path: Path, host_oom_kill: bool
-) -> None:
-    from booley.runtime.endpoint_execution import LimitOomContext
-
-    _write_target(tmp_path)
-    handle = TargetCatalog.build(tmp_path).select("sim", for_flow="sim")
-    oom_context = (
-        None
-        if host_oom_kill
-        else LimitOomContext(
-            limit_bytes=8 * 1024**3, swap_bytes=2 * 1024**3, next_reservation_mb=750.0
-        )
-    )
-    execution = VerilatorCoverageExecution(
-        handle,
-        invoke=lambda _cmd, **_kw: SubprocessResult(
-            returncode=-9,
-            stdout="",
-            stderr="",
-            oom_killed=True,
-            host_oom_kill=host_oom_kill,
-            oom_context=oom_context,
-        ),
-        options=SimulationOptions(),
-    )
-    out = tmp_path / "artifacts" / "native" / "merged" / "coverage.dat"
-    result = execution.command(
-        SimulationCommandRequest(
-            argv=("verilator_coverage", "--write", str(out)), cwd=tmp_path, output_path=out
-        )
-    )
-    assert result.returncode == -9
-    assert result.oom_killed is True
-    assert result.host_oom_kill is host_oom_kill
-    assert result.oom_context == oom_context
 
 
 @pytest.mark.parametrize("case", ["hdl", "cocotb", "missing", "rekeyed", "invalid-name"])

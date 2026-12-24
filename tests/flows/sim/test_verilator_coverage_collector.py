@@ -1,17 +1,12 @@
 from __future__ import annotations
 
 import json
-import os
-import shutil
 from dataclasses import fields, replace
 from pathlib import Path
 
 import pytest
 
-from booley.flows import job_resources
-from booley.flows.base import SubprocessResult
 from booley.flows.sim.execution.contract import PreSimEvidence
-from booley.flows.sim.execution.freshness import ArtifactFailure
 from booley.flows.sim.verilator_coverage import (
     PINNED_VERILATOR,
     CoverageCollectionRequest,
@@ -20,16 +15,11 @@ from booley.flows.sim.verilator_coverage import (
     CoverageTarget,
     SelectedCoverageRun,
     SimulationBuildResult,
-    SimulationCommandResult,
     SimulationRunResult,
     VerilatorCollectorIdentity,
     collect,
-    collect_test_run,
 )
 from booley.flows.test_runs import build_test_run
-from booley.runtime import resource_history
-from booley.runtime.endpoint_execution import LimitOomContext, job_attempt, note_job_oom_kill
-from tests.canned_process_support import canned_command, measured_flow
 from tests.conftest import symlink_or_skip
 
 _HEADER = "# SystemC::Coverage-3\n"
@@ -102,15 +92,9 @@ class _GeneratedMainExecution:
         request.raw_path.write_text(_HEADER + _LINE_POINT, encoding="utf-8")
         return SimulationRunResult(verdict="pass")
 
-    def command(self, request) -> SimulationCommandResult:
-        assert request.argv[:2] == ("verilator_coverage", "--write")
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(_HEADER + _LINE_POINT, encoding="utf-8")
-        return SimulationCommandResult(returncode=0)
-
 
 class _PresenceExecution(_GeneratedMainExecution):
-    """Writes one caller-chosen payload as both the raw and the merged database."""
+    """Writes one caller-chosen payload as the raw database."""
 
     def __init__(self, payload: str) -> None:
         self.payload = payload
@@ -120,18 +104,10 @@ class _PresenceExecution(_GeneratedMainExecution):
         request.raw_path.write_text(self.payload, encoding="utf-8")
         return SimulationRunResult("pass")
 
-    def command(self, request) -> SimulationCommandResult:
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(self.payload, encoding="utf-8")
-        return SimulationCommandResult(0)
-
 
 class _MissingRawExecution(_GeneratedMainExecution):
     def run(self, request) -> SimulationRunResult:
         return SimulationRunResult(verdict="pass")
-
-    def command(self, request) -> SimulationCommandResult:
-        raise AssertionError("merge must not run without every raw database")
 
 
 class _UnsafeRawExecution(_MissingRawExecution):
@@ -202,11 +178,6 @@ class _RichNativeExecution(_GeneratedMainExecution):
         request.raw_path.write_text(self.payload, encoding="utf-8")
         return SimulationRunResult(verdict="pass")
 
-    def command(self, request) -> SimulationCommandResult:
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_bytes(Path(request.argv[-1]).read_bytes())
-        return SimulationCommandResult(returncode=0)
-
 
 class _StagedSourceExecution(_PresenceExecution):
     def __init__(self) -> None:
@@ -263,9 +234,6 @@ class _NoExecution:
     def run(self, request) -> SimulationRunResult:
         raise AssertionError("invalid custom-main declaration must fail before simulation")
 
-    def command(self, request) -> SimulationCommandResult:
-        raise AssertionError("invalid custom-main declaration must fail before native tools")
-
 
 class _CocotbExecution(_GeneratedMainExecution):
     def __init__(self) -> None:
@@ -281,60 +249,6 @@ class _CocotbExecution(_GeneratedMainExecution):
             _HEADER + _native_entry("line", "block", hits=hits), encoding="utf-8"
         )
         return SimulationRunResult(verdict="pass" if hits == 1 else "fail")
-
-    def command(self, request) -> SimulationCommandResult:
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        request.output_path.write_text(
-            _HEADER + _native_entry("line", "block", hits=3), encoding="utf-8"
-        )
-        return SimulationCommandResult(returncode=0)
-
-
-class _MergeFailureExecution(_GeneratedMainExecution):
-    def __init__(
-        self,
-        *,
-        oom_killed: bool = False,
-        host_oom_kill: bool = False,
-        oom_context: LimitOomContext | None = None,
-    ) -> None:
-        self._oom_killed = oom_killed
-        self._host_oom_kill = host_oom_kill
-        self._oom_context = oom_context
-
-    def command(self, request) -> SimulationCommandResult:
-        if not self._oom_killed:
-            return SimulationCommandResult(returncode=2, stderr="merge rejected an input")
-        return SimulationCommandResult(
-            returncode=-9,
-            oom_killed=True,
-            host_oom_kill=self._host_oom_kill,
-            oom_context=self._oom_context,
-        )
-
-
-class _BadMergeExecution(_GeneratedMainExecution):
-    def __init__(self, mode: str, outside: Path) -> None:
-        self.mode = mode
-        self.outside = outside
-
-    def command(self, request) -> SimulationCommandResult:
-        if self.mode == "missing":
-            return SimulationCommandResult(returncode=0)
-        request.output_path.parent.mkdir(parents=True, exist_ok=True)
-        if self.mode in {"outside", "directory"}:
-            _make_unsafe(self.mode, request.output_path, self.outside)
-            return SimulationCommandResult(returncode=0)
-        if self.mode == "malformed":
-            payload = _HEADER + "garbage\n"
-        elif self.mode == "mismatch":
-            payload = _HEADER + _native_entry("line", "block", hits=999)
-        else:
-            payload = _HEADER + _LINE_POINT
-        request.output_path.write_text(payload, encoding="utf-8")
-        if self.mode == "stale":
-            os.utime(request.output_path, ns=(1, 1))
-        return SimulationCommandResult(returncode=0)
 
 
 class _BuildFailureExecution(_NoExecution):
@@ -372,11 +286,6 @@ class _PreSimExecution(_GeneratedMainExecution):
             )
         result = super().run(request)
         return replace(result, pre_sim=evidence)
-
-    def command(self, request) -> SimulationCommandResult:
-        if self.status == "passed":
-            return super().command(request)
-        raise AssertionError("merge must not run after a Pre-Sim failure")
 
 
 def test_pre_sim_failure_is_attributed_and_later_tests_continue(tmp_path: Path) -> None:
@@ -434,16 +343,13 @@ def test_design_abort_retains_termination_without_reading_coverage(
                 failure_kind="missing_input",
             )
 
-        def command(self, request) -> SimulationCommandResult:
-            raise AssertionError("merge must not run after a Simulation abort")
-
     result = collect(_request(tmp_path, "missing_vectors"), MissingInputExecution())
 
     assert result.infrastructure_error is False
     assert result.status == "collector_error"
     assert result.runs[0].attributes["termination"] == termination
     assert result.runs[0].attributes["failure_kind"] == "missing_input"
-    assert result.merge.status == "not_run" and not result.artifacts
+    assert not result.artifacts
     assert result.findings[0].code == "COV_SIMULATION_ABORTED"
 
 
@@ -459,9 +365,6 @@ def test_protected_surface_failure_takes_priority_over_failed_hook(tmp_path: Pat
                 evidence,
                 infrastructure_error=True,
             )
-
-        def command(self, request) -> SimulationCommandResult:
-            raise AssertionError("merge must not run after image verification failure")
 
     result = collect(_request(tmp_path, "first"), ChangedImage())
 
@@ -492,8 +395,7 @@ def test_generated_main_collects_one_native_database_and_normalizes_line_point(
     assert [(run.test, run.simulation_verdict, run.collection) for run in result.runs] == [
         ("reset", "pass", "included")
     ]
-    assert [artifact.kind for artifact in result.artifacts] == ["raw_native", "merged_native"]
-    assert result.merge.status == "equivalent"
+    assert [artifact.kind for artifact in result.artifacts] == ["raw_native"]
 
 
 def _assert_build_evidence(result) -> None:
@@ -546,7 +448,6 @@ def test_missing_raw_database_is_a_collector_error_without_losing_simulation_tru
         ("pass", "collector_error")
     ]
     assert [artifact.kind for artifact in result.artifacts] == ["coverage_hook_evidence"]
-    assert result.merge.status == "not_run"
     assert [finding.code for finding in result.findings] == ["COV_RAW_FILE_MISSING"]
 
 
@@ -589,23 +490,6 @@ def test_stale_raw_database_is_retained_but_excluded_from_collection(
     assert [artifact.state for artifact in result.artifacts] == ["stale"]
     assert result.points == ()
     assert [finding.code for finding in result.findings] == [expected_code]
-
-    collected = collect_test_run(request, _StaleRawExecution(), 1)
-    assert collected.raw_failure is ArtifactFailure.STALE
-    replay_request = _request(
-        tmp_path, "wrap", reset_included=reset_included, artifact_root=tmp_path / "replay"
-    )
-
-    class _ReplayStale(_StaleRawExecution):
-        def run(self, run_request) -> SimulationRunResult:
-            run_request.raw_path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(raw, run_request.raw_path)
-            return SimulationRunResult("fail", raw_failure=collected.raw_failure)
-
-    replayed = collect(replay_request, _ReplayStale())
-    assert [finding.code for finding in replayed.findings] == [expected_code]
-    assert [artifact.state for artifact in replayed.artifacts] == ["stale"]
-    assert replayed.points == ()
 
 
 @pytest.mark.parametrize(
@@ -719,7 +603,6 @@ def test_post_reset_window_requires_one_fresh_successful_start_hook(tmp_path: Pa
     assert [artifact.kind for artifact in result.artifacts] == [
         "raw_native",
         "coverage_hook_evidence",
-        "merged_native",
     ]
     assert result.coverage_window.hook_artifacts == ("artifact:hook:001",)
 
@@ -734,7 +617,6 @@ def test_missing_post_reset_hook_evidence_is_a_structured_collector_error(tmp_pa
     assert result.runs[0].collection == "collector_error"
     assert [artifact.kind for artifact in result.artifacts] == ["raw_native"]
     assert [finding.code for finding in result.findings] == ["COV_WINDOW_HOOK_MISSING"]
-    assert result.merge.status == "not_run"
 
 
 def test_unchanged_prior_hook_evidence_is_rejected_as_stale(tmp_path: Path) -> None:
@@ -883,7 +765,6 @@ def test_failed_custom_main_write_hook_precedes_raw_database_failure(
     assert result.runs[0].collection == "collector_error"
     assert [finding.code for finding in result.findings] == ["COV_WRITE_HOOK_FAILED"]
     assert result.native_format.compatibility == "unknown"
-    assert result.merge.status == "not_run"
     assert result.coverage_window.hook_artifacts == ("artifact:hook:001",)
     raw_artifacts = [artifact for artifact in result.artifacts if artifact.kind == "raw_native"]
     assert [artifact.state for artifact in raw_artifacts] == (
@@ -1003,6 +884,18 @@ def test_post_reset_custom_main_hook_event_precedence(
     assert [finding.code for finding in result.findings] == [expected_code]
 
 
+def test_unparseable_raw_replaces_a_hook_finding_other_than_a_failed_write(tmp_path: Path) -> None:
+    request = _request(tmp_path, "forgot_hook", reset_included=False)
+    execution = _MalformedRawExecution(_HEADER + "not a native counter entry\n")
+
+    result = collect(request, execution)
+
+    # The missing start hook is reported only through the database it cannot explain.
+    assert [finding.code for finding in result.findings] == ["COV_RAW_NOT_QUERYABLE"]
+    assert result.findings[0].pointer == "/tests/runs/0/raw_artifact"
+    assert [artifact.state for artifact in result.artifacts] == ["unqueryable"]
+
+
 def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_data(
     tmp_path: Path,
 ) -> None:
@@ -1017,109 +910,6 @@ def test_cocotb_trace_coverage_runs_one_process_per_test_and_keeps_failed_run_da
     assert len(execution.run_requests) == 2
     assert execution.run_requests[0].raw_path != execution.run_requests[1].raw_path
     assert dict(result.points[0].hits_by_run) == {"run:001:increments": 1, "run:002:wraps": 2}
-
-
-@pytest.mark.parametrize(
-    ("oom_killed", "host_oom_kill", "prior_item_oom", "numeric", "expected_prefix"),
-    [
-        pytest.param(False, False, False, False, "Verilator native merge failed.", id="plain"),
-        pytest.param(
-            False, False, True, False, "Verilator native merge failed.", id="plain_after_prior_oom"
-        ),
-        pytest.param(
-            True,
-            False,
-            False,
-            False,
-            "OOM-killed at the Sandbox's [sandbox].memory limit; ",
-            id="sandbox_limit",
-        ),
-        pytest.param(
-            True,
-            False,
-            False,
-            True,
-            "OOM-killed at the Sandbox's 8 GiB limit ([sandbox].memory); "
-            "the next run reserves 750 MiB. ",
-            id="sandbox_limit_numeric",
-        ),
-        pytest.param(
-            True, True, False, False, "OOM-killed: the host ran out of memory", id="host"
-        ),
-    ],
-)
-def test_native_merge_tool_failure_retains_normalized_per_run_evidence(
-    tmp_path: Path,
-    oom_killed: bool,
-    host_oom_kill: bool,
-    prior_item_oom: bool,
-    numeric: bool,
-    expected_prefix: str,
-) -> None:
-    from booley.runtime.endpoint_execution import LimitOomContext
-
-    request = _request(tmp_path, "reset")
-    oom_context = (
-        LimitOomContext(limit_bytes=8 * 1024**3, next_reservation_mb=750.0) if numeric else None
-    )
-
-    with job_attempt(work_item=True):
-        if prior_item_oom:
-            note_job_oom_kill("simv")
-        result = collect(
-            request,
-            _MergeFailureExecution(
-                oom_killed=oom_killed, host_oom_kill=host_oom_kill, oom_context=oom_context
-            ),
-        )
-
-    assert result.status == "collector_error"
-    assert result.runs[0].collection == "included"
-    assert [artifact.kind for artifact in result.artifacts] == ["raw_native"]
-    assert len(result.points) == 1
-    assert result.merge.status == "failed"
-    assert [finding.code for finding in result.findings] == ["COV_NATIVE_MERGE_FAILED"]
-    assert result.findings[0].message.startswith(expected_prefix)
-    assert "Verilator native merge failed." in result.findings[0].message
-
-
-@pytest.mark.parametrize(
-    ("mode", "expected_code", "merge_status", "merged_state"),
-    [
-        ("missing", "COV_NATIVE_MERGE_MISSING", "failed", None),
-        ("stale", "COV_NATIVE_MERGE_STALE", "failed", "stale"),
-        ("malformed", "COV_NATIVE_MERGE_NOT_QUERYABLE", "failed", "unqueryable"),
-        ("mismatch", "COV_NATIVE_MERGE_MISMATCH", "mismatch", "fresh_queryable"),
-        ("outside", "COV_NATIVE_MERGE_UNSAFE", "failed", None),
-        ("directory", "COV_NATIVE_MERGE_UNSAFE", "failed", None),
-    ],
-)
-def test_bad_native_merge_never_discards_per_run_evidence(
-    tmp_path: Path, mode: str, expected_code: str, merge_status: str, merged_state: str | None
-) -> None:
-    request = _request(tmp_path, "reset")
-    if mode == "stale":
-        merged = request.artifact_root / "native" / "merged" / "coverage.dat"
-        merged.parent.mkdir(parents=True)
-        merged.write_text(_HEADER + _LINE_POINT, encoding="utf-8")
-        os.utime(merged, ns=(1, 1))
-
-    result = collect(request, _BadMergeExecution(mode, tmp_path / "outside" / "merged.dat"))
-
-    assert result.status == "collector_error"
-    assert len(result.points) == 1
-    assert result.merge.status == merge_status
-    assert [finding.code for finding in result.findings] == [expected_code]
-    unsafe_detail = {
-        "outside": "escapes the coverage artifact root",
-        "directory": "is not a regular file",
-    }
-    if mode in unsafe_detail:
-        assert unsafe_detail[mode] in result.findings[0].message
-    merged = [artifact for artifact in result.artifacts if artifact.kind == "merged_native"]
-    assert [artifact.state for artifact in merged] == (
-        [] if merged_state is None else [merged_state]
-    )
 
 
 def test_build_failure_reports_elaboration_truth_for_every_selected_test(tmp_path: Path) -> None:
@@ -1184,6 +974,18 @@ def test_build_failure_warning_hint_covers_instrumentation_warnings(
     assert expected_flag in message
     assert "-Wno-fatal" in message
     assert "flow_options.verilator_options" in message
+
+
+def test_a_build_that_cannot_launch_is_an_infrastructure_failure(tmp_path: Path) -> None:
+    class Unlaunchable(_NoExecution):
+        def build(self, request) -> SimulationBuildResult:
+            raise FileNotFoundError("verilator is not installed")
+
+    result = collect(_request(tmp_path, "a", "b"), Unlaunchable())
+
+    assert result.infrastructure_error is True
+    assert [run.attributes["execution"] for run in result.runs] == ["not_run", "not_run"]
+    assert result.findings[-1].message == "verilator is not installed"
 
 
 def test_collector_rejects_any_verilator_other_than_the_exact_safe_pin(tmp_path: Path) -> None:
@@ -1372,56 +1174,8 @@ def test_authenticated_cleanup_warning_survives_collection(
     assert result.status == ("collector_error" if artifact_error else "complete"), (
         _collection_detail(result)
     )
-    assert result.merge.status == ("not_run" if artifact_error else "equivalent")
     warning = next(
         item for item in result.findings if item.code == "COV_ARTIFACT_PERSISTENCE_CLEANUP_FAILED"
     )
     assert warning.severity == "warning"
     assert warning.message == "partial cleanup denied"
-
-
-class _MeasuredMerge:
-    """Replays the wrapped port's merge result through the Flow's measured run."""
-
-    def __init__(self, inner: _GeneratedMainExecution, root: Path) -> None:
-        self.inner = inner
-        self.flow = measured_flow(root)
-
-    def build(self, request) -> SimulationBuildResult:
-        return self.inner.build(request)
-
-    def run(self, request) -> SimulationRunResult:
-        return self.inner.run(request)
-
-    def command(self, request) -> SimulationCommandResult:
-        result = self.inner.command(request)
-        process = SubprocessResult(result.returncode, result.stdout, result.stderr)
-        with job_resources.resource_phase("sim", "sim_postprocess"):
-            self.flow._execute_boundary(canned_command(process), timeout=30)
-        return result
-
-
-@pytest.mark.parametrize(
-    ("mode", "outcome"),
-    [
-        pytest.param("accepted", "exit_zero", id="accepted"),
-        pytest.param("missing", "exit_nonzero", id="missing-merged-file"),
-        pytest.param("mismatch", "exit_nonzero", id="mismatched-counts"),
-    ],
-)
-def test_merge_record_outcome_follows_the_merged_file(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, outcome: str
-) -> None:
-    """The merge records a failure when Booley rejects the file the zero-exit merge wrote (#4964)."""
-    (tmp_path / ".booley").mkdir()
-    monkeypatch.setenv("BOOLEY_DIR", str(tmp_path / ".booley"))
-    inner = (
-        _GeneratedMainExecution()
-        if mode == "accepted"
-        else _BadMergeExecution(mode, tmp_path / "outside" / "merged.dat")
-    )
-
-    collect(_request(tmp_path, "reset"), _MeasuredMerge(inner, tmp_path))
-
-    records = resource_history.load_records(tmp_path / ".booley")
-    assert [(r["outcome"], r["returncode"]) for r in records] == [(outcome, 0)]

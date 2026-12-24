@@ -498,9 +498,6 @@ def _pre_sim_adapter(
                 "elab_error", evidence.detail, evidence, infrastructure_error=infrastructure
             )
 
-        def command(self, request):
-            raise AssertionError(f"merge must not run after a Pre-Sim {status}")
-
     return PreSimAdapter()
 
 

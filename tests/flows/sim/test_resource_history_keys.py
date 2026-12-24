@@ -24,7 +24,7 @@ from booley.flows.sim.execution.engine import SimulationExecution
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
-from booley.flows.sim.verilator_coverage import SelectedCoverageRun, SimulationCommandRequest
+from booley.flows.sim.verilator_coverage import SelectedCoverageRun
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.fusesoc import launcher
 from booley.runtime import resource_history
@@ -239,9 +239,6 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
         execution.run(
             replace(_run_request(target, raw_path), test=SelectedCoverageRun("wrap", runs[0]))
         )
-        execution.command(
-            SimulationCommandRequest(("verilator_coverage", "--version"), tmp_path, raw_path)
-        )
     job_resources.clear_label()
 
     result = SimpleNamespace(returncode=0, timed_out=False, duration_s=1.0, oom_killed=False)
@@ -254,12 +251,7 @@ def test_coverage_request_maps_to_recorded_keys(tmp_path: Path, monkeypatch) -> 
             recorded.append(history_key(record))
     request = sim_job_request(plan, runs, flags=("coverage",))
     assert list(phase_keys(request)) == recorded
-    assert [key.phase for key in recorded] == [
-        "sim_prepare",
-        "sim_build",
-        "sim_run",
-        "sim_postprocess",
-    ]
+    assert [key.phase for key in recorded] == ["sim_prepare", "sim_build", "sim_run"]
 
 
 def test_cocotb_requests_batch_runs_except_under_coverage(tmp_path: Path) -> None:

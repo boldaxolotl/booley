@@ -650,9 +650,6 @@ def test_post_commit_collection_failure_reports_incomplete_collection(
                 failure_kind="missing_input",
             )
 
-        def command(self, request):
-            raise AssertionError("merge must not run after a design abort")
-
     def fail_after_commit(boundary: str) -> None:
         if boundary == "after:coverage_record":
             raise OSError("injected post-commit publication failure")

@@ -126,10 +126,7 @@ Try:
   start, unwritable output file (run as the non-root runtime user, mode 0400).
 - Native faults via `sim_custom` tests `native-missing`, `native-unsafe`
   (`COV_RAW_FILE_UNSAFE`), `native-malformed`, `native-incompatible` (rc2, sim
-  truth kept; `COV_RAW_FILE_STALE` is not exercised here); merged-file tamper
-  and an unsafe merge output (`COV_NATIVE_MERGE_UNSAFE`, no merged artifact
-  kept) via a `verilator_coverage` PATH wrapper (RUNBOOK.md "Native and input
-  corruption recipes");
+  truth kept; `COV_RAW_FILE_STALE` is not exercised here);
   first Target fails collection → second still runs, rc2; pre-sim edit of `rtl/coverage_dut.sv` or
   `coverage.core` after planning → drift rejected.
 - `booley coverage uncovered <t>/coverage.json` on the quarter, half and full
