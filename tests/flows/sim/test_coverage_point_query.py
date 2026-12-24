@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import itertools
 import json
+import sqlite3
 from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import replace
@@ -544,6 +545,31 @@ def test_open_lifecycle_context_manager_and_unwrapped_open_errors(tmp_path: Path
     with pytest.raises(CoverageAnalysisError) as corrupt_exc:
         open_coverage_point_query(coverage_path)
     assert corrupt_exc.value.__cause__ is not None
+
+
+def test_stored_extra_members_cannot_replace_the_authoritative_columns(tmp_path: Path) -> None:
+    """A hand-edited extra document never overrides a point's kind, record type or native key."""
+    paths = publish_coverage_record(tmp_path / "rec", _record_with((_point("rtl/a.sv", 1),)))
+    conn = sqlite3.connect(paths.points)
+    try:
+        conn.execute(
+            "UPDATE points SET collector_extra_json=?, disposition_extra_json=?",
+            ('{"record_type":"forged","native_key":"forged"}', '{"kind":"waived"}'),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+    document = json.loads(paths.coverage_record.read_text(encoding="utf-8"))
+    raw = paths.points.read_bytes()
+    document["point_store"]["bytes"] = len(raw)
+    paths.coverage_record.write_bytes((json.dumps(document) + "\n").encode())
+
+    with open_coverage_sqlite_query(paths.coverage_record) as query:
+        (item,) = query.points(limit=10).items
+
+    assert item.point.disposition["kind"] == "eligible"
+    assert item.point.identity.collector["record_type"] == "v_line"
+    assert item.point.identity.collector["native_key"] != "forged"
 
 
 def test_zero_point_sources_preserves_gap_findings_semantics_and_paging(tmp_path: Path) -> None:
