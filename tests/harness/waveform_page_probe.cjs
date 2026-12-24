@@ -114,6 +114,7 @@ class FakeAbortController {
   }
 }
 
+let focusedId = '';
 function makeEl(tag, hidden, id = '') {
   const listeners = [];
   const captured = new Set();
@@ -139,7 +140,7 @@ function makeEl(tag, hidden, id = '') {
     setPointerCapture: (pid) => captured.add(pid),
     releasePointerCapture: (pid) => captured.delete(pid),
     hasPointerCapture: (pid) => captured.has(pid),
-    focus() {},
+    focus() { focusedId = elId; },
   };
   el.appendChild = (c) => { c.parentNode = el; el.children.push(c); return c; };
   el.insertBefore = (c, ref) => {
@@ -449,6 +450,8 @@ const snap = () => ({
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
   rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
+  focusedId,
+  findButtonDisabled: els['wave-find-open'] ? Boolean(els['wave-find-open'].disabled) : null,
   mousePrevented: lastMousePrevented,
   find: els['wave-find'] ? {
     hidden: els['wave-find'].hidden, row: els['wave-find-row'].textContent, value: els['wave-find-input'].value,
@@ -501,7 +504,7 @@ const rowCell = (index) => (scenario.rowCell === 'value'
       canvas._emit('wheel', { clientX: s.wheel.x, deltaY: s.wheel.deltaY, preventDefault() {} });
     } else if (s.clickButton !== undefined) {
       const btn = byId(s.clickButton);
-      if (btn && !btn.disabled) { btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
+      if (btn && !btn.disabled) { btn.focus(); btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
     } else if (s.clickRow !== undefined) {
       const { index, ...keys } = s.clickRow;
       lastMousePrevented = false;
