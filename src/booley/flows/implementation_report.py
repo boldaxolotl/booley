@@ -182,7 +182,7 @@ class MetricPolicy:
 
 @dataclass(frozen=True)
 class ImplementationReport:
-    """One canonical target report with compatibility projections."""
+    """One canonical target report and its MCP projection."""
 
     _canonical: dict[str, Any] = field(repr=False)
 
@@ -204,12 +204,6 @@ class ImplementationReport:
     @property
     def target(self) -> str:
         return str(self._canonical["identity"]["target"])
-
-    def envelope(self, legacy: Mapping[str, Any]) -> dict[str, Any]:
-        """Nest canonical v1 beside an unchanged legacy projection."""
-        payload = _json_copy(dict(legacy))
-        payload[ENVELOPE_KEY] = self.canonical
-        return payload
 
     def mcp_entry(self) -> dict[str, Any]:
         """Return the bounded-by-construction target projection for MCP."""

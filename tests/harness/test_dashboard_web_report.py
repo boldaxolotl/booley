@@ -963,7 +963,8 @@ def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
         },
         "core_basis": {
             "status": {"grade": "error", "failure_reasons": []},
-            "metrics": {"area_kge": 15.0},
+            # Only envelope fields show: a flat ``cells`` or ``latches`` metric does not.
+            "metrics": {"area_kge": 15.0, "cells": 77, "latches": 88},
             "comparison": {"basis_errors": ["PDK mismatch vs baseline"]},
         },
     }
@@ -1010,6 +1011,7 @@ def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
     ):
         assert tok in synth, tok
     assert "<h2>Details</h2>" not in synth
+    assert "77 cells" not in synth and "88 latches" not in synth
 
     fpga = pages["fpga-full"].text
     for tok in (

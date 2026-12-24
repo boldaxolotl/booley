@@ -645,9 +645,11 @@ class SynthCli:
         return self.flow._flow_plan  # the public result carries no real-run plan
 
     def report(self, target: str = "lite") -> dict:
-        """The per-Target JSON report the last run wrote."""
+        """The ``implementation`` object of the per-Target JSON report the last run wrote."""
         path = self.project / ".booley" / "build" / "flow-reports" / f"synth_{target}.json"
-        return json.loads(path.read_text(encoding="utf-8"))
+        saved = json.loads(path.read_text(encoding="utf-8"))
+        assert list(saved) == ["implementation"]
+        return saved["implementation"]
 
 
 @pytest.fixture
@@ -1335,9 +1337,9 @@ def test_candidate_reuses_planned_setup_without_splitting_rtl_and_evidence(
     assert candidate_calls[0][0].name.startswith(".plan-syn-") and candidate_calls[0][1] is False
     assert executed_rtl == [v1_rtl] * 2  # synthesis, then its structure check
     report = synth_cli.report("syn")
-    assert report["run_evidence"]["source_sha256"] == expected_v1_src
+    assert report["provenance"]["producer"]["source_sha256"] == expected_v1_src
     assert (
-        report["implementation"]["recipe"]["snapshot"]["constraints"][0]["sha256"]
+        report["recipe"]["snapshot"]["constraints"][0]["sha256"]
         == hashlib.sha256(v1_sdc).hexdigest()
     )
     assert list(work_root.parent.glob(".plan-*")) == []
@@ -1433,9 +1435,9 @@ def test_execution_stale_catalog_error_surfaces_as_infra_error(
         "absolute-sdc-symlink": "changed after planning",
         "missing-scratch": "prepared staging missing",
     }[mutation]
-    assert expected_msg in report["infra_error"].lower()
-    assert report["implementation"]["recipe"]["fingerprint"] is None
-    assert report["implementation"]["recipe"]["snapshot"] is None
+    assert expected_msg in report["status"]["infra_error"].lower()
+    assert report["recipe"]["fingerprint"] is None
+    assert report["recipe"]["snapshot"] is None
     assert list(work_root.parent.glob(".plan-*")) == []
 
 
@@ -1682,9 +1684,11 @@ def test_4996_synthesis_output_names_project_paths(
     outcome = synth_cli.run(target="syn")
 
     report = synth_cli.report("syn")
-    (group,) = report["warning_summary"]["representatives"]
+    (group,) = report["conditions"]["warning_summary"]["representatives"]
     assert group["message"] == "WARNING: rtl/dut.sv:1:1: ignored attribute"
-    failure_text = report["infra_error"] + "\n" + report["failure_output"]
+    failure_text = (
+        (report["status"]["infra_error"] or "") + "\n" + report["status"]["diagnostic_excerpt"]
+    )
     for fragment in failure:
         assert fragment in failure_text
     assert "syn_demo_0/rtl/dut.sv" not in failure_text + outcome.report_text
@@ -1921,16 +1925,24 @@ def _synthesize(
 
 
 def _report_view(outcome: EndpointOutcome, report: dict[str, Any]) -> dict[str, Any]:
-    """The top-level report with its metrics, conditions, grade and exit code on one level."""
-    implementation = report["implementation"]
+    """The ``implementation`` object with metrics, conditions, grade and exit code on one level."""
     return {
         **report,
-        **implementation["metrics"],
-        **implementation["conditions"],
-        "grade": implementation["status"]["grade"],
-        "failure_reasons": implementation["status"]["failure_reasons"],
+        **report["metrics"],
+        **report["conditions"],
+        **report["status"],
+        **report["status"]["completion"],
+        "grade": report["status"]["grade"],
+        "failure_reasons": report["status"]["failure_reasons"],
         "exit_code": outcome.exit_code,
     }
+
+
+def _implementation(path: Path) -> dict[str, Any]:
+    """The ``implementation`` object a per-Target report file holds as its only key."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert list(saved) == ["implementation"]
+    return saved["implementation"]
 
 
 def _stat_view(stat_text: str, log: str | None = None) -> dict[str, Any]:
@@ -2252,8 +2264,8 @@ _PHYSICAL_TIMING = (
                 "reg2reg_slack_ns": None,
                 "reg2reg_fmax_mhz": None,
                 "estimated_fmax_mhz": pytest.approx(2500.0),
-                "yosys_complete": True,
-                "structural_checks_complete": True,
+                "yosys": True,
+                "structural_checks": True,
                 "passed": True,
             },
             {},
@@ -2429,14 +2441,14 @@ def test_synth_loader_failure_is_infrastructure(
         returncode=returncode,
         stderr=_LOADER_LINE.format(exe=executable),
     )
-    assert report["returncode"] == 2
-    assert report["termination"] == "infrastructure_error"
-    assert f"{executable} startup failed" in report["infra_error"]
-    assert "libx.so" in report["infra_error"]
-    assert report["timing_complete"] is False
-    assert report["passed"] is False
+    assert report["status"]["tool_returncode"] == 2
+    assert report["status"]["termination"] == "infrastructure_error"
+    assert f"{executable} startup failed" in report["status"]["infra_error"]
+    assert "libx.so" in report["status"]["infra_error"]
+    assert report["status"]["completion"]["timing"] is False
+    assert report["status"]["passed"] is False
     if returncode and executable != "openroad":
-        assert report["yosys_complete"] is False
+        assert report["status"]["completion"]["yosys"] is False
 
 
 _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\n"
@@ -2453,7 +2465,7 @@ _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\
                 "stdout": "BOOLEY_INPUT_ERROR: synth Target 'lite' SDC files"
                 " [constraints/a.sdc] created no clocks",
             },
-            {"returncode": 2, "termination": "infrastructure_error"},
+            {"tool_returncode": 2, "termination": "infrastructure_error"},
             ["created no clocks"],
             [],
             id="clockless-sdc",
@@ -2463,7 +2475,7 @@ _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\
             "logical",
             None,
             {"files": _yosys_outputs(_INLINE_AREA), "stdout": _ECHOED_INPUT_ERROR},
-            {"returncode": 0, "passed": True},
+            {"tool_returncode": 0, "passed": True},
             [],
             [],
             id="echoed-input-error",
@@ -2473,7 +2485,7 @@ _ECHOED_INPUT_ERROR = "    5 | // BOOLEY_INPUT_ERROR: echoed comment\n      | ^\
             "logical",
             {},
             {"returncode": 2},
-            {"returncode": 2, "termination": "infrastructure_error"},
+            {"tool_returncode": 2, "termination": "infrastructure_error"},
             ["no diagnostic available"],
             [],
             id="no-stage-log",
@@ -2503,9 +2515,9 @@ def test_boundary_output_classifies_the_run(
     infra_lacks: list[str],
 ) -> None:
     _outcome, report = _synthesize(synth_cli, mode=mode, plan=plan, **process)
-    assert {key: report[key] for key in expected} == expected
-    assert all(text in report["infra_error"] for text in infra_has)
-    assert not any(text in report["infra_error"] for text in infra_lacks)
+    assert {key: _report_view(_outcome, report)[key] for key in expected} == expected
+    assert all(text in report["status"]["infra_error"] for text in infra_has)
+    assert not any(text in report["status"]["infra_error"] for text in infra_lacks)
 
 
 # ===========================================================================
@@ -2716,7 +2728,7 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
         "returncode": 1,
         "exit_code": EXIT_ERROR,
         "has": ["RESULT: ERROR", _CORRUPT_RC.strip()],
-        "fields": {"passed": False, "has_metrics": False},
+        "fields": {"passed": False},
         "failure_output": _CORRUPT_RC.strip(),
     },
 }
@@ -2746,9 +2758,10 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
         assert text not in outcome.report_text
     fields = case.get("fields", {})
     assert {key: view.get(key) for key in fields} == fields
-    # The report's own top-level export, which the view's condition would otherwise mask.
-    assert report.get("io_bound_critical", False) is fields.get("io_bound_critical", False)
-    assert case.get("failure_output", "") in view.get("failure_output", "")
+    assert report["conditions"].get("io_bound_critical", False) is fields.get(
+        "io_bound_critical", False
+    )
+    assert case.get("failure_output", "") in (view.get("diagnostic_excerpt") or "")
 
 
 @pytest.mark.parametrize("case", ["pass", "fail", "physical"])
@@ -2770,7 +2783,12 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     published_log = synth_cli.project / published["log"]
 
     assert outcome.exit_code == (EXIT_ERROR if failed else EXIT_SUCCESS)
-    assert (report["flow"], report["target"], report["passed"]) == ("synth", "lite", not failed)
+    identity = report["identity"]
+    assert (identity["flow"], identity["target"], report["status"]["passed"]) == (
+        "synth",
+        "lite",
+        not failed,
+    )
     # No per-file map: the entry points plus the directories holding everything else.
     assert set(published) == {"report", "log", "live_dirs"} | (
         {"timing"} if case == "physical" else set()
@@ -2787,7 +2805,10 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     assert (_YOSYS_AREA in log_text) is (case == "pass")
     assert f"lite: log: {published['log']}" in outcome.report_text
     if case == "pass":
-        assert (report["cell_count"], report["area_kge"]) == (100, pytest.approx(8.02005))
+        assert (report["metrics"]["cell_count"], report["metrics"]["area_kge"]) == (
+            100,
+            pytest.approx(8.02005),
+        )
 
     # The published copy is a snapshot: the live log changing later does not change it.
     live_log = work_root_for(synth_cli.project, "synth", "lite") / "run.log"
@@ -3090,9 +3111,9 @@ def _report_log(synth_cli: SynthCli, report: dict[str, Any]) -> str:
             {
                 "exit_code": EXIT_FAILURE,
                 "passed": False,
-                "returncode": 1,
+                "tool_returncode": 1,
                 "termination": "design_failure",
-                "ppa_complete": False,
+                "ppa": False,
                 "area_um2": None,
                 "latches": 1,
                 # The structure check found no latch; the unknown area fails the run.
@@ -3112,7 +3133,7 @@ def _report_log(synth_cli: SynthCli, report: dict[str, Any]) -> str:
             ["RESULT: WARN", "1 EDA warning"],
             [],
             [],
-            {"exit_code": EXIT_SUCCESS, "passed": True, "total_warnings": 1, "grade": "warn"},
+            {"exit_code": EXIT_SUCCESS, "passed": True, "grade": "warn"},
             id="advisory-warning",
         ),
         # A leftover log predating the dispatch is never a fresh result.
@@ -3157,7 +3178,7 @@ def _report_log(synth_cli: SynthCli, report: dict[str, Any]) -> str:
             ["PARTIAL"],
             [],
             [],
-            {"exit_code": EXIT_FAILURE, "timing_complete": False, "ppa_complete": False},
+            {"exit_code": EXIT_FAILURE, "timing": False, "ppa": False},
             id="all-na-clock",
         ),
     ],
@@ -3188,7 +3209,7 @@ def test_inline_tool_output_cannot_stand_in_for_stale_stage_files(synth_cli: Syn
     )
     assert outcome.exit_code == EXIT_ERROR
     assert "yosys did not produce required output: stat_dut.txt" in outcome.report_text
-    assert _report_view(outcome, report)["yosys_complete"] is False
+    assert report["status"]["completion"]["yosys"] is False
 
 
 @pytest.mark.parametrize("returncode", [0, 2])
@@ -3213,13 +3234,14 @@ def test_final_check_structural_findings_fail_and_reach_every_report_surface(
     assert target["warning_summary"]["by_disposition"] == {"informational": 2}
     assert target["comb_loops"] == 1
     assert target["multi_driven"] == 1
-    assert report["termination"] == ("infrastructure_error" if returncode else "design_failure")
-    assert report["returncode"] == (2 if returncode else 1)
+    assert report["status"]["termination"] == (
+        "infrastructure_error" if returncode else "design_failure"
+    )
+    assert report["status"]["tool_returncode"] == (2 if returncode else 1)
     if returncode:
-        assert "unknown tool exception" in report["infra_error"]
+        assert "unknown tool exception" in report["status"]["infra_error"]
         assert "RESULT: ERROR" in outcome.report_text
-    assert report["total_warnings"] == 2
-    assert report["implementation"]["conditions"]["warning_summary"]["total_warnings"] == 2
+    assert report["conditions"]["warning_summary"]["total_warnings"] == 2
 
 
 def _constraint_check_block(scenario: str) -> str:
@@ -3248,11 +3270,11 @@ def _assert_constraint_outcome(
     if scenario == "unchecked":
         # No block means no check ran (logical mode, or OpenROAD died first):
         # no key and no NOTE, not zero counts.
-        assert "unconstrained" not in report
+        assert "unconstrained" not in report["conditions"]
         assert "unconstrained" not in outcome.detail["lite"]
         assert "constrained paths" not in outcome.report_text
         return
-    detail = report["unconstrained"]
+    detail = report["conditions"]["unconstrained"]
     assert outcome.detail["lite"]["unconstrained"] == detail
     if scenario == "constrained":
         assert "timing covers only constrained paths" not in outcome.report_text
@@ -3392,16 +3414,17 @@ class TestBaselineFlow:
         assert synth_cli.flow is not None
         assert Path(synth_cli.flow.args.work_dir) == synth_cli.project
 
-        report = json.loads((synth_cli.project / "reports/synth_lite.json").read_text("utf-8"))
-        assert report["baseline"]["ref"] == sha
+        report = _implementation(synth_cli.project / "reports/synth_lite.json")
+        assert report["comparison"]["resolved_ref"].startswith(sha)
         assert outcome.detail["baseline_ref"] == sha
         # Each Target's own metrics, not the first Target's, ride in the run detail.
         assert [outcome.detail[name]["cell_count"] for name in ("lite", "full")] == [110, 100]
-        assert report["delta_pct"] == pytest.approx(2.5, rel=0.1)
-        assert report["cell_count"] == 110
-        assert report["baseline"]["cell_count"] == 100
-        assert "cells" not in report["baseline"]
-        comparison = report["implementation"]["comparison"]
+        assert report["comparison"]["deltas"]["area_kge"]["delta_pct"] == pytest.approx(
+            2.5, rel=0.1
+        )
+        assert report["metrics"]["cell_count"] == 110
+        comparison = report["comparison"]
+        assert comparison["baseline"]["metrics"]["cell_count"] == 100
         assert comparison["deltas"]["cell_count"]["delta_pct"] == pytest.approx(10.0)
         assert comparison["baseline"]["conditions"]["warning_summary"]["total_warnings"] == 1
         assert outcome.detail["lite"]["baseline_metrics"]["total_warnings"] == 1
@@ -3464,8 +3487,8 @@ class TestBaselineFlow:
         assert TestSummaryTable._result_line(text).startswith("RESULT: ERROR")
         assert outcome.detail["broken"]["baseline_metrics"]["infra_error"] == message
         reports = synth_cli.project / "reports"
-        report = json.loads((reports / "synth_broken.json").read_text(encoding="utf-8"))
-        assert report["implementation"]["status"]["grade"] == "error"
+        report = _implementation(reports / "synth_broken.json")
+        assert report["status"]["grade"] == "error"
         progress = json.loads(next(reports.glob("synth/*/progress.json")).read_text("utf-8"))
         assert progress["complete"] is True
 
@@ -3478,8 +3501,8 @@ class TestBaselineFlow:
             outcome = synth_cli.run("--baseline", "HEAD", "--report-dir", "reports")
 
         assert outcome.exit_code == EXIT_SUCCESS
-        report = json.loads((synth_cli.project / "reports/synth_lite.json").read_text("utf-8"))
-        assert report["baseline"]["ref"] == sha
+        report = _implementation(synth_cli.project / "reports/synth_lite.json")
+        assert report["comparison"]["resolved_ref"] == sha
 
     def test_worktree_cleaned_up_and_workdir_restored_on_crash(self, synth_cli: SynthCli):
         """Even if baseline synth crashes, the export is removed and ``work_dir`` is
@@ -3603,11 +3626,11 @@ def test_baseline_timing_reports_are_published_beside_candidate(
         outcome = synth_cli.run("--baseline", "HEAD", "--report-dir", "reports")
 
     project = synth_cli.project
-    report = json.loads((project / "reports/synth_lite.json").read_text(encoding="utf-8"))
+    report = _implementation(project / "reports/synth_lite.json")
     published = project / "reports/synth/1/artifacts/synth_lite"
     pointer = report["artifacts"].get("baseline_timing")
     assert outcome.exit_code == EXIT_SUCCESS
-    assert report["implementation"]["status"]["grade"] == "pass"
+    assert report["status"]["grade"] == "pass"
     assert report["artifacts"]["timing"] == "reports/synth/1/artifacts/synth_lite/timing"
     assert (published / "timing" / "overall.rpt").read_text("utf-8") == "candidate timing"
     assert (published / "timing" / "hold.rpt").read_text("utf-8") == "candidate hold"
@@ -3619,12 +3642,12 @@ def test_baseline_timing_reports_are_published_beside_candidate(
         assert (published / "baseline_timing" / "hold.rpt").read_text(encoding="utf-8") == (
             "baseline hold"
         )
-        assert "timing_unavailable" not in report["baseline"]
+        assert "baseline_timing_unavailable" not in report["artifacts"]
         return
     assert pointer is None
     assert not (published / "baseline_timing").exists()
     assert (
-        report["baseline"]["timing_unavailable"]
+        report["artifacts"]["baseline_timing_unavailable"]
         == {
             "absent": "baseline run produced no timing reports",
             "publish-fails": "baseline timing reports could not be published",
@@ -3678,8 +3701,8 @@ def test_fail_on_timing_violation_policy(synth_cli: SynthCli, case: str) -> None
     assert outcome.exit_code == exit_code
     assert TestSummaryTable._status_by_target(text) == statuses
     report = synth_cli.report()
-    assert report["implementation"]["status"]["grade"] == grade
-    assert report["passed"] is (grade != "fail")
+    assert report["status"]["grade"] == grade
+    assert report["status"]["passed"] is (grade != "fail")
     if case == "default":
         assert "RESULT: WARN -- timing VIOLATED" in text
     if case == "on":
@@ -3721,11 +3744,9 @@ def test_eda_warnings_reach_the_verdict(
         files = _physical_files(_sta(0.5, ("clk", 4.0, 0.5, 0.1)) + openroad_log)
         files["yosys.log"] += yosys_log
         outcome, report = _synthesize(synth_cli, files, mode="physical")
-        status = report["implementation"]["status"]
+        status = report["status"]
         statuses.append({key: value for key, value in status.items() if key != "elapsed_s"})
-        by_disposition = report["implementation"]["conditions"]["warning_summary"][
-            "by_disposition"
-        ]
+        by_disposition = report["conditions"]["warning_summary"]["by_disposition"]
         text = outcome.report_text
         assert outcome.exit_code == EXIT_SUCCESS
         if case == "actionable":
@@ -3878,7 +3899,7 @@ def test_tool_termination_is_classified(
 
     synth_cli.run()
 
-    assert synth_cli.report()["termination"] == termination
+    assert synth_cli.report()["status"]["termination"] == termination
     assert not pending
 
 
@@ -3899,17 +3920,17 @@ def test_public_flow_modern_latch_design_failure(synth_cli: SynthCli, mode, fron
         },
     )
     assert result.exit_code == EXIT_FAILURE
-    assert report["returncode"] == 1
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["conditions"]["latches"] == 8
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
-    assert report["implementation"]["conditions"]["has_critical"] is True
-    assert cell in report["implementation"]["status"]["diagnostic_excerpt"]
+    assert report["status"]["tool_returncode"] == 1
+    assert report["status"]["termination"] == "design_failure"
+    assert report["conditions"]["latches"] == 8
+    assert report["conditions"]["unexpected_latches"] == 1
+    assert report["conditions"]["has_critical"] is True
+    assert cell in report["status"]["diagnostic_excerpt"]
     assert "8 latches" in result.report_text
-    assert report["yosys_complete"] is True
+    assert report["status"]["completion"]["yosys"] is True
     if mode == "physical":
-        assert report["timing_complete"] is False
-        assert report["ppa_complete"] is False
+        assert report["status"]["completion"]["timing"] is False
+        assert report["status"]["completion"]["ppa"] is False
 
 
 _LATCH_ORD = "[ERROR ORD-2013] instance latch LEF master $_DLATCH_P_ not found."
@@ -3994,18 +4015,18 @@ def test_captured_mapped_latch_physical_report(synth_cli: SynthCli, waived: bool
         },
     )
     assert result.exit_code == (EXIT_SUCCESS if waived else EXIT_FAILURE)
-    conditions = report["implementation"]["conditions"]
+    conditions = report["conditions"]
     assert conditions["latches"] == 1
     assert conditions["unexpected_latches"] == (0 if waived else 1)
     assert conditions["has_critical"] is (not waived)
-    assert report["yosys_complete"] is True
-    assert report["structural_checks_complete"] is True
-    assert report["passed"] is waived
+    assert report["status"]["completion"]["yosys"] is True
+    assert report["status"]["completion"]["structural_checks"] is True
+    assert report["status"]["passed"] is waived
     if waived:
-        assert report["timing_complete"] is True
-        assert report["ppa_complete"] is True
-        assert report["cell_count"] == 23
-        assert report["cell_count_source"] == "openroad_post_optimization"
+        assert report["status"]["completion"]["timing"] is True
+        assert report["status"]["completion"]["ppa"] is True
+        assert report["metrics"]["cell_count"] == 23
+        assert report["metrics"]["cell_count_source"] == "openroad_post_optimization"
 
 
 _NO_PATH_OPENROAD_LOG = (
@@ -4036,10 +4057,10 @@ def test_no_path_latch_failure_reports_no_slack_and_names_design_check(
 ):
     with caplog.at_level(logging.ERROR, logger="booley.flows.synth.flow"):
         result, report = _run_latch_case(synth_cli, _no_path_physical_case(waived=False))
-    assert report["termination"] == "design_failure"
+    assert report["status"]["termination"] == "design_failure"
     assert result.detail["lite"]["wns_ns"] is None
-    assert "wns_ns" not in report
-    assert report["per_clock"]["clk"]["wns_ns"] is None
+    assert report["metrics"]["wns_ns"] is None
+    assert report["metrics"]["per_clock"]["clk"]["wns_ns"] is None
     run_log = (synth_cli.project / report["artifacts"]["log"]).read_text()
     assert "STA_WORST_SLACK_NS" not in run_log
     assert "STA_FMAX_MHZ" not in run_log
@@ -4054,8 +4075,8 @@ def test_no_path_completed_run_has_no_timing_evidence(synth_cli: SynthCli):
     """Accepted rule (#2804 Q1): no STA path means no numeric timing evidence."""
     result, report = _run_latch_case(synth_cli, _no_path_physical_case(waived=True))
     assert result.detail["lite"]["wns_ns"] is None
-    assert report["timing_complete"] is False
-    assert report["ppa_complete"] is False
+    assert report["status"]["completion"]["timing"] is False
+    assert report["status"]["completion"]["ppa"] is False
     assert result.exit_code == EXIT_FAILURE
     assert "+4.000" not in result.report_text
 
@@ -4114,14 +4135,14 @@ def test_design_failure_reason_is_the_tool_error_line(
                 **({"process": process} if process else {}),
             },
         )
-    assert report["termination"] == "design_failure"
+    assert report["status"]["termination"] == "design_failure"
     messages = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
     assert any(f"design check failed: {diagnostic}" in m for m in messages), messages
     assert not any("despite exit 0" in m for m in messages), messages
     # The status cell and RESULT line show the same reason, not the header.
     assert f"FAIL ({diagnostic})" in result.report_text
     assert f"RESULT: FAIL (lite: {diagnostic})" in result.report_text
-    assert report["implementation"]["status"]["failure_reasons"] == [diagnostic]
+    assert report["status"]["failure_reasons"] == [diagnostic]
 
 
 @pytest.mark.parametrize(
@@ -4138,14 +4159,11 @@ def test_unrelated_openroad_failure_preserves_tool_status_and_latch_evidence(
         synth_cli, {"mode": "physical", "openroad": openroad, "process": {"returncode": 2}}
     )
     assert result.exit_code == EXIT_ERROR
-    assert report["returncode"] == 2
-    assert report["termination"] == "infrastructure_error"
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
-    assert openroad in report["infra_error"]
-    assert (
-        "8 latches (types: $_DLATCH_P_=8)"
-        in report["implementation"]["status"]["diagnostic_excerpt"]
-    )
+    assert report["status"]["tool_returncode"] == 2
+    assert report["status"]["termination"] == "infrastructure_error"
+    assert report["conditions"]["unexpected_latches"] == 1
+    assert openroad in report["status"]["infra_error"]
+    assert "8 latches (types: $_DLATCH_P_=8)" in report["status"]["diagnostic_excerpt"]
 
 
 def test_nonlatch_generic_master_failure_does_not_manufacture_latch_evidence(synth_cli: SynthCli):
@@ -4160,12 +4178,12 @@ def test_nonlatch_generic_master_failure_does_not_manufacture_latch_evidence(syn
         },
     )
     assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["conditions"]["latches"] == 0
-    assert report["implementation"]["conditions"]["has_critical"] is False
+    assert report["status"]["termination"] == "design_failure"
+    assert report["conditions"]["latches"] == 0
+    assert report["conditions"]["has_critical"] is False
     assert "unmapped generic cell" in result.report_text
-    assert "latches" not in report["implementation"]["status"]["diagnostic_excerpt"]
-    assert report["implementation"]["status"]["failure_reasons"] == ["unmapped generic cell"]
+    assert "latches" not in report["status"]["diagnostic_excerpt"]
+    assert report["status"]["failure_reasons"] == ["unmapped generic cell"]
 
 
 @pytest.mark.parametrize("stale", [False, True])
@@ -4181,8 +4199,8 @@ def test_incidental_or_stale_ord_cannot_reclassify_unrelated_error(synth_cli: Sy
         },
     )
     assert result.exit_code == EXIT_ERROR
-    assert report["returncode"] == 2
-    assert report["termination"] == "infrastructure_error"
+    assert report["status"]["tool_returncode"] == 2
+    assert report["status"]["termination"] == "infrastructure_error"
 
 
 @pytest.mark.parametrize(
@@ -4214,16 +4232,16 @@ def test_latch_and_fresh_ord_do_not_override_stronger_execution_failure(
     result, report = _run_latch_case(
         synth_cli, {"mode": "physical", "openroad": _LATCH_ORD, **case}
     )
-    assert report["termination"] == termination
-    assert report["implementation"]["status"]["failure_reasons"] == reasons
-    assert report["implementation"]["conditions"]["unexpected_latches"] == 1
+    assert report["status"]["termination"] == termination
+    assert report["status"]["failure_reasons"] == reasons
+    assert report["conditions"]["unexpected_latches"] == 1
     assert result.exit_code == EXIT_ERROR
-    assert report["returncode"] == 2
-    assert report["infra_error"]
-    assert report["implementation"]["status"]["grade"] == "error"
+    assert report["status"]["tool_returncode"] == 2
+    assert report["status"]["infra_error"]
+    assert report["status"]["grade"] == "error"
     assert "RESULT: ERROR —" in result.report_text
-    assert report["ppa_complete"] is False
-    assert report["timing_complete"] is False
+    assert report["status"]["completion"]["ppa"] is False
+    assert report["status"]["completion"]["timing"] is False
 
 
 def _fake_latch_eda_bin(tmp_path):
@@ -4295,16 +4313,16 @@ def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode, mon
     monkeypatch.setattr(flow_base, "time", lagging)
     result, report = _run_generated_latch_case(synth_cli, frontend, mode)
     assert result.exit_code == EXIT_FAILURE
-    assert report["returncode"] == 1
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["status"]["grade"] == "fail"
-    assert report["implementation"]["conditions"]["latches"] == 8
-    assert report["implementation"]["conditions"]["has_critical"] is True
-    assert report["yosys_complete"] is True
-    assert report["ppa_complete"] is False
-    assert report["timing_complete"] is False
+    assert report["status"]["tool_returncode"] == 1
+    assert report["status"]["termination"] == "design_failure"
+    assert report["status"]["grade"] == "fail"
+    assert report["conditions"]["latches"] == 8
+    assert report["conditions"]["has_critical"] is True
+    assert report["status"]["completion"]["yosys"] is True
+    assert report["status"]["completion"]["ppa"] is False
+    assert report["status"]["completion"]["timing"] is False
     assert "8 latches (types: $_DLATCH_P_=8)" in result.report_text
-    assert "$_DLATCH_P_" in report["implementation"]["status"]["diagnostic_excerpt"]
+    assert "$_DLATCH_P_" in report["status"]["diagnostic_excerpt"]
 
 
 @pytest.mark.parametrize(
@@ -4332,21 +4350,19 @@ def test_1095_public_frontend_failure(
         synth_cli, {f"{tool}.log": diagnostic + "\n"}, at=tool, returncode=2
     )
     assert result.exit_code == expected_exit
-    assert report["termination"] == termination
+    assert report["status"]["termination"] == termination
     assert diagnostic in result.report_text
-    assert report["implementation"]["status"]["grade"] == (
-        "error" if expected_exit == EXIT_ERROR else "fail"
-    )
+    assert report["status"]["grade"] == ("error" if expected_exit == EXIT_ERROR else "fail")
     if expected_exit == EXIT_ERROR:
         # Issue #2808: the tool prefix appears exactly once, never doubled.
         expected_reason = (
             diagnostic if diagnostic.startswith(f"{tool}:") else f"{tool}: {diagnostic}"
         )
-        assert report["infra_error"] == expected_reason
+        assert report["status"]["infra_error"] == expected_reason
         assert f"{tool}: {tool}:" not in result.report_text
-        assert f"RESULT: ERROR — lite: {report['infra_error']}" in result.report_text
+        assert f"RESULT: ERROR — lite: {report['status']['infra_error']}" in result.report_text
     else:
-        assert not report["infra_error"]
+        assert not report["status"]["infra_error"]
         # No line is a tool error line: the reason stays the first excerpt line.
         assert f"RESULT: FAIL (lite: {diagnostic})" in result.report_text
 
@@ -4364,11 +4380,11 @@ def test_2808_missing_sv2v_reason_names_the_remediation(
         result, report = _synthesize(synth_cli)
     assert synth_cli.commands == []
     assert result.exit_code == EXIT_ERROR
-    assert report["implementation"]["status"]["grade"] == "error"
-    assert report["termination"] == "infrastructure_error"
-    assert report["infra_error"].startswith("missing tool: sv2v")
+    assert report["status"]["grade"] == "error"
+    assert report["status"]["termination"] == "infrastructure_error"
+    assert report["status"]["infra_error"].startswith("missing tool: sv2v")
     assert "RESULT: ERROR — lite: missing tool: sv2v. Rebuild" in result.report_text
-    assert report["infra_error"] in result.report_text
+    assert report["status"]["infra_error"] in result.report_text
     failed = [r.getMessage() for r in caplog.records if "boundary run failed" in r.getMessage()]
     assert len(failed) == 1
     assert "missing tool: sv2v" in failed[0]
@@ -4395,11 +4411,11 @@ def test_1095_first_diagnostic_survives_long_stage_tail(synth_cli: SynthCli, too
         returncode=2,
     )
     assert result.exit_code == EXIT_ERROR
-    assert diagnostic in report["infra_error"]
+    assert diagnostic in report["status"]["infra_error"]
     assert diagnostic in result.report_text
     assert "context 39" in result.report_text
     assert "context 27" not in result.report_text
-    assert "PPA_PROFILE" not in report["failure_output"]
+    assert "PPA_PROFILE" not in report["status"]["diagnostic_excerpt"]
 
 
 @pytest.mark.parametrize("returncode", [0, 2])
@@ -4412,10 +4428,10 @@ def test_1095_public_parameter_mismatch_is_design(synth_cli: SynthCli, returncod
         synth_cli, files, plan={"defines": ("ENABLE_ZBB=1",)}, returncode=returncode
     )
     assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
-    assert report["implementation"]["status"]["grade"] == "fail"
+    assert report["status"]["termination"] == "design_failure"
+    assert report["status"]["grade"] == "fail"
     assert "effective top-level parameter mismatch" in result.report_text
-    assert not report["infra_error"]
+    assert not report["status"]["infra_error"]
 
 
 @pytest.mark.parametrize("kind", ["comparison", "fallback"])
@@ -4529,11 +4545,11 @@ def test_earlier_loop_physical_native_boundary(synth_cli: SynthCli, degraded, fi
     )
     clean = final == "Found and reported 0 problems.\n"
     available = final not in (None, "stale")
-    assert report["yosys_complete"] is available
-    assert report["timing_complete"] is available
-    assert report["ppa_complete"] is available
-    assert report["structural_checks_complete"] is clean
-    assert report["passed"] is clean
+    assert report["status"]["completion"]["yosys"] is available
+    assert report["status"]["completion"]["timing"] is available
+    assert report["status"]["completion"]["ppa"] is available
+    assert report["status"]["completion"]["structural_checks"] is clean
+    assert report["status"]["passed"] is clean
     assert result.exit_code == (
         EXIT_SUCCESS if clean else EXIT_FAILURE if available else EXIT_ERROR
     )
@@ -4542,9 +4558,9 @@ def test_earlier_loop_physical_native_boundary(synth_cli: SynthCli, degraded, fi
     ) is clean
     if clean:
         # The structure check judges the loop, so its removed warnings only inform.
-        assert report["implementation"]["status"]["grade"] == "pass"
+        assert report["status"]["grade"] == "pass"
         assert "RESULT: PASS" in result.report_text
-        assert report["implementation"]["conditions"]["has_critical"] is False
+        assert report["conditions"]["has_critical"] is False
         assert "CRITICAL" not in result.report_text
         for evidence in ("$add$rtl.sv:7$1", "\\feedback"):
             assert evidence in result.report_text
@@ -4571,20 +4587,20 @@ def test_captured_comb_loop_cases_reach_verdict(
     )
 
     assert result.exit_code == exit_code
-    assert report["structural_checks_complete"] is True
-    conditions = report["implementation"]["conditions"]
+    assert report["status"]["completion"]["structural_checks"] is True
+    conditions = report["conditions"]
     assert conditions["comb_loops"] == comb_loops
     assert conditions["has_critical"] is bool(comb_loops)
     if comb_loops:
-        assert report["passed"] is False
+        assert report["status"]["passed"] is False
         assert "CRITICAL -- comb_loop in gated (u_g)" in result.report_text
         assert conditions["unexpected_comb_loops"] == 1
-        assert report["implementation"]["status"]["failure_reasons"] == [
+        assert report["status"]["failure_reasons"] == [
             "1 unwaived structural finding: comb_loop in gated (u_g)"
         ]
     else:
-        assert report["passed"] is True
-        assert report["implementation"]["status"]["grade"] == "pass"
+        assert report["status"]["passed"] is True
+        assert report["status"]["grade"] == "pass"
         assert "completed structural checks find no combinational loops" in (result.report_text)
 
 
@@ -4612,17 +4628,17 @@ def test_captured_tristate_cases_reach_verdict(
     )
 
     assert result.exit_code == exit_code
-    assert report["structural_checks_complete"] is True
-    conditions = report["implementation"]["conditions"]
+    assert report["status"]["completion"]["structural_checks"] is True
+    conditions = report["conditions"]
     assert conditions["multi_driven"] == multi_driven
     assert "$_TBUF_" not in captured["stat_dut.txt"]
     assert "TBUF_X1" in captured["stat_dut.txt"]
     if multi_driven:
-        assert report["passed"] is False
+        assert report["status"]["passed"] is False
         assert "4 multi-driven" in result.report_text
     else:
-        assert report["passed"] is True
-        area_kge = report["implementation"]["metrics"]["area_kge"]
+        assert report["status"]["passed"] is True
+        area_kge = report["metrics"]["area_kge"]
         assert area_kge > 0
         if area_um2 is not None:
             assert area_kge == pytest.approx(yosys_parsing.area_to_kge(area_um2), rel=1e-3)
@@ -4728,7 +4744,7 @@ def test_area_by_module_note(synth_cli: SynthCli, stat, frontend, flatten, suffi
     )
 
     assert result.exit_code == EXIT_SUCCESS
-    assert report["passed"] is True
+    assert report["status"]["passed"] is True
     lines = result.report_text.splitlines()
     if suffix is None:
         assert not any("area by module" in line for line in lines)
@@ -4738,7 +4754,7 @@ def test_area_by_module_note(synth_cli: SynthCli, stat, frontend, flatten, suffi
     assert not lines[start + 1 + len(rows)].startswith("    ")
     if not suffix:
         listed = sum(float(re.search(r"\(([\d.]+) µm²\)", row)[1]) for row in rows)
-        assert listed == pytest.approx(report["implementation"]["metrics"]["area_um2"])
+        assert listed == pytest.approx(report["metrics"]["area_um2"])
     # The breakdown is text only: no definition name reaches the JSON report.
     assert "leaf" not in json.dumps(report) + json.dumps(result.detail)
 
@@ -4834,7 +4850,7 @@ def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
 
     text = second.report_text
     assert second.exit_code == EXIT_SUCCESS
-    assert report["passed"] is True
+    assert report["status"]["passed"] is True
     assert "RESULT: PASS" in text
     assert "WAIVED -- latch in icg_wrap: TODO: why icg_wrap holds this latch on purpose" in text
     assert (
@@ -4890,10 +4906,10 @@ def test_each_unwaived_or_unattributable_finding_fails(
 
     text = result.report_text
     assert result.exit_code == EXIT_FAILURE
-    assert report["passed"] is False
+    assert report["status"]["passed"] is False
     assert _critical_rows(text) == [f"  lite: CRITICAL -- {row}"]
     # The counts name the unwaived findings, not the clean final netlist.
-    conditions = report["implementation"]["conditions"]
+    conditions = report["conditions"]
     unwaived = {"latches": int(row.startswith("latch ")), "comb_loops": int("loop" in row)}
     assert {kind: conditions[f"unexpected_{kind}"] for kind in unwaived} == unwaived
     assert _pasted_entries(text).count("[[synth_waivers]]") == entries
@@ -4924,7 +4940,7 @@ def test_waived_wrapper_accepts_its_ring_of_instances(synth_cli: SynthCli) -> No
 
     text = second.report_text
     assert second.exit_code == EXIT_SUCCESS
-    assert report["passed"] is True
+    assert report["status"]["passed"] is True
     assert "WAIVED -- comb_loop in ring_ro (u_ring): TODO:" in text
     assert _critical_rows(text) == []
     assert "is unused" not in text
@@ -4952,12 +4968,12 @@ def test_multi_driven_fails_even_in_a_waived_module(synth_cli: SynthCli, case: s
 
     text = result.report_text
     assert result.exit_code == EXIT_FAILURE
-    assert report["passed"] is False
+    assert report["status"]["passed"] is False
     structure_runs = [argv for argv in synth_cli.commands if argv[-1] == "structure.ys"]
     assert structure_runs == [["yosys", "-s", "structure.ys"]]
     assert "[[synth_waivers]]" not in text
     if case == "check-failed":
-        assert report["structural_checks_complete"] is False
+        assert report["status"]["completion"]["structural_checks"] is False
         assert "structure check did not complete" in text
     elif case == "removed":
         assert "WAIVED -- latch in dead: on purpose" in text
@@ -5050,13 +5066,13 @@ def test_captured_missing_tristate_cell_fails_naming_ports(synth_cli: SynthCli, 
     )
 
     assert result.exit_code == EXIT_FAILURE
-    assert report["termination"] == "design_failure"
+    assert report["status"]["termination"] == "design_failure"
     named = "dut.pad, dut.y" if listing else "the design's tristate outputs"
-    for text in (report["failure_output"], result.report_text):
+    for text in (report["status"]["diagnostic_excerpt"], result.report_text):
         assert named in text
         assert "no tristate-buffer cell" in text
     for wording in ("multi-driven", "conflicting", "unknown"):
-        assert wording not in report["failure_output"]
+        assert wording not in report["status"]["diagnostic_excerpt"]
 
 
 @pytest.mark.parametrize("mode", ["logical", "physical"])
@@ -5081,7 +5097,7 @@ def test_earlier_loop_report_survives_representative_saturation(
     assert "$add$rtl.sv:7$1" in result.report_text
     assert "completed structural checks find no combinational loops" in result.report_text
     assert report["artifacts"]["log"] in result.report_text
-    groups = report["implementation"]["conditions"]["warning_summary"]["representatives"]
+    groups = report["conditions"]["warning_summary"]["representatives"]
     assert len(groups) == 8
     loop_group = groups[0]
     assert loop_group["category"] == "combinational_loop"
@@ -5090,7 +5106,7 @@ def test_earlier_loop_report_survives_representative_saturation(
     assert "\\feedback" in _report_log(synth_cli, report)
     if not huge:
         assert "\\feedback" in result.report_text
-    assert report["implementation"]["status"]["grade"] == "warn"
+    assert report["status"]["grade"] == "warn"
 
 
 # ===========================================================================
@@ -5424,9 +5440,11 @@ def test_synth_baseline_commit_export_topologies_and_delta(
     assert baseline_dir.resolve().is_relative_to(temp_root.resolve())
     assert not has_git
     assert wt_count == 1
-    report = json.loads((project / "reports/synth_lite.json").read_text(encoding="utf-8"))
-    assert report["delta_pct"] == pytest.approx(25.0, rel=0.05)
-    assert report["baseline_run_evidence"]["source_revision"] == revision
+    report = _implementation(project / "reports/synth_lite.json")
+    assert report["comparison"]["deltas"]["area_kge"]["delta_pct"] == pytest.approx(25.0, rel=0.05)
+    assert (
+        report["comparison"]["baseline"]["provenance"]["producer"]["source_revision"] == revision
+    )
     assert (work_root_for(project, "synth", "lite", variant="baseline") / "run.log").is_file()
     assert list(temp_root.iterdir()) == []
     assert not list((project / ".booley").glob(".baseline-wt-*"))
@@ -5521,9 +5539,9 @@ def test_synth_baseline_reuses_stored_measurement_run(
     )
     assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
     assert len(runs) == 2
-    fresh_report = json.loads((project / "fresh-reports/synth_lite.json").read_text("utf-8"))
+    fresh_report = _implementation(project / "fresh-reports/synth_lite.json")
     assert f"baseline: {revision[:7]} (fresh)" in fresh.report_text
-    assert fresh_report["baseline"]["reused"] is False
+    assert fresh_report["comparison"]["baseline_reused"] is False
 
     run_id = f"mrun-synth-{verdict}"
     write_stored_baseline_run(
@@ -5531,7 +5549,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
         revision,
         flow="synth",
         target="lite",
-        identity=fresh_report["baseline_target_identity"],
+        identity=fresh_report["comparison"]["baseline_target_identity"],
         payload=baseline_payload_from_report(fresh_report, flow="synth"),
         run_id=run_id,
         verdict=Verdict.UNMET if verdict == "unmet" else Verdict.MET,
@@ -5553,12 +5571,17 @@ def test_synth_baseline_reuses_stored_measurement_run(
     assert list(temp_root.iterdir()) == []
     assert f"baseline: {revision[:7]} (reused from Measurement Run {run_id})" in reused.report_text
 
-    reused_report = json.loads((project / "reused-reports/synth_lite.json").read_text("utf-8"))
-    assert reused_report["baseline"]["reused"] is True
-    assert reused_report["baseline"]["measurement_run_id"] == run_id
-    assert reused_report["baseline"]["area_kge"] == fresh_report["baseline"]["area_kge"]
-    assert reused_report["delta_pct"] == fresh_report["delta_pct"]
-    comp = reused_report["implementation"]["comparison"]
+    reused_report = _implementation(project / "reused-reports/synth_lite.json")
+    reused_baseline = reused_report["comparison"]["baseline"]["metrics"]
+    assert (
+        reused_baseline["area_kge"]
+        == fresh_report["comparison"]["baseline"]["metrics"]["area_kge"]
+    )
+    assert (
+        reused_report["comparison"]["deltas"]["area_kge"]["delta_pct"]
+        == fresh_report["comparison"]["deltas"]["area_kge"]["delta_pct"]
+    )
+    comp = reused_report["comparison"]
     assert comp["baseline_reused"] is True
     assert comp["baseline_measurement_run_id"] == run_id
 
@@ -5590,7 +5613,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
     )
     assert seed.exit_code == EXIT_SUCCESS, seed.report_text
-    seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    seed_report = _implementation(project / "seed/synth_lite.json")
     extra = seed_fallback_case(
         project,
         tmp_path,
@@ -5598,7 +5621,7 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
         commit=revision,
         flow="synth",
         target="lite",
-        identity=seed_report["baseline_target_identity"],
+        identity=seed_report["comparison"]["baseline_target_identity"],
         payload=baseline_payload_from_report(seed_report, flow="synth"),
         reason=reason,
     )
@@ -5607,9 +5630,9 @@ def test_synth_baseline_falls_back_to_fresh_worktree(
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
     assert len(runs) == 2
     assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
-    report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
-    assert report["baseline"]["reused"] is False
-    assert report["baseline"]["measurement_run_id"] is None
+    report = _implementation(project / "check/synth_lite.json")
+    assert report["comparison"]["baseline_reused"] is False
+    assert report["comparison"]["baseline_measurement_run_id"] is None
 
 
 def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
@@ -5625,7 +5648,7 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
     )
     assert seed.exit_code == EXIT_SUCCESS, seed.report_text
-    seed_report = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    seed_report = _implementation(project / "seed/synth_lite.json")
     payload = baseline_payload_from_report(seed_report, flow="synth")
     payload["metrics"]["synth_mode"] = "physical"
     payload["metrics"]["area_source"] = "openroad_post_optimization"
@@ -5635,7 +5658,7 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
         revision,
         flow="synth",
         target="lite",
-        identity=seed_report["baseline_target_identity"],
+        identity=seed_report["comparison"]["baseline_target_identity"],
         payload=payload,
         run_id="mrun-synth-physical",
     )
@@ -5657,10 +5680,10 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
     assert len(runs) == 2
     assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
-    report = json.loads((project / "check/synth_lite.json").read_text("utf-8"))
-    assert report["baseline"]["reused"] is False
-    assert report["baseline"]["synth_mode"] == "logical"
-    assert report["synth_mode"] == "logical"
+    report = _implementation(project / "check/synth_lite.json")
+    assert report["comparison"]["baseline_reused"] is False
+    assert report["comparison"]["baseline"]["metrics"]["synth_mode"] == "logical"
+    assert report["metrics"]["synth_mode"] == "logical"
     assert not any(cmd[0] == "openroad" for cmd in synth_cli.commands)
 
 
@@ -5715,17 +5738,17 @@ def test_stored_synth_baseline_matches_a_fresh_run(
     synth_cli.configure_for_real(monkeypatch, tmp_path / "pdk")
     synth_cli.tool_output = run
     synth_cli.run("--baseline", revision, "--no-cache", "--report-dir", str(project / "seed"))
-    seed = json.loads((project / "seed/synth_lite.json").read_text("utf-8"))
+    seed = _implementation(project / "seed/synth_lite.json")
     payload = reuse.baseline_payload_from_report(seed, flow="synth")
-    ident = seed["baseline_target_identity"]
+    ident = seed["comparison"]["baseline_target_identity"]
     reuse.write_stored_baseline_run(
         project, revision, flow="synth", target="lite", identity=ident, payload=payload, run_id="r"
     )
     runs.clear()
     synth_cli.run("--baseline", revision, "--report-dir", str(project / "rerun"))
-    rerun = json.loads((project / "rerun/synth_lite.json").read_text("utf-8"))
-    assert (rerun["baseline"]["reused"], len(runs)) == (True, 1)
-    fresh, reused = (r["implementation"]["comparison"]["baseline"] for r in (seed, rerun))
+    rerun = _implementation(project / "rerun/synth_lite.json")
+    assert (rerun["comparison"]["baseline_reused"], len(runs)) == (True, 1)
+    fresh, reused = (r["comparison"]["baseline"] for r in (seed, rerun))
     assert fresh["status"]["passed"] is passed
     assert {**reused, "provenance": None} == {**fresh, "provenance": None}
 
@@ -5779,11 +5802,9 @@ def test_synth_baseline_old_layout_config_and_cores_refusal(
         (project / ".booley/config/booley.toml").write_bytes(today_toml.encode("utf-8"))
         out = synth_cli.run("--baseline", rev, "--no-cache", "--report-dir", str(project / tag))
         assert out.exit_code == (EXIT_SUCCESS if expect_cand else EXIT_FAILURE), out.report_text
-        report = json.loads((project / tag / "synth_lite.json").read_text("utf-8"))
-        assert (
-            report["implementation"]["comparison"]["baseline"]["status"]["passed"] is expect_base
-        )
-        assert report["implementation"]["status"]["passed"] is expect_cand
+        report = _implementation(project / tag / "synth_lite.json")
+        assert report["comparison"]["baseline"]["status"]["passed"] is expect_base
+        assert report["status"]["passed"] is expect_cand
 
     synth_cli.commands.clear()
     refused = synth_cli.run("--baseline", old_cores)

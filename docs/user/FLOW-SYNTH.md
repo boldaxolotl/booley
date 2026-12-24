@@ -99,7 +99,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results as JSON: the numbers of the table, the structure counts and, with `--baseline`, the baseline's numbers. `synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
+| `targets/<target>.json` | The Target's results as JSON, all under `implementation`: the numbers of the table under `metrics`, the structure counts under `conditions` and, with `--baseline`, the baseline's numbers under `comparison`. `recipe.snapshot.synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
 | `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |

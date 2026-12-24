@@ -60,8 +60,11 @@ def install_stub_tool_versions(
 
 
 def baseline_payload_from_report(report: Mapping[str, Any], *, flow: str) -> dict[str, Any]:
-    """Extract a schema-1 ``implementation_baseline`` payload from a fresh baseline report."""
-    baseline = dict(report["implementation"]["comparison"]["baseline"])
+    """Extract a schema-1 ``implementation_baseline`` payload from a fresh baseline report.
+
+    *report* is the ``implementation`` object of a per-Target report file.
+    """
+    baseline = dict(report["comparison"]["baseline"])
     baseline.pop("artifacts", None)
     return {"schema_version": SCHEMA_VERSION, "flow": flow, **baseline}
 

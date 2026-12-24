@@ -246,10 +246,19 @@ def _fpga_flow(project: Path, *args: str, targets: str = "default") -> FpgaImplF
 
 
 def _run_fpga(project: Path, *args: str, targets: str = "default"):
-    """Run the Flow as the CLI does; return its outcome and ``fpga_default.json`` (or None)."""
+    """Run the Flow as the CLI does; return its outcome and ``fpga_default.json``'s ``implementation`` (or None)."""
     outcome = _fpga_flow(project, *args, targets=targets).execute_prepared().outcome
     report = project / "reports" / "fpga_default.json"
-    return outcome, json.loads(report.read_text(encoding="utf-8")) if report.exists() else None
+    if not report.exists():
+        return outcome, None
+    return outcome, json.loads(report.read_text(encoding="utf-8"))["implementation"]
+
+
+def _implementation(path: Path) -> dict:
+    """The ``implementation`` object a per-Target report file holds as its only key."""
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    assert list(saved) == ["implementation"]
+    return saved["implementation"]
 
 
 def _project_tcl(project: Path, target: str = "default") -> str:
@@ -276,8 +285,8 @@ def test_cache_hit_omits_unauthenticated_shared_flow_log(
 
     _, report = _run_fpga(tmp_path)
 
-    assert report["cached"] is True
-    assert report["metrics"]["log_path"] == ""
+    assert report["cache"]["cached"] is True
+    assert "log" not in report["artifacts"]
     assert len(vivado.calls()) == 1
 
 
@@ -290,11 +299,11 @@ def test_numbered_log_publication_failure_does_not_skip_cache_store(
     with patch("booley.flows.fpga.flow.artifacts.publish_bytes", side_effect=OSError("disk full")):
         first, report = _run_fpga(tmp_path)
     assert first.exit_code == EXIT_SUCCESS
-    assert report["metrics"]["log_path"] == ""
+    assert "log" not in report["artifacts"]
 
     _, report = _run_fpga(tmp_path)
 
-    assert report["cached"] is True
+    assert report["cache"]["cached"] is True
     assert len(vivado.calls()) == 1
 
 
@@ -378,8 +387,8 @@ def test_fpga_run_records_no_criterion(
 
     assert result.exit_code == exit_code
     if wns_ns < 0:
-        assert report["passed"] is False
-        assert report["implementation"]["status"]["grade"] == "fail"
+        assert report["status"]["passed"] is False
+        assert report["status"]["grade"] == "fail"
     if named_state:
         assert state_file.read_bytes() == before
     else:
@@ -430,19 +439,20 @@ def test_baseline_runs_the_candidate_target_at_the_baseline_revision(
     outcome = flow.execute_prepared().outcome
 
     assert outcome.exit_code == EXIT_SUCCESS
-    report = json.loads((tmp_path / "reports/fpga_default.json").read_text(encoding="utf-8"))
-    assert (report["baseline_target"], report["candidate_target"]) == ("default", "default")
-    assert report["baseline_metrics"]["lut_count"] == 1
-    assert (
-        report["baseline_metrics"]["log_path"]
-        == ".booley/build/edalize/fpga/default-baseline/run.log"
+    report = _implementation(tmp_path / "reports/fpga_default.json")
+    comparison = report["comparison"]
+    assert (comparison["baseline_target"], comparison["candidate_target"]) == (
+        "default",
+        "default",
     )
-    assert (tmp_path / report["baseline_metrics"]["log_path"]).is_file()
+    assert comparison["baseline"]["metrics"]["lut_count"] == 1
+    # The fresh baseline's log sits at the path docs/user/FLOW-FPGA.md names.
+    assert (tmp_path / ".booley/build/edalize/fpga/default-baseline/run.log").is_file()
     # Resolution saw the candidate Project, then the baseline export's copy.
     roots = [root.resolve() for selector, root, _ in resolution.seen if selector == "default"]
     assert roots[0] == tmp_path.resolve()
     assert any(root != tmp_path.resolve() for root in roots)
-    assert (tmp_path / report["metrics"]["artifacts"]["live_dirs"]["build"]).is_dir()
+    assert (tmp_path / report["artifacts"]["live_dirs"]["build"]).is_dir()
     assert list(tmp_path.glob(".baseline-wt-*")) == []
     # The baseline recipe is planned at that revision before either side runs.
     plan, _ = _run_fpga(tmp_path, "--baseline", "HEAD", "--dry-run")
@@ -558,7 +568,7 @@ def test_dry_and_real_preparation_have_same_semantic_fingerprint(
     dry, _ = _run_fpga(tmp_path, "--dry-run", "--ppa-profile", "max_frequency")
     _, report = _run_fpga(tmp_path, "--ppa-profile", "max_frequency")
 
-    assert dry.detail["work_units"][0]["recipe"] == report["recipe_snapshot"]
+    assert dry.detail["work_units"][0]["recipe"] == report["recipe"]["snapshot"]
 
 
 def test_run_rejects_non_fpga_axis_before_setup(tmp_path: Path, vivado: FakeVivado) -> None:
@@ -973,7 +983,7 @@ def test_synth_waivers_judge_each_fpga_finding(
     outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == (EXIT_SUCCESS if passed else EXIT_FAILURE), outcome.report_text
-    assert report["passed"] is passed
+    assert report["status"]["passed"] is passed
     for row in rows:
         assert row in outcome.report_text
     for forbidden in absent:
@@ -1024,13 +1034,13 @@ def test_judged_fpga_run_needs_its_trace_fresh_and_cached(
     _judge_with(tmp_path, *second_waivers)
     second, second_report = _run_fpga(tmp_path)
 
-    assert (first_report["passed"], second_report["passed"]) == verdicts
-    assert second_report["cached"] is second_cached
+    assert (first_report["status"]["passed"], second_report["status"]["passed"]) == verdicts
+    assert second_report["cache"]["cached"] is second_cached
     assert len(vivado.calls()) == calls
     if trace is None:
         for outcome, report in ((first, first_report), (second, second_report)):
             assert "Synth Waiver netlist trace did not complete" in outcome.report_text
-            reasons = report["implementation"]["status"]["failure_reasons"]
+            reasons = report["status"]["failure_reasons"]
             assert any("Synth Waiver netlist trace did not complete" in r for r in reasons)
     if trace and second_cached:
         assert "WAIVED -- latch in icg (u_icg): clock gate" in second.report_text
@@ -1076,9 +1086,9 @@ def test_judged_run_fails_on_the_drc_multi_driven_count_alone(
     outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
-    assert report["passed"] is False
+    assert report["status"]["passed"] is False
     assert "critical conditions: 2 multi-driven" in outcome.report_text
-    reasons = report["implementation"]["status"]["failure_reasons"]
+    reasons = report["status"]["failure_reasons"]
     assert reasons == ["critical structural conditions were detected: 2 multi-driven"]
 
 
@@ -1294,12 +1304,12 @@ def test_vivado_failure_text_names_project_paths(
     vivado.answer(returncode=1, stdout="\n".join(stdout))
     project, _ = _real_fusesoc_fpga_outcome(tmp_path, monkeypatch)
 
-    report = json.loads((project / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
+    report = _implementation(project / "reports" / "fpga_fpga.json")
     # The build-tree path starts before the 500-character diagnostic cap and ends after it.
-    assert report["infra_error"] == (
+    assert report["status"]["infra_error"] == (
         f"Vivado did not reach route_design: ERROR: [Common 17-55] {pad} [rtl/dut.sv:3]"
     )
-    tail = report["metrics"]["failure_output"].split("Log tail:\n", 1)[1].splitlines()
+    tail = report["status"]["diagnostic_excerpt"].split("Log tail:\n", 1)[1].splitlines()
     build = build.format(work_root=work_root_for(project, "fpga", "fpga").resolve().as_posix())
     assert tail == [
         "# read_verilog -sv {rtl/dut.sv}",
@@ -1455,25 +1465,28 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
     outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_ERROR
-    assert report["infra_error"] == (
+    assert report["status"]["infra_error"] == (
         "Vivado did not reach route_design: ERROR: no rule to make target. Stop."
     )
-    assert report["metrics"]["failure_output"] == (
+    assert report["status"]["diagnostic_excerpt"] == (
         "Log tail:\nmake: Entering directory\n| Slice LUTs | 10 |\nmake: Leaving directory "
         "stderr tail:\nERROR: no rule to make target. Stop."
     )
     # The report's persisted contract: directories, not a file inventory.
-    assert report["metrics"]["artifacts"] == {
+    assert report["artifacts"] == {
+        "report": "reports/fpga/1/targets/default.json",
         "log": "reports/fpga/1/artifacts/fpga_default/run.log",
         "live_dirs": {
             "build": ".booley/build/edalize/fpga/default",
             "impl": ".booley/build/edalize/fpga/default/top.runs/impl_1",
         },
     }
-    assert outcome.detail["artifacts"]["default"] == report["metrics"]["artifacts"]
-    assert (tmp_path / report["metrics"]["log_path"]).is_file()
-    assert report["implementation"]["status"]["grade"] == "error"
-    assert report["implementation"]["metrics"]["lut_count"] == 10
+    assert outcome.detail["artifacts"]["default"] == {
+        key: report["artifacts"][key] for key in ("log", "live_dirs")
+    }
+    assert (tmp_path / report["artifacts"]["log"]).is_file()
+    assert report["status"]["grade"] == "error"
+    assert report["metrics"]["lut_count"] == 10
     progress = _progress(tmp_path)
     assert (progress["complete"], progress["completed_targets"]) == (True, ["default"])
     assert "default: subprocess output:" in outcome.report_text
@@ -1544,7 +1557,7 @@ _MISSING_REPORT = "Vivado missing fresh nonempty required report: "
             {**_NO_ROUTE, "returncode": 0, "stderr": _SYNTH_SYNTAX},
             {},
             EXIT_FAILURE,
-            "",
+            None,
             False,
             id="stderr-syntax-is-design",
         ),
@@ -1552,7 +1565,7 @@ _MISSING_REPORT = "Vivado missing fresh nonempty required report: "
             {**_NO_ROUTE, "returncode": 1},
             {"dut.runs/synth_1/runme.log": (_SYNTH_SYNTAX + "\n", "fresh")},
             EXIT_FAILURE,
-            "",
+            None,
             False,
             id="synth-log-syntax-is-design",
         ),
@@ -1560,7 +1573,7 @@ _MISSING_REPORT = "Vivado missing fresh nonempty required report: "
             {"returncode": 0, "stdout": "/bin/sh: lsb_release: command not found"},
             {},
             EXIT_SUCCESS,
-            "",
+            None,
             True,
             id="routed-with-missing-program-noise",
         ),
@@ -1629,10 +1642,10 @@ def test_vivado_outcome_is_classified_from_its_evidence(
 
     assert (
         outcome.exit_code,
-        report["infra_error"],
-        report["implementation"]["status"]["completion"]["route"],
+        report["status"]["infra_error"],
+        report["status"]["completion"]["route"],
     ) == (exit_code, infra_error, route)
-    log = (tmp_path / report["metrics"]["log_path"]).read_text(encoding="utf-8")
+    log = (tmp_path / report["artifacts"]["log"]).read_text(encoding="utf-8")
     assert "stale" not in log
     if route and not seed and "broken_report" not in answer:
         assert "WNS(ns) : 0.1" in log  # the fresh routed report was collected
@@ -1659,9 +1672,9 @@ def test_max_frequency_profile_classifies_pre_route_failures_as_balanced_does(
     outcome, report = _run_fpga(tmp_path, "--ppa-profile", "max_frequency")
 
     assert outcome.exit_code == exit_code
-    assert report["implementation"]["status"]["completion"]["route"] is False
+    assert report["status"]["completion"]["route"] is False
     if exit_code == EXIT_FAILURE:
-        assert not report["infra_error"]
+        assert not report["status"]["infra_error"]
 
 
 _FPGA_MARKER = (
@@ -1708,8 +1721,8 @@ def test_2808_fpga_failure_text_follows_shared_rules(
     outcome, report = _run_fpga(tmp_path)
 
     assert outcome.exit_code == EXIT_ERROR
-    assert report["infra_error"].startswith(expected)
-    assert "BOOLEY_EDA_FAILURE" not in report["metrics"]["failure_output"]
+    assert report["status"]["infra_error"].startswith(expected)
+    assert "BOOLEY_EDA_FAILURE" not in report["status"]["diagnostic_excerpt"]
     assert "BOOLEY_EDA_FAILURE" not in outcome.report_text
 
 
@@ -1866,12 +1879,16 @@ def test_fpga_baseline_materializes_project_topologies(
 
     assert outcome.exit_code == EXIT_SUCCESS
     assert baselines and all(not path.exists() for path in baselines)
-    report = json.loads((root / "reports" / "fpga_fpga_core.json").read_text(encoding="utf-8"))
-    assert (report["baseline_target"], report["candidate_target"]) == ("fpga_core", "fpga_core")
-    assert report["baseline_target_identity"] == report["candidate_target_identity"]
-    assert report["candidate_target_identity"].endswith("#fpga_core")
+    report = _implementation(root / "reports" / "fpga_fpga_core.json")
+    comparison = report["comparison"]
+    assert (comparison["baseline_target"], comparison["candidate_target"]) == (
+        "fpga_core",
+        "fpga_core",
+    )
+    assert comparison["baseline_target_identity"] == comparison["candidate_target_identity"]
+    assert comparison["candidate_target_identity"].endswith("#fpga_core")
     # The candidate ran back in the Project, not in the baseline export.
-    assert (root / report["metrics"]["artifacts"]["live_dirs"]["build"]).is_dir()
+    assert (root / report["artifacts"]["live_dirs"]["build"]).is_dir()
 
 
 # ---------------------------------------------------------------------------
@@ -2097,12 +2114,9 @@ def test_baseline_summary_rows_notes_and_result(
         ("default", "ERROR: baseline broke"),
         ("tight", "route_design completed successfully"),
     ):
-        saved = json.loads(
-            (tmp_path / "reports" / f"fpga_{target}.json").read_text(encoding="utf-8")
-        )
-        assert "artifacts" not in saved["baseline_metrics"]
+        saved = _implementation(tmp_path / "reports" / f"fpga_{target}.json")
+        assert not saved["comparison"]["baseline"].get("artifacts")
         expected_log = f".booley/build/edalize/fpga/{target}-baseline/run.log"
-        assert saved["baseline_metrics"]["log_path"] == expected_log
         assert snippet in (tmp_path / expected_log).read_text(encoding="utf-8")
 
 
@@ -2228,7 +2242,7 @@ def test_fpga_workspace_lease_timeout_is_infra_error(tmp_path: Path, vivado: Fak
 
     assert outcome.exit_code == EXIT_ERROR
     assert report is not None
-    error = report["infra_error"]
+    error = report["status"]["infra_error"]
     assert "cannot lease" in error
     assert str(work_root) in error
 
@@ -2286,12 +2300,11 @@ def test_candidate_re_resolves_under_execution_lease_after_workspace_overwrite(
     assert "/.plan-" in candidate_calls[0][0].as_posix() and candidate_calls[0][1] is False
     assert candidate_calls[1] == (fusesoc_root, True)
     assert staged_rtl.read_bytes() == v2_rtl
-    report = json.loads((tmp_path / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
+    report = _implementation(tmp_path / "reports" / "fpga_fpga.json")
     expected_src = run_evidence.capture_flow_source_evidence(tmp_path, "fpga").source_sha256
-    assert report["run_evidence"]["source_sha256"] == expected_src
-    assert (
-        report["recipe_snapshot"]["constraints"][0]["sha256"] == hashlib.sha256(v2_xdc).hexdigest()
-    )
+    assert report["provenance"]["producer"]["source_sha256"] == expected_src
+    constraints = report["recipe"]["snapshot"]["constraints"]
+    assert constraints[0]["sha256"] == hashlib.sha256(v2_xdc).hexdigest()
 
 
 @pytest.mark.parametrize("topology", ["plain", "non-versioned"])
@@ -2333,10 +2346,10 @@ def test_fpga_baseline_commit_export_topologies_and_delta(
     assert not has_git
     assert wt_count == 1
     assert report is not None
-    assert report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
-        pytest.approx(25.0)
+    assert report["comparison"]["deltas"]["lut_count"]["delta_pct"] == (pytest.approx(25.0))
+    assert (
+        report["comparison"]["baseline"]["provenance"]["producer"]["source_revision"] == revision
     )
-    assert report["baseline_run_evidence"]["source_revision"] == revision
     assert (work_root_for(project, "fpga", "default", variant="baseline") / "run.log").is_file()
     assert resource_history.load_records(project / ".booley")
     assert list(temp_root.iterdir()) == []
@@ -2429,7 +2442,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     assert fresh_report is not None
     assert len(runs) == 2
     assert f"baseline: {revision[:7]} (fresh)" in fresh_outcome.report_text
-    assert fresh_report["baseline_reused"] is False
+    assert fresh_report["comparison"]["baseline_reused"] is False
 
     run_id = f"mrun-fpga-{verdict}"
     write_stored_baseline_run(
@@ -2437,7 +2450,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         revision,
         flow="fpga",
         target="default",
-        identity=fresh_report["baseline_target_identity"],
+        identity=fresh_report["comparison"]["baseline_target_identity"],
         payload=baseline_payload_from_report(fresh_report, flow="fpga"),
         run_id=run_id,
         verdict=Verdict.UNMET if verdict == "unmet" else Verdict.MET,
@@ -2464,15 +2477,13 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         f"baseline: {revision[:7]} (reused from Measurement Run {run_id})"
         in reused_outcome.report_text
     )
-    assert reused_report["baseline_reused"] is True
-    assert reused_report["baseline_measurement_run_id"] == run_id
+    assert reused_report["comparison"]["baseline_reused"] is True
+    assert reused_report["comparison"]["baseline_measurement_run_id"] == run_id
     assert (
-        reused_report["baseline_metrics"]["lut_count"]
-        == (fresh_report["baseline_metrics"]["lut_count"])
+        reused_report["comparison"]["baseline"]["metrics"]["lut_count"]
+        == (fresh_report["comparison"]["baseline"]["metrics"]["lut_count"])
     )
-    assert reused_report["implementation"]["comparison"]["deltas"]["lut_count"]["delta_pct"] == (
-        pytest.approx(25.0)
-    )
+    assert reused_report["comparison"]["deltas"]["lut_count"]["delta_pct"] == (pytest.approx(25.0))
 
 
 @pytest.mark.parametrize(
@@ -2505,7 +2516,7 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     assert seed_outcome.exit_code == EXIT_SUCCESS, seed_outcome.report_text
     assert seed_report is not None
     payload = baseline_payload_from_report(seed_report, flow="fpga")
-    identity = seed_report["baseline_target_identity"]
+    identity = seed_report["comparison"]["baseline_target_identity"]
     extra = seed_fallback_case(
         project,
         tmp_path,
@@ -2525,8 +2536,8 @@ def test_fpga_baseline_falls_back_to_fresh_worktree(
     assert len(runs) == 2
     assert any(p.resolve().is_relative_to(temp_root.resolve()) for p in runs)
     assert f"baseline: {revision[:7]} (fresh)" in outcome.report_text
-    assert report["baseline_reused"] is False
-    assert report["baseline_measurement_run_id"] is None
+    assert report["comparison"]["baseline_reused"] is False
+    assert report["comparison"]["baseline_measurement_run_id"] is None
 
 
 @pytest.mark.parametrize(
@@ -2567,7 +2578,7 @@ def test_stored_fpga_baseline_matches_a_fresh_run(
     )
     _, seed = _run_fpga(project, "--baseline", revision, "--no-cache")
     payload = reuse.baseline_payload_from_report(seed, flow="fpga")
-    ident = seed["baseline_target_identity"]
+    ident = seed["comparison"]["baseline_target_identity"]
     reuse.write_stored_baseline_run(
         project,
         revision,
@@ -2580,7 +2591,7 @@ def test_stored_fpga_baseline_matches_a_fresh_run(
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
     runs.clear()
     _, rerun = _run_fpga(project, "--baseline", revision)
-    assert (rerun["baseline_reused"], len(runs)) == (True, 1)
-    fresh, reused = (r["implementation"]["comparison"]["baseline"] for r in (seed, rerun))
+    assert (rerun["comparison"]["baseline_reused"], len(runs)) == (True, 1)
+    fresh, reused = (r["comparison"]["baseline"] for r in (seed, rerun))
     assert fresh["status"]["passed"] is passed
     assert {**reused, "provenance": None} == {**fresh, "provenance": None}

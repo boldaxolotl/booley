@@ -72,16 +72,6 @@ def _probe_class() -> Any:
                 MetricPolicy(("area",)),
             )
 
-        def _target_report_payload(
-            self,
-            target: str,
-            current: _ProbeMetrics,
-            baseline: _ProbeMetrics | None,
-            baseline_ref: str | None,
-            report_path: Path,
-        ) -> dict[str, Any]:
-            return {"passed": True, "artifacts": {}}
-
     return _Probe
 
 
@@ -110,9 +100,9 @@ def test_finished_target_is_published_and_checkpointed(
     stable = json.loads((tmp_path / "reports" / "fpga_new.json").read_text(encoding="utf-8"))
     numbered = list((tmp_path / "reports" / "fpga").glob("*/targets/new.json"))
     assert len(numbered) == 1
-    # The implementation verdict overrides the payload's own ``passed``.
-    assert stable["passed"] is False
-    assert json.loads(numbered[0].read_text(encoding="utf-8"))["passed"] is False
+    assert list(stable) == ["implementation"]
+    assert stable["implementation"]["status"]["passed"] is False
+    assert json.loads(numbered[0].read_text(encoding="utf-8")) == stable
     assert flow._implementation_reports["new"].canonical["status"]["grade"] == "fail"
     progress = json.loads(
         next((tmp_path / "reports" / "fpga").glob("*/progress.json")).read_text(encoding="utf-8")
@@ -224,8 +214,6 @@ def test_flow_hooks_must_be_overridden() -> None:
     flow = _Bare()
     with pytest.raises(NotImplementedError):
         flow._build_implementation_report(None, None, None)  # type: ignore[arg-type]
-    with pytest.raises(NotImplementedError):
-        flow._target_report_payload("t", None, None, None, Path("x"))  # type: ignore[arg-type]
 
 
 _FLOW_CLASSES = {"synth": AsicSynthesizeFlow, "fpga": FpgaImplFlow}

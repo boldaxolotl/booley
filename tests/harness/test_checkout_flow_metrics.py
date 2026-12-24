@@ -439,11 +439,9 @@ def _write_synth_checkout_reports(outer: Path, metrics: Any, *, exit_code: int =
         flow="synth", target="asic", eda_tool="yosys", invocation_run_id=RUN_ID
     )
     report = build_synth_implementation_report(ctx, metrics, None, fatal_timing=False)
-    ImplementationPublisher(outer, report_dir, invocation).publish_report(
-        report, {"passed": report.passed}
-    )
+    ImplementationPublisher(outer, report_dir, invocation).publish_report(report)
     agg = build_implementation_aggregate({"asic": report})
-    detail = {**agg.detail, "asic": {**metrics.qor_detail(), **metrics.status_detail()}}
+    detail = {"implementation": agg.detail}
     document = {"run_id": RUN_ID, "exit_code": exit_code, "detail": detail, "report_text": ""}
     (invocation / "report.json").write_bytes(json.dumps(document).encode())
 

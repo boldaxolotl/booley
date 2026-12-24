@@ -223,7 +223,10 @@ class FakeVivado:
 
 
 def run_fpga(project: Path, *args: str) -> tuple[EndpointOutcome, dict]:
-    """Run the FPGA Flow on the ``fpga`` Target as the CLI does; return its outcome and report."""
+    """Run the FPGA Flow on the ``fpga`` Target as the CLI does; return its outcome and report.
+
+    The report is the ``implementation`` object of ``fpga_fpga.json`` (``{}`` when none was written).
+    """
     reports = project / "reports"
     flow = FpgaImplFlow()
     flow.parse_args(
@@ -231,4 +234,6 @@ def run_fpga(project: Path, *args: str) -> tuple[EndpointOutcome, dict]:
     )
     outcome = flow.execute_prepared().outcome
     report = reports / "fpga_fpga.json"
-    return outcome, json.loads(report.read_text(encoding="utf-8")) if report.exists() else {}
+    if not report.exists():
+        return outcome, {}
+    return outcome, json.loads(report.read_text(encoding="utf-8"))["implementation"]

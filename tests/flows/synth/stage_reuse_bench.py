@@ -67,9 +67,8 @@ _VOLATILE_REPORT_KEYS = {
     "timestamp",
     "elapsed_s",
     "peak_rss_mb",
-    "openroad_reuse",
-    "yosys_reuse",
-    "run_evidence",
+    "invocation_run_id",
+    "cache",
     "artifacts",
     "provenance",
 }
@@ -260,15 +259,20 @@ class Bench:
         # host's thread share, which the thread-share test below must control.
         with patch.object(flow, "_execute_boundary", side_effect=self.boundary):
             outcome = flow._run()
-        report = json.loads((self.root / "reports" / f"synth_{target}.json").read_text())
-        return outcome, report
+        saved = json.loads((self.root / "reports" / f"synth_{target}.json").read_text())
+        return outcome, saved["implementation"]
+
+    @staticmethod
+    def cache(report: dict) -> dict:
+        """The ``cache`` entries of a run's ``implementation`` object; ``null`` means no reuse."""
+        return report["cache"] or {}
 
     def run_fresh(self, *argv: str) -> tuple[object, dict]:
         """Run and assert OpenROAD ran and nothing was reused."""
         before = self.openroad_calls
         outcome, report = self.run(*argv)
         assert self.openroad_calls == before + 1
-        assert "openroad_reuse" not in report
+        assert "openroad_reuse" not in self.cache(report)
         return outcome, report
 
     def run_yosys_fresh(self, *argv: str, **kwargs: str) -> tuple[object, dict]:
@@ -276,7 +280,7 @@ class Bench:
         yosys, structure = self.yosys_calls, self.structure_calls
         outcome, report = self.run(*argv, **kwargs)
         assert (self.yosys_calls, self.structure_calls) == (yosys + 1, structure + 1)
-        assert "yosys_reuse" not in report
+        assert "yosys_reuse" not in self.cache(report)
         return outcome, report
 
     def run_yosys_hit(self, *argv: str, **kwargs: str) -> tuple[object, dict]:
@@ -284,7 +288,7 @@ class Bench:
         yosys, structure = self.yosys_calls, self.structure_calls
         outcome, report = self.run(*argv, **kwargs)
         assert (self.yosys_calls, self.structure_calls) == (yosys, structure)
-        assert "yosys_reuse" in report
+        assert "yosys_reuse" in self.cache(report)
         return outcome, report
 
     def run_hit(self) -> tuple[object, dict]:
@@ -292,7 +296,7 @@ class Bench:
         before = self.openroad_calls
         outcome, report = self.run()
         assert self.openroad_calls == before
-        assert "openroad_reuse" in report
+        assert "openroad_reuse" in self.cache(report)
         return outcome, report
 
 
