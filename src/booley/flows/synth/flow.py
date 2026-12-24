@@ -128,12 +128,7 @@ from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import DEFAULT_TIMING_REPORT_PATHS, PerClockRow, UnconstrainedTiming
 from booley.flows.synth.warnings import WarningSummary
-from booley.flows.terminal_progress import (
-    ProgressText,
-    announce_unit,
-    observe_logs,
-    observe_source_names,
-)
+from booley.flows.terminal_progress import ProgressText, observe_logs, observe_source_names
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import target_setup
 from booley.presentation.terminal_table import render_table
@@ -1630,8 +1625,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             logger.warning("Synth %s: invalid Flow config or inputs: %s", target, exc)
             return _infra_metrics(str(exc)), str(exc)
 
-        role = getattr(self, "_execution_role", "candidate")
-        announce_unit(f"{role}: configure", target=target)
+        self._announce_step("configure", target)
         timeout_s = self._timeout_ms() / 1000.0
 
         # Configure half: render the yosys/STA scripts into the build dir. The
@@ -1713,14 +1707,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> _SynthRun | None:
         """Check and run one stage; the finished run when nothing may follow it."""
         tool = command.tool
-        label = f"{getattr(self, '_execution_role', 'candidate')}: {tool}"
-        announce_unit(label, target=target)
+        self._announce_step(tool, target)
         failure = missing_stage_input(plan.spec, command)
         if failure is None and tool == "yosys" and plan.spec.frontend == "slang":
             if self._probe_read_slang(target, plan, progress).returncode == -1:
                 return progress.finish(tool)  # refused or timed out: nothing may start
             failure = read_slang_failure(plan.build_dir)
-            announce_unit(label, target=target)
+            self._announce_step(tool, target)
         if failure is not None:
             return progress.finish(tool, failure)
         if tool == "openroad":
@@ -1743,8 +1736,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         self, target: str, plan: SynthPlan, progress: _StageProgress
     ) -> SubprocessResult:
         """Ask Yosys for ``read_slang``; recorded on its own, outside the judged stages."""
-        role = getattr(self, "_execution_role", "candidate")
-        announce_unit(f"{role}: read_slang check", target=target)
+        self._announce_step("read_slang check", target)
         child = ChildIo(plan.build_dir, plan.build_dir / READ_SLANG_LOG)
         with unjudged_commands():
             result = self._execute_boundary(
@@ -1762,8 +1754,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
         All its time is given back to the stage budget: later stages keep their timeouts.
         """
-        role = getattr(self, "_execution_role", "candidate")
-        announce_unit(f"{role}: structure check", target=target)
+        self._announce_step("structure check", target)
         env = {"TMPDIR": progress.yosys_tmp.as_posix()}
         child = ChildIo(plan.build_dir, plan.build_dir / STRUCTURE_LOG, env)
         start = time.monotonic()
@@ -1838,7 +1829,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         slot = self._yosys_slot(target)
         entry = slot.lookup(key) if key is not None and not self.args.no_cache else None
         if entry is not None:
-            announce_unit("candidate: Yosys reused", target=target)
+            self._announce_step("Yosys reused", target)
             if self._restore_yosys(plan, slot, entry, progress):
                 progress.yosys = _Reuse(producer=entry.producer)
                 return True
@@ -1928,7 +1919,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             slot = self._openroad_slot(target)
             entry = slot.lookup(key) if key is not None and not self.args.no_cache else None
             if entry is not None:
-                announce_unit("candidate: OpenROAD reused", target=target)
+                self._announce_step("OpenROAD reused", target)
                 if slot.restore(entry, plan.build_dir):
                     self._end_phases(target, "openroad")
                     failure = missing_stage_output(plan.spec, plan.build_dir, "openroad")

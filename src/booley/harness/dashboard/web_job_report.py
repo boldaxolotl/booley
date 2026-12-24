@@ -17,7 +17,9 @@ from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
 from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
+from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.harness.dashboard.web_snapshot import job_label
+from booley.presentation.report_blocks import Section
 from booley.presentation.report_results import present_job_report
 from booley.runtime import job_records
 
@@ -44,6 +46,7 @@ _ENVELOPE_KEYS = frozenset(
         "usage",
         "detail",
         "report_text",
+        "report_blocks",
     }
 )
 _TONE = {
@@ -333,9 +336,13 @@ def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None)
     )
 
 
-def _body_sections(endpoint: str, report: Mapping[str, Any], *, mode: str = "") -> str:
+def _body_sections(
+    endpoint: str, report: Mapping[str, Any], *, mode: str = "", blocks: Sequence[Section] = ()
+) -> str:
     budget, sections = [_MAX_NODES], []
-    if detail := as_dict(report.get("detail")):
+    if blocks:
+        sections.append(render_sections(blocks))
+    elif detail := as_dict(report.get("detail")):
         if flow_html := render_flow_sections(endpoint, detail) or render_specialist_sections(
             endpoint, detail, mode=mode
         ):
@@ -393,6 +400,7 @@ def _valid_body(
     duration_s: float | None,
     raw_report_url: str,
     root_view: RootReportView | None = None,
+    blocks: Sequence[Section] = (),
 ) -> str:
     pill_cls, banner_cls = _TONE.get(semantic, _TONE["unknown"])
     reason = _failure_reason(report, semantic) if root_view is None else None
@@ -430,7 +438,9 @@ def _valid_body(
     content = (
         root_view.body_html
         if root_view is not None
-        else _body_sections(job.record.endpoint, report, mode=_resolved_mode(job, report))
+        else _body_sections(
+            job.record.endpoint, report, mode=_resolved_mode(job, report), blocks=blocks
+        )
     )
     return banner + overview + content + raw_section
 
@@ -451,16 +461,16 @@ def _topbar_meta(
 
 def _report_summary_fields(
     job: JobView, report: Mapping[str, Any] | None, root_view: RootReportView | None
-) -> tuple[str, str, str]:
+) -> tuple[str, str, str, tuple[Section, ...]]:
     if root_view is not None:
-        return root_view.pill_label, root_view.tone, ""
+        return root_view.pill_label, root_view.tone, "", ()
     pres = present_job_report(
         report or {},
         endpoint=job.record.endpoint,
         exit_code=job.record.exit_code,
         argv=job.record.argv,
     )
-    return pres.flow_word.value, pres.flow_word.semantic, pres.flow_result.value
+    return pres.flow_word.value, pres.flow_word.semantic, pres.flow_result.value, pres.sections
 
 
 def _unreadable_body(parse_error: str | None, decoded: str, raw_report_url: str) -> str:
@@ -486,7 +496,7 @@ def render_report_page(
         if report is not None
         else None
     )
-    word, semantic, headline = _report_summary_fields(job, report, root_view)
+    word, semantic, headline, blocks = _report_summary_fields(job, report, root_view)
     pill_cls = _TONE.get(semantic, _TONE["unknown"])[0]
     handle = job_label(job.handle, job.record.endpoint)
     duration_s = job_elapsed_seconds(job, wall_clock() if now is None else now)
@@ -506,6 +516,7 @@ def render_report_page(
             duration_s,
             raw_report_url,
             root_view=root_view,
+            blocks=blocks,
         )
     )
     return web_templates.render_template(

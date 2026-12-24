@@ -108,12 +108,16 @@ def test_mirrored_text_shrinks_the_checkpoint_before_the_artifacts():
 
 def test_mirrored_text_keeps_a_report_that_fits():
     encoder = ReportEncoder()
-    payload = encoder.structured_report(_mirror_report())
+    report = _mirror_report(report_blocks={"headline": "Lint: 0 warnings", "sections": []})
+    payload = encoder.structured_report(report)
     assert payload is not None
 
     mirrored = encoder.mirror_text(["card"], payload)
 
     assert mirrored == {"text": ["card"], **payload}
+    # The structured result leaves out the blocks, which only the Dashboard and notice read.
+    assert payload["reports"] == [_mirror_report()]
+    assert "report_blocks" in report
 
 
 @pytest.mark.parametrize("offset", [-1, 0, 1])

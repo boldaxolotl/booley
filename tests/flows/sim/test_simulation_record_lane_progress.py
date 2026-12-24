@@ -321,19 +321,8 @@ def test_tty_lanes_are_summarised_once_after_an_intermediate_drain(
 
     text = screen.getvalue()
     assert "[booley-progress]" not in text
-    lines = settled_lines(text)  # the permanent output, live-panel clears applied
-    results: dict[str, list[str]] = {}
-    current = ""
-    for line in lines:
-        if line.startswith("    "):
-            results[current].append(line.strip())
-        else:
-            status, label, elapsed = line.split("   ")
-            assert (status, elapsed) == ("done", "0s"), line
-            assert label not in results, f"{label} summarised twice"
-            current = label
-            results[label] = []
-    assert results == {labels["alpha"]: ["alpha out"], labels["beta"]: ["beta one", "beta two"]}
+    assert sorted(settled_lines(text)) == sorted(f"done   {lane}   0s" for lane in labels.values())
+    assert all(len(_segments_with(sink, t)) == 1 for t in ("alpha out", "beta one", "beta two"))
 
 
 def test_silent_heartbeat_reports_the_output_lines_it_has_not_shown_yet(tmp_path: Path) -> None:

@@ -50,6 +50,7 @@ from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import repository
 from tests.subprocess_budget import run_bounded_child
@@ -254,6 +255,13 @@ def _run_fpga(project: Path, *args: str, targets: str = "default"):
     return outcome, json.loads(report.read_text(encoding="utf-8"))["implementation"]
 
 
+def _run_fpga_steps(project: Path, *args: str):
+    """``_run_fpga`` under a redirected observer; also return the steps it showed."""
+    sink = observer(project, flow="fpga")
+    with sink.installed():
+        return *_run_fpga(project, *args), shown_steps(sink)
+
+
 def _implementation(path: Path) -> dict:
     """The ``implementation`` object a per-Target report file holds as its only key."""
     saved = json.loads(path.read_text(encoding="utf-8"))
@@ -279,12 +287,14 @@ def test_cache_hit_omits_unauthenticated_shared_flow_log(
 ) -> None:
     resolution.edit = _exported
     _write_project_config(tmp_path)
-    _run_fpga(tmp_path)
+    _, _, steps = _run_fpga_steps(tmp_path)
+    assert steps == ["configure", "Vivado running"]
     work_root = work_root_for(tmp_path, "fpga", "default")
     (work_root / "run.log").write_text("stale unrelated output", encoding="utf-8")
 
-    _, report = _run_fpga(tmp_path)
+    _, report, steps = _run_fpga_steps(tmp_path)
 
+    assert steps == ["configure", "verified build reuse"]
     assert report["cache"]["cached"] is True
     assert "log" not in report["artifacts"]
     assert len(vivado.calls()) == 1
@@ -2419,6 +2429,7 @@ def _setup_fpga_reuse_project(
     return temp_root, project, revision, runs
 
 
+@_EDALIZE_LEAKS_HANDLE
 @pytest.mark.parametrize("verdict", ["met", "unmet", "met-in-git-hook"])
 def test_fpga_baseline_reuses_stored_measurement_run(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, verdict: str
@@ -2434,10 +2445,19 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
     )
+    edit = resolution.edit
+    resolution.edit = lambda resolved: _exported(edit(resolved))  # the last run hits the cache
     if verdict == "met-in-git-hook":  # Git runs a hook with its own repository selected
         monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
     (project / "f.txt").write_text("dirty\n", encoding="utf-8")
-    fresh_outcome, fresh_report = _run_fpga(project, "--baseline", revision, "--no-cache")
+    fresh_outcome, fresh_report, steps = _run_fpga_steps(
+        project, "--baseline", revision, "--no-cache"
+    )
+    assert steps == [
+        f"{role}: {step}"
+        for role in ("baseline", "candidate")
+        for step in ("configure", "Vivado running")
+    ]
     assert fresh_outcome.exit_code == EXIT_SUCCESS, fresh_outcome.report_text
     assert fresh_report is not None
     assert len(runs) == 2
@@ -2467,7 +2487,12 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     )
     assert list(temp_root.iterdir()) == []
 
-    reused_outcome, reused_report = _run_fpga(project, "--baseline", revision)
+    reused_outcome, reused_report, steps = _run_fpga_steps(project, "--baseline", revision)
+    assert steps == [
+        f"baseline: reused from Measurement Run {run_id}",
+        "candidate: configure",
+        "candidate: Vivado running",
+    ]
     assert reused_outcome.exit_code == EXIT_SUCCESS, reused_outcome.report_text
     assert reused_report is not None
     assert len(runs) == 1
@@ -2484,6 +2509,9 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         == (fresh_report["comparison"]["baseline"]["metrics"]["lut_count"])
     )
     assert reused_report["comparison"]["deltas"]["lut_count"]["delta_pct"] == (pytest.approx(25.0))
+
+    _, _, steps = _run_fpga_steps(project, "--baseline", revision)
+    assert steps[1:] == ["candidate: configure", "candidate: verified build reuse"]
 
 
 @pytest.mark.parametrize(

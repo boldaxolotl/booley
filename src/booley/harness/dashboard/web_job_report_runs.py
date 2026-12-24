@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import html
-import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -16,9 +15,10 @@ from booley.evidence.review_vocabulary import (
     STATUS_FIXED,
     STATUS_WAIVED,
 )
+from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.measurement.mcp_job import MEASURE_ENDPOINT, REVIEW_ENDPOINT
 from booley.measurement.report import report_sections as measurement_report_sections
-from booley.presentation.report_blocks import Block, Code, Rows, Section, Text, Tone
+from booley.presentation.report_blocks import Block, Code, Section, Text, Tone
 from booley.review.review_report import coverage_lines, since_discovery_lines
 from booley.review.review_report import report_sections as review_report_sections
 from booley.review.review_run import (
@@ -32,8 +32,7 @@ from booley.review.review_run import (
 )
 from booley.specialists.reviewer import at_or_above
 
-_MAX_ROWS, _MAX_CODE, _MAX_COMMITS, _SHORT = 200, 16 * 1024, 20, 12
-_CODE_SPAN = re.compile(r"(`[^`\n]+`)")
+_MAX_COMMITS, _SHORT = 20, 12
 _PARSE_ERRORS = (KeyError, TypeError, ValueError, AttributeError, IndexError, OverflowError)
 _COUNT_KEYS = (
     "met",
@@ -60,9 +59,6 @@ _REV_TONES: dict[Tone, tuple[str, str]] = {
     "fail": ("NOT REVIEWED", "fail"),
     None: ("REVIEW", "unknown"),
 }
-_ROW_TONE = {"fail": ' class="row-fail"', "warn": ' class="row-warn"'}
-_LI_TONE = {**_ROW_TONE, "met": ' class="row-pass"'}
-_PILL_TONE = {"met": "pill-success", "fail": "pill-destructive", "warn": "pill-warning"}
 _WAIVER_MAP: dict[bool | None, tuple[str, Tone]] = {
     True: ("accepted", "warn"),
     False: ("refused", "fail"),
@@ -97,71 +93,6 @@ def _strict_int(value: object) -> bool:
     return True
 
 
-def _inline(text: str) -> str:
-    if not isinstance(text, str):
-        raise TypeError(f"expected str, got {type(text).__name__}")
-    flat = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
-    return "".join(
-        f'<code class="mono">{_esc(p[1:-1])}</code>' if i % 2 else _esc(p)
-        for i, p in enumerate(_CODE_SPAN.split(flat))
-    )
-
-
-def _render_rows(block: Rows) -> str:
-    head = "".join(f"<th>{_esc(h)}</th>" for h in block.headers)
-    toned = any(t is not None for t in block.tones)
-    rows: list[str] = []
-    for row, tone in zip(block.rows[:_MAX_ROWS], block.tones[:_MAX_ROWS], strict=True):
-        last = len(row) - 1
-        cells = "".join(
-            f'<td><span class="pill {_PILL_TONE.get(tone or "", "pill-neutral")}">{_esc(c)}</span></td>'
-            if toned and i == last
-            else f"<td>{_inline(c)}</td>"
-            for i, c in enumerate(row)
-        )
-        rows.append(f"<tr{_ROW_TONE.get(tone or '', '')}>{cells}</tr>")
-    trunc = (
-        f'<p class="muted trunc-note">Showing {_MAX_ROWS} of {len(block.rows)} rows.</p>'
-        if len(block.rows) > _MAX_ROWS
-        else ""
-    )
-    return f'<div class="table-wrap"><table class="report-table"><thead><tr>{head}</tr></thead><tbody>{"".join(rows)}</tbody></table></div>{trunc}'
-
-
-def _render_blocks(blocks: Sequence[Block]) -> str:
-    chunks: list[str] = []
-    items: list[str] = []
-    for b in blocks:
-        if isinstance(b, Text):
-            items.append(f"<li{_LI_TONE.get(b.tone or '', '')}>{_inline(b.text)}</li>")
-            continue
-        if items:
-            chunks.append(f'<ul class="report-list">{"".join(items)}</ul>')
-            items.clear()
-        if isinstance(b, Rows):
-            chunks.append(_render_rows(b))
-        else:
-            if not isinstance(b.text, str):
-                raise TypeError(f"expected str, got {type(b.text).__name__}")
-            note = (
-                '<p class="muted trunc-note">Output truncated to 16 KiB; inspect Raw JSON for full text.</p>'
-                if len(b.text) > _MAX_CODE
-                else ""
-            )
-            chunks.append(f'{note}<pre class="report-pre mono">{_esc(b.text[:_MAX_CODE])}</pre>')
-    if items:
-        chunks.append(f'<ul class="report-list">{"".join(items)}</ul>')
-    return "".join(chunks)
-
-
-def _render_sections(sections: Sequence[Section]) -> str:
-    return "".join(
-        f'<section class="card"><h2>{_esc(t)}</h2>{_render_blocks(b)}</section>'
-        for t, b in sections
-        if b
-    )
-
-
 def _measure_shape_ok(report: Mapping[str, Any]) -> bool:
     view = as_dict(report.get("view"))
     counts = as_dict(view.get("counts")) if view else None
@@ -190,7 +121,7 @@ def _render_measure(report: Mapping[str, Any]) -> RootReportView | None:
         return None
     try:
         built = measurement_report_sections(report)
-        body_html = _render_sections(built.sections)
+        body_html = render_sections(built.sections)
     except _PARSE_ERRORS:
         return None
     pill, tone = _MEAS_TONES.get(built.state.tone, ("MEASUREMENT", "unknown"))
@@ -284,7 +215,7 @@ def _render_review_discovery(report: Mapping[str, Any], *, stored: bool) -> Root
         else:
             pill, tone = _REV_TONES.get(built.state.tone, ("REVIEW", "unknown"))
             state_text = built.state.text
-        body_html = _render_sections(sections)
+        body_html = render_sections(sections)
     except _PARSE_ERRORS:
         return None
     return RootReportView(pill, tone, state_text, "", body_html)
@@ -589,7 +520,7 @@ def _render_review_verify(report: Mapping[str, Any], *, stored: bool) -> RootRep
         ("Reviews not needed", buckets.not_needed),
     ]
     return RootReportView(
-        pill, tone, state_text, "", _render_sections([s for s in sections if s[1]])
+        pill, tone, state_text, "", render_sections([s for s in sections if s[1]])
     )
 
 

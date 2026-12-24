@@ -120,6 +120,12 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             lambda handle: (self._target_work_root(handle.selector),)
         )
 
+    def _announce_step(self, step: str, target: str) -> None:
+        """Announce *step*, naming its execution role only when a baseline is compared."""
+        if cast(_BaselineRequest, self.args).baseline:
+            step = f"{getattr(self, '_execution_role', 'candidate')}: {step}"
+        announce_unit(step, target=target)
+
     def _report_workspace_wait(self, target: str) -> None:
         """Surface same-Target serialization in logs, stderr, and live progress."""
         line = f"waiting for {self.name} target workspace [{target}]"
