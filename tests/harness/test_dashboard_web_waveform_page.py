@@ -2611,7 +2611,7 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
     steps: list[Any] = [
         {"hover": {"x": 203, "y": 60}},  # 1: the line
         {"hover": {"x": 197, "y": 45}},  # 2: the triangle
-        {"hover": {"x": 100, "y": 60}},  # 3
+        {"hover": {"x": 100, "y": 60}},  # 3: away
         {"drag": {"fromX": 200, "fromY": 10, "toX": 240}},  # 4: M's flag, above the Cursor
         pointer("down", 202, 45),  # 5
         pointer("move", 240, 45),  # 6
@@ -2655,17 +2655,14 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
     assert cursors[6:9] == ["60 ns", "70 ns", "70 ns"] and _marker_times(v[7]) == ["M -10 ns"]
     assert [v[i]["fetchCount"] - v[0]["fetchCount"] for i in (7, 8)] == [0, 1]
     assert _link_posts(out)[0][1]["cursor"] == "70"
-    # The placed tick's value never shows at another time, and an undone drag brings it back.
     assert [v[i]["values"][0]["text"] for i in (7, 8, 11, 12)] == ["—", "0", "1", "0"]
     assert v[11]["grab"] is True and v[12]["grab"] is False  # the Cursor left the pointer
     assert cursors[11:15] == ["80 ns", "70 ns", "70 ns", "70 ns"]
     assert v[14]["fetchCount"] == v[9]["fetchCount"]
     assert cursors[15] == "100 ns"  # stays inside the visible window
     assert [q["tick"] for q in _requests(out, point)] == [["70"], ["100"]]
-    # A window that lands mid-drag keeps the Cursor under the pointer.
     assert (cursors[19], cursors[20], cursors[22]) == ("50 ns", "100 ns", "100 ns")
     assert v[24]["grab"] is False
-    # Shift on the Cursor zooms; away from it a plain drag pans and a ruler drag zooms.
     assert _window_ticks(out) == ["0:100", "0:200", "100:150", "125:175", "138:163"]
 
 
