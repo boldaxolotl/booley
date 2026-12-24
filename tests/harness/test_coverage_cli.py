@@ -11,10 +11,10 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import coverage_point_query_contract as cpq
-from booley.flows.sim import coverage_record
 from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.coverage_metrics import SCORED_METRICS
 from booley.flows.sim.coverage_provenance import coverage_digest
-from booley.flows.sim.coverage_record import DurableTargetIdentity, encode_coverage_point_id
+from booley.flows.sim.coverage_record import encode_coverage_point_id
 from booley.flows.sim.coverage_sqlite import publish_coverage_record
 from booley.flows.sim.coverage_waiver_entries import (
     parse_waiver_entries,
@@ -130,9 +130,7 @@ def persist_record(
         document["collection"]["status"] = status
         document["normalization"]["status"] = "partial"
         document["rollups"] = []
-    coverage_record = decode_document(
-        document, DurableTargetIdentity(document["target"]["identity"])
-    )
+    coverage_record = decode_document(document)
     target_dir = root / "reports/sim/12/targets/sim_counter"
     path = publish_coverage_record(target_dir, coverage_record).coverage_record
     (target_dir / "simulation.json").write_text(
@@ -276,7 +274,7 @@ def test_metric_outside_the_scored_set_is_a_usage_error(
 
     assert (code, out) == (2, "")
     assert _METRIC_CHOICES in err
-    assert "{" + ",".join(coverage_record.SCORED_METRICS) + "}" in err
+    assert "{" + ",".join(SCORED_METRICS) + "}" in err
 
 
 def _nested_attempt_manifest(path: Path) -> Path:
@@ -319,10 +317,9 @@ def test_unreadable_record_exits_2_naming_the_file(tmp_path, monkeypatch, capsys
             argument = _nested_attempt_manifest(path)
         elif defect == "point-store-missing":
             store.unlink()
-        else:  # one flipped byte in the point store
-            raw = bytearray(store.read_bytes())
-            raw[len(raw) // 2] ^= 0xFF
-            store.write_bytes(bytes(raw))
+        else:  # every page after the first overwritten; the size still matches the manifest
+            raw = store.read_bytes()
+            store.write_bytes(raw[:4096] + b"\xff" * (len(raw) - 4096))
 
         code, out, err = _run(monkeypatch, capsys, str(argument))
 
@@ -331,6 +328,9 @@ def test_unreadable_record_exits_2_naming_the_file(tmp_path, monkeypatch, capsys
         assert err.startswith(f"ERROR: cannot read Coverage Record {argument}: "), defect
         assert _HINT in err.splitlines()[-1], defect
         assert "Traceback" not in err, defect
+        if defect == "point-store-corrupt":
+            assert str(store) in err
+            assert "not a database" not in err
 
 
 @pytest.mark.parametrize("status", ["collector_error", "incomplete", "incompatible"])
@@ -643,7 +643,7 @@ def test_uncovered_pagination_guard_rejects_stalled_or_runaway_query(tmp_path: P
     raw_doc = _valid_document()
     _bind_closure(raw_doc)
     raw_doc["points"] = [_point("rtl/a.sv", i, "line", {"basic_block": i}) for i in (1, 2)]
-    rec = decode_document(raw_doc, DurableTargetIdentity(raw_doc["target"]["identity"]))
+    rec = decode_document(raw_doc)
     paths = publish_coverage_record(tmp_path / "rec", rec)
     with open_coverage_sqlite_query(paths.coverage_record) as real_query:
         meta = replace(real_query.metadata, total_points=2)

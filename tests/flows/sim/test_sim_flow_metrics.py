@@ -388,19 +388,6 @@ def test_boolean_cycle_count_gives_no_value(tmp_path: Path) -> None:
     assert simulation_flow_metrics(outcome).per_test == {"cycle_count": {"count": 3}}
 
 
-def test_unreadable_coverage_record_produces_no_metrics(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from booley.flows.metric_declarations import MetricsUnavailableError
-    from booley.flows.sim.metrics import simulation_flow_metrics
-
-    outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution())
-    outcome.coverage_report_path.write_bytes(b"{ not json")
-
-    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
-        simulation_flow_metrics(outcome)
-
-
 def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) -> None:
     from booley.flows.sim.acceptance import publish_simulation_record_projections
     from booley.flows.sim.metrics import simulation_flow_metrics
@@ -461,39 +448,19 @@ def test_a_stored_coverage_record_keeps_its_old_failure_wording(tmp_path: Path) 
     }
 
 
-def test_coverage_metrics_authenticate_against_completed_sibling_simulation_json(
+def test_coverage_metrics_come_from_the_metadata_the_run_published(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from booley.flows.metric_declarations import MetricsUnavailableError
     from booley.flows.sim.metrics import simulation_flow_metrics
 
     outcome, _ = _coverage_outcome(tmp_path, monkeypatch, _MixedCoverageExecution(cycles=40))
     target_dir = outcome.coverage_report_path.parent
-    sim_json = target_dir / "simulation.json"
 
     assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
-
-    # Rejects incomplete sibling simulation.json.
-    sim_raw = sim_json.read_bytes()
-    incomplete = json.loads(sim_raw)
-    incomplete["complete"] = False
-    sim_json.write_bytes(canonical_json_bytes(incomplete))
-    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
-        simulation_flow_metrics(outcome)
-
-    # Rejects tampered checkpoint evidence in sibling simulation.json.
-    tampered = json.loads(sim_raw)
-    tampered["checkpoint"]["work_item_states"][-1]["result"]["evidence"][0]["sha256"] = (
-        "sha256:" + "0" * 64
-    )
-    sim_json.write_bytes(canonical_json_bytes(tampered))
-    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
-        simulation_flow_metrics(outcome)
-
-    # Rejects missing sibling simulation.json.
-    sim_json.unlink()
-    with pytest.raises(MetricsUnavailableError, match="Coverage Record could not be read"):
-        simulation_flow_metrics(outcome)
+    # Nothing on disk is read: the Coverage Record's files and its checkpoint can be gone.
+    (target_dir / "simulation.json").unlink()
+    outcome.coverage_report_path.unlink()
+    assert simulation_flow_metrics(outcome).plain["toggle_coverage"] == 200 / 3
 
 
 def test_custom_sim_metrics_emitted_for_passing_runs_only(tmp_path: Path) -> None:

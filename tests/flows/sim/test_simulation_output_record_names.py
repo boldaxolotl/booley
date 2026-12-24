@@ -22,10 +22,11 @@ from typing import Any
 import pytest
 
 from booley.flows.sim.config import literal_run_cwd_problem, parse_run_cwd_template
+from booley.flows.sim.coverage_reference import decode_coverage_record_reference
 
 # Private seam: the failure detail is only built when projection publication fails mid-run,
 # which a completed public run never does.
-from booley.flows.sim.record_presentation import _attach_failure_reference
+from booley.flows.sim.record_presentation import _coverage_reference_artifact
 from booley.mcp.catalog import Exposure
 from booley.mcp.flow_adapter import flow_schema
 from booley.presentation.report_results import present_job_report, present_report
@@ -117,10 +118,11 @@ def test_coverage_reports_name_the_coverage_record(
     row = persisted["detail"]["targets"]["sim_0"]
 
     owner = _json(run.target / "simulation.json")["simulation_record_id"]
-    failed: dict[str, object] = {}
-    _attach_failure_reference(failed, run.public, run.reports / "sim/1", owner)
-    assert failed["coverage_record"] == row["coverage_record"]
-    assert "coverage_campaign" not in failed
+    reference = decode_coverage_record_reference(run.public.read_bytes())
+    assert (
+        _coverage_reference_artifact(run.public, run.reports / "sim/1", owner, reference)
+        == row["coverage_record"]
+    )
 
 
 def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(

@@ -8,7 +8,6 @@ from booley.flows.sim.coverage_record import (
     CoveragePoint,
     CoveragePointIdentity,
     CoverageRecord,
-    DurableTargetIdentity,
     derive_coverage_rollups,
     encode_coverage_point,
     encode_coverage_point_id,
@@ -20,8 +19,7 @@ from tests.flows.sim.test_coverage_record import _valid_document
 def scale_coverage_record(point_count: int) -> CoverageRecord:
     """Build a stable mixed Coverage Record whose point population has realistic query dimensions."""
     document = _valid_document()
-    target = DurableTargetIdentity(document["target"]["identity"])
-    base = decode_document(document, target)
+    base = decode_document(document)
     attributes = base.collector.capabilities[0].attributes
     capabilities = tuple(
         CoverageCapability(metric, "reported", attributes)

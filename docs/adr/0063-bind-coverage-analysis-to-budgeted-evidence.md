@@ -28,18 +28,18 @@ identifiers used.
 
 ## Consequences
 
-The host authenticates the Coverage Record manifest, sibling `simulation.json`
-checkpoint, and `coverage.sqlite` digest before model invocation, then binds the
-open read-only SQLite query to an isolated evidence session. Persisted Coverage
-Records produce `booley.coverage-analysis/v4` reports that retain the manifest
-and point-store digest instead of duplicating every point; the in-memory
-compatibility seam produces `booley.coverage-analysis/v3`. Queries execute
-directly against indexed SQLite tables with bounded page sizes and encode only
-returned pages, keeping memory proportional to the requested page rather than
-total point count. The model has no general filesystem or execution MCP tools.
-An exhausted evidence or model-context budget fails with an actionable
-diagnostic, while the audit makes partial analysis explicit rather than implying
-every point was inspected. The Analyst records nothing: its Waiver Candidates
-are advice, as
+Before model invocation the host checks the Coverage Record's reference,
+identity and verdict against the sibling `simulation.json` checkpoint, then
+binds the open read-only SQLite query to an isolated evidence session. Persisted
+Coverage Records produce `booley.coverage-analysis/v4` reports that retain the
+manifest and point-store digest instead of duplicating every point; the
+in-memory compatibility seam produces `booley.coverage-analysis/v3`. Queries
+execute directly against indexed SQLite tables with bounded page sizes and
+encode only returned pages, keeping memory proportional to the requested page
+rather than total point count. The model has no general filesystem or execution
+MCP tools. An exhausted evidence or model-context budget fails with an
+actionable diagnostic, while the audit makes partial analysis explicit rather
+than implying every point was inspected. The Analyst records nothing: its Waiver
+Candidates are advice, as
 [ADR 0097](0097-record-coverage-waivers-as-per-point-entries-approved-by-merging.md)
 decides.

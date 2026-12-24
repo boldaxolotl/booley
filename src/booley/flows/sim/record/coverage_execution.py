@@ -8,7 +8,6 @@ plan order, and publishes it with hard links to the raw files.
 
 from __future__ import annotations
 
-import json
 import time
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
@@ -24,7 +23,8 @@ from booley.flows.sim.build_session import (
     SimulationBuildSlotError,
 )
 from booley.flows.sim.coverage_invocation import CoverageTargetPlan
-from booley.flows.sim.coverage_json import content_digest
+from booley.flows.sim.coverage_json import FrozenJson, content_digest
+from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_provenance import (
     CoverageSourceDriftError,
     validate_coverage_sources,
@@ -50,7 +50,7 @@ from booley.flows.sim.execution.contract import (
 )
 from booley.flows.sim.execution.freshness import ArtifactValidationError, validate_fresh_artifact
 from booley.flows.sim.live_progress import observe_stage
-from booley.flows.sim.record_files import record_reference
+from booley.flows.sim.record_files import known_record_reference
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY
 from booley.flows.sim.runtime_inputs import RuntimeInputBinding
 from booley.flows.sim.verilator_coverage import (
@@ -687,7 +687,14 @@ class CoverageAggregateExecutor(RecordWorkExecutor):
         outcome = self._publish_record(request, result, sources, kept)
         if ready is not None:
             _raise_if_coverage_aborted(outcome, build)
-        evidence, errors = _coverage_evidence_and_errors(request, outcome)
+        if outcome.metadata is None:
+            raise CoverageAggregateError(
+                str(outcome.detail.get("error") or "Coverage Record was not published"),
+                outcome.detail,
+            )
+        if request.coverage_published is not None:
+            request.coverage_published(outcome.metadata)
+        evidence, errors = _coverage_evidence_and_errors(request, outcome.metadata)
         grades = [cast(str, run.result["grade"]) for run in kept.values()]
         return simulation_result(
             request,
@@ -902,33 +909,37 @@ def _coverage_test_outcome(item: Mapping[str, object]) -> SimulationTestOutcome:
 
 
 def _coverage_evidence_and_errors(
-    request: WorkExecutionRequest, outcome: CoverageTargetOutcome
+    request: WorkExecutionRequest, metadata: CoverageRecordMetadata
 ) -> tuple[list[dict[str, object]], tuple[dict[str, str], ...]]:
+    """The evidence rows of the published record, from the metadata its publisher returned."""
+    summary = metadata.summary
+    assert summary is not None and summary.point_store is not None
     root = request.attempt_directory / COVERAGE_RECORD_DIRECTORY
-    manifest_raw = outcome.coverage_record_path.read_bytes()
-    references: list[dict[str, object]] = [
-        record_reference(
-            outcome.coverage_record_path,
+    references = [
+        known_record_reference(
+            root / "coverage.json",
             request.attempt_directory,
-            manifest_raw,
+            summary.manifest_bytes,
+            summary.manifest_sha256,
             "coverage_record_manifest",
             request.attempt_id,
-        )
+        ),
+        known_record_reference(
+            root / SQLITE_POINT_STORE_NAME,
+            request.attempt_directory,
+            summary.point_store.bytes,
+            summary.point_store.sha256,
+            "coverage_point_store",
+            request.attempt_id,
+        ),
     ]
-    points = root / SQLITE_POINT_STORE_NAME
-    if points.is_file():
-        references.append(
-            record_reference(
-                points, request.attempt_directory, None, "coverage_point_store", request.attempt_id
-            )
-        )
-    return references, _coverage_error_diagnostics(manifest_raw)
+    return references, _coverage_error_diagnostics(metadata.collection)
 
 
-def _coverage_error_diagnostics(manifest_raw: bytes) -> tuple[dict[str, str], ...]:
-    document: object = json.loads(manifest_raw.decode("utf-8"))
-    collection = document.get("collection") if isinstance(document, Mapping) else None
-    if not isinstance(collection, Mapping) or collection.get("status") == "complete":
+def _coverage_error_diagnostics(
+    collection: Mapping[str, FrozenJson],
+) -> tuple[dict[str, str], ...]:
+    if collection.get("status") == "complete":
         return ()
     status = str(collection.get("status") or "error")
     raw_diagnostics = collection.get("diagnostics")
@@ -938,7 +949,7 @@ def _coverage_error_diagnostics(manifest_raw: bytes) -> tuple[dict[str, str], ..
             "pointer": str(item.get("pointer", "")),
             "message": str(item["message"]),
         }
-        for item in (raw_diagnostics if isinstance(raw_diagnostics, list) else ())
+        for item in (raw_diagnostics if isinstance(raw_diagnostics, tuple) else ())
         if isinstance(item, Mapping) and "code" in item and "message" in item
     )
     return errors or (

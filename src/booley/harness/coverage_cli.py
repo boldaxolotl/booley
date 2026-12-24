@@ -55,6 +55,7 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     The listing consults a Project only for ``--waiver-entries``, to read its RTL.
     """
     from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
+    from booley.flows.sim.coverage_record_types import CoverageRecordStoreError
 
     # `..` is normalized lexically so a typed relative path works; the shared reader
     # refuses every symlinked folder.
@@ -62,12 +63,7 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
     try:
         query = open_coverage_point_query(record)
     except (OSError, ValueError, RecursionError) as exc:
-        reason = exc.__cause__ or exc
-        print(
-            f"ERROR: cannot read Coverage Record {args.coverage_json}: {reason}", file=sys.stderr
-        )
-        print(_RECORD_HINT, file=sys.stderr)
-        return EXIT_ERROR
+        return _cannot_read(args.coverage_json, exc.__cause__ or exc)
     with query:
         problem = _collection_problem(query)
         if problem is not None:
@@ -76,15 +72,29 @@ def run(args: argparse.Namespace, project_root: Path) -> int:  # noqa: ARG001 â€
                 "and is not a coverage result",
                 file=sys.stderr,
             )
-        if args.waiver_entries:
-            return _print_waiver_entries(query, metric=args.metric, source=args.source)
-        waived_omitted = _waived_omitted_count(query, metric=args.metric, source=args.source)
-        listed = 0
-        for point in _iter_uncovered_points(query, metric=args.metric, source=args.source):
-            print(_line(point))
-            listed += 1
-        print(_summary(listed, waived_omitted))
-        return EXIT_SUCCESS
+        try:
+            return _list_points(query, args)
+        except CoverageRecordStoreError as exc:
+            # Page damage shows only when a query runs; the error already names the file.
+            return _cannot_read(args.coverage_json, exc)
+
+
+def _cannot_read(coverage_json: Path, reason: object) -> int:
+    print(f"ERROR: cannot read Coverage Record {coverage_json}: {reason}", file=sys.stderr)
+    print(_RECORD_HINT, file=sys.stderr)
+    return EXIT_ERROR
+
+
+def _list_points(query: CoveragePointQuery, args: argparse.Namespace) -> int:
+    if args.waiver_entries:
+        return _print_waiver_entries(query, metric=args.metric, source=args.source)
+    waived_omitted = _waived_omitted_count(query, metric=args.metric, source=args.source)
+    listed = 0
+    for point in _iter_uncovered_points(query, metric=args.metric, source=args.source):
+        print(_line(point))
+        listed += 1
+    print(_summary(listed, waived_omitted))
+    return EXIT_SUCCESS
 
 
 def _waived_omitted_count(

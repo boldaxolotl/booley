@@ -75,6 +75,13 @@ def record_reference(
     When *raw* is ``None``, stream *path* from disk instead of loading it into memory.
     """
     size, digest = stream_digest(path) if raw is None else (len(raw), content_digest(raw))
+    return known_record_reference(path, root, size, digest, kind, owner)
+
+
+def known_record_reference(
+    path: Path, root: Path, size: int, digest: str, kind: str, owner: str
+) -> dict[str, object]:
+    """Reference the record at *path* by a size and digest the caller already holds."""
     return {
         "path": path.relative_to(root).as_posix(),
         "bytes": size,

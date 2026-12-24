@@ -9,7 +9,6 @@ from pathlib import Path
 import pytest
 
 from booley.flows.sim import coverage_reference
-from booley.flows.sim.coverage_record import CoverageRecordValidationError, DurableTargetIdentity
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     CoverageRecordReference,
@@ -20,11 +19,8 @@ from booley.flows.sim.coverage_reference import (
     open_coverage_record_reference_query,
     publish_coverage_record_reference,
 )
-from booley.flows.sim.coverage_sqlite import publish_coverage_record
-from tests.flows.sim.coverage_record_test_support import (
-    corrupt_coverage_record_with_invalid_thresholds,
-    decode_document,
-)
+from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query, publish_coverage_record
+from tests.flows.sim.coverage_record_test_support import decode_document
 from tests.flows.sim.test_coverage_record import _valid_document
 
 _SIMULATION_RECORD_ID = "12345678-1234-4234-9234-123456789abc"
@@ -47,11 +43,13 @@ def _nested_coverage_record(
         / "attempts"
         / f"0001-{attempt_id}"
     )
-    coverage_record = decode_document(_valid_document(), DurableTargetIdentity(_TARGET_IDENTITY))
+    coverage_record = decode_document(_valid_document())
     return publish_coverage_record(attempt / "coverage-record", coverage_record).coverage_record
 
 
 def _reference(origin_target: Path, nested: Path) -> CoverageRecordReference:
+    with open_coverage_sqlite_query(nested) as query:
+        metadata = query.metadata
     return build_coverage_record_reference(
         simulation_record_id=_SIMULATION_RECORD_ID,
         simulation_manifest_sha256=_MANIFEST_SHA256,
@@ -63,6 +61,7 @@ def _reference(origin_target: Path, nested: Path) -> CoverageRecordReference:
         simulation_attempt_id=_SIMULATION_ATTEMPT_ID,
         origin_target_directory=origin_target,
         coverage_record_path=nested,
+        metadata=metadata,
     )
 
 
@@ -191,33 +190,6 @@ def test_publication_is_create_only_and_idempotent_for_identical_bytes(published
     )
     with pytest.raises(CoverageRecordReferenceError, match="conflicts"):
         publish_coverage_record_reference(path, conflicting)
-
-
-def test_resolver_propagates_nested_coverage_record_validation_findings(tmp_path: Path) -> None:
-    target = tmp_path / "targets" / _TARGET_SELECTOR
-    nested = _nested_coverage_record(target)
-    reference = _reference(target, nested)
-    corrupt_coverage_record_with_invalid_thresholds(nested)
-    nested_bytes = nested.read_bytes()
-    reference = decode_coverage_record_reference(
-        _rewrite_reference(reference, ("coverage_record", "bytes"), len(nested_bytes))
-    )
-    reference = decode_coverage_record_reference(
-        _rewrite_reference(
-            reference,
-            ("coverage_record", "sha256"),
-            "sha256:" + hashlib.sha256(nested_bytes).hexdigest(),
-        )
-    )
-    path = target / "coverage.json"
-    publish_coverage_record_reference(path, reference)
-
-    with pytest.raises(CoverageRecordValidationError) as caught:
-        open_coverage_record_reference_query(path)
-
-    message = str(caught.value)
-    assert "COV_FIELD_TYPE at /evaluation/thresholds/run:reset" in message
-    assert "COV_FIELD_TYPE at /evaluation/thresholds/extra_bad_metric" in message
 
 
 def test_resolver_reads_the_nested_coverage_record_without_rehashing_it(published) -> None:

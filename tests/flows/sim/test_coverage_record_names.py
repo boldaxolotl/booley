@@ -44,7 +44,7 @@ from tests.flows.sim.simulation_record_test_support import (
     coverage_invocation,
 )
 from tests.flows.sim.test_coverage_record import _valid_document
-from tests.flows.sim.test_coverage_record_store import TARGET, _evaluated_coverage_record
+from tests.flows.sim.test_coverage_record_store import _evaluated_coverage_record
 from tests.flows.sim.test_simulation_record_unsupported_formats import reports as _reports_fixture
 from tests.harness.test_coverage_cli import _booley
 from tests.sandbox_venue_fake import place
@@ -125,9 +125,9 @@ def _run_analysis(summary_from: Path | None = None) -> dict[str, Any]:
     analyzer = CoverageAnalyzer(lambda _prompt: _NO_FACTS)
     if summary_from is None:
         document = _valid_document()
-        coverage_record = decode_document(document, TARGET)
+        coverage_record = decode_document(document)
         return analyzer.analyze_coverage_record(coverage_record, None, "").to_dict()
-    with open_coverage_sqlite_query(summary_from, TARGET) as query:
+    with open_coverage_sqlite_query(summary_from) as query:
         return analyzer.analyze_coverage_query(query, None, "").to_dict()
 
 
@@ -198,7 +198,7 @@ def test_the_coverage_analysis_report_names_the_coverage_record(tmp_path: Path) 
     # The model is given the same names.
     prompts: list[str] = []
     document = _valid_document()
-    coverage_record = decode_document(document, TARGET)
+    coverage_record = decode_document(document)
 
     def model(prompt: str) -> dict[str, list[object]]:
         prompts.append(prompt)
@@ -219,7 +219,7 @@ def test_an_unknown_cp1_reference_is_reported_as_not_in_the_record() -> None:
         "p7ImJhc2ljX2Jsb2NrIjowfX0"
     )
     document = _valid_document()
-    coverage_record = decode_document(document, TARGET)
+    coverage_record = decode_document(document)
     response = {
         "hypotheses": [{"point_ids": [foreign_id], "explanation": "foreign"}],
         "recommendations": [],

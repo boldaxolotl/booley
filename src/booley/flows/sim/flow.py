@@ -996,13 +996,7 @@ class SimulateFlow(
         outcomes: list[SimulationRecordOutcome] = []
         try:
             for index, outcome in enumerate(simulation_record.iter_batch(requests)):
-                request = requests[index]
-                try:
-                    target = coverage_target_outcome(outcome)
-                except (OSError, ValueError) as exc:
-                    return self._coverage_simulation_record_failure(
-                        outcomes, requests, index, request, exc, failed_outcome=outcome
-                    )
+                target = coverage_target_outcome(outcome)
                 if not self._publish_projection(outcome):
                     continue
                 outcomes.append(outcome)
@@ -1073,18 +1067,12 @@ class SimulateFlow(
         index: int,
         request: NewSimulationRecordRunRequest,
         error: Exception,
-        *,
-        failed_outcome: SimulationRecordOutcome | None = None,
     ) -> EndpointOutcome:
         """Report a fatal coverage run without inventing a terminal Simulation result."""
         self._simulation_record_outcomes = tuple(outcomes)
-        self._capture_cycle_report(
-            (*outcomes, failed_outcome) if failed_outcome is not None else outcomes
-        )
+        self._capture_cycle_report(outcomes)
         failed = FailedCoverageTarget(
-            _coverage_request_selector(request),
-            self._coverage_failure_evaluation(request, error),
-            failed_outcome,
+            _coverage_request_selector(request), self._coverage_failure_evaluation(request, error)
         )
         return coverage_failure_outcome(
             outcomes,

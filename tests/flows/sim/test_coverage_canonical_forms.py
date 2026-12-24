@@ -25,7 +25,7 @@ from booley.flows.sim.coverage_policy import (
     evaluate_coverage_record,
 )
 from booley.flows.sim.coverage_provenance import coverage_digest
-from booley.flows.sim.coverage_record import DurableTargetIdentity, decode_coverage_point_id
+from booley.flows.sim.coverage_record import decode_coverage_point_id
 from booley.flows.sim.coverage_reference import (
     CoverageRecordReference,
     encode_coverage_record_reference,
@@ -125,9 +125,7 @@ def _coverage_record_document() -> dict[str, object]:
 
 
 def _publish(tmp_path: Path):
-    coverage_record = decode_document(
-        _coverage_record_document(), DurableTargetIdentity("acme:demo:counter:1.0#sim_counter")
-    )
+    coverage_record = decode_document(_coverage_record_document())
     return publish_coverage_record(tmp_path / "record", coverage_record)
 
 

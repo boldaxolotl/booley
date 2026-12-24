@@ -79,9 +79,7 @@ def _extract_nested_evidence(
         ) from exc
 
 
-def authenticate_coverage_record_owner(
-    resolved: _ReferenceEnvelope, *, require_complete: bool = True
-) -> AuthenticatedCoverageOwner:
+def authenticate_coverage_record_owner(resolved: _ReferenceEnvelope) -> AuthenticatedCoverageOwner:
     """Authenticate the sibling ``simulation.json`` checkpoint, result, and nested evidence."""
     document = resolved.reference.document
     nested = cast(Mapping[str, object], document["coverage_record"])
@@ -94,8 +92,7 @@ def authenticate_coverage_record_owner(
             f"enclosing Simulation Record cannot be authenticated: {exc}"
         ) from exc
     owner = str(document["simulation_record_id"])
-    if require_complete:
-        _verify_complete_checkpoint(resolved, recovery, owner)
+    _verify_complete_checkpoint(resolved, recovery, owner)
     work_item_id = cast(str, document["simulation_work_item_id"])
     matched = [
         item

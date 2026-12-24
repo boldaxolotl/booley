@@ -36,17 +36,28 @@ class ResolvedArtifact:
 
 
 def build_artifact_reference(
-    path: Path, *, base_name: str, base: Path, kind: str, owner: str, maximum: int
+    path: Path,
+    *,
+    base_name: str,
+    base: Path,
+    kind: str,
+    owner: str,
+    maximum: int,
+    raw: bytes | None = None,
 ) -> ArtifactReference:
-    """Build a typed reference after authenticating an already published file."""
+    """Build a typed reference after authenticating an already published file.
+
+    With *raw*, the bytes the caller just wrote, the file is neither opened nor stat'ed.
+    """
     base = base.absolute()
     absolute = path.absolute()
     try:
         relative = absolute.relative_to(base).as_posix()
     except ValueError as exc:
         raise ArtifactReferenceError("artifact is outside its declared base") from exc
-    contained = contained_path(base, relative, error=ArtifactReferenceError)
-    raw = read_bounded(contained, limit=maximum, error=ArtifactReferenceError)
+    if raw is None:
+        contained = contained_path(base, relative, error=ArtifactReferenceError)
+        raw = read_bounded(contained, limit=maximum, error=ArtifactReferenceError)
     return _artifact_reference(
         path_base=base_name,
         path=relative,
@@ -133,8 +144,9 @@ def report_artifact_reference(
     kind: str,
     owner: str,
     maximum: int,
+    raw: bytes | None = None,
 ) -> dict[str, object] | None:
-    if report_invocation is None or not path.is_file():
+    if report_invocation is None or (raw is None and not path.is_file()):
         return None
     reports_root = report_invocation.parent.parent
     if path.is_relative_to(report_invocation):
@@ -146,7 +158,7 @@ def report_artifact_reference(
     else:
         return None
     reference = build_artifact_reference(
-        path, base_name=base_name, base=base, kind=kind, owner=owner, maximum=maximum
+        path, base_name=base_name, base=base, kind=kind, owner=owner, maximum=maximum, raw=raw
     )
     return encode_artifact_reference(reference)
 

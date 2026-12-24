@@ -277,6 +277,7 @@ def outcome_stub(selector: str, **fields: object) -> SimpleNamespace:
             ),
             "consumed_results": (),
             "coverage_reference": None,
+            "coverage_metadata": None,
             "diagnostics": (),
             **fields,
         }

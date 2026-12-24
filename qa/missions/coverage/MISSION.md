@@ -228,7 +228,8 @@ Try:
   (Target reference; manifest faults rebind it, point faults leave it
   unchanged), then run the Analyst CLI on that reference → rejected before the
   model: v1, v2, v3, v4, v5, missing points, truncated-sqlite, trailing-data,
-  wal-sidecar, symlink, legacy-gzip, wrong-evaluation (forged pass).
+  symlink, legacy-gzip, wrong-evaluation (forged pass: the `simulation.json`
+  comparison refuses it).
 - Unsupported schemas and invalid paths (#3684): `older-layout` (0.4.0's
   `campaign/` directory) and `v5` (0.4.0's `booley.coverage-campaign/v5`) copies
   → the Analyst CLI and `booley coverage uncovered` on each copy refuse with an

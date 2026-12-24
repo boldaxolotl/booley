@@ -3,18 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass
 from pathlib import Path
 
-from booley.flows.sim.coverage_json import content_digest
-from booley.flows.sim.coverage_point_query_contract import CoverageRecordMetadata
 from booley.flows.sim.coverage_reference import (
     MAX_REFERENCE_BYTES,
     CoverageRecordReference,
     encode_coverage_record_reference,
-    open_coverage_record_reference_query,
 )
-from booley.flows.sim.coverage_reference_owner import authenticate_coverage_record_owner
 from booley.flows.sim.record import (
     SIMULATION_PROJECTION_SCHEMA,
     SimulationRecordObservation,
@@ -28,20 +23,6 @@ from booley.flows.sim.record.model import ExecutionObservation
 from booley.flows.sim.record.test_run_files import simulation_record_test_run_files
 from booley.flows.sim.record.test_run_report import evidence_test_run_rows
 from booley.flows.sim.record_reports import write_compatibility_projection
-
-
-class AcceptanceRecordingError(RuntimeError):
-    """A Simulation Record projection could not be published."""
-
-
-@dataclass(frozen=True, slots=True)
-class _PublicCoverage:
-    """One outcome's public ``coverage.json``: authenticated, with its canonical bytes' digest."""
-
-    path: Path
-    metadata: CoverageRecordMetadata
-    size: int
-    sha256: str
 
 
 def publish_simulation_record_projections(outcomes: tuple[object, ...]) -> None:
@@ -156,43 +137,22 @@ def _observation_error_tail(observation: SimulationRecordObservation) -> str:
 def _coverage_projection_fields(
     outcome: SimulationRecordOutcome, reference: CoverageRecordReference, simulation_record_id: str
 ) -> dict[str, object]:
-    public = _resolve_public_coverage(outcome.coverage_report_path, reference)
-    coverage = public.metadata
+    coverage = outcome.coverage_metadata
+    assert coverage is not None
+    artifact = build_artifact_reference(
+        outcome.coverage_report_path,
+        base_name="origin_target",
+        base=outcome.target_root,
+        kind="coverage_record_reference",
+        owner=simulation_record_id,
+        maximum=MAX_REFERENCE_BYTES,
+        raw=encode_coverage_record_reference(reference),
+    )
     return {
-        "coverage_record": _artifact_document(
-            public.path,
-            base=outcome.target_root,
-            kind="coverage_record_reference",
-            owner=simulation_record_id,
-            maximum=MAX_REFERENCE_BYTES,
-        ),
+        "coverage_record": encode_artifact_reference(artifact),
         "collection": coverage.collection["status"],
         "evaluation": coverage.evaluation["status"],
     }
-
-
-def _artifact_document(
-    path: Path, *, base: Path, kind: str, owner: str, maximum: int
-) -> dict[str, object]:
-    reference = build_artifact_reference(
-        path, base_name="origin_target", base=base, kind=kind, owner=owner, maximum=maximum
-    )
-    return encode_artifact_reference(reference)
-
-
-def _resolve_public_coverage(
-    public_path: Path, reference: CoverageRecordReference
-) -> _PublicCoverage:
-    """Resolve the public ``coverage.json`` and require it to be the outcome's reference."""
-    with open_coverage_record_reference_query(public_path) as resolved:
-        raw = encode_coverage_record_reference(resolved.reference)
-        if raw != encode_coverage_record_reference(reference):
-            raise AcceptanceRecordingError(
-                "public Coverage Record reference disagrees with the Simulation Record outcome"
-            )
-        authenticate_coverage_record_owner(resolved, require_complete=False)
-        metadata = resolved.query.metadata
-    return _PublicCoverage(public_path, metadata, len(raw), content_digest(raw))
 
 
 __all__ = ["publish_simulation_record_projections"]
