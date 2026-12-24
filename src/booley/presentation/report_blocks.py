@@ -1,12 +1,12 @@
-"""Text, table and code blocks shared by the Measurement, Review and Flow reports.
+"""Text, table and code blocks shared by the Measurement, Review, Flow and Specialist reports.
 
 A report is a list of sections (a title and blocks). The Measurement and Review Reports
-build theirs from stored JSON alone; the Lint, Simulation, ASIC Synthesis and FPGA Flows
-store their own (``ReportBlocks``, the ``report_blocks`` key of ``report.json``) for the
-Dashboard page, result card and Job notice to read. The same sections render as
-Markdown, as terminal text and as HTML, so all hold the same facts in the same order. In
-Markdown, specials in user text are backslash-escaped; on a terminal, a block's tone is a
-colour.
+build theirs from stored JSON alone; the Lint, Simulation, ASIC Synthesis and FPGA Flows and
+the Reviewer and Coverage Analyst store their own (``ReportBlocks``, the ``report_blocks``
+key of ``report.json``) for the Dashboard page, result card and Job notice to read. The
+same sections render as Markdown, as terminal text and as HTML, so all hold the same
+facts in the same order. In Markdown, specials in user text are backslash-escaped; on a
+terminal, a block's tone is a colour.
 """
 
 from __future__ import annotations

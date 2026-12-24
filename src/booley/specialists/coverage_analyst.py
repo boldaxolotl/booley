@@ -52,6 +52,7 @@ from booley.runtime.owned_scratch import owned_tempdir
 
 from .coverage_analysis import CoverageAnalysisReport, CoverageAnalyzer, CoverageModelResult
 from .coverage_analysis_schema import coverage_analysis_model_schema
+from .report_blocks import coverage_analyst_report_blocks
 from .specialist import INSTRUCTION_HELP, Specialist
 
 logger = logging.getLogger(__name__)
@@ -300,6 +301,7 @@ class CoverageAnalystSpecialist(Specialist):
             detail=document,
             report_text="\n".join(lines),
             display_lines=lines,
+            report_blocks=coverage_analyst_report_blocks(document).as_json(),
         )
 
     def _publish_console_report(self, result: EndpointOutcome) -> None:

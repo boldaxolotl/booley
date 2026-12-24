@@ -331,6 +331,30 @@ def test_cli_resolves_short_references_and_prints_the_analysis(
     assert persisted["report_text"] == status
     assert set(persisted["detail"]) == _REPORT_KEYS
     assert persisted["detail"]["hypotheses"] == report["hypotheses"]
+    blocks = persisted["report_blocks"]
+    assert blocks["headline"] == "Coverage analysis: ungated_no_recommendation"
+    assert blocks["highlights"] == [
+        {"label": "Verdict", "value": "ungated_no_recommendation", "tone": None},
+        {"label": "Eligibility", "value": "eligible", "tone": None},
+        {"label": "Recommendations", "value": "1", "tone": None},
+    ]
+    sections = {section["title"]: section["blocks"] for section in blocks["sections"]}
+    assert list(sections) == [
+        "Coverage Analysis",
+        "Limitations",
+        "Recommendations",
+        "Hypotheses",
+        "Waiver Candidates",
+    ]
+    assert sections["Recommendations"][0]["rows"] == [["Exercise the gap", canonical_id]]
+    assert sections["Hypotheses"][0]["rows"] == [["Observed gap", canonical_id]]
+    assert sections["Limitations"] == [
+        {
+            "text": "Sources unavailable, unsafe, or stale; analysis uses normalized report evidence only.",
+            "tone": None,
+        }
+    ]
+    assert sections["Waiver Candidates"] == [{"text": "No Waiver Candidates.", "tone": None}]
 
 
 def test_unknown_model_short_references_report_all_json_pointers(tmp_path):
@@ -689,6 +713,16 @@ def test_cli_sanitizes_waiver_candidate_output_and_handles_unavailable_digest(
         f"  - point_id={canonical_id} "
         "· source_lines_sha256=unavailable · screening=forbidden · reason=custom reason"
     )
+    blocks = result.outcome.report_blocks
+    assert blocks is not None
+    sections = {section["title"]: section["blocks"] for section in blocks["sections"]}
+    assert sections["Recommendations"] == [{"text": "No recommendations.", "tone": None}]
+    (candidates,) = sections["Waiver Candidates"]
+    (row,) = candidates["rows"]
+    # The long Point ID is cut at 500 characters; the digest cell has no value.
+    assert row[3] == canonical_id[:500] + "…"
+    assert row[4] == "—" and row[5] == "forbidden"
+    assert candidates["tones"] == ["fail"]
 
 
 def test_cli_analysis_never_loads_or_saves_harness_criteria(tmp_path, monkeypatch):
