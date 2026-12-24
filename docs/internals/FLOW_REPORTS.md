@@ -178,13 +178,14 @@ there are findings, even when `warnings_as_errors = false` lets the CLI exit
 ## `synth`
 
 `synth_<slug>.json` (also `synth/<N>/targets/<slug>.json`) is the per-Target
-report. It holds one Target's `implementation` envelope plus `recipe.snapshot`,
-`status.diagnostic_excerpt` and, for a Target judged against Synth Waivers,
-`conditions.structural_findings` and the stored waivers. Its
-`implementation.artifacts.live_dirs` are overwritten by the next run, so read the
-numbered STA copies under `artifacts/synth_<slug>/timing/`. Advisory warnings
-set the grade to `warn` but keep `status.passed` true. `informational` (loop and
-multi-driven) warnings never set `warn`; the structure check judges them.
+report. It holds one key, `implementation`: one Target's envelope plus
+`recipe.snapshot`, `status.diagnostic_excerpt` and, for a Target judged against
+Synth Waivers, `conditions.structural_findings` and the stored waivers. Its
+`implementation.artifacts.live_dirs` are overwritten by the next run, so read
+the numbered STA copies under `artifacts/synth_<slug>/timing/`. Advisory
+warnings set the grade to `warn` but keep `status.passed` true. `informational`
+(loop and multi-driven) warnings never set `warn`; the structure check judges
+them.
 
 ## `fpga`
 
