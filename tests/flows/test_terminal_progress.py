@@ -1368,7 +1368,7 @@ def test_tty_watched_log_flows_leave_compact_output(
     text = sink.stream.getvalue()
     assert "[booley-progress]" not in text
     lines = settled_lines(text)
-    results = [line for line in lines if not line.startswith((" ", "transcript:"))]
+    results = lines[:-1]
     assert len(results) == commands, lines  # one compact result line per tool command
     assert all(re.fullmatch(r"done   demo · candidate: [\w ]+   0s", r) for r in results), results
     prefix = f"transcript: {sink.log_path} · logs: "
