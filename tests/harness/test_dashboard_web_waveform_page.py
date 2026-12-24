@@ -1255,6 +1255,52 @@ def test_zoom_pan_and_fit_update_window_within_trace_bounds_without_changing_url
         and out["range"] == "0.000 \u00b5s \u2013 1.000 \u00b5s"
         and out["dragging"] == ""
     )
+    # The scroll bar's thumb follows every way of moving the window; at both ends it touches the track's end.
+    thumbs = [v["scroll"] and v["scroll"]["thumb"] for v in out["views"]]
+    assert [thumbs[i] for i in (0, 2, 3, 8, 9, 10)] == [
+        ["80px", "80px"], ["90px", "40px"], ["98.947265625px", "24px"], ["0px", "40px"],
+        ["360px", "40px"], ["0px", "400px"],
+    ]  # fmt: skip
+
+
+def test_scroll_bar_drag_and_click_pan_within_the_trace_and_leave_cursor_and_markers(
+    world, tmp_path
+):
+    steps: list[dict[str, Any]] = [
+        {"scroll": [20, 22]},  # 1: under the drag threshold
+        {"scroll": [20, 60], "up": False},  # 2: on the Cursor's tick, over the thumb
+        {"scroll": [None, 900], "up": False},  # 3: past the end, still held
+        {"scroll": [None, -900]},  # 4
+        {"scroll": [200]},  # 5: on the Marker's tick, over the track
+        {"scroll": [398]},  # 6
+        *[{"key": "+"}] * 7,  # 7-13: down to one tick
+        {"key": "End"},  # 14
+        {"key": "Home"},  # 15
+        {"failNext": "/api/waveform/window"},
+        {"clickRow": {"index": 0}},  # 17
+        {"scroll": [200]},  # 18: the failed pan puts the thumb back
+    ]
+    scenario = _marker_scenario(world, "&cursor=50&marker=M1:500&marker=late:2000", steps)
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+        # A link's window may reach past the trace: the thumb fills the track and has nowhere to go.
+        long = _marker_scenario(world, "", [{"scroll": [200, 100]}])
+        long["url"] = long["url"].replace("ticks=0:100", "ticks=0:2000")
+        filled = _run_probe(_waveform_assets(client), long, tmp_path / "long")
+    assert filled["scroll"] and filled["scroll"]["thumb"] == ["0px", "400px"]
+    assert _window_ticks(filled) == ["0:2000"]
+    views = out["views"]
+    assert _window_ticks(out)[:6] == [
+        "0:100", "100:200", "900:1000", "0:100", "450:550", "900:1000",
+    ]  # fmt: skip
+    assert [views[i]["scroll"]["thumb"] for i in (2, 14, 15, 18)] == [
+        ["40px", "40px"], ["376px", "24px"], ["0px", "24px"], ["0px", "24px"],
+    ]  # fmt: skip
+    # Ticks show off-window times, skip the Marker past the trace, and a press on one moves neither.
+    assert all(v["scroll"]["ticks"] == ["marker 199px", "cursor 19px"] for v in views)
+    assert all(v["markerTimes"] == views[0]["markerTimes"] for v in views)
+    assert _count(out, "/api/waveform/point") == 0
+    assert _picked(out) == "1"  # a pan from the bar keeps the picked row, like a canvas drag
 
 
 def test_navigation_waits_for_the_window_in_flight_and_drops_stale_points(world, tmp_path):
@@ -1589,6 +1635,7 @@ def _link_posts(out: dict[str, Any]) -> list[tuple[int, dict[str, Any]]]:
         ),
         pytest.param({"key": "ArrowLeft"}, "160:360", None, id="arrow-pan"),
         pytest.param({"clickButton": "wave-fit"}, "0:1000", None, id="fit"),
+        pytest.param({"scroll": [100, 150]}, "325:525", None, id="scroll-bar-drag"),
         pytest.param({"clickCanvas": {"x": 100}}, "200:400", "250", id="cursor"),
     ],
 )
@@ -2081,6 +2128,7 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         assert gestures["Shift-click the waveform"] == "Place a marker"
         assert gestures["Drag a marker flag"] == "Move the marker"
         assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
+        assert "Drag or click the scroll bar under the waveform" in gestures
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
         echo = _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
@@ -2605,6 +2653,15 @@ def test_marker_flags_move_and_remove_each_marker_and_the_link_reopens_them(worl
     assert _marker_times(v[9]) == ["b -39 ns", "sync +20 ns"]  # losing capture keeps the move
     assert _marker_times(v[10]) == ["b -39 ns", "sync +20 ns", "M1 -15 ns"]
     assert _count(out, "/api/waveform/window") == 1 and _count(out, "/api/waveform/point") == 1
+    # The scroll bar's ticks follow each placement, move and removal.
+    assert [v[i]["scroll"] and v[i]["scroll"]["ticks"] for i in (0, 1, 3, 6, 8, 10)] == [
+        ["marker 0px", "marker 0px", "marker 11px", "marker 11px"],
+        ["marker 0px", "marker 0px", "marker 11px", "marker 11px", "cursor 15px"],
+        ["marker 0px", "marker 11px", "marker 11px", "cursor 15px"],
+        ["marker 0px", "marker 11px", "marker 19px", "cursor 15px"],
+        ["marker 0px", "marker 19px", "cursor 15px"],
+        ["marker 0px", "marker 23px", "marker 9px", "cursor 15px"],
+    ]
     marks = [(m["name"], m["tick"]) for m in body["markers"]]
     assert marks == [("b", "1"), ("sync", "60"), ("M1", "25")] and body["cursor"] == "40"
     assert (body["start"], body["end"]) == ("0", "100")
