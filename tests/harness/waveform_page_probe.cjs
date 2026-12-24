@@ -463,12 +463,13 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
 (async () => {
   vm.runInNewContext(source, context);
   await settle();
+  // Pages open with the panel collapsed; a scenario presses Add signals first unless it says `collapsed`.
+  if (!scenario.collapsed && els['wave-picker-toggle']) els['wave-picker-toggle']._emit('click', { preventDefault() {} });
+  await settle();
   const views = [snap()];
   // The page's own SHORTCUTS list, read live (a top-level const of the page script).
   const shortcuts = JSON.parse(JSON.stringify(liveShortcuts("typeof SHORTCUTS === 'undefined' ? null : SHORTCUTS")));
   for (const s of scenario.steps || []) {
-    // openPicker: press Add signals and settle first, so the step's view numbering stays put.
-    if (s.openPicker) { els['wave-picker-toggle']._emit('click', { preventDefault() {} }); await settle(); }
     if (s.resize !== undefined) {
       plot.clientWidth = s.resize;
       emitWin('resize', {});
