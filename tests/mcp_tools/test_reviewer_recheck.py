@@ -133,6 +133,13 @@ def statuses(result: McpToolResult) -> dict[str, str]:
     return {row["summary"]: row["status"] for row in result.detail["issue_list"]}
 
 
+def blocks_section(result: McpToolResult, title: str) -> list[dict[str, Any]]:
+    """The stored blocks of the section named *title*."""
+    assert result.report_blocks is not None
+    (section,) = [item for item in result.report_blocks["sections"] if item["title"] == title]
+    return section["blocks"]
+
+
 def two_findings(project: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, dict[str, str]]:
     return full_review(
         project,
@@ -704,6 +711,14 @@ def test_accepted_waiver_is_waived_excluded_from_fail_on_and_listed(
         f"[MAJOR] rtl/dut.sv:3 — {RESET} (ID: {ids[RESET]}) — reason: {WHY}" in result.report_text
     )
     assert "RESULT: 0 fixed, 1 waived, 1 still open or can't tell" in result.report_text
+    (table,) = blocks_section(result, "Findings")
+    # A waived MAJOR is not warned about; the still open MINOR is.
+    assert [(row[0], row[-1]) for row in table["rows"]] == [
+        ("MAJOR", "waived"),
+        ("MINOR", "still_open"),
+        ("MINOR", "advisory"),
+    ]
+    assert table["tones"] == [None, "warn", None]
 
 
 def test_refused_waiver_is_judged_as_usual_and_reported(
@@ -739,6 +754,17 @@ def test_refused_waiver_is_judged_as_usual_and_reported(
         {"finding_id": ids[ENABLE], "justification": "Not needed", "ruling": ""},
     ]
     assert all("justification" not in row for row in result.detail["issue_list"])
+    (table,) = blocks_section(result, "Findings")
+    assert [(row[0], row[-1]) for row in table["rows"]] == [
+        ("MAJOR", "still_open"),
+        ("MINOR", "advisory"),
+        ("MINOR", "fixed"),
+    ]
+    assert table["tones"] == ["warn", None, "met"]
+    assert blocks_section(result, "Refused Waivers") == [
+        {"text": f"{ids[RESET]}: {ruling}", "tone": "warn"},
+        {"text": f"{ids[ENABLE]}: —", "tone": "warn"},
+    ]
 
 
 def test_unsolicited_waived_verdict_is_still_open(
@@ -963,6 +989,10 @@ def test_regrade_updates_fail_on_records_metadata_and_chains(
         in first.report_text
     )
     assert "(earlier re-check)" not in first.report_text and "(restored)" not in first.report_text
+    (moves,) = blocks_section(first, "Re-grades")
+    assert moves["headers"] == ["Finding ID", "Reason", "Severity"]
+    assert moves["rows"] == [[fid, "bounded by handshake", "MAJOR → MINOR"]]
+    assert moves["tones"] == ["warn"]
 
     r2_arg = {"severity": "CRITICAL", "reason": "corrupts bus on reset"}
     second, invoke2 = recheck(
@@ -1016,6 +1046,8 @@ def test_regrade_updates_fail_on_records_metadata_and_chains(
         f"  [MAJOR → MAJOR (restored)] rtl/dut.sv:3 — {RESET} (ID: {fid}) — "
         "reason: mitigated to single cycle" in fourth.report_text
     )
+    (moves4,) = blocks_section(fourth, "Re-grades")
+    assert moves4["rows"] == [[fid, "mitigated to single cycle", "MAJOR → MAJOR (restored)"]]
 
 
 _FIXED_EV = {"file": "rtl/dut.sv", "line": 3, "reason": "fixed"}
