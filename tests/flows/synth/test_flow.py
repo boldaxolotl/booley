@@ -47,6 +47,7 @@ from booley.flows.synth.request import SynthRequest
 from booley.flows.synth.timing import StaTimingConfig
 from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation.report_results import present_report
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetResolutionError
@@ -712,6 +713,7 @@ def test_dry_run_plans_every_selected_target(synth_cli: SynthCli) -> None:
 
     assert outcome.exit_code == EXIT_SUCCESS
     assert "Dry run" in outcome.report_text
+    assert outcome.report_blocks is None
     assert [unit["selector"] for unit in outcome.detail["work_units"]] == ["lite", "full"]
     assert list((synth_cli.project / _SYNTH_ROOT).parent.glob(".plan-*")) == []
 
@@ -3343,6 +3345,30 @@ def _fake_baseline_worktree(project_root: Path, ref: str):
     yield wt
 
 
+def _assert_baseline_failure_blocks(outcome: EndpointOutcome) -> None:
+    """What the run stores for its report page, result card and Job notice."""
+    blocks = outcome.report_blocks
+    assert blocks is not None
+    assert blocks["headline"] == "Synthesis: 3 Targets · 1/3 Targets passed"
+    tables = {section["title"]: section["blocks"][0] for section in blocks["sections"]}
+    assert list(tables) == ["ASIC Synthesis Targets", "Failure and Warning Reasons", "Timing"]
+    targets = tables["ASIC Synthesis Targets"]
+    assert [row[0] for row in targets["rows"]] == ["broken", "slow", "ok"]
+    assert targets["tones"] == ["fail", "fail", "met"]
+    assert targets["rows"][0][2] == ("1 latches (0 unwaived) · 1 combinational loops (0 unwaived)")
+    reasons = tables["Failure and Warning Reasons"]["rows"]
+    assert [
+        "broken",
+        "baseline required metric 'area_kge' is unavailable",
+        "comparison error",
+    ] in reasons
+    assert ["slow", "setup slack -0.100 ns", "warning"] in reasons
+    card = present_report({"report_blocks": blocks, "exit_code": EXIT_ERROR})
+    assert card.headline == "Synthesis: 3 Targets · 1/3 Targets passed"
+    failing = {row.label for row in card.result_rows if row.semantic == "fail"}
+    assert {"broken", "slow"} <= failing
+
+
 class TestBaselineFlow:
     """Baseline comparison synthesizes the ``--baseline`` ref in a throwaway commit
     export — never the caller's tree — so it works in both Ticket and
@@ -3486,6 +3512,7 @@ class TestBaselineFlow:
         }
         assert TestSummaryTable._result_line(text).startswith("RESULT: ERROR")
         assert outcome.detail["broken"]["baseline_metrics"]["infra_error"] == message
+        _assert_baseline_failure_blocks(outcome)
         reports = synth_cli.project / "reports"
         report = _implementation(reports / "synth_broken.json")
         assert report["status"]["grade"] == "error"
