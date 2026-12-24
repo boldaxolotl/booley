@@ -9,6 +9,7 @@ volume ``Name`` that Docker derives from its options. This module is also that p
 
 from __future__ import annotations
 
+import io
 import itertools
 import json
 import os
@@ -17,7 +18,9 @@ import shlex
 import shutil
 import subprocess
 import sys
+import threading
 import time
+import traceback
 from collections.abc import Iterable, Iterator, Mapping, MutableMapping
 from contextlib import contextmanager
 from pathlib import Path
@@ -33,6 +36,9 @@ _Result = tuple[int, str, str]
 _which = shutil.which  # tests patch ``shutil.which``; the Windows launcher lookup must not
 _LABEL_FIELD = re.compile(r'\{\{\.Label "([^"]+)"\}\}')
 _JSON_LABEL = re.compile(r'\{\{json \(index \.Config\.Labels "([^"]+)"\)\}\}')
+_IN_PROCESS_LOCK = threading.Lock()
+_FAKE_IN_PROCESS_PID = 4_194_305
+_SAFE_STREAMS = (None, subprocess.DEVNULL, subprocess.PIPE)
 
 
 def _record(value: Any) -> _State:
@@ -283,8 +289,9 @@ _RUN_FLAGS = {
 }  # `run` options without a value
 
 
-def _run(state: _State, args: list[str]) -> _Result:
+def _run(state: _State, args: list[str], environ: Mapping[str, str] | None = None) -> _Result:
     """``run [OPTIONS] IMAGE [COMMAND...]``: a running container of a stored image."""
+    source_env = os.environ if environ is None else environ
     at = 1
     while args[at].startswith("-"):
         at += 1 if args[at] in _RUN_FLAGS or "=" in args[at] else 2
@@ -305,7 +312,7 @@ def _run(state: _State, args: list[str]) -> _Result:
         for m in mounts
     ]
     words = [word for flag, word in itertools.pairwise(args) if flag == "-e"]
-    env = [w if "=" in w else f"{w}={os.environ[w]}" for w in words if "=" in w or w in os.environ]
+    env = [w if "=" in w else f"{w}={source_env[w]}" for w in words if "=" in w or w in source_env]
     if env:
         record["Env"] = env
     record |= _run_configuration(args[1:at], args[at])
@@ -645,7 +652,9 @@ def _holds(words: str, command: list[str]) -> bool:
     return set(words.split()) <= set(" ".join(command).split())
 
 
-def _answer(here: Path, state: _State, command: list[str]) -> _Result:
+def _answer(
+    here: Path, state: _State, command: list[str], environ: Mapping[str, str] | None = None
+) -> _Result:
     path = here / "fake_docker_replies.json"
     replies = json.loads(path.read_text(encoding="utf-8"))
     matching = [key for key in replies if _holds(key, command)]
@@ -663,10 +672,43 @@ def _answer(here: Path, state: _State, command: list[str]) -> _Result:
         return (code, text, "") if code == 0 else (code, "", text)
     if not state["serve"]:
         return 0, "", ""
-    serve = _VERBS.get(tuple(command[:2])) or _VERBS.get(tuple(command[:1]))
+    verb = tuple(command[:2])
+    if verb == ("container", "run") or command[:1] == ["run"]:
+        return _run(state, list(command[1:] if verb == ("container", "run") else command), environ)
+    serve = _VERBS.get(verb) or _VERBS.get(tuple(command[:1]))
     if serve:
         return serve(state, list(command))
     return 2, "", f"fake docker: unsupported command: {' '.join(command)}\n"
+
+
+def _serve_in_process(
+    here: Path, command: list[str], environ: Mapping[str, str] | None = None
+) -> tuple[int, bytes, bytes] | None:
+    """Serve *command* in-process when safe; return ``None`` to fall back to a subprocess."""
+    if command[:1] == ["exec"]:
+        return None
+    source_env = os.environ if environ is None else environ
+    with _IN_PROCESS_LOCK:
+        state_path = here / "fake_docker_state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        if state["pause"] and _holds(" ".join(state["pause"]), command):
+            return None
+        with (here / "fake_docker_calls.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(command) + "\n")
+        seen = {name: value for name, value in source_env.items() if name.startswith("DOCKER_")}
+        with (here / "fake_docker_environments.jsonl").open("a", encoding="utf-8") as log:
+            log.write(json.dumps(seen) + "\n")
+        if command[:1] == ["build"]:
+            (here / "build-started").touch()
+        try:
+            code, out, err = _answer(here, state, command, source_env)
+        except Exception:  # noqa: BLE001 — match subprocess crash (exit 1 + traceback on stderr)
+            return 1, b"", traceback.format_exc().encode("utf-8", "replace")
+        state_path.write_bytes(json.dumps(state).encode("utf-8"))
+        if state["remove_after"] and _holds(state["remove_after"], command):
+            for name in ("docker", "docker.cmd"):
+                (here / name).unlink(missing_ok=True)
+    return code, out.encode("utf-8", "surrogateescape"), err.encode("utf-8", "surrogateescape")
 
 
 def _wait_for(marker: Path, seconds: float) -> None:
@@ -912,29 +954,160 @@ class FakeDocker:
             if left and _holds(words, args):
                 self._timeouts[words] = left - 1
                 raise subprocess.TimeoutExpired(["docker", *args], timeout)
+        served = _serve_in_process(self.path.parent, list(args))
         argv = [*_program(self.path.parent), *args]
+        if served is not None:
+            code, out_bytes, err_bytes = served
+            out = out_bytes.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            err = err_bytes.decode("utf-8", "replace").replace("\r\n", "\n").replace("\r", "\n")
+            return subprocess.CompletedProcess(argv, code, out, err)
         return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, check=False)
 
 
-def _find_launcher_as_posix_does(monkeypatch: pytest.MonkeyPatch, launcher: Path) -> None:
-    """Let a bare ``docker``, or *launcher*'s own path, reach the fake program.
+def _decode_stream_bytes(data: bytes, kwargs: Mapping[str, Any]) -> str | bytes:
+    is_text = bool(
+        kwargs.get("text")
+        or kwargs.get("universal_newlines")
+        or kwargs.get("encoding")
+        or kwargs.get("errors")
+    )
+    if not is_text:
+        return data
+    encoding = kwargs.get("encoding") or "utf-8"
+    errors = kwargs.get("errors") or "strict"
+    return data.decode(encoding, errors).replace("\r\n", "\n").replace("\r", "\n")
 
-    Windows process creation finds only ``.exe``.
-    """
+
+def _make_stream(data: bytes, target: Any, fd: int, kwargs: Mapping[str, Any]) -> Any:
+    if target == subprocess.PIPE:
+        decoded = _decode_stream_bytes(data, kwargs)
+        return io.StringIO(decoded) if isinstance(decoded, str) else io.BytesIO(decoded)
+    if target is None and data:
+        os.write(fd, data)
+    return None
+
+
+def _resolve_docker_target(args: Any, kwargs: Mapping[str, Any], launcher: Path) -> bool:
+    if kwargs.get("shell") or kwargs.get("executable"):
+        return False
+    if not isinstance(args, (list, tuple)) or not args:
+        return False
+    found = os.fsdecode(args[0])
+    if found == "docker":
+        env = kwargs.get("env")
+        path = (os.environ if env is None else env).get("PATH", "")
+        resolved = _which("docker", path=path)
+        if resolved is None:
+            if os.name == "nt":
+                raise FileNotFoundError(2, "No such file or directory", "docker")
+            return False
+        found = resolved
+    # str: a test may patch normcase with a function that refuses a Path.
+    return os.path.normcase(found) == os.path.normcase(str(launcher))
+
+
+def _can_serve_popen_in_process(
+    docker_args: list[str], kwargs: Mapping[str, Any], launcher: Path
+) -> bool:
+    if os.name == "nt" or not launcher.exists():
+        return False
+    if kwargs.get("cwd") and docker_args[:1] in (["build"], ["container"]):
+        return False
+    if kwargs.get("stdin") not in _SAFE_STREAMS or kwargs.get("stdout") not in _SAFE_STREAMS:
+        return False
+    return kwargs.get("stderr") in (*_SAFE_STREAMS, subprocess.STDOUT)
+
+
+class _InProcessPopenMixin:
+    """Completed in-process behavior mixed into a ``subprocess.Popen`` subclass."""
+
+    _in_process: bool = False
+    _child_created: bool
+    args: Any
+    pid: int
+    returncode: int | None
+    stdin: Any
+    stdout: Any
+    stderr: Any
+
+    def _init_in_process(
+        self, args: Any, code: int, out_bytes: bytes, err_bytes: bytes, kwargs: Mapping[str, Any]
+    ) -> None:
+        self._in_process = True
+        self._child_created = False
+        self.args = args
+        self.pid = _FAKE_IN_PROCESS_PID
+        self.returncode = code
+        stderr_target = kwargs.get("stderr")
+        if stderr_target == subprocess.STDOUT:
+            out_bytes = out_bytes + err_bytes
+            err_bytes = b""
+            stderr_target = subprocess.DEVNULL
+        self.stdin = (
+            _make_stream(b"", subprocess.PIPE, 0, kwargs)
+            if kwargs.get("stdin") == subprocess.PIPE
+            else None
+        )
+        self.stdout = _make_stream(out_bytes, kwargs.get("stdout"), 1, kwargs)
+        self.stderr = _make_stream(err_bytes, stderr_target, 2, kwargs)
+
+    def poll(self) -> int | None:
+        return self.returncode if self._in_process else super().poll()  # type: ignore[misc]
+
+    def wait(self, timeout: float | None = None) -> int:
+        return self.returncode if self._in_process else super().wait(timeout=timeout)  # type: ignore[misc]
+
+    def communicate(
+        self,
+        input: Any = None,  # noqa: A002 — mirrors subprocess.Popen.communicate
+        timeout: float | None = None,
+    ) -> tuple[Any, Any]:
+        if not self._in_process:
+            return super().communicate(input=input, timeout=timeout)  # type: ignore[misc]
+        if self.stdin is not None:
+            self.stdin.close()
+        out = self.stdout.read() if self.stdout is not None else None
+        err = self.stderr.read() if self.stderr is not None else None
+        for stream in (self.stdout, self.stderr):
+            if stream is not None:
+                stream.close()
+        return out, err
+
+    def terminate(self) -> None:
+        if not self._in_process:
+            super().terminate()  # type: ignore[misc]
+
+    def kill(self) -> None:
+        if not self._in_process:
+            super().kill()  # type: ignore[misc]
+
+    def send_signal(self, sig: int) -> None:
+        if not self._in_process:
+            super().send_signal(sig)  # type: ignore[misc]
+
+    def __exit__(self, exc_type: Any, value: Any, tb: Any) -> None:
+        if not self._in_process:
+            super().__exit__(exc_type, value, tb)  # type: ignore[misc]
+            return
+        for stream in (self.stdin, self.stdout, self.stderr):
+            if stream is not None:
+                stream.close()
+
+
+def _install_popen_bridge(monkeypatch: pytest.MonkeyPatch, launcher: Path) -> None:
+    """Serve fake ``docker`` calls in-process on POSIX and resolve the launcher on Windows."""
     real = subprocess.Popen
 
-    class Popen(real):
+    class Popen(_InProcessPopenMixin, real):
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
-            if isinstance(args, list) and args and not kwargs.get("executable"):
-                found = str(args[0])
-                if found == "docker":
-                    env = kwargs.get("env")
-                    path = (os.environ if env is None else env).get("PATH", "")
-                    found = _which("docker", path=path)
-                    if found is None:
-                        raise FileNotFoundError(2, "No such file or directory", "docker")
-                # str: a test may patch normcase with a function that refuses a Path.
-                if os.path.normcase(found) == os.path.normcase(str(launcher)):
+            if not rest and _resolve_docker_target(args, kwargs, launcher):
+                docker_args = [os.fsdecode(word) for word in args[1:]]
+                if _can_serve_popen_in_process(docker_args, kwargs, launcher):
+                    served = _serve_in_process(launcher.parent, docker_args, kwargs.get("env"))
+                    if served is not None:
+                        self._init_in_process(args, *served, kwargs)
+                        return
+                if os.name == "nt":
                     args = [*_program(launcher.parent), *args[1:]]
             super().__init__(args, *rest, **kwargs)
 
@@ -987,11 +1160,11 @@ def install_fake_docker(
         docker = tmp_path / "docker.cmd"
         quoted = " ".join(f'"{word}"' for word in _program(tmp_path))
         docker.write_bytes(f"@{quoted} %*\r\n".encode())
-        _find_launcher_as_posix_does(monkeypatch, docker)
     else:
         docker = tmp_path / "docker"
         docker.write_bytes(f'#!/bin/sh\nexec {shlex.join(_program(tmp_path))} "$@"\n'.encode())
         docker.chmod(0o755)
+    _install_popen_bridge(monkeypatch, docker)
     fake = FakeDocker(docker)
     fake.replies.replace(dict(replies))
     _Section(fake.state_path).replace(
