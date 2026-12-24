@@ -19,6 +19,7 @@ from booley.flows.base import SubprocessResult
 from booley.mcp.base import EXIT_SUCCESS
 from tests.flows.synth.stage_reuse_bench import TARGET, Bench, make_bench
 from tests.flows.synth.stage_reuse_bench import without_volatile as _without_volatile
+from tests.flows.test_terminal_progress import observer, shown_steps
 
 if TYPE_CHECKING:
     from tests.conftest import FeatureFlagHelper
@@ -337,11 +338,30 @@ def test_baseline_neither_reads_nor_writes_the_yosys_slot(bench: Bench) -> None:
     slot = _slot_files(bench)
     before = bench.yosys_calls
 
-    _, report = bench.run("--baseline", "HEAD")
+    sink = observer(bench.root, flow="synth")
+    with sink.installed():
+        _, report = bench.run("--baseline", "HEAD")
 
+    fresh = ["configure", "sv2v", "yosys", "structure check", "openroad"]
+    reused = ["configure", "sv2v", "yosys", "Yosys reused", "openroad", "OpenROAD reused"]
+    assert shown_steps(sink) == [
+        *(f"baseline: {step}" for step in fresh),
+        *(f"candidate: {step}" for step in reused),
+    ]
     assert bench.yosys_calls == before + 1  # the baseline's own Yosys; the candidate hits
     assert "yosys_reuse" in bench.cache(report)
     assert _slot_files(bench) == slot
+
+
+def test_steps_name_no_role_without_a_baseline(bench: Bench) -> None:
+    sink = observer(bench.root, flow="synth")
+    with sink.installed():
+        bench.run_yosys_fresh()
+        bench.run_yosys_hit()
+        bench.frontend = "slang"
+        bench.run()
+    fresh = ["configure", "sv2v", "yosys", "structure check", "openroad"]
+    assert shown_steps(sink) == [*fresh, "Yosys reused", "OpenROAD reused", "read_slang check"]
 
 
 def test_flag_off_runs_yosys_every_time(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
