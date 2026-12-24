@@ -416,6 +416,7 @@ const snap = () => ({
     thumb: [els['wave-scroll'].children[0]?.style.left, els['wave-scroll'].children[0]?.style.width],
     ticks: els['wave-scroll'].children.slice(1).map((c) => `${c.dataset.kind} ${c.style.left}`),
   } : null,
+  grab: canvas.dataset.grab === 'true',
   zoomBand: els['wave-zoom-band'] ? { hidden: els['wave-zoom-band'].hidden, left: els['wave-zoom-band'].style.left, width: els['wave-zoom-band'].style.width } : null,
   zoomReadout: els['wave-zoom-readout'] ? { hidden: els['wave-zoom-readout'].hidden, text: els['wave-zoom-readout'].textContent } : null,
   tip: els['wave-tip'] ? { hidden: els['wave-tip'].hidden, text: els['wave-tip'].textContent, top: els['wave-tip'].style.top } : null,
@@ -544,8 +545,9 @@ const rowCell = (index) => (scenario.rowCell === 'value'
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
     } else if (s.pointer !== undefined) {
-      const { type, x, y, shiftKey } = s.pointer, evt = { button: 0, pointerId: 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
-      if (type === 'down') canvas._emit('pointerdown', evt); else emitWin(type === 'up' ? 'pointerup' : 'pointermove', evt);
+      const { type, x, y, shiftKey, id } = s.pointer, evt = { button: 0, pointerId: id ?? 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
+      if (type !== 'up') canvas._emit(`pointer${type}`, evt); // a move reaches the canvas, then the window
+      if (type !== 'down') emitWin(`pointer${type}`, evt);
     } else if (s.scroll !== undefined) {
       // [down, ...moves] in track px; `up: false` keeps the button held.
       const [down, ...moves] = s.scroll, evt = (x) => ({ button: 0, pointerId: 1, clientX: x, clientY: 0, preventDefault() {} });

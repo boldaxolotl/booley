@@ -59,6 +59,7 @@ from booley.runtime.exception_diagnostics import exception_report_text, log_exce
 from booley.runtime.paths import refs_dir
 from booley.targets.flow_names import config_section
 
+from .report_blocks import regrade_move, reviewer_report_blocks
 from .review_change import ReviewChange, ReviewChangeError, resolve_review_change
 from .review_contract import (
     ReviewContractError,
@@ -1941,7 +1942,11 @@ LOW confidence — downgrade to MINOR or omit.
         )
         self._attach_review_evidence(detail, exit_code)
         return McpToolResult(
-            exit_code=exit_code, display_lines=lines, detail=detail, report_text=report_text
+            exit_code=exit_code,
+            display_lines=lines,
+            detail=detail,
+            report_text=report_text,
+            report_blocks=reviewer_report_blocks(detail).as_json(),
         )
 
     # --- Re-check (issue #4522) ---
@@ -2125,8 +2130,7 @@ LOW confidence — downgrade to MINOR or omit.
         lines = ["RE-GRADES (user-visible):"]
         for row in regraded:
             rg = row["regrade"]
-            orig, new = str(rg["original_severity"]).upper(), str(rg["severity"]).upper()
-            move = f"{orig} → {new} (restored)" if orig == new else f"{orig} → {new}"
+            move = regrade_move(rg)
             earlier = "" if row["finding_id"] in regraded_ids else " (earlier re-check)"
             lines.append(
                 f"  [{move}] {row['file']}:{row['line']} — {row['summary']} "
@@ -2223,7 +2227,11 @@ LOW confidence — downgrade to MINOR or omit.
         }
         self._attach_review_evidence(detail, exit_code)
         return McpToolResult(
-            exit_code=exit_code, display_lines=lines, detail=detail, report_text=report_text
+            exit_code=exit_code,
+            display_lines=lines,
+            detail=detail,
+            report_text=report_text,
+            report_blocks=reviewer_report_blocks(detail).as_json(),
         )
 
     # --- _interpret_output (required by ABC, but _run is overridden) ---

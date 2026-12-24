@@ -27,6 +27,7 @@ from booley.harness import booley as tlr
 from booley.runtime import job_records, job_slots
 from booley.runtime.pid import ProcessIdentity
 from tests.conftest import symlink_or_skip
+from tests.flows.implementation_blocks_support import implementation_report, target_run
 from tests.git_support import git
 from tests.memory_budget_support import DASHBOARD, fail_budget, pin_budget
 from tests.subprocess_budget import run_bounded_child
@@ -889,6 +890,32 @@ def test_snapshot_rejects_invalid_results_limit(world, monkeypatch):
             assert "leak" not in response.text, value
 
 
+def _reviewer_report() -> dict[str, Any]:
+    """A failed review with one open MAJOR finding, with the blocks the Reviewer stores."""
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    detail = {
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 0,
+        "MAJOR": 1,
+        "MINOR": 0,
+        "issues": 1,
+        "observation_count": 1,
+        "contract": {"category": "rtl", "focus": "", "scope": ["a.sv"], "mode": "done"},
+        "issue_list": [
+            {
+                "severity": "MAJOR",
+                "status": "current",
+                "file": "a.sv",
+                "line": 3,
+                "summary": "stale read",
+            }
+        ],
+    }
+    return {"detail": detail, "report_blocks": reviewer_report_blocks(detail).as_json()}
+
+
 def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
     cov_t = {
         "simulation": "pass",
@@ -897,10 +924,9 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
         "coverage_metrics": {"line": {"percent": 94.0, "threshold": 80.0, "met": True}},
     }
     cov_r = {"grade": "pass", "observation_counts": {"functional": {"pass": 4, "fail": 0}}}
-    synth_r = {
-        "status": {"grade": "error", "infra_error": "yosys killed (OOM)", "failure_reasons": []},
-        "metrics": {"area_kge": 14.5, "wns_ns": -0.3},
-    }
+    synth_run = target_run(
+        {"area_kge": 14.5, "wns_ns": -0.3}, passed=False, infra_error="yosys killed (OOM)"
+    )
     cases = [
         (
             "r-cov",
@@ -908,18 +934,8 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
             0,
             {"detail": {"coverage": True, "targets": {"top": cov_t}, "records": {"top": cov_r}}},
         ),
-        (
-            "r-synth",
-            "synth",
-            2,
-            {"detail": {"implementation": {"grade": "error", "results": {"top": synth_r}}}},
-        ),
-        (
-            "r-rev",
-            "reviewer",
-            1,
-            {"detail": {"mode": "done", "review_outcome": "corrective", "gate_passed": False}},
-        ),
+        ("r-synth", "synth", 2, implementation_report("synth", {"top": synth_run})),
+        ("r-rev", "reviewer", 1, _reviewer_report()),
         ("r-bare", "sim", 0, None),
     ]
     for idx, (run_id, ep, code, rep) in enumerate(cases):
@@ -1019,12 +1035,15 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
         {"label": "WNS", "value": "-0.3", "semantic": ""},
         {"label": "Infra error", "value": "yosys killed (OOM)", "semantic": "fail"},
     ]
-    assert {"label": "  Infra error", "value": "yosys killed (OOM)", "semantic": "fail"} in jobs[
-        "r-synth"
-    ]["facts"]
+    assert {
+        "label": "top",
+        "value": "Reason: yosys killed (OOM) · Kind: infra error",
+        "semantic": "fail",
+    } in jobs["r-synth"]["facts"]
     assert jobs["r-rev"]["metrics"] == [
         {"label": "Verdict", "value": "corrective", "semantic": "fail"},
         {"label": "Gate", "value": "failed", "semantic": "fail"},
+        {"label": "Major", "value": "1", "semantic": "warn"},
     ]
     assert jobs["r-bare"]["facts"] == [] and jobs["r-bare"]["metrics"] == []
     assert jobs["r-meas"]["result"] == "PASSED"
@@ -1641,21 +1660,7 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
             "detail": cov_d,
         },
     )
-    synth_d = {
-        "implementation": {
-            "grade": "error",
-            "results": {
-                "t_fail": {
-                    "status": {
-                        "grade": "error",
-                        "infra_error": '<script>&"x"',
-                        "failure_reasons": [],
-                    },
-                    "metrics": {"area_kge": 10.5},
-                }
-            },
-        }
-    }
+    synth_run = target_run({"area_kge": 10.5}, passed=False, infra_error='<script>&"x"')
     _job(
         world,
         "run-synth-fail",
@@ -1664,7 +1669,7 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         target="t_fail",
         ended="2026-10-08T10:00:12Z",
         exit_code=2,
-        report={"detail": synth_d},
+        report=implementation_report("synth", {"t_fail": synth_run}),
     )
     _job(
         world,
@@ -1744,7 +1749,6 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         "Infra error",
         "&lt;script&gt;&amp;&quot;x&quot;",
         "job-facts-grid",
-        "fact-indent sem-fail",
         "fact-indent sem-pass",
     ):
         assert text in initial_res, text

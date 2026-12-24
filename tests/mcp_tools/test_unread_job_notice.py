@@ -24,6 +24,7 @@ from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
+from tests.flows.implementation_blocks_support import implementation_report, target_run
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"
@@ -254,6 +255,56 @@ async def test_notice_line_facts():
         },
         endpoint="lint",
     )
+    # An ASIC Synthesis Job does too, from the blocks its Flow builds from the Target results.
+    _write(
+        "synth-job",
+        endpoint="synth",
+        ended_at="2026-01-01T00:07:00Z",
+        argv=["python", "-m", "booley.flows.synth.flow", "--target", "core"],
+    )
+    _report(
+        "synth-job",
+        {
+            "flow": "synth",
+            **implementation_report(
+                "synth", {"core": target_run({"area_kge": 4.5}, warning_reasons=("slack",))}
+            ),
+        },
+        endpoint="synth",
+    )
+    # A Specialist Job takes its headline from its blocks too.
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    review_detail = {
+        "review_outcome": "no_findings",
+        "gate_passed": True,
+        "CRITICAL": 0,
+        "MAJOR": 0,
+        "MINOR": 0,
+        "issues": 0,
+        "observation_count": 0,
+        "contract": {"category": "rtl", "focus": "", "scope": [], "mode": "done"},
+        "issue_list": [],
+    }
+    _write("review-job", endpoint="reviewer", ended_at="2026-01-01T00:08:00Z", argv=[])
+    _report(
+        "review-job",
+        {
+            "mcp_tool": "reviewer",
+            "detail": review_detail,
+            "report_blocks": reviewer_report_blocks(review_detail).as_json(),
+        },
+        endpoint="reviewer",
+    )
+    _write("analysis-job", endpoint="coverage_analyst", ended_at="2026-01-01T00:09:00Z", argv=[])
+    _report(
+        "analysis-job",
+        {
+            "mcp_tool": "coverage_analyst",
+            "detail": {"closure_recommendation": "coverage_ready", "eligibility": "eligible"},
+        },
+        endpoint="coverage_analyst",
+    )
     measure_result = session_jobs_dir() / "measure-job" / "result.json"
     measure_result.parent.mkdir(parents=True, exist_ok=True)
     measure_result.write_bytes(
@@ -285,6 +336,13 @@ async def test_notice_line_facts():
         f"{NOTICE} lint-job · lint · Target lint_top · PASSED with warnings"
         " · Lint: 3 warnings · verilator"
         " · call 'booley_poll' with run_id=lint-job for the full result.",
+        f"{NOTICE} synth-job · synth · Target core · PASSED with warnings"
+        " · Synthesis: 1 Target · grade warn"
+        " · call 'booley_poll' with run_id=synth-job for the full result.",
+        f"{NOTICE} review-job · reviewer · Target default · no_findings · Review: no_findings"
+        " · call 'booley_poll' with run_id=review-job for the full result.",
+        f"{NOTICE} analysis-job · coverage_analyst · Target default · coverage_ready"
+        " · call 'booley_poll' with run_id=analysis-job for the full result.",
     ]
 
 

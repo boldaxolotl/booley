@@ -279,15 +279,16 @@ Inside the Waveform Viewer:
   keys and mouse gestures.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
   `-`, `0`, and `f` keys. To zoom to a time interval, drag across the time
-  ruler, or hold `Shift` and drag across the waveform; `Escape` cancels the
-  drag.
+  ruler (not from the cursor's triangle), or hold `Shift` and drag across the
+  waveform; `Escape` cancels the drag.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **See where you are:** the scroll bar under the waveform stands for the
   whole trace. Its thumb is the part you see, and its marks show the Cursor and
   the Markers. Drag the thumb to pan, or click the bar to center the view there.
 - **Inspect values:** click on the waveform to place the cursor and read exact
-  values at that time.
+  values at that time. To move it, drag its line, or its triangle in the time
+  ruler; `Escape` cancels the drag.
 - **Jump to a change:** select one row, then press `.` for its next change or
   `,` for its previous one, or right-click and choose **Next edge** or
   **Previous edge**. The Cursor moves from where it is (or from the window's

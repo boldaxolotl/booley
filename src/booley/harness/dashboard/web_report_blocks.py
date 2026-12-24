@@ -1,7 +1,8 @@
 """Server-side HTML for the sections of a report: text lists, tables and code.
 
-The one renderer of ``report_blocks``-shaped sections: the Measurement, Review and Lint
-report pages all render theirs here, inside the Jinja2 base shell.
+The one renderer of ``report_blocks``-shaped sections: the Measurement, Review, Lint,
+ASIC Synthesis, FPGA, Reviewer and Coverage Analyst report pages all render theirs here, inside
+the Jinja2 base shell.
 """
 
 from __future__ import annotations
