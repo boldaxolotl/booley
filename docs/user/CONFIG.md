@@ -111,10 +111,10 @@ Flow reserves memory for each build and simulation. With no record of its own,
 a Flow Job borrows from the same step on the same Target, then anywhere in the
 Project. ASIC synthesis and FPGA implementation borrow only from the same
 Target, because their memory grows with the design: the first run of such a
-Target runs alone, and Booley says it has no measurement yet. A step with no
-record at all also runs alone. A Simulation Record gives each Test Run its own
-[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so
-its tests run in parallel while their reservations fit; they run one at a time
+Target runs alone. A step with no record at all also runs alone. A Simulation
+Record gives each Test Run its own
+[Run View](FLOW-SIM.md#sim-working-directory-flowssimrun_cwd) by default, so its
+tests run in parallel while their reservations fit; they run one at a time
 under `--coverage` or when attempts share a run directory. A physical-mode ASIC
 synthesis Job lowers its reservation to what OpenROAD needs once Yosys
 finishes. A Target's [Pre-Sim

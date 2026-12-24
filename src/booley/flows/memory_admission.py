@@ -64,7 +64,7 @@ _SHRINKING_FLOWS = frozenset({"sim", "synth", "fpga"})
 
 @dataclass(frozen=True)
 class MemoryAdmissionPlan:
-    """The claim a Job makes, and the warning its result carries (``None`` for none)."""
+    """The claim a Job makes, and the warning its result prints (``None`` for none)."""
 
     claim: MemoryClaim
     warning: str | None = None
@@ -75,6 +75,9 @@ class MemoryAdmissionPlan:
     #: The claim runs alone only because some phase has no memory estimate yet,
     #: so a later Resource History may size it (``PlannedClaim.replan``).
     unsized: bool = False
+    #: Names the size-dependent phases with no measurement yet. The user can do nothing
+    #: about it, so it goes into the result's details and is never printed.
+    note: str | None = None
 
 
 def plan_memory_claim(
@@ -91,8 +94,8 @@ def plan_memory_claim(
     A Job runs alone when the Memory Budget is unavailable, when its footprint
     is unknown (no requests, or no recorded peak for any of its phases), when
     some phase has no estimate, or when its estimate exceeds the budget. A
-    warning goes with the unavailable budget, the over-budget Job, and a Job
-    with a size-dependent phase its Target has never measured.
+    warning goes with the unavailable budget and the over-budget Job, and a note
+    with a size-dependent phase the Job's Target has never measured.
     """
     if budget_mb is None:
         return MemoryAdmissionPlan(
@@ -113,11 +116,7 @@ def plan_memory_claim(
 def _claim_for_estimate(
     estimate: JobEstimate, budget_mb: float, *, records_history: bool = True
 ) -> MemoryAdmissionPlan:
-    """The plan of a Job sized by *estimate* under *budget_mb*: its claim and warning.
-
-    The warning names an over-budget estimate and any size-dependent phase with
-    no measurement yet, one per line.
-    """
+    """The plan of a Job sized by *estimate* under *budget_mb*: claim, warning and note."""
     unmeasured = ", ".join(
         dict.fromkeys(f"{key.phase} on Target {key.target}" for key in estimate.unmeasured)
     )
@@ -133,18 +132,18 @@ def _claim_for_estimate(
         note = f"No memory measurement yet for {unmeasured}; this Job ran alone."
     reservation = estimate.reservation_mb
     if reservation is None:
-        return MemoryAdmissionPlan(alone, note, unsized=True)
+        return MemoryAdmissionPlan(alone, note=note, unsized=True)
     fit = estimate.fit(budget_mb)
     if fit is Fit.OVER_BUDGET:
         over = (
             f"Memory estimate {reservation:.0f} MiB exceeds the Memory Budget "
             f"of {budget_mb:.0f} MiB; this Job ran alone."
         )
-        return MemoryAdmissionPlan(alone, over if note is None else f"{over}\n{note}")
+        return MemoryAdmissionPlan(alone, over, note=note)
     if fit is Fit.RUN_ALONE:
-        return MemoryAdmissionPlan(alone, note, unsized=True)
+        return MemoryAdmissionPlan(alone, note=note, unsized=True)
     if reservation <= 0:
-        return MemoryAdmissionPlan(alone, note)
+        return MemoryAdmissionPlan(alone, note=note)
     claim = MemoryClaim(budget_mb=budget_mb, reservation_mb=reservation)
     return MemoryAdmissionPlan(claim)
 
@@ -343,18 +342,21 @@ class PlannedClaim:
 class MemorySizing:
     """What an admitted Job lends its Simulation Record to size each work item's claim.
 
-    ``warnings`` collects the items' distinct warnings for the Job's result.
+    ``warnings`` and ``notes`` collect the items' distinct ones for the Job's result.
     """
 
     booley_dir: Path | None
-    _warnings: list[str] = field(default_factory=list[str], init=False)
-    _unsized: list[PlannedClaim] = field(default_factory=list[PlannedClaim], init=False)
+    _items: list[PlannedClaim] = field(default_factory=list[PlannedClaim], init=False)
 
     @property
     def warnings(self) -> list[str]:
-        """The distinct warnings so far; an unsized item adds its current plan's."""
-        current = [planned.plan.warning for planned in self._unsized]
-        return list(dict.fromkeys([*self._warnings, *(w for w in current if w is not None)]))
+        """The distinct warnings of the items' current plans."""
+        return list(dict.fromkeys(w for item in self._items if (w := item.plan.warning)))
+
+    @property
+    def notes(self) -> list[str]:
+        """The distinct missing-measurement notes of the items' current plans."""
+        return list(dict.fromkeys(n for item in self._items if (n := item.plan.note)))
 
     def plan_work_item(self, request: JobRequest | None, *, build: bool) -> PlannedClaim:
         """Size one item from the history as it is now (earlier items add to it)."""
@@ -381,10 +383,7 @@ class MemorySizing:
             )
         )
         planned = PlannedClaim(plan, self.booley_dir, keys=keys)
-        if planned.plan.unsized:
-            self._unsized.append(planned)
-        elif planned.plan.warning is not None:
-            self._warnings.append(planned.plan.warning)
+        self._items.append(planned)
         return planned
 
 

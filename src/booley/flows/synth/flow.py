@@ -2989,22 +2989,15 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> str:
         """Advisory: timing numbers cover only the paths the SDC constrains."""
 
-        def ports(names: tuple[str, ...], noun: str, command: str) -> str:
-            shown = ", ".join(names[:3])
-            more = len(names) - 3
-            if more > 0:
-                shown += f", +{more} more"
-            plural = noun if len(names) == 1 else f"{noun}s"
-            return f"{len(names)} {plural} without {command} ({shown})"
-
-        parts: list[str] = []
-        if unconstrained.endpoints:
-            count = len(unconstrained.endpoints)
-            parts.append(f"{count} unconstrained endpoint{'' if count == 1 else 's'}")
-        if unconstrained.inputs_without_delay:
-            parts.append(ports(unconstrained.inputs_without_delay, "input", "set_input_delay"))
-        if unconstrained.outputs_without_delay:
-            parts.append(ports(unconstrained.outputs_without_delay, "output", "set_output_delay"))
+        parts = [
+            f"{len(names)} {noun}{'' if len(names) == 1 else 's'}{lacking}"
+            for names, noun, lacking in (
+                (unconstrained.endpoints, "unconstrained endpoint", ""),
+                (unconstrained.inputs_without_delay, "input", " without set_input_delay"),
+                (unconstrained.outputs_without_delay, "output", " without set_output_delay"),
+            )
+            if names
+        ]
         return note_line(
             tgt,
             "NOTE",

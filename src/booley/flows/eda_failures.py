@@ -22,7 +22,8 @@ _MARKER_RE = re.compile(
     r"stage=(?P<stage>[a-z0-9_+-]+) subject=(?P<subject>[A-Za-z0-9_.+/-]+)$",
     re.MULTILINE,
 )
-_MARKER_LINE_RE = re.compile(r"^BOOLEY_EDA_FAILURE\b")
+# Lines Booley prints for its own parsers; they never explain a failure.
+_MARKER_LINE_RE = re.compile(r"^(?:BOOLEY_EDA_FAILURE\b|STA_CONSTRAINT_CHECK:)")
 # Wrapper noise that is never the cause of a tool failure.
 _NOISE_LINE_RE = re.compile(r"^(?:BOOLEY_STAGE:|make:|make\[\d+\]:)")
 # Lines tagged with a non-error severity never name the failure ("WARNING: [..]",
@@ -120,7 +121,7 @@ def format_missing_eda_tool(executable: str) -> str:
 
 
 def strip_failure_markers(text: str) -> str:
-    """Drop every wrapper failure-marker line; classification reads the raw text."""
+    """Drop every Booley marker line; classification reads the raw text."""
     return "\n".join(line for line in text.splitlines() if not _MARKER_LINE_RE.match(line.strip()))
 
 
