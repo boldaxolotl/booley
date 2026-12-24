@@ -638,7 +638,7 @@ const SHORTCUTS = [
   { gesture: 'Click the waveform', does: 'Place the cursor' },
   { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
   { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
-  { gesture: 'Find value… in the row menu', does: 'Find a value, x or z on that row: Enter for the next, Shift+Enter for the previous, Escape to close' },
+  { gesture: 'Find value in the header or the row menu', does: 'Find a value, x or z on the selected row: Enter for the next, Shift+Enter for the previous, Escape to close' },
   { gesture: 'Shift-click the waveform', does: 'Place a marker' },
   { gesture: 'Drag a marker flag', does: 'Move the marker' },
   { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
@@ -831,12 +831,21 @@ function boot() {
   const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
+  const controlsEl = document.querySelector?.('.wave-controls') || null;
+  const findBtn = document.createElement('button');
+  findBtn.id = 'wave-find-open'; findBtn.type = 'button'; findBtn.disabled = true;
+  findBtn.setAttribute('aria-label', 'Find value'); findBtn.title = 'Find a value, x or z on the selected row';
+  findBtn.replaceChildren(
+    Object.assign(document.createElement('span'), { textContent: 'Find' }),
+    Object.assign(document.createElement('span'), { className: 'wave-wide-only', textContent: ' value' }),
+  );
+  if (controlsEl) controlsEl.appendChild(findBtn);
   const picker = createHierarchyPicker({
-    mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl: document.querySelector?.('.wave-controls') || null,
+    mainEl: document.querySelector?.('.wave-main') || null, headerEl, viewEl, controlsEl,
     getSelection: () => selection, isFatal: () => fatal, onToggleSignal: (name) => handleToggleSignal(name),
     onToggleVisibility: () => { applyColumns(); if (isReady() && currentWidth() !== requestedWidth) fetchWindow(currentWidth()); },
   });
-  const help = createShortcutHelp(document.querySelector?.('.wave-controls') || null);
+  const help = createShortcutHelp(controlsEl);
   // Row indexes are valid only while the drawn rows are the pending selection's rows.
   const rowsEditable = () => Boolean(committed) && committed.seq === selSeq;
   const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
@@ -1050,7 +1059,7 @@ function boot() {
     cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
     cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
     markerTimesEl.replaceChildren(...drawing.markerTimes.map((t) => Object.assign(document.createElement('span'), { className: 'wave-marker-time', textContent: t.text, title: t.title })));
-    zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false;
+    zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false; findBtn.disabled = false;
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
@@ -1162,6 +1171,7 @@ function boot() {
     if (!isReady()) return;
     const picked = [...pickedRows()];
     if (picked.length !== 1) { rowNotice = FIND_ONE_ROW_NOTICE; redraw(); return; }
+    if (rowNotice) { rowNotice = ''; redraw(); }
     findRow = allRows(committed.sel)[picked[0]].name;
     findRowEl.textContent = findRow; findEl.hidden = false; showFindMsg(''); findInputEl.focus();
   }
@@ -1363,6 +1373,7 @@ function boot() {
   zoomInBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(0.5); });
   zoomOutBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(2); });
   fitBtn.addEventListener('click', () => { if (isReady()) keyActions.fit(); });
+  findBtn.addEventListener('click', openFind);
   canvasEl.addEventListener('pointermove', showTip);
   canvasEl.addEventListener('pointerleave', hideTip);
   const clampTick = (raw) => { const max = BigInt(latestInfo.end_tick); return raw < 0n ? 0n : (raw > max ? max : raw); };
