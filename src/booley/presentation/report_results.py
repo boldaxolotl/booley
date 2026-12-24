@@ -958,10 +958,13 @@ def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
         return _implementation(endpoint, detail)
     if endpoint == "reviewer":
         return _review(detail, _mode(report))
-    renderer = {"sim": _simulation, "mutation": _mutation, "coverage_analyst": _analysis}.get(
-        endpoint
-    )
-    return renderer(detail) if renderer is not None else ("", _preparation_failures(detail))
+    renderer = {
+        "sim": _simulation,
+        "lint": lambda d: ("", _preparation_failures(d)),
+        "mutation": _mutation,
+        "coverage_analyst": _analysis,
+    }.get(endpoint)
+    return renderer(detail) if renderer is not None else ("", [])
 
 
 def _warning(report: Mapping[str, object]) -> bool:

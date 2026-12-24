@@ -23,10 +23,14 @@ def _esc(value: object) -> str:
     return html.escape(str(value), quote=True)
 
 
-def _inline(text: str) -> str:
+def _flat(text: str) -> str:
     if not isinstance(text, str):
         raise TypeError(f"expected str, got {type(text).__name__}")
-    flat = text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+    return text.replace("\r\n", " ").replace("\n", " ").replace("\r", " ")
+
+
+def _inline(text: str) -> str:
+    flat = _flat(text)
     return "".join(
         f'<code class="mono">{_esc(p[1:-1])}</code>' if i % 2 else _esc(p)
         for i, p in enumerate(_CODE_SPAN.split(flat))
@@ -42,7 +46,7 @@ def _render_rows(block: Rows) -> str:
         cells = "".join(
             f'<td><span class="pill {_PILL_TONE.get(tone or "", "pill-neutral")}">{_esc(c)}</span></td>'
             if toned and i == last
-            else f"<td>{_inline(c)}</td>"
+            else f"<td>{_esc(_flat(c))}</td>"
             for i, c in enumerate(row)
         )
         rows.append(f"<tr{_ROW_TONE.get(tone or '', '')}>{cells}</tr>")

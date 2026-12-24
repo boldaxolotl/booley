@@ -1,8 +1,8 @@
 """The blocks a lint run stores in ``report.json`` for its human views.
 
 The report page, the result card and the Job notice read ``report_blocks`` instead of
-decoding the lint detail. The builder runs only for an outcome whose linter ran, so it
-trusts the detail's shape: it is the dict ``LintFlow`` has just built.
+decoding the lint detail. The builder runs only for an outcome whose linter ran: it reads
+the dict ``LintFlow`` has just built, and coerces only the keys that may be absent.
 """
 
 from __future__ import annotations
@@ -153,8 +153,13 @@ def _unmatched_blocks(detail: Mapping[str, Any]) -> ReportBlocks:
         Text(f"--scope entry '{entry}' matches no linted file", "fail")
         for entry in detail["scope_unmatched"]
     ]
+    more = _count(detail.get("linted_files_more"))
     unmatched.append(
-        Text("Linted files include: " + ", ".join(examples))
+        Text(
+            "Linted files include: "
+            + ", ".join(examples)
+            + (f" (and {more} more)" if more else "")
+        )
         if examples
         else Text("No files were linted")
     )

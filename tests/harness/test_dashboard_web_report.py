@@ -900,6 +900,7 @@ def test_report_page_renders_lint_flow(world, monkeypatch):
     findings = [
         (["spi", "—", "—", "undriven net", "error"], "fail"),
         (["uart", "WIDTH", "rtl/uart.sv:12", "width mismatch", "warning"], "warn"),
+        (["uart", "MACRO", "rtl/uart.sv:20", "`A differs from `B", "warning"], "warn"),
     ]
     _write_flow(
         world,
@@ -931,6 +932,8 @@ def test_report_page_renders_lint_flow(world, monkeypatch):
         '<span class="pill pill-success">clean</span>',
         "rtl/uart.sv:12",
         "Showing 2 of 25 findings.",
+        # A diagnostic cell is literal text: paired backticks are not a code span.
+        "<td>`A differs from `B</td>",
     ):
         assert tok in multi, tok
     assert multi.index("<h2>Lint Targets</h2>") < multi.index("<h2>Lint Findings</h2>")

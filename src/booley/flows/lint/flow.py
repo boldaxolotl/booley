@@ -1235,6 +1235,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
             "targets": selectors,
             "scope_unmatched": unmatched,
             "linted_file_examples": examples,
+            "linted_files_more": remaining,
         }
         artifacts.merge_artifacts(detail, self._log_artifacts(target_results))
         return EndpointOutcome(

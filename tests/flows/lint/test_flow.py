@@ -1352,6 +1352,21 @@ def test_unmatched_scope_is_an_error(
     assert sections["Lint Targets"] == [{"text": "lite", "tone": None}]
 
 
+def test_unmatched_scope_blocks_count_the_files_they_cut(
+    run_lint: LintRun, tmp_path: Path
+) -> None:
+    files = tuple(f"rtl/mod_{n}.sv" for n in range(5))
+    run_lint(
+        _process(),
+        args=("--scope", "nope/", "--report-dir", str(tmp_path / "reports")),
+        resolved=lambda handle, _root: stub_resolved(files=files, build_root=tmp_path),
+    )
+
+    blocks = _invocation_report(tmp_path)["report_blocks"]
+    texts = [block["text"] for block in _stored_sections(blocks)["Unmatched scope"]]
+    assert texts[-1].endswith("(and 2 more)")
+
+
 def test_unmatched_scope_entries() -> None:
     from booley.flows.lint.flow import unmatched_scope_entries
 
