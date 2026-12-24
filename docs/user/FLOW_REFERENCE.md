@@ -139,8 +139,8 @@ its verdict instead, not this panel.
 
 When a step finishes, Booley prints one line above the panel with its status,
 name, and elapsed time. If the tool exited with an error, timed out, or was
-stopped, up to six of its last output lines follow. The status `done` means that the tool
-finished, not that a test passed: the verdict tells you that.
+stopped, up to six of its last output lines follow. The status `done` means
+that the tool finished, not that a test passed: the verdict tells you that.
 
 When the output isn't a terminal, for example when redirected to a file or run
 from the agent's shell, Booley prints plain timestamped `[booley-progress]`
