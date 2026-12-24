@@ -531,10 +531,12 @@ function denseTipAt(drawing, x, y) {
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
-function renderWaveform(ctx, drawing, p) {
+function renderWaveform(ctx, drawing, p, picked = new Set()) {
   const { width, height, axisHeight, rowHeight, axis, rows } = drawing;
   const mh = drawing.markerHeight || 0, hh = drawing.headerHeight || axisHeight;
   ctx.fillStyle = p.bg; ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = p.selectedBg;
+  rows.forEach((row, i) => { if (picked.has(i)) ctx.fillRect(0, row.y, width, row.height); });
   if (drawing.bracket?.visible) {
     const b = drawing.bracket;
     ctx.fillStyle = p.bracketFill; ctx.fillRect(b.x0, hh, Math.max(1, b.x1 - b.x0), height - hh);
@@ -582,7 +584,7 @@ function readPalette() {
   const s = getComputedStyle(document.documentElement), g = (n) => s.getPropertyValue(n).trim();
   const c = (n) => ({ stroke: g(`--wave-color-${n}`), fill: g(`--wave-color-${n}-fill`) });
   return {
-    bg: g('--wave-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
+    bg: g('--wave-bg'), selectedBg: g('--wave-selected-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
     known: g('--wave-known'), knownFill: g('--wave-known-fill'), x: g('--wave-x'),
     xFill: g('--wave-x-fill'), xText: g('--wave-x-text'), z: g('--wave-z'),
     zFill: g('--wave-z-fill'),
@@ -642,10 +644,10 @@ const SHORTCUTS = [
   { gesture: 'Shift-click the waveform', does: 'Place a marker' },
   { gesture: 'Drag a marker flag', does: 'Move the marker' },
   { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
-  { gesture: 'Click a row name', does: 'Select the row' },
-  { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
-  { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name', does: 'Open the row menu: radix, color, move, Remove' },
+  { gesture: 'Click a row name or value', does: 'Select the row' },
+  { gesture: 'Shift-click a row name or value', does: 'Select a range of rows' },
+  { gesture: 'Ctrl-click or Cmd-click a row name or value', does: 'Add or drop a row' },
+  { gesture: 'Right-click a row name or value', does: 'Open the row menu: radix, color, move, Remove' },
   { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Cancel a zoom drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
@@ -678,7 +680,8 @@ function createShortcutHelp(controlsEl) {
 function createHierarchyPicker(deps) {
   const { mainEl, headerEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
-  const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Signals', title: 'Toggle signal hierarchy browser' });
+  const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Add signals', title: 'Toggle signal hierarchy browser' });
+  toggleBtn.setAttribute('aria-controls', 'wave-picker'); toggleBtn.setAttribute('aria-expanded', 'false');
   if (controlsEl) controlsEl.appendChild(toggleBtn);
   const linkBarEl = mk('span', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
   linkBarEl.setAttribute('role', 'region'); linkBarEl.setAttribute('aria-label', 'Updated waveform link');
@@ -796,11 +799,13 @@ function createHierarchyPicker(deps) {
   });
   toggleBtn.addEventListener('click', () => {
     const open = pickerEl.hidden; pickerEl.hidden = !open;
+    toggleBtn.setAttribute('aria-expanded', String(open));
     if (mainEl) { if (open) mainEl.dataset.pickerOpen = 'true'; else delete mainEl.dataset.pickerOpen; }
+    if (open && !scopeCache.has('')) loadScope('');
     onToggleVisibility();
   });
   return {
-    start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; pickerEl.hidden = false; if (mainEl) mainEl.dataset.pickerOpen = 'true'; loadScope(''); },
+    start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; },
     refresh: renderTree, showMsg, renderLink, renderLinkPending, renderLinkError,
     hideAll() { pickerEl.hidden = true; linkBarEl.hidden = true; if (mainEl) delete mainEl.dataset.pickerOpen; },
   };
@@ -813,7 +818,7 @@ function boot() {
   const [zoomInBtn, zoomOutBtn, fitBtn] = ['wave-zoom-in', 'wave-zoom-out', 'wave-fit'].map(byId);
   const [cornerEl, valuesHeadEl, namesEl, valuesEl, plotEl, canvasEl] = ['wave-corner', 'wave-values-head', 'wave-names', 'wave-values', 'wave-plot', 'wave-canvas'].map(byId);
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
-  let requestedWidth = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
+  let requestedWidth = 0, requestedSeq = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
   let columnPrefs = readColumns(), colDrag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
@@ -842,11 +847,12 @@ function boot() {
   const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
   const markRows = () => {
     const picked = pickedRows();
-    for (const el of namesEl.children) {
+    for (const el of [...namesEl.children, ...valuesEl.children]) {
       if (el.dataset.row === undefined) continue;
       el.dataset.selected = String(picked.has(Number(el.dataset.row)));
       el.setAttribute('aria-selected', el.dataset.selected);
     }
+    if (shown) renderWaveform(canvasEl.getContext('2d'), shown, readPalette(), picked);
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
@@ -991,6 +997,7 @@ function boot() {
       const row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
       const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
       const el = Object.assign(document.createElement('div'), { className: 'wave-value', textContent: text, title: text });
+      el.dataset.row = String(idx);
       if (row) el.dataset.state = valueState(row.bits);
       else if (drawn?.cursorState) el.dataset.state = drawn.cursorState;
       return el;
@@ -1061,9 +1068,8 @@ function boot() {
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderWaveform(ctx, drawing, readPalette());
-    markRows();
     shown = drawing;
+    markRows();
     hideTip();
     if (drag?.interval) showZoom();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
@@ -1072,35 +1078,45 @@ function boot() {
     const activeSel = committed ? committed.sel : selection;
     copyText(activeSel.trace).then((outcome) => { traceCopyEl.textContent = outcome; });
   });
+  // Asks for the newest wanted window, viewStart to viewEnd. One request runs per selection: while it does, a
+  // pan, zoom or resize only moves what is wanted, and the answer (or the failure) then asks for that.
   function fetchWindow(width) {
-    if (windowController) windowController.abort();
-    const ctrl = (windowController = new AbortController()), seq = ++windowSeq;
     const target = queryTarget();
-    requestedWidth = width; windowBusy = true;
-    fetch(buildRequests(target.sel, width, viewId, { start: viewStart, end: viewEnd }, target.recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
+    if (windowBusy && target.seq === requestedSeq) return;
+    if (windowBusy) windowController.abort();
+    const ctrl = (windowController = new AbortController()), seq = ++windowSeq, asked = { start: viewStart, end: viewEnd };
+    const moved = () => viewStart !== asked.start || viewEnd !== asked.end;
+    // A width still being dragged is fetched once, on release.
+    const outdated = () => moved() || (!colDrag && currentWidth() !== width);
+    requestedWidth = width; requestedSeq = target.seq; windowBusy = true;
+    fetch(buildRequests(target.sel, width, viewId, asked, target.recordId).windowUrl, { cache: 'no-store', signal: ctrl.signal })
       .then((res) => readResponse(res, parseWindowJson))
       .then((data) => {
         if (fatal || seq !== windowSeq) return;
-        windowBusy = false; latestWindow = data; viewStart = BigInt(data.start); viewEnd = BigInt(data.end);
+        const more = outdated();
+        if (!moved()) { viewStart = BigInt(data.start); viewEnd = BigInt(data.end); }
+        windowBusy = false; latestWindow = data;
         const sameCommit = Boolean(committed && committed.seq === target.seq);
         if (!sameCommit) { cursorWindow = null; cursorWindowSelSeq = 0; cursorErr = null; cursorBusy = false; cursorSeq += 1; }
         const nextRec = target.seq === selSeq ? activeRecordId : target.recordId;
         const nextLink = target.seq === selSeq && offeredLinkSelSeq === selSeq ? offeredLink : (sameCommit ? committed.link : null);
         const nextCursorData = cursorDataSelSeq === target.seq ? cursorData : (sameCommit ? committed.cursorData : null);
         committed = { sel: target.sel, seq: target.seq, recordId: nextRec, link: nextLink, cursorData: nextCursorData };
+        // Before the drawing, which asks for more only when no window request runs.
+        if (more) fetchWindow(currentWidth());
         clearTransientError(); redraw();
-        if (jumpLanding) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
+        if (jumpLanding && !more) { const { tick } = jumpLanding; jumpLanding = null; placeJumpCursor(tick); }
         flushLinkRefresh();
       })
       .catch((err) => {
         if (fatal || seq !== windowSeq || (err && err.name === 'AbortError')) return;
-        windowBusy = false; jumpLanding = null;
+        windowBusy = false;
+        if (outdated()) { fetchWindow(currentWidth()); return; }
+        jumpLanding = null;
         if (isReady()) {
           viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
-          // A width released while this request ran was deferred: fetch it now (never the failed width again).
-          if (currentWidth() !== requestedWidth && !colDrag) fetchWindow(currentWidth());
         } else onFail(err);
       })
       .finally(() => { if (windowController === ctrl) windowController = null; });
@@ -1141,7 +1157,7 @@ function boot() {
       })
       .catch((err) => {
         if (fatal || seq !== pointSeq || (err && err.name === 'AbortError') || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
-        cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
+        cursorPending = false; cursorData = null; populateValues(); markRows(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
   }
@@ -1442,12 +1458,15 @@ function boot() {
   });
   window.addEventListener('pointerup', (e) => finishColumnDrag(e.pointerId));
   window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
+  const rowCell = (e) => e.target.closest('.wave-label, .wave-value');
+  // Shift-click extends the row selection; the browser would extend its text selection over the values.
+  document.addEventListener('mousedown', (e) => { if (e.shiftKey && rowCell(e)) e.preventDefault(); });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#wave-help, #wave-help-popover')) help.close();
-    const label = e.target.closest('.wave-label');
+    const cell = rowCell(e);
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (!e.target.closest('.wave-marker-menu')) markerMenuEl.hidden = true;
-    if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
+    if (cell) { if (rowsEditable()) pickRow(Number(cell.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
     else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-find, .wave-splitter, button, input, a, canvas')) clearRows();
   });
@@ -1467,10 +1486,10 @@ function boot() {
     const { x, y } = canvasPoint(e), hits = e.target === canvasEl && shown ? flagsAt(shown, x, y) : [];
     markerMenuEl.hidden = true;
     if (hits.length) { e.preventDefault(); openMarkerMenu(hits, e); return; }
-    const label = e.target.closest('.wave-label');
-    if (!label || !rowsEditable()) { menuEl.hidden = true; return; }
+    const cell = rowCell(e);
+    if (!cell || !rowsEditable()) { menuEl.hidden = true; return; }
     e.preventDefault();
-    const idx = Number(label.dataset.row);
+    const idx = Number(cell.dataset.row);
     if (!pickedRows().has(idx)) pickRow(idx, {});
     for (const { btn, field, value } of choiceBtns) btn.setAttribute('aria-checked', String(sharedValue(field) === value));
     menuEl.hidden = false;

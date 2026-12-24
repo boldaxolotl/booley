@@ -1286,7 +1286,7 @@ def test_tty_sim_attempt_leaves_compact_summary(tmp_path):
     code = (
         "print('ALL TESTS PASSED.');"
         f"print('BOOLEY_EDA_FAILURE token={TOKEN_40} detail');"
-        f"print('wrote ' + {str(identity.result_path)!r})"
+        f"print('wrote ' + {str(identity.result_path)!r}); raise SystemExit(3)"
     )
 
     def invoke(_command, *, timeout):
@@ -1302,7 +1302,7 @@ def test_tty_sim_attempt_leaves_compact_summary(tmp_path):
     assert not HEX_32.search(text), "a full attempt token reached human text"
     short = TOKEN_40[:8]
     assert settled_lines(text) == [
-        f"done   sim_demo · simulation: reset attempt={short}   0s",
+        f"exit 3   sim_demo · simulation: reset attempt={short}   0s",
         "    ALL TESTS PASSED.",
         f"    BOOLEY_EDA_FAILURE token={short} detail",
         f"    wrote {tmp_path / f'adapter-{short}.json'}",
@@ -1314,12 +1314,12 @@ def test_tty_sim_attempt_leaves_compact_summary(tmp_path):
 def test_tty_crlf_child_output_leaves_no_blank_tail_rows(tmp_path):
     """A Windows child ends lines with CRLF; the terminal tail must not gain blank rows."""
     sink = observer(tmp_path, tty=True)
-    code = "import sys; sys.stdout.buffer.write(b'one\\r\\n\\r\\ntwo\\r\\n'); sys.stdout.flush()"
+    code = "import sys; sys.stdout.buffer.write(b'one\\r\\n\\r\\ntwo\\r\\n'); sys.exit(1)"
     with sink.installed():
+        run_observed(sink, "print('earlier step')")  # must not surface under the failing step
         run_observed(sink, code)
-    sink.footer()
 
-    assert settled_lines(sink.stream.getvalue())[1:3] == ["    one", "    two"]
+    assert settled_lines(sink.stream.getvalue())[2:4] == ["    one", "    two"]
 
 
 def test_tty_stage_outside_command_shows_live_row(tmp_path):
@@ -1356,7 +1356,7 @@ def test_tty_two_target_lint_leaves_compact_output(tmp_path, monkeypatch, lint_p
         line for line in lines if re.fullmatch(r"done   lint_[ab] · checking   [\d.]+s", line)
     ]
     assert [line.split()[1] for line in results] == ["lint_a", "lint_b"], lines
-    assert lines.count("    lint tool ran") == 2
+    assert "    lint tool ran" not in lines
     assert "RESULT: PASS" in lines, "the stdout verdict must survive the observer closing"
     assert re.fullmatch(rf"transcript: .+ · logs: {re.escape(logs)}", lines[-1]), lines[-1]
 
@@ -1370,7 +1370,7 @@ def test_tty_watched_log_flows_leave_compact_output(
     tmp_path, monkeypatch, flow_type, prepare, commands
 ):
     flow = flow_type()
-    run_unit, log, watched_line = prepare(flow, tmp_path, monkeypatch)
+    run_unit, log, _ = prepare(flow, tmp_path, monkeypatch)
     sink = observer(tmp_path, tty=True, flow=flow.name, target="demo")
     with sink.installed():
         run_unit("demo")
@@ -1378,10 +1378,9 @@ def test_tty_watched_log_flows_leave_compact_output(
     text = sink.stream.getvalue()
     assert "[booley-progress]" not in text
     lines = settled_lines(text)
-    results = [line for line in lines if not line.startswith((" ", "transcript:"))]
+    results = lines[:-1]
     assert len(results) == commands, lines  # one compact result line per tool command
     assert all(re.fullmatch(r"done   demo · [\w ]+   0s", r) for r in results), results
-    assert f"    {watched_line.replace('src/c/', 'rtl/')}" in lines
     prefix = f"transcript: {sink.log_path} · logs: "
     assert lines[-1].startswith(prefix)
     assert lines[-1].removeprefix(prefix).split(", ")[-1] == str(log)
@@ -1414,8 +1413,8 @@ def test_transcript_bytes_do_not_depend_on_terminal(tmp_path):
     ("script", "timeout", "status"),
     [
         ("print('ok')", SUBPROCESS_TIMEOUT_S, "done"),
-        ("import sys; sys.exit(3)", SUBPROCESS_TIMEOUT_S, "exit 3"),
-        ("import time; time.sleep(30)", scaled(0.3), "timed out"),
+        ("import sys; print('ok'); sys.exit(3)", SUBPROCESS_TIMEOUT_S, "exit 3"),
+        ("import time; print('ok', flush=True); time.sleep(30)", scaled(3), "timed out"),
         (
             f"import os,time; os.write(1,b'\\xff'); time.sleep({scaled(30):g})",
             scaled(10),
@@ -1433,7 +1432,9 @@ def test_tty_result_line_names_the_process_outcome(tmp_path, script, timeout, st
                 run_observed(sink, script, timeout=timeout, encoding="utf-8")
         else:
             run_observed(sink, script, timeout=timeout, encoding="utf-8")
-    assert settled_lines(sink.stream.getvalue())[0] == f"{status}   sim_demo · simulation   0s"
+    lines = settled_lines(sink.stream.getvalue())
+    assert lines[0] == f"{status}   sim_demo · simulation   0s"
+    assert (len(lines) > 1) == (status != "done")  # output lines print only under a failure
 
 
 def test_tty_lane_keeps_its_first_failing_status(tmp_path):
@@ -1442,7 +1443,8 @@ def test_tty_lane_keeps_its_first_failing_status(tmp_path):
         for status in ("done", "exit 2", "timed out"):
             sink.begin_command()
             sink.end_command(status)
-    assert settled_lines(sink.stream.getvalue()) == ["exit 2   alpha/1   0s"]
+        sink.observe("stdout", b"lane line\n")
+    assert settled_lines(sink.stream.getvalue()) == ["exit 2   alpha/1   0s", "    lane line"]
 
 
 def test_tty_transcript_failure_prints_one_plain_line(tmp_path):
@@ -1477,7 +1479,7 @@ def test_tty_window_shrink_keeps_compact_output(tmp_path):
         sink.end_command()
     text = sink.stream.getvalue()
     assert "[booley-progress]" not in text
-    assert settled_lines(text) == ["done   sim_demo · preparing   10s", "    kept line"]
+    assert settled_lines(text) == ["done   sim_demo · preparing   10s"]
 
 
 @pytest.mark.parametrize(
