@@ -232,8 +232,8 @@ Try:
   (runbook step 8), filter loaded scopes with `Filter loaded scopes…` (a
   matching substring, a non-matching query showing `No matching signals in
   loaded scopes.`), press **Add signals** twice to collapse and reopen the
-  panel, and confirm the expanded scopes and the filter text are kept, then
-  clear the filter.
+  panel, confirm the filter text is kept, then clear the filter and confirm the
+  expanded scopes are kept.
 - Add/remove signals, updated link, and last-row guard: with a zoomed range and
   placed cursor, click an unselected signal (`+`) to add it (check `✓`,
   incremented count, new waveform row, and cursor value against `bwave @<alias>

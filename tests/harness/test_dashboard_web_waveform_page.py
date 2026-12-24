@@ -1501,7 +1501,14 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
 def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(world, tmp_path):
     toggle, wheel = {"clickTogglePicker": True}, {"wheel": {"x": 100, "deltaY": -100}}
     steps: list[Any] = [wheel, {"advance": 300}, {"clickTogglePicker": {"nextWidth": 300}}]
-    steps += [{"clickScope": "tb"}, {"search": "clk"}, toggle, toggle, {"advance": 300}]
+    steps += [
+        {"clickScope": "tb"},
+        {"search": "clk"},
+        toggle,
+        toggle,
+        {"advance": 300},
+        {"search": ""},
+    ]
     scenario = _link_view(world, [("A", {})], steps)
     top = {
         "scope": None,
@@ -1520,12 +1527,13 @@ def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(
         == [(False, "false")] * 3
         + [(True, "true")] * 3
         + [(False, "false")]
-        + [(True, "true")] * 2
+        + [(True, "true")] * 3
     )
     scopes = [f for f in out["fetches"] if "/api/waveform/scope" in f["url"]]
     assert [parse_qs(urlsplit(f["url"]).query).get("scope") for f in scopes] == [None, ["tb"]]
     assert out["fetches"].index(scopes[0]) >= views[2]["fetchCount"]
     assert [s["name"] for s in views[8]["pickerSignals"]] == ["tb.clk"]
+    assert [(s["path"], s["expanded"]) for s in views[9]["pickerScopes"]] == [("tb", True)]
     assert len(_link_posts(out)) == 1 and views[2]["linkHref"].endswith("&x=A")
     kept = {
         (v["url"], v["linkHref"], v["linkCopyDisabled"], v["linkBarHidden"]) for v in views[2:]
@@ -2710,7 +2718,10 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
                     )
                 ],
             },
-            "steps": [{"clickCanvas": {"x": 100}}, {"clickSignal": "tb.extra", "openPicker": 1}],
+            "steps": [
+                {"clickCanvas": {"x": 100}},
+                {"clickSignal": "tb.extra", "openPicker": True},
+            ],
         },
         tmp_path / "short_rec",
     )
@@ -2777,7 +2788,7 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
             "steps": [
                 {
                     "clickSignal": "tb.extra",
-                    "openPicker": 1,
+                    "openPicker": True,
                 },  # 1: spillover POST held, no window yet
                 {"resize": 520},  # 2: queries committed long_rec + interim cursorWindow
                 {
