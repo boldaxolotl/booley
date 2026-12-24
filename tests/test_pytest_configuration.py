@@ -36,7 +36,7 @@ def _test_workflow() -> dict:
 
 
 # Six coverage shards keep a shard plus the combine step off the queue's critical path.
-COVERAGE_SHARD_COUNT = 6
+COVERAGE_SHARD_COUNT = 8
 
 
 def _named_step(job: dict, name: str) -> dict:

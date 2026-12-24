@@ -118,16 +118,16 @@ WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # RISC-V tooling stage instead of reusing the published image, so it must build
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
-DEFAULT_WINDOWS_SHARD_COUNT = 4
-# Ubuntu Python 3.11 legs: three duration-balanced shards keep each shard inside
-# the 15-minute step limit (see .github/ci/README.md, "Shard counts and
-# benchmarks"). A manual run may still pick 1 (one complete-suite job) or 2.
-# Ubuntu Python 3.14 runs the suite under coverage in the fixed six-shard
+DEFAULT_WINDOWS_SHARD_COUNT = 6
+# Ubuntu Python 3.11 legs: six duration-balanced shards with worksteal keep
+# each shard well under 3 minutes (see .github/ci/README.md, "Shard counts and
+# benchmarks"). A manual run may still pick 1 (one complete-suite job), 2, 3, or 4.
+# Ubuntu Python 3.14 runs the suite under coverage in the fixed eight-shard
 # `coverage-shards` job instead.
-LINUX_SHARD_COUNTS = (1, 2, 3)
-DEFAULT_LINUX_SHARD_COUNT = 3
+LINUX_SHARD_COUNTS = (1, 2, 3, 4, 6)
+DEFAULT_LINUX_SHARD_COUNT = 6
 LINUX_SCHEDULERS = ("loadscope", "worksteal")
-DEFAULT_LINUX_SCHEDULER = "loadscope"
+DEFAULT_LINUX_SCHEDULER = "worksteal"
 _LINUX_PYTHONS = ("3.11",)
 _STABLE_BASE_FILES = set(stable_base_inputs(Path(__file__).parents[2]))
 _STABLE_BASE_ORCHESTRATION_FILES = {"src/booley/data/docker/stable-base-inputs.txt"}
