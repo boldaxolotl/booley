@@ -91,8 +91,8 @@ path's slack depends on the input and output delays in your constraints, not on
 the logic between registers, so fix those constraints rather than the RTL.
 In physical mode, another note appears when some endpoints or ports are
 [unconstrained](#timing-constraints): it gives the number of unconstrained
-endpoints, of inputs and of outputs without a delay, and the path of the log
-with the full lists. It does not change the verdict.
+endpoints, of inputs and of outputs without a delay, and the log path, where
+the full lists are. It does not change the verdict.
 
 Everything else is in the run's numbered directory (`synth/3/` above; see
 [Reading results](FLOW_REFERENCE.md#reading-results) for where it lives):
