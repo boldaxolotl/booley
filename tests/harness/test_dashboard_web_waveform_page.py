@@ -716,7 +716,11 @@ def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None
                     {"status": 200, "body": thinned_win},
                 ],
             },
-            "steps": [{"resize": 500}],
+            "steps": [
+                {"resize": 500},
+                {"pointer": {"type": "down", "x": 25, "y": 60}},
+                {"pointer": {"type": "move", "x": 125, "y": 60}},
+            ],
         },
         tmp_path / "thinned",
     )
@@ -736,7 +740,8 @@ def _assert_thinned_cursor_page(assets: tuple[str, str], tmp_path: Path) -> None
     assert page_thin["labels"][1]["parts"] == [
         {"className": "wave-name", "text": "tb.clk", "state": None}
     ]
-    assert page_thin["values"] == [
+    assert page_thin["values"][1]["text"] == "0"  # at tick 25, not 5
+    assert page_thin["views"][1]["values"] == [
         {"text": "", "title": "", "state": ""},
         {"text": "1", "title": "1", "state": "known"},
     ]
@@ -2102,6 +2107,7 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
         assert gestures["Shift-click the waveform"] == "Place a marker"
         assert gestures["Drag a marker flag"] == "Move the marker"
+        assert "Move the cursor" in gestures.values()
         assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
@@ -2543,7 +2549,7 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
         {"clickCanvas": {"x": 320, "y": 60, "shiftKey": True}},
         {"clickCanvas": {"x": 200, "y": 60}},
         {"holdNext": win},
-        {"drag": {"fromX": 200, "fromY": 60, "toX": 0}},
+        {"drag": {"fromX": 240, "fromY": 60, "toX": 40}},  # away from the Cursor at 200
         {"clickCanvas": {"x": 40, "y": 60, "shiftKey": True}},
         {"release": win},
         {"clickCanvas": {"x": 40, "y": 10, "shiftKey": True}},
@@ -2594,6 +2600,86 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
         views[9]["range"] != views[8]["range"]
         and views[9]["fetchCount"] == views[8]["fetchCount"] + 1
     )
+
+
+def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(world, tmp_path):
+    win, point = "/api/waveform/window", "/api/waveform/point"
+
+    def pointer(kind: str, x: int, y: int = 60) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": y}}
+
+    steps: list[Any] = [
+        {"hover": {"x": 203, "y": 60}},  # 1: the line
+        {"hover": {"x": 197, "y": 45}},  # 2: the triangle
+        {"hover": {"x": 100, "y": 60}},  # 3: away
+        {"drag": {"fromX": 200, "fromY": 10, "toX": 240}},  # 4: M's flag, above the Cursor
+        pointer("down", 202, 45),  # 5
+        pointer("move", 240, 45),  # 6
+        pointer("move", 280, 45),  # 7
+        pointer("up", 280, 45),  # 8
+        {"advance": 300},  # 9
+        pointer("down", 280),  # 10
+        pointer("move", 320),  # 11
+        {"key": "Escape"},  # 12
+        pointer("up", 320),  # 13
+        {"drag": {"fromX": 280, "fromY": 60, "toX": 100, "loseCapture": True}},  # 14
+        {"drag": {"fromX": 280, "fromY": 60, "toX": 300, "releaseOutside": True}},  # 15
+        {"holdNext": win},  # 16
+        {"key": "-"},  # 17
+        pointer("down", 400),  # 18
+        pointer("move", 200),  # 19
+        {"release": win},  # 20: the window lands mid-drag
+        {"key": "Escape"},  # 21
+        pointer("up", 200),  # 22
+        {"pointer": {"type": "down", "x": 200, "y": 60, "shiftKey": True}},  # 23
+        {"hover": {"x": 200, "y": 60}},  # 24
+        pointer("move", 300),  # 25
+        pointer("up", 300),  # 26
+        {"drag": {"fromX": 300, "fromY": 60, "toX": 100}},  # 27
+        {"drag": {"fromX": 300, "fromY": 10, "toX": 100}},  # 28
+    ]
+    answers = [_ok(_picker_point([("tb.clk", 1, "0")], tick=t)) for t in (70, 100)]
+    # Ticks 51 to 74 share a thinned column, so the window alone has no exact value there.
+    dense = _win_range(0, 1, cols=4)
+    dense["rows"][0]["changes"] = [{"tick": 75, "count": 7, "bits": "1", "value": "1"}]
+    routes = {win: [_ok(dense, echoTicks=True)], point: answers}
+    routes[_LINK_PATH] = [_ok({"url": "/waveform?x=1", "record": None})]
+    scenario = _marker_scenario(world, "&cursor=50&marker=M:50", steps, **routes)
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    v = out["views"]
+    cursors = [view["cursorText"].removeprefix("Cursor: ") for view in v]
+    assert [view["grab"] for view in v[1:4]] == [True, True, False]
+    assert _marker_times(v[4]) == ["M +10 ns"] and cursors[4] == "50 ns"
+    # The readout follows the pointer without a request; the release asks once.
+    assert cursors[6:9] == ["60 ns", "70 ns", "70 ns"] and _marker_times(v[7]) == ["M -10 ns"]
+    assert [v[i]["fetchCount"] - v[0]["fetchCount"] for i in (7, 8)] == [0, 1]
+    assert _link_posts(out)[0][1]["cursor"] == "70"
+    assert [v[i]["values"][0]["text"] for i in (7, 8, 11, 12)] == ["—", "0", "1", "0"]
+    assert v[11]["grab"] is True and v[12]["grab"] is False  # the Cursor left the pointer
+    assert cursors[11:15] == ["80 ns", "70 ns", "70 ns", "70 ns"]
+    assert v[14]["fetchCount"] == v[9]["fetchCount"]
+    assert cursors[15] == "100 ns"  # stays inside the visible window
+    assert [q["tick"] for q in _requests(out, point)] == [["70"], ["100"]]
+    assert (cursors[19], cursors[20], cursors[22]) == ("50 ns", "100 ns", "100 ns")
+    assert v[24]["grab"] is False
+    assert _window_ticks(out) == ["0:100", "0:200", "100:150", "125:175", "138:163"]
+
+
+def test_a_second_contact_cannot_replace_a_cursor_drag(world, tmp_path):
+    def touch(kind: str, x: int, pointer_id: int) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": 60, "id": pointer_id}}
+
+    steps: list[Any] = [touch("down", 202, 1), touch("move", 240, 1)]
+    steps += [touch("down", 100, 2), touch("up", 100, 2), touch("up", 240, 1), {"advance": 300}]
+    routes = {"/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "0")], tick=60))]}
+    routes[_LINK_PATH] = [_ok({"url": "/waveform?x=1", "record": None})]
+    scenario = _marker_scenario(world, "&cursor=50", steps, **routes)
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    cursors = [view["cursorText"].removeprefix("Cursor: ") for view in out["views"]]
+    assert cursors[2:7] == ["60 ns"] * 5
+    assert _link_posts(out)[0][1]["cursor"] == "60"
 
 
 def test_wide_shared_flag_keeps_every_marker_draggable(world, tmp_path):
@@ -3262,13 +3348,30 @@ def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world
             {"release": "/api/waveform/window"},  # 14: the jump's own window answers: it lands
         ],
     )
+    grabbed = _jump_view(
+        world,
+        [_jump_answer(55, **held), _jump_answer(57)],
+        [
+            {"clickRow": {"index": 1}},
+            {"key": "."},  # 2: held
+            {"pointer": {"type": "down", "x": 200, "y": 60}},
+            {"pointer": {"type": "move", "x": 100, "y": 60}},  # 4: the Cursor drag drops the jump
+            {"key": "."},  # 5: ignored during the drag
+            {"release": _JUMP_PATH},
+            {"key": "Escape"},
+        ],
+        cursor=50,
+    )
     with wf._client(world) as client:
         asset = _waveform_assets(client)
+        out_grab = _run_probe(asset, grabbed, tmp_path / "grab")
         out_click = _run_probe(asset, clicked, tmp_path / "click")
         out_pan = _run_probe(asset, panned, tmp_path / "pan")
 
     assert [q["tick"] for q in _requests(out_click, "/api/waveform/point")] == [["45"]]
     assert out_click["views"][-1]["cursorTitle"].startswith("Tick 45 ")
+    assert _requests(out_grab, "/api/waveform/point") == []
+    assert [v["cursorTitle"].split()[1] for v in out_grab["views"][4:]] == ["45"] * 3 + ["50"]
     assert [q["tick"] for q in _requests(out_pan, "/api/waveform/point")] == [["900"]]
     last = out_pan["views"][9]
     assert last["errorHidden"] is False and last["range"] == "44 ns \u2013 64 ns"
