@@ -678,7 +678,8 @@ function createShortcutHelp(controlsEl) {
 function createHierarchyPicker(deps) {
   const { mainEl, headerEl, viewEl, controlsEl, getSelection, isFatal, onToggleSignal, onToggleVisibility } = deps;
   const mk = (tag, props = {}) => Object.assign(document.createElement(tag), props);
-  const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Signals', title: 'Toggle signal hierarchy browser' });
+  const toggleBtn = mk('button', { id: 'wave-picker-toggle', type: 'button', textContent: 'Add signals', title: 'Toggle signal hierarchy browser' });
+  toggleBtn.setAttribute('aria-controls', 'wave-picker'); toggleBtn.setAttribute('aria-expanded', 'false');
   if (controlsEl) controlsEl.appendChild(toggleBtn);
   const linkBarEl = mk('span', { id: 'wave-link-bar', className: 'wave-link-bar', hidden: true });
   linkBarEl.setAttribute('role', 'region'); linkBarEl.setAttribute('aria-label', 'Updated waveform link');
@@ -796,11 +797,13 @@ function createHierarchyPicker(deps) {
   });
   toggleBtn.addEventListener('click', () => {
     const open = pickerEl.hidden; pickerEl.hidden = !open;
+    toggleBtn.setAttribute('aria-expanded', String(open));
     if (mainEl) { if (open) mainEl.dataset.pickerOpen = 'true'; else delete mainEl.dataset.pickerOpen; }
+    if (open && !scopeCache.has('')) loadScope('');
     onToggleVisibility();
   });
   return {
-    start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; pickerEl.hidden = false; if (mainEl) mainEl.dataset.pickerOpen = 'true'; loadScope(''); },
+    start(sel) { activeTrace = { worktree: sel.worktree, trace: sel.trace }; },
     refresh: renderTree, showMsg, renderLink, renderLinkPending, renderLinkError,
     hideAll() { pickerEl.hidden = true; linkBarEl.hidden = true; if (mainEl) delete mainEl.dataset.pickerOpen; },
   };

@@ -412,6 +412,7 @@ const snap = () => ({
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
   pickerPresent: Boolean(els['wave-picker']),
   pickerOpen: mainEl.dataset.pickerOpen === 'true',
+  pickerToggle: { text: els['wave-picker-toggle'].textContent, expanded: els['wave-picker-toggle'].getAttribute('aria-expanded') },
   pickerCount: els['wave-picker-count'] ? els['wave-picker-count'].textContent : '',
   pickerScopes: treeBtns('wave-picker-scope').map((b) => ({
     path: b.dataset.scope || '',
@@ -466,6 +467,7 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
   // The page's own SHORTCUTS list, read live (a top-level const of the page script).
   const shortcuts = JSON.parse(JSON.stringify(liveShortcuts("typeof SHORTCUTS === 'undefined' ? null : SHORTCUTS")));
   for (const s of scenario.steps || []) {
+    if (s.openPicker) { els['wave-picker-toggle']._emit('click', { preventDefault() {} }); await settle(); }
     if (s.resize !== undefined) {
       plot.clientWidth = s.resize;
       emitWin('resize', {});

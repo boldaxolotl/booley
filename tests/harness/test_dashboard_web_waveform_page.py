@@ -190,7 +190,6 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
                         }
                     ],
                     "/api/waveform/window": [{"status": 200, "body": wf.WINDOW}],
-                    "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
                 "steps": [{"clickButton": "wave-trace-copy"}],
             },
@@ -201,12 +200,11 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert page_out["views"][0]["traceTitle"] == str(trace)
         assert page_out["copied"] == [str(trace)] and page_out["traceCopyText"] == "Copied"
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
-            "/api/waveform/scope",
             "/api/waveform/info",
             "/api/waveform/window",
         ]
-        info_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
-        win_qs = parse_qs(urlsplit(page_out["fetches"][2]["url"]).query)
+        info_qs = parse_qs(urlsplit(page_out["fetches"][0]["url"]).query)
+        win_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
         assert info_qs == {
             "worktree": [str(world.wt)],
             "trace": [str(trace)],
@@ -217,8 +215,8 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert win_qs["row"] == ["tb.clk%b", "tb.dut.data[7:0]%h"]
         assert len(win_qs["view"]) == 1 and win_qs["view"][0]
         # Replay exact page URLs against the live Starlette routes.
+        assert client.get(page_out["fetches"][0]["url"]).status_code == 200
         assert client.get(page_out["fetches"][1]["url"]).status_code == 200
-        assert client.get(page_out["fetches"][2]["url"]).status_code == 200
     assert [call.args[0] for call in fake.calls()] == ["list", "window"]
     assert "--columns=600" in fake.calls()[1].args
 
@@ -500,6 +498,8 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+    assert out["pickerOpen"] is False
+    assert not any(urlsplit(f["url"]).path == "/api/waveform/scope" for f in out["fetches"])
 
 
 def _sample_rich_selection() -> dict[str, object]:
@@ -1447,7 +1447,6 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
                     "/api/waveform/info": [_ok(info_resp.json())],
                     "/api/waveform/window": [{**_ok(win_resp.json()), "held": True}],
                     "/api/waveform/point": [_ok(pt_resp.json())],
-                    "/api/waveform/scope": [_ok({"scope": None, "scopes": [], "signals": []})],
                 },
             },
             tmp_path / "record_page",
@@ -1460,17 +1459,13 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     assert after_draw["opCount"] > 0 and after_draw["noticeHidden"] is False
     assert any("trace changed" in m.lower() for m in after_draw["notices"])
     assert after_click["noticeHidden"] is False
-    # The picker's scope request names the record's trace; the other four use ?record= only.
     assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
         "/api/waveform/record",
-        "/api/waveform/scope",
         "/api/waveform/info",
         "/api/waveform/window",
         "/api/waveform/point",
     ]
-    scope_qs = parse_qs(urlsplit(out["fetches"][1]["url"]).query)
-    assert scope_qs["trace"] == [rec_resp.json()["selection"]["trace"]]
-    for f in out["fetches"][:1] + out["fetches"][2:]:
+    for f in out["fetches"]:
         qs = parse_qs(urlsplit(f["url"]).query)
         assert qs["record"] == [rec.record_id]
         assert "trace" not in qs and "row" not in qs
@@ -1503,41 +1498,39 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
     }
 
 
-def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
-    with wf._client(world) as client:
-        assets = _waveform_assets(client)
-    info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
-    win = _picker_window([("tb.clk", 1, "0")])
+def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(world, tmp_path):
+    toggle, wheel = {"clickTogglePicker": True}, {"wheel": {"x": 100, "deltaY": -100}}
+    steps: list[Any] = [wheel, {"advance": 300}, {"clickTogglePicker": {"nextWidth": 300}}]
+    steps += [{"clickScope": "tb"}, {"search": "clk"}, toggle, toggle, {"advance": 300}]
+    scenario = _link_view(world, [("A", {})], steps)
     top = {
         "scope": None,
         "scopes": [{"name": "tb", "path": "tb", "has_children": True}],
         "signals": [],
     }
-    url = f"/waveform?worktree={world.wt}&trace={world.wt}/t.fst&row=tb.clk%25b&ticks=0:100"
-
-    on_out = _run_probe(
-        assets,
-        {
-            "mode": "page",
-            "url": url,
-            "width": 400,
-            "routes": {
-                "/api/waveform/info": [_ok(info)],
-                "/api/waveform/window": [_ok(win)],
-                "/api/waveform/scope": [_ok(top)],
-            },
-        },
-        tmp_path / "on",
+    tb = {"scope": "tb", "scopes": [], "signals": [{"name": "tb.clk", "width": 1}]}
+    scenario["routes"]["/api/waveform/scope"] = [_ok(top), _ok(tb)]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    views = out["views"]
+    assert {v["pickerToggle"]["text"] for v in views} == {"Add signals"}
+    shown = [(v["pickerOpen"], v["pickerToggle"]["expanded"]) for v in views]
+    assert (
+        shown
+        == [(False, "false")] * 3
+        + [(True, "true")] * 3
+        + [(False, "false")]
+        + [(True, "true")] * 2
     )
-    assert on_out["pickerPresent"] is True and on_out["pickerOpen"] is True
-    assert on_out["linkBarPresent"] is True and on_out["linkBarHidden"] is True
-    scope_fetches = [
-        f for f in on_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/scope"
-    ]
-    assert len(scope_fetches) == 1 and "scope" not in parse_qs(
-        urlsplit(scope_fetches[0]["url"]).query
-    )
-    assert not any(urlsplit(f["url"]).path == "/api/waveform/link" for f in on_out["fetches"])
+    scopes = [f for f in out["fetches"] if "/api/waveform/scope" in f["url"]]
+    assert [parse_qs(urlsplit(f["url"]).query).get("scope") for f in scopes] == [None, ["tb"]]
+    assert out["fetches"].index(scopes[0]) >= views[2]["fetchCount"]
+    assert [s["name"] for s in views[8]["pickerSignals"]] == ["tb.clk"]
+    assert len(_link_posts(out)) == 1 and views[2]["linkHref"].endswith("&x=A")
+    kept = {
+        (v["url"], v["linkHref"], v["linkCopyDisabled"], v["linkBarHidden"]) for v in views[2:]
+    }
+    assert len(kept) == 1 and next(iter(kept))[2:] == (False, False)
 
 
 _LINK_PATH = "/api/waveform/link"
@@ -1610,7 +1603,8 @@ def test_each_view_change_offers_a_link_to_the_view_on_screen(
 
 
 def test_failed_signal_edit_keeps_the_pending_view_link_refresh(world, tmp_path):
-    wheel, fail = {"wheel": {"x": 100, "deltaY": -100}}, {"failNext": "/api/waveform/window"}
+    wheel = {"wheel": {"x": 100, "deltaY": -100}, "openPicker": True}
+    fail = {"failNext": "/api/waveform/window"}
     steps: list[Any] = [wheel, fail, {"clickSignal": "tb.extra"}, {"advance": 300}]
     scenario = _link_view(world, [("A", {}), ("B", {})], steps)
     with wf._client(world) as client:
@@ -1696,7 +1690,7 @@ def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
                     ],
                 },
                 "steps": [
-                    {"search": "data"},  # 1: search before expand finds nothing, no fetch
+                    {"search": "data", "openPicker": True},  # 1: no match before expand, no fetch
                     {"search": ""},  # 2: clear search
                     {"clickScope": "empty"},  # 3: disabled empty scope issues no fetch
                     {"clickScope": "tb"},  # 4: lazy load tb
@@ -1723,7 +1717,7 @@ def test_hierarchy_picker_loads_one_scope_at_a_time_and_filters_loaded_scopes(
         ]
         for u in (scope_urls[0], scope_urls[1], scope_urls[3]):
             assert client.get(u).status_code == 200
-    assert out["views"][0]["pickerScopes"][1]["disabled"] is True
+    assert out["views"][2]["pickerScopes"][1]["disabled"] is True
     assert out["views"][1]["pickerSignals"] == []
     assert [s["name"] for s in out["views"][4]["pickerSignals"]] == ["tb.clk"]
     assert out["views"][5]["pickerSignals"] == []
@@ -1820,7 +1814,7 @@ def test_hierarchy_picker_adds_removes_rows_updates_drawing_and_offered_link(wor
                     ],
                 },
                 "steps": [
-                    {"clickCanvas": {"x": 100}},  # 1: place cursor at 25
+                    {"clickCanvas": {"x": 100}, "openPicker": True},  # 1: place cursor at 25
                     {"clickSignal": "tb.data[7:0]"},  # 2: add unselected signal
                     {"clickCopy": True},  # 3: copy offered link
                     {"clickSignal": "tb.bus"},  # 4: remove sole row in group Bus
@@ -2585,7 +2579,7 @@ def test_selected_rows_are_removed_by_keys_and_context_menu_keeping_the_last_row
     link = _ok({"url": "/waveform?worktree=w", "record": None})
     scenario = _row_scenario(world, windows=windows, **{"/api/waveform/link": [link] * 4})
     scenario["steps"] = [
-        {"clickRow": {"index": 1}},
+        {"clickRow": {"index": 1}, "openPicker": True},
         {"key": "Delete"},  # 2
         {"clickRow": {"index": 2}},
         {"clickRow": {"index": 3, "ctrlKey": True}},
@@ -2716,7 +2710,7 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
                     )
                 ],
             },
-            "steps": [{"clickCanvas": {"x": 100}}, {"clickSignal": "tb.extra"}],
+            "steps": [{"clickCanvas": {"x": 100}}, {"clickSignal": "tb.extra", "openPicker": 1}],
         },
         tmp_path / "short_rec",
     )
@@ -2781,7 +2775,10 @@ def test_hierarchy_picker_edits_record_opened_view_without_mutating_original_rec
                 ],
             },
             "steps": [
-                {"clickSignal": "tb.extra"},  # 1: spillover POST held, no window yet
+                {
+                    "clickSignal": "tb.extra",
+                    "openPicker": 1,
+                },  # 1: spillover POST held, no window yet
                 {"resize": 520},  # 2: queries committed long_rec + interim cursorWindow
                 {
                     "release": "/api/waveform/link"
@@ -2873,7 +2870,7 @@ def _assert_inline_to_spillover(
                 ],
             },
             "steps": [
-                {"clickSignal": "tb.s1"},  # 1: inline window held (will fail)
+                {"clickSignal": "tb.s1", "openPicker": True},  # 1: inline window held (will fail)
                 {"clickSignal": long_sig},  # 2: crosses into spillover
                 {"release": "/api/waveform/window"},  # 3: stale inline 500 must not roll back
             ],
