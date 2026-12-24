@@ -114,6 +114,7 @@ class FakeAbortController {
   }
 }
 
+let focusedId = '';
 function makeEl(tag, hidden, id = '') {
   const listeners = [];
   const captured = new Set();
@@ -139,7 +140,7 @@ function makeEl(tag, hidden, id = '') {
     setPointerCapture: (pid) => captured.add(pid),
     releasePointerCapture: (pid) => captured.delete(pid),
     hasPointerCapture: (pid) => captured.has(pid),
-    focus() {},
+    focus() { focusedId = elId; },
   };
   el.appendChild = (c) => { c.parentNode = el; el.children.push(c); return c; };
   el.insertBefore = (c, ref) => {
@@ -369,6 +370,12 @@ const walkEls = (root, out = []) => {
   for (const c of root.children || []) walkEls(c, out);
   return out;
 };
+// Tops of the full-width selection fills painted right after the last frame's background, so under everything else.
+const selectedTops = () => {
+  const frame = ops.slice(ops.findLastIndex((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0) + 1);
+  const end = frame.findIndex((o) => o.op !== 'fillRect' || o.fill !== PALETTES[theme]['--wave-selected-bg']);
+  return frame.slice(0, end).filter((o) => o.args[0] === 0 && o.args[2] === parseFloat(canvas.style.width)).map((o) => o.args[1]);
+};
 const treeBtns = (cls) => walkEls(els['wave-picker-tree']).filter((e) => e.className === cls);
 const snap = () => ({
   url: context.location.pathname + context.location.search,
@@ -397,6 +404,8 @@ const snap = () => ({
     parts: c.children.map((k) => ({ className: k.className, text: k.textContent, state: k.dataset.state || null })),
   })),
   values: byId('wave-values').children.map((c) => ({ text: c.textContent, title: c.title, state: c.dataset.state || '' })),
+  selectedValues: byId('wave-values').children.map((c) => c.dataset.selected === 'true'),
+  selectedTops: selectedTops(),
   traceText: byId('wave-trace').textContent,
   traceTitle: byId('wave-trace').title,
   traceCopyText: byId('wave-trace-copy').textContent,
@@ -412,6 +421,7 @@ const snap = () => ({
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
   pickerPresent: Boolean(els['wave-picker']),
   pickerOpen: mainEl.dataset.pickerOpen === 'true',
+  pickerToggle: { text: els['wave-picker-toggle'].textContent, expanded: els['wave-picker-toggle'].getAttribute('aria-expanded') },
   pickerCount: els['wave-picker-count'] ? els['wave-picker-count'].textContent : '',
   pickerScopes: treeBtns('wave-picker-scope').map((b) => ({
     path: b.dataset.scope || '',
@@ -440,6 +450,9 @@ const snap = () => ({
   rowMenuHidden: els['wave-row-menu'] ? els['wave-row-menu'].hidden : true,
   rowMenuChecked: els['wave-row-menu'] ? walkEls(els['wave-row-menu']).filter((e) => e.getAttribute('aria-checked') === 'true').map((e) => e.id) : [],
   keyPrevented: lastKeyPrevented,
+  focusedId,
+  findButtonDisabled: els['wave-find-open'] ? Boolean(els['wave-find-open'].disabled) : null,
+  mousePrevented: lastMousePrevented,
   find: els['wave-find'] ? {
     hidden: els['wave-find'].hidden, row: els['wave-find-row'].textContent, value: els['wave-find-input'].value,
     message: els['wave-find-msg'].textContent, messageHidden: els['wave-find-msg'].hidden,
@@ -454,13 +467,19 @@ const snap = () => ({
   } : null,
 });
 
-let lastKeyPrevented = false;
+let lastKeyPrevented = false, lastMousePrevented = false;
 const liveShortcuts = (code) => vm.runInContext(code, context);
 
-const rowName = (index) => byId('wave-names').children.filter((c) => c.className === 'wave-label')[index].children[0];
+// The cell a row step hits: the name, or the Value cell when the scenario says so.
+const rowCell = (index) => (scenario.rowCell === 'value'
+  ? byId('wave-values').children.filter((c) => c.className === 'wave-value')[index]
+  : byId('wave-names').children.filter((c) => c.className === 'wave-label')[index].children[0]);
 
 (async () => {
   vm.runInNewContext(source, context);
+  await settle();
+  // Pages open with the panel collapsed; a scenario presses Add signals first unless it says `collapsed` or the view failed to load.
+  if (!scenario.collapsed && byId('wave-error').hidden && els['wave-picker-toggle']) els['wave-picker-toggle']._emit('click', { preventDefault() {} });
   await settle();
   const views = [snap()];
   // The page's own SHORTCUTS list, read live (a top-level const of the page script).
@@ -485,12 +504,14 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       canvas._emit('wheel', { clientX: s.wheel.x, deltaY: s.wheel.deltaY, preventDefault() {} });
     } else if (s.clickButton !== undefined) {
       const btn = byId(s.clickButton);
-      if (btn && !btn.disabled) { btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
+      if (btn && !btn.disabled) { btn.focus(); btn._emit('click', { preventDefault() {} }); emitDoc('click', { target: btn }); }
     } else if (s.clickRow !== undefined) {
       const { index, ...keys } = s.clickRow;
-      emitDoc('click', { target: rowName(index), ...keys });
+      lastMousePrevented = false;
+      emitDoc('mousedown', { target: rowCell(index), ...keys, preventDefault() { lastMousePrevented = true; } });
+      emitDoc('click', { target: rowCell(index), ...keys });
     } else if (s.contextRow !== undefined) {
-      emitDoc('contextmenu', { target: rowName(s.contextRow), clientX: 10, clientY: 10 });
+      emitDoc('contextmenu', { target: rowCell(s.contextRow), clientX: 10, clientY: 10 });
     } else if (s.contextCanvas !== undefined) {
       emitDoc('contextmenu', { target: canvas, clientX: s.contextCanvas.x, clientY: s.contextCanvas.y });
     } else if (s.clickMenuItem !== undefined) {

@@ -24,6 +24,7 @@ from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
+from tests.flows.implementation_blocks_support import implementation_report, target_run
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"
@@ -274,6 +275,23 @@ async def test_notice_line_facts():
         },
         endpoint="lint",
     )
+    # An ASIC Synthesis Job does too, from the blocks its Flow builds from the Target results.
+    _write(
+        "synth-job",
+        endpoint="synth",
+        ended_at="2026-01-01T00:07:00Z",
+        argv=["python", "-m", "booley.flows.synth.flow", "--target", "core"],
+    )
+    _report(
+        "synth-job",
+        {
+            "flow": "synth",
+            **implementation_report(
+                "synth", {"core": target_run({"area_kge": 4.5}, warning_reasons=("slack",))}
+            ),
+        },
+        endpoint="synth",
+    )
     measure_result = session_jobs_dir() / "measure-job" / "result.json"
     measure_result.parent.mkdir(parents=True, exist_ok=True)
     measure_result.write_bytes(
@@ -307,6 +325,9 @@ async def test_notice_line_facts():
         " · call 'booley_poll' with run_id=lint-job for the full result.",
         f"{NOTICE} sim-job · sim · Target tb_top · FAILED · 3/4 tests passed · grade fail"
         " · call 'booley_poll' with run_id=sim-job for the full result.",
+        f"{NOTICE} synth-job · synth · Target core · PASSED with warnings"
+        " · Synthesis: 1 Target · grade warn"
+        " · call 'booley_poll' with run_id=synth-job for the full result.",
     ]
 
 

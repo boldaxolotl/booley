@@ -310,130 +310,6 @@ def _render_sim(detail: Mapping[str, Any]) -> str | None:
     return _render_coverage(targets) + (_render_sim_records(records) if records else "")
 
 
-def _impl_area(ep: str, m: Mapping[str, Any], conds: Mapping[str, Any]) -> str:
-    specs = (
-        (
-            ("area_kge", " kGE"),
-            ("area_um2", " µm²"),
-            ("cell_count", " cells"),
-            ("wire_count", " wires"),
-        )
-        if ep == "synth"
-        else (
-            ("lut_count", " LUTs"),
-            ("ff_count", " FFs"),
-            ("bram_count", " BRAMs"),
-            ("dsp_count", " DSPs"),
-        )
-    )
-    parts: list[str] = []
-    for k, u in specs:
-        if (val := _fmt(m.get(k), u)) is not None:
-            parts.append(val)
-    for ck in ("latches", "comb_loops", "multi_driven"):
-        v = _nint(conds.get(ck))
-        if v is not None and v > 0:
-            parts.append(f"{v} {ck}")
-    return _esc(" · ".join(parts)) if parts else _DASH
-
-
-def _impl_timing(m: Mapping[str, Any]) -> str:
-    specs = (
-        ("wns_ns", "WNS", " ns"),
-        ("tns_ns", "TNS", " ns"),
-        ("whs_ns", "WHS", " ns"),
-        ("fmax_mhz", "Fmax", " MHz"),
-        ("reg2reg_fmax_mhz", "Fmax", " MHz"),
-        ("estimated_fmax_mhz", "Est Fmax", " MHz"),
-        ("critical_path_ps", "Crit", " ps"),
-    )
-    parts: list[str] = []
-    for k, lbl, u in specs:
-        if k == "reg2reg_fmax_mhz" and any(p.startswith("Fmax ") for p in parts):
-            continue
-        if (val := _fmt(m.get(k), u)) is not None:
-            parts.append(f"{lbl} {val}")
-    return _esc(" · ".join(parts)) if parts else _DASH
-
-
-def _render_per_clock(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
-    entries: list[tuple[str, str, dict[str, Any]]] = []
-    for tn, d in targets:
-        for ck, cv in (as_dict((as_dict(d.get("metrics")) or {}).get("per_clock")) or {}).items():
-            if isinstance(ck, str) and ck.strip() and isinstance(cv, Mapping):
-                entries.append((tn, ck.strip(), dict(cv)))
-    if not entries:
-        return ""
-    has_tns = any(_fmt(c.get("tns_ns")) is not None for _, _, c in entries)
-    has_whs = any(_fmt(c.get("whs_ns")) is not None for _, _, c in entries)
-    has_crit = any(_fmt(c.get("critical_path_ps")) is not None for _, _, c in entries)
-    hdrs = [
-        "Target",
-        "Clock",
-        "WNS",
-        *(["TNS"] if has_tns else []),
-        *(["WHS"] if has_whs else []),
-        "Fmax",
-        "Target / Period",
-        *(["Critical path"] if has_crit else []),
-    ]
-    rows: list[tuple[str, Sequence[str]]] = []
-    for tn, clk, c in entries[:_MAX_ROWS]:
-        neg = any(
-            (v := as_float(c.get(k))) is not None and v < 0 for k in ("wns_ns", "tns_ns", "whs_ns")
-        )
-        tp = [p for p in (_fmt(c.get("target_mhz"), " MHz"), _fmt(c.get("period_ns"), " ns")) if p]
-        cells = [_mono(tn), _mono(clk), _esc(_fmt(c.get("wns_ns"), " ns") or "—")]
-        if has_tns:
-            cells.append(_esc(_fmt(c.get("tns_ns"), " ns") or "—"))
-        if has_whs:
-            cells.append(_esc(_fmt(c.get("whs_ns"), " ns") or "—"))
-        cells.extend(
-            (_esc(_fmt(c.get("fmax_mhz"), " MHz") or "—"), _esc(" / ".join(tp)) if tp else _DASH)
-        )
-        if has_crit:
-            cells.append(_esc(_fmt(c.get("critical_path_ps"), " ps") or "—"))
-        rows.append(("row-fail" if neg else "", cells))
-    return _card("Per-Clock Timing", _table(hdrs, rows))
-
-
-def _render_implementation(ep: str, detail: Mapping[str, Any]) -> str | None:
-    targets = _named_targets((as_dict(detail.get("implementation")) or {}).get("results"))
-    if not targets:
-        return None
-    rows: list[tuple[str, Sequence[str]]] = []
-    for name, data in targets[:_MAX_ROWS]:
-        st, m = as_dict(data.get("status")) or {}, as_dict(data.get("metrics")) or {}
-        conds, comp = as_dict(data.get("conditions")) or {}, as_dict(data.get("comparison")) or {}
-        g, infra = _s(st, "grade"), _s(st, "infra_error")
-        fails, basis, warns = (
-            _strs(st.get("failure_reasons")),
-            _strs(comp.get("basis_errors")),
-            _strs(st.get("warning_reasons")),
-        )
-        reasons = (
-            [f'<div class="cell-fail">Infra error: {_esc(_clip(infra))}</div>'] if infra else []
-        )
-        reasons.extend(f'<div class="cell-fail">{_esc(_clip(r))}</div>' for r in (*fails, *basis))
-        reasons.extend(f'<div class="cell-warn">{_esc(_clip(r))}</div>' for r in warns)
-        cls = (
-            "row-fail"
-            if g in {"fail", "error"} or infra or fails or basis
-            else ("row-warn" if g == "warn" or warns else "")
-        )
-        r_cell = f'<div class="cell-stack">{"".join(reasons)}</div>' if reasons else _DASH
-        gp = _pill(g or "unknown", _GRADE_TONE.get(g, "neutral"))
-        rows.append((cls, (_mono(name), gp, _impl_area(ep, m, conds), _impl_timing(m), r_cell)))
-    title, col = (
-        ("ASIC Synthesis Targets", "Area") if ep == "synth" else ("FPGA Targets", "Utilization")
-    )
-    return _card(
-        title,
-        _table(("Target", "Grade", col, "Timing", "Failure reasons"), rows)
-        + _trunc(len(rows), len(targets), False, "targets"),
-    ) + _render_per_clock(targets)
-
-
 def _render_mutants_table(classified: Sequence[Mapping[str, Any]]) -> str:
     shown = sorted(classified, key=lambda m: _MUT_ORDER.get(_s(m, "status"), 2))[:_MAX_ROWS]
     rows: list[tuple[str, Sequence[str]]] = []
@@ -535,8 +411,6 @@ def render_flow_sections(endpoint: str, detail: Mapping[str, Any]) -> str | None
     """Render structured HTML cards for a built-in Booley Flow, or ``None`` for generic fallback."""
     if endpoint == "sim":
         return _render_sim(detail)
-    if endpoint in {"synth", "fpga"}:
-        return _render_implementation(endpoint, detail)
     if endpoint == "mutation":
         return _render_mutation(detail)
     return None

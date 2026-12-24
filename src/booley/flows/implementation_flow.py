@@ -51,6 +51,7 @@ from .implementation_report import (
     build_implementation_aggregate,
     implementation_context,
 )
+from .implementation_report_blocks import implementation_report_blocks
 from .invocation import BudgetPlan
 from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
@@ -119,6 +120,12 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         return self._selected_build_trees(
             lambda handle: (self._target_work_root(handle.selector),)
         )
+
+    def _announce_step(self, step: str, target: str) -> None:
+        """Announce *step*, naming its execution role only when a baseline is compared."""
+        if cast(_BaselineRequest, self.args).baseline:
+            step = f"{getattr(self, '_execution_role', 'candidate')}: {step}"
+        announce_unit(step, target=target)
 
     def _report_workspace_wait(self, target: str) -> None:
         """Surface same-Target serialization in logs, stderr, and live progress."""
@@ -541,6 +548,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             detail=self._result_detail(
                 targets, current_results, baseline_results, short_sha, reports, aggregate
             ),
+            report_blocks=implementation_report_blocks(self.name, aggregate.detail).as_json(),
         )
 
     # -- Target lookup --------------------------------------------------------

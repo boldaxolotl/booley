@@ -43,13 +43,16 @@ from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import launcher_command
 from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation.report_results import present_report
 from booley.runtime import resource_history
+from booley.runtime.endpoint_execution import EndpointOutcome
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionError
 from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import repository
 from tests.subprocess_budget import run_bounded_child
@@ -254,6 +257,13 @@ def _run_fpga(project: Path, *args: str, targets: str = "default"):
     return outcome, json.loads(report.read_text(encoding="utf-8"))["implementation"]
 
 
+def _run_fpga_steps(project: Path, *args: str):
+    """``_run_fpga`` under a redirected observer; also return the steps it showed."""
+    sink = observer(project, flow="fpga")
+    with sink.installed():
+        return *_run_fpga(project, *args), shown_steps(sink)
+
+
 def _implementation(path: Path) -> dict:
     """The ``implementation`` object a per-Target report file holds as its only key."""
     saved = json.loads(path.read_text(encoding="utf-8"))
@@ -279,12 +289,14 @@ def test_cache_hit_omits_unauthenticated_shared_flow_log(
 ) -> None:
     resolution.edit = _exported
     _write_project_config(tmp_path)
-    _run_fpga(tmp_path)
+    _, _, steps = _run_fpga_steps(tmp_path)
+    assert steps == ["configure", "Vivado running"]
     work_root = work_root_for(tmp_path, "fpga", "default")
     (work_root / "run.log").write_text("stale unrelated output", encoding="utf-8")
 
-    _, report = _run_fpga(tmp_path)
+    _, report, steps = _run_fpga_steps(tmp_path)
 
+    assert steps == ["configure", "verified build reuse"]
     assert report["cache"]["cached"] is True
     assert "log" not in report["artifacts"]
     assert len(vivado.calls()) == 1
@@ -605,6 +617,7 @@ def test_source_inspection_fault_stops_dry_and_real_runs(
     for leaked in ("target=default", "part=", "top=", "xdc=", "sv_files=", "v_files="):
         assert leaked not in outcome.report_text
     assert len(vivado.calls()) == 0
+    assert outcome.report_blocks is None
     if args:
         assert outcome.detail["work_units"] == []
         assert outcome.detail["aggregate_errors"] == [
@@ -2005,6 +2018,37 @@ def test_summary_table_aligns_targets_and_colors_only_the_console(
     assert "RESULT:" not in capsys.readouterr().out
 
 
+def _assert_baseline_summary_blocks(outcome: EndpointOutcome) -> None:
+    """What the run stores for its report page, result card and Job notice."""
+    blocks = outcome.report_blocks
+    assert blocks is not None
+    assert blocks["headline"] == "FPGA: 3 Targets · 0/3 Targets passed"
+    tables = {section["title"]: section["blocks"][0] for section in blocks["sections"]}
+    assert list(tables) == [
+        "FPGA Targets",
+        "Failure and Warning Reasons",
+        "Timing",
+        "Per-Clock Timing",
+    ]
+    utilization = {row[0]: row[1] for row in tables["FPGA Targets"]["rows"]}
+    assert utilization["tight"] == "1010 LUTs · 200 FFs · 4.0 BRAMs · 2 DSPs"
+    clocks = {row[1]: row for row in tables["Per-Clock Timing"]["rows"]}
+    assert set(clocks) == {"fast", "slow"}
+    assert clocks["slow"][2:4] == ["0.123 ns", "0.01 ns"] and clocks["slow"][-1] == "met"
+    assert [
+        (label, tone)
+        for label, value, tone in (
+            (item["label"], item["value"], item["tone"]) for item in blocks["highlights"]
+        )
+        if value.startswith(("timing", "critical"))
+    ] == [("default · Failure reason", "fail"), ("tight · Failure reason", "fail")]
+    card = present_report({"report_blocks": blocks, "exit_code": EXIT_ERROR})
+    assert card.headline == "FPGA: 3 Targets · 0/3 Targets passed"
+    assert {"default", "tight", "design"} <= {
+        row.label for row in card.result_rows if row.semantic == "fail"
+    }
+
+
 def test_baseline_summary_rows_notes_and_result(
     tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2104,6 +2148,7 @@ def test_baseline_summary_rows_notes_and_result(
     assert any("tight: CRITICAL --" in note for note in notes)
     assert any("baseline default: ERROR --" in note for note in notes)
     assert any(note.strip().startswith("tight: log:") for note in notes)
+    _assert_baseline_summary_blocks(outcome)
     printed = err.getvalue()
     assert f"{_RED}CRITICAL\x1b[0m" in printed
     assert f"{_RED}ERROR\x1b[0m" in printed
@@ -2419,6 +2464,7 @@ def _setup_fpga_reuse_project(
     return temp_root, project, revision, runs
 
 
+@_EDALIZE_LEAKS_HANDLE
 @pytest.mark.parametrize("verdict", ["met", "unmet", "met-in-git-hook"])
 def test_fpga_baseline_reuses_stored_measurement_run(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, verdict: str
@@ -2434,10 +2480,19 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
     )
+    edit = resolution.edit
+    resolution.edit = lambda resolved: _exported(edit(resolved))  # the last run hits the cache
     if verdict == "met-in-git-hook":  # Git runs a hook with its own repository selected
         monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
     (project / "f.txt").write_text("dirty\n", encoding="utf-8")
-    fresh_outcome, fresh_report = _run_fpga(project, "--baseline", revision, "--no-cache")
+    fresh_outcome, fresh_report, steps = _run_fpga_steps(
+        project, "--baseline", revision, "--no-cache"
+    )
+    assert steps == [
+        f"{role}: {step}"
+        for role in ("baseline", "candidate")
+        for step in ("configure", "Vivado running")
+    ]
     assert fresh_outcome.exit_code == EXIT_SUCCESS, fresh_outcome.report_text
     assert fresh_report is not None
     assert len(runs) == 2
@@ -2467,7 +2522,12 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     )
     assert list(temp_root.iterdir()) == []
 
-    reused_outcome, reused_report = _run_fpga(project, "--baseline", revision)
+    reused_outcome, reused_report, steps = _run_fpga_steps(project, "--baseline", revision)
+    assert steps == [
+        f"baseline: reused from Measurement Run {run_id}",
+        "candidate: configure",
+        "candidate: Vivado running",
+    ]
     assert reused_outcome.exit_code == EXIT_SUCCESS, reused_outcome.report_text
     assert reused_report is not None
     assert len(runs) == 1
@@ -2484,6 +2544,9 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         == (fresh_report["comparison"]["baseline"]["metrics"]["lut_count"])
     )
     assert reused_report["comparison"]["deltas"]["lut_count"]["delta_pct"] == (pytest.approx(25.0))
+
+    _, _, steps = _run_fpga_steps(project, "--baseline", revision)
+    assert steps[1:] == ["candidate: configure", "candidate: verified build reuse"]
 
 
 @pytest.mark.parametrize(
