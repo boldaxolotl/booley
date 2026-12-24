@@ -263,7 +263,11 @@ def _structured_from_report(
     try:
         if not isinstance(report, dict) or not report:
             return None
-        report = _simulation_transport_report(report)
+        # The text card names its fields and never shows ``report_blocks``: the
+        # blocks are for the Dashboard and the Job notice, so they stay out of the payload.
+        report = {
+            k: v for k, v in _simulation_transport_report(report).items() if k != "report_blocks"
+        }
         payload: dict[str, Any] = {"reports": [report]}
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
