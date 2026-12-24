@@ -110,6 +110,11 @@ def frozen_worker(sink):
         sink._drain_end()
 
 
+def shown_steps(sink):
+    """Each distinct step in *sink*'s redirected output, in order."""
+    return list(dict.fromkeys(re.findall(r" stage=(.*?) elapsed=", sink.stream.getvalue())))
+
+
 def progress_logs(text):
     return [
         (match[1], match[2], Path(match[3]))
@@ -613,14 +618,14 @@ def _writing_stage(names, extra=""):
     return (sys.executable, "-c", script)
 
 
-def prepare_synth_unit(flow, tmp_path, monkeypatch):
+def prepare_synth_unit(flow, tmp_path, monkeypatch, *argv):
     # Private seam: Yosys and Vivado are not on the test host; the work unit is driven past its
     # configure step with the tool commands replaced.
     from types import SimpleNamespace
 
     from booley.flows.synth.backends.pipeline import StageCommand
 
-    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo", *argv])
     flow.begin_invocation()
     build = tmp_path / "synth"
     build.mkdir()
@@ -653,11 +658,11 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch):
     return flow._execute_target, build / "yosys.log", line
 
 
-def prepare_fpga_unit(flow, tmp_path, monkeypatch):
+def prepare_fpga_unit(flow, tmp_path, monkeypatch, *argv):
     # Private seam: same as prepare_synth_unit, for Vivado.
     from booley.flows.fpga.flow import _PreparedFpgaCommand
 
-    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo"])
+    adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo", *argv])
     log = tmp_path / "demo.runs" / "impl_1" / "runme.log"
     script = (
         f"import pathlib; p=pathlib.Path({str(log)!r}); p.parent.mkdir(parents=True);"
@@ -677,39 +682,44 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize(
+    ("argv", "role"),
+    [((), ""), (("--baseline", "HEAD"), "candidate: ")],
+    ids=["alone", "compared"],
+)
+@pytest.mark.parametrize(
     ("flow_type", "prepare", "first", "stages", "unit_stage", "line"),
     [
         (
             AsicSynthesizeFlow,
             prepare_synth_unit,
-            "candidate: configure",
-            ["candidate: sv2v", "candidate: yosys"],
-            "candidate: floorplan",
+            "configure",
+            ["sv2v", "yosys"],
+            "floorplan",
             "src/c/top.v:3: real file-only line",
         ),
         (
             FpgaImplFlow,
             prepare_fpga_unit,
             None,
-            ["candidate: Vivado running"] * 2,
-            "candidate: implementation",
+            ["Vivado running"] * 2,
+            "implementation",
             "src/c/top.v:3: fresh implementation line",
         ),
     ],
     ids=["synth", "fpga"],
 )
 def test_work_unit_observes_registered_log(
-    tmp_path, monkeypatch, flow_type, prepare, first, stages, unit_stage, line
+    tmp_path, monkeypatch, flow_type, prepare, first, stages, unit_stage, line, argv, role
 ):
     from booley.flows import terminal_progress
 
     flow = flow_type()
-    run_unit, _, _ = prepare(flow, tmp_path, monkeypatch)
+    run_unit, _, _ = prepare(flow, tmp_path, monkeypatch, *argv)
     sink = observer(tmp_path, flow=flow.name, tool_output=True)
     watch = terminal_progress.observe_logs
 
     def register(paths, *, target, temporary):
-        sink.stage_changed("candidate: unrelated", target="other")
+        sink.stage_changed(f"{role}unrelated", target="other")
         watch(paths, target=target, temporary=temporary)
 
     monkeypatch.setattr(terminal_progress, "observe_logs", register)
@@ -718,9 +728,9 @@ def test_work_unit_observes_registered_log(
     records = progress_logs(sink.stream.getvalue())
     assert all(target == "demo" for target, _, _ in records)
     if first:
-        assert records[0][1] == first
-    assert [stage for _, stage, _ in records[1:]] == stages
-    assert unit_stage in sink.stream.getvalue()
+        assert records[0][1] == role + first
+    assert [stage for _, stage, _ in records[1:]] == [role + stage for stage in stages]
+    assert f"stage={role}{unit_stage} " in sink.stream.getvalue()
     assert line.replace("src/c/", "rtl/") in sink.stream.getvalue()
     assert "src/c/" not in sink.stream.getvalue()
     assert line.encode() in sink.log_path.read_bytes()
@@ -1370,7 +1380,7 @@ def test_tty_watched_log_flows_leave_compact_output(
     lines = settled_lines(text)
     results = lines[:-1]
     assert len(results) == commands, lines  # one compact result line per tool command
-    assert all(re.fullmatch(r"done   demo · candidate: [\w ]+   0s", r) for r in results), results
+    assert all(re.fullmatch(r"done   demo · [\w ]+   0s", r) for r in results), results
     prefix = f"transcript: {sink.log_path} · logs: "
     assert lines[-1].startswith(prefix)
     assert lines[-1].removeprefix(prefix).split(", ")[-1] == str(log)
