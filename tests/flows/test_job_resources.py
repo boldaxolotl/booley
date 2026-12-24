@@ -1047,6 +1047,7 @@ def test_flows_label_their_commands_and_requests_map_to_their_keys(
     flow = flow_class()
     args: tuple[Any, ...] = ("core", ["make"], 4096)  # these Flows take the command itself
     if flow_class is AsicSynthesizeFlow:  # synth takes a configured plan and the judged commands
+        adapter_call(flow).parse_args(["--target", "core", "--work-dir", str(tmp_path)])
         flow.begin_invocation()
         spec = SimpleNamespace(
             timing=SimpleNamespace(mode="logical"), frontend="sv2v", design_name="core"

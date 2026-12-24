@@ -669,7 +669,7 @@ class TerminalProgress:
             self._record(f"{source}: {clean}", target=target, stage=stage, lane=lane)
             return
         # Redirected output summarizes a lane's lines when its label changes;
-        # a TTY prints them once, when the lane's result line is drawn.
+        # a TTY prints them once, under the result line of a lane that did not succeed.
         flushes_early = not (self.compact or self._terminal()[2])
         if lane.pending and lane.pending[-1][:2] != (target, stage) and flushes_early:
             self._flush_lane(lane)
@@ -699,14 +699,15 @@ class TerminalProgress:
     def _say_result(
         self, status: str, name: str, stage: str | None, elapsed: float, tail: Iterable[str]
     ) -> None:
-        """Print ``status   name [· stage]   elapsed`` and the indented output tail."""
+        """Print ``status   name [· stage]   elapsed``, then the output tail unless ``done``."""
         where = accent(_human(sanitize(name)))
         if stage is not None:
             where += f" · {_human(sanitize(stage))}"
         self._clear()
         self._write(f"{status}   {where}   {dim(format_duration(elapsed))}\n")
-        for line in tail:
-            self._say(_LANE_TAIL_INDENT + _human(line))
+        if status != "done":
+            for line in tail:
+                self._say(_LANE_TAIL_INDENT + _human(line))
 
     def _finish_lanes(self) -> None:
         """Print (or, with live tool output, drop) every lane's unflushed lines."""

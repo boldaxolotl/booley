@@ -289,12 +289,13 @@ Inside the Waveform Viewer:
   `,` for its previous one, or right-click and choose **Next edge** or
   **Previous edge**. The Cursor moves from where it is (or from the window's
   edge when none is placed), and the view pans when the change is off screen.
-- **Find a value:** select one row, right-click and choose **Find value…** to
-  open a find box, then type a Verilog value such as `'hFF` or `8'd255`, or `x`
-  or `z` for any value with an X or Z bit. A bare number is read as decimal.
-  `Enter` finds the next occurrence and `Shift`+`Enter` the previous one,
-  moving the Cursor and panning as a jump does; `Escape` closes the box. A
-  value that cannot be read is explained next to the box.
+- **Find a value:** select one row, then click **Find value** in the header, or
+  right-click and choose **Find value…**, to open a find box. Type a Verilog
+  value such as `'hFF` or `8'd255`, or `x` or `z` for any value with an X or Z
+  bit. A bare number is read as decimal. `Enter` finds the next occurrence and
+  `Shift`+`Enter` the previous one, moving the Cursor and panning as a jump
+  does; `Escape` closes the box. A value that cannot be read is explained next
+  to the box.
 - **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
   `M2`, and so on. Drag a marker's flag above the waves to move it, or
   right-click the flag and choose **Remove Marker**. With the cursor placed,
@@ -302,14 +303,16 @@ Inside the Waveform Viewer:
   one for the exact tick difference.
 - **Resize columns:** drag the borders between the signal names, the Value
   column, and the waveform. The viewer remembers the widths in this browser.
-- **Add or remove signals:** click a signal in the **Signals** panel.
+- **Add or remove signals:** the **Signals** panel starts collapsed. Click
+  **Add signals** in the header to open it, then click a signal to add or remove
+  it. Click **Add signals** again to collapse the panel.
 - **Share the view:** after any zoom, pan, cursor, marker, signal, radix, or
   color change, **View changed** in the header opens the view as it is now; the
   copy button beside it copies its link to share.
-- **Remove rows:** click a row name to select it (`Shift`-click for a range,
-  `Ctrl`-click or `Cmd`-click to add or drop one), then press `Delete` or
-  `Backspace`, or right-click and choose **Remove**. `Escape` clears the
-  selection. The view keeps at least one row.
+- **Remove rows:** click a row's name or value to select it (`Shift`-click for
+  a range, `Ctrl`-click or `Cmd`-click to add or drop one), then press
+  `Delete` or `Backspace`, or right-click and choose **Remove**. `Escape`
+  clears the selection. The view keeps at least one row.
 - **Radix and color:** select rows as above, then right-click and choose a
   radix (**Hex**, **Decimal**, or **Binary**) or a color (**Default**, **Red**,
   **Blue**, or **Green**) for all of them. A check marks the value every

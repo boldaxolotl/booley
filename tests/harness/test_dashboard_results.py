@@ -10,6 +10,7 @@ from booley.presentation.report_results import (
     present_job_report,
     present_report,
 )
+from tests.flows.implementation_blocks_support import implementation_report, target_run
 
 
 def simulation_record(passed=2, failed=0):
@@ -95,28 +96,6 @@ HEADLINES = [
         },
         "Coverage: 0/1 Targets met",
     ),
-    ("synth", {"implementation": implementation()}, "Synthesis: 1 Target"),
-    (
-        "fpga",
-        {
-            "implementation": {
-                "grade": "fail",
-                "results": {
-                    "top": {
-                        "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
-                        "metrics": {
-                            "lut_count": 10,
-                            "ff_count": 20,
-                            "bram_count": 2,
-                            "dsp_count": 3,
-                            "per_clock": {"clk": {"wns_ns": -1, "fmax_mhz": 100}},
-                        },
-                    }
-                },
-            }
-        },
-        "FPGA: 1 Target",
-    ),
     (
         "mutation",
         {
@@ -188,13 +167,6 @@ def test_headlines_aggregate_over_every_target():
 
     result = present_report(report_of("sim", {"records": {"top": {}}}))
     assert "unavailable" in result.flow_result.value
-    targets = {
-        "one": {"status": {"grade": "pass"}},
-        "two": {"status": {"grade": "warn"}},
-        "three": {"status": {"grade": "fail"}},
-    }
-    result = present_report(report_of("synth", {"implementation": {"results": targets}}))
-    assert "2/3 Targets passed" in result.flow_result.value
 
 
 @pytest.mark.parametrize("endpoint", ["sim", "synth", "mutation"])
@@ -464,6 +436,21 @@ def test_report_without_valid_blocks_shows_report_text(stored, endpoint, detail,
     assert result.headline == ""
     assert result.sections == ()
     assert result.flow_word.value == word
+    assert result.result_rows == (ResultLine("Report", "RESULT: FAIL - 2 warnings", ""),)
+
+
+def test_synth_report_without_blocks_shows_report_text():
+    # An envelope written before the Flow stored blocks.
+    report = {
+        **report_of("synth", {"implementation": implementation("warn")}, 0),
+        "report_text": "RESULT: FAIL - 2 warnings",
+    }
+
+    result = present_report(report)
+
+    assert result.headline == ""
+    assert result.sections == ()
+    assert result.flow_word.value == "PASSED with warnings"
     assert result.result_rows == (ResultLine("Report", "RESULT: FAIL - 2 warnings", ""),)
 
 
@@ -986,196 +973,30 @@ def test_row_cap_and_failed_target_preservation():
 
 
 def _assert_flow_row_caps():
-    synth_t = {
-        f"t{i}": {
-            "status": {
-                "grade": "fail" if i == 6 else "pass",
-                "failure_reasons": ["timing"] if i == 6 else [],
-            },
-            "metrics": {"area_kge": i, "cell_count": 1, "wire_count": 2, "wns_ns": 0, "whs_ns": 0},
-        }
-        for i in range(7)
-    }
-    synth_cap = present_report(
-        {
-            "flow": "synth",
-            "exit_code": 1,
-            "detail": {"implementation": {"results": synth_t}},
-            "failure_reason": "synth failed",
-        }
-    )
-    assert len(synth_cap.result_rows) == 24 and synth_cap.result_rows[-1].label == "More"
-    assert [r.label for r in synth_cap.result_rows if r.semantic == "fail"] == [
-        "t6",
-        "  t6 · Failure reason",
-        "Failure reason",
-    ]
-    assert ResultLine("Targets", "1 more Targets in report", "") in synth_cap.result_rows
-
-    fpga_t = {
-        f"f{i}": {
-            "status": {
-                "grade": "error" if i == 0 else "fail" if i == 1 else "pass",
-                "infra_error": "vivado crashed" if i == 0 else "",
-                "failure_reasons": [f"r{k}" for k in range(6)] if i == 1 else [],
-            },
-            "metrics": {
+    """Twelve failing Targets: every failing row shows and each table counts its own cut rows."""
+    clock = {"period_ns": 10.0, "wns_ns": -0.5, "whs_ns": 0.1}
+    runs = {
+        f"f{i}": target_run(
+            {
                 "lut_count": i,
                 "ff_count": 2,
-                "bram_count": 1,
-                "dsp_count": 2,
-                "wns_ns": 0,
+                "wns_ns": -0.5,
+                "whs_ns": 0.1,
+                "per_clock": {"c": clock},
             },
-        }
-        for i in range(5)
+            passed=False,
+            failure_reasons=("timing constraints are not met",),
+        )
+        for i in range(12)
     }
-    fpga_cap = present_report(
-        {
-            "flow": "fpga",
-            "exit_code": 2,
-            "detail": {"implementation": {"results": fpga_t}},
-            "failure_reason": "fpga failed",
-        }
+    capped = present_report(
+        {"flow": "fpga", "exit_code": 1, **implementation_report("fpga", runs)}
     )
-    assert len(fpga_cap.result_rows) == 24 and fpga_cap.result_rows[-1].label == "More"
-    assert [r.label for r in fpga_cap.result_rows if r.semantic == "fail"] == [
-        "f0",
-        "f1",
-        "  f0 · Infra error",
-        *(["  f1 · Failure reason"] * 5),
-        "  f1 · Failure reasons",
-        "Failure reason",
+
+    assert [row.semantic for row in capped.result_rows].count("fail") == 36
+    assert [row for row in capped.result_rows if row.semantic != "fail"] == [
+        ResultLine("Timing", "12 more rows in report", "")
     ]
-
-
-def test_implementation_result_rows_and_overflow():
-    metrics = {
-        "area_kge": 12.5,
-        "area_um2": 1000,
-        "cell_count": 50,
-        "cells": 49,  # not an envelope field, so not shown
-        "wire_count": 60,
-        "lut_count": 10,
-        "ff_count": 20,
-        "bram_count": 2,
-        "dsp_count": 3,
-        "wns_ns": -0.2,
-        "whs_ns": 0.1,
-        "reg2reg_slack_ns": 0.3,
-        "reg2reg_fmax_mhz": 250,
-        "estimated_fmax_mhz": 240,
-        "fmax_mhz": 200,
-        "critical_path_ps": 4000,
-        "per_clock": {"clk": {"period_ns": 5, "wns_ns": -0.2}},
-    }
-    synth_rep = {
-        "flow": "synth",
-        "exit_code": 2,
-        "warnings": 4,
-        "detail": {
-            "implementation": {
-                "grade": "error",
-                "results": {
-                    "top": {
-                        "status": {"grade": "error", "infra_error": "license timeout"},
-                        "metrics": metrics,
-                    }
-                },
-            }
-        },
-    }
-    synth = present_report(synth_rep)
-    assert len(synth.result_rows) == 19
-    for expected in (
-        ResultLine("top", "error", "fail"),
-        ResultLine("Area", "12.5", ""),
-        ResultLine("Area µm²", "1000", ""),
-        ResultLine("Cells", "50", ""),
-        ResultLine("  Clock clk", "WNS: -0.2 · Period: 5", ""),
-        ResultLine("  Infra error", "license timeout", "fail"),
-        ResultLine("Warnings", "4", ""),
-    ):
-        assert expected in synth.result_rows
-    assert (
-        present_job_report(synth_rep, endpoint="synth", exit_code=2, argv=[]).result_rows
-        == synth.result_rows
-    )
-
-    ov_detail = {
-        "implementation": {
-            "grade": "fail",
-            "results": {
-                "top": {
-                    "status": {
-                        "grade": "fail",
-                        "infra_error": "\x1b[31minfra",
-                        "failure_reasons": [f"f{i}" for i in range(6)],
-                        "warning_reasons": [f"w{i}" for i in range(6)],
-                    },
-                    "metrics": {
-                        "per_clock": {
-                            "empty": {},
-                            **{f"c{i}": {"period_ns": 10 + i} for i in range(6)},
-                        }
-                    },
-                }
-            },
-        }
-    }
-    ov = present_report(report_of("fpga", ov_detail, 1))
-    assert len(ov.result_rows) < 24
-    for expected in (
-        ResultLine("  Clock c0", "Period: 10", ""),
-        ResultLine("  Clocks", "1 more clocks in report", ""),
-        ResultLine("  Infra error", "unavailable", "fail"),
-        ResultLine("  Failure reasons", "1 more failure reasons in report", "fail"),
-        ResultLine("  Warnings", "1 more warnings in report", ""),
-    ):
-        assert expected in ov.result_rows
-
-    multi_detail = {
-        "implementation": {
-            "grade": "fail",
-            "results": {
-                "a": {
-                    "status": {
-                        "grade": "fail",
-                        "infra_error": "place failed",
-                        "failure_reasons": ["timing"],
-                        "warning_reasons": ["high fanout"],
-                    },
-                    "metrics": {"lut_count": 100, "per_clock": {"clk": {"fmax_mhz": 150}}},
-                    "conditions": {
-                        "latches": 1,
-                        "unexpected_latches": 0,
-                        "comb_loops": 0,
-                        "unexpected_comb_loops": 0,
-                        "multi_driven": 0,
-                        "has_critical": True,
-                    },
-                },
-                "b": {"status": {"grade": "pass"}, "metrics": {"dsp_count": 4}},
-            },
-        }
-    }
-    multi = present_report(report_of("fpga", multi_detail, 1))
-    for expected in (
-        ResultLine("a", "fail", "fail"),
-        ResultLine("b", "pass", ""),
-        ResultLine("  a · LUTs", "100", ""),
-        ResultLine("  a · Critical", "yes", ""),
-        ResultLine("  a · Clock clk", "Fmax: 150", ""),
-        ResultLine("  a · Infra error", "place failed", "fail"),
-        ResultLine("  a · Failure reason", "timing", "fail"),
-        ResultLine("  a · Warning", "high fanout", ""),
-        ResultLine("  b · DSPs", "4", ""),
-    ):
-        assert expected in multi.result_rows
-
-    custom = present_report(
-        {"mcp_tool": "custom", "exit_code": 0, "detail": {}, "warnings": 2, "report_text": "ok"}
-    )
-    assert custom.result_rows == (ResultLine("Report", "ok", ""),)
 
 
 def test_mutation_result_rows():
@@ -1232,6 +1053,12 @@ def test_mutation_result_rows():
     )
 
 
+def _blocks_card(flow, runs, exit_code):
+    return present_report(
+        {"flow": flow, "exit_code": exit_code, **implementation_report(flow, runs)}
+    )
+
+
 def test_report_presentation_metrics_highlights():
     assert present_report(
         report_of("sim", {"records": {"top": simulation_record(2, 0)}}, 0)
@@ -1274,51 +1101,38 @@ def test_report_presentation_metrics_highlights():
     assert present_report(
         report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
     ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
-    synth_detail = {
-        "implementation": {
-            "grade": "error",
-            "results": {
-                "top": {
-                    "status": {
-                        "grade": "error",
-                        "infra_error": "yosys OOM",
-                        "failure_reasons": [],
-                    },
-                    "metrics": {
-                        "area_kge": 12,
-                        "wns_ns": -0.2,
-                        "fmax_mhz": 190,
-                        "cell_count": 400,
-                        "cells": 400,
-                    },
-                }
-            },
-        }
-    }
-    synth = present_report(report_of("synth", synth_detail, 2))
-    assert len(synth.metrics) == 4 and synth.metrics[-1] == ResultLine(
-        "Infra error", "yosys OOM", "fail"
+    synth_run = target_run(
+        {"area_kge": 12, "wns_ns": -0.2, "estimated_fmax_mhz": 190, "cell_count": 400},
+        passed=False,
+        infra_error="yosys OOM",
     )
-    assert [m.label for m in synth.metrics[:3]] == ["Area", "WNS", "Fmax"]
-    fpga_detail = {
-        "implementation": {
-            "grade": "fail",
-            "results": {
-                "top": {
-                    "status": {"grade": "fail", "failure_reasons": ["timing missed"]},
-                    "metrics": {
-                        "lut_count": 100,
-                        "ff_count": 200,
-                        "per_clock": {"clk": {"wns_ns": -1.0, "fmax_mhz": 90}},
-                    },
+    assert _blocks_card("synth", {"top": synth_run}, 2).metrics == (
+        ResultLine("Area", "12", ""),
+        ResultLine("WNS", "-0.2", ""),
+        ResultLine("Estimated Fmax", "190", ""),
+        ResultLine("Infra error", "yosys OOM", "fail"),
+    )
+    fpga_run = target_run(
+        {
+            "lut_count": 100,
+            "ff_count": 200,
+            "per_clock": {
+                "clk": {
+                    "period_ns": None,
+                    "wns_ns": -1.0,
+                    "whs_ns": None,
+                    "critical_path_ps": None,
+                    "fmax_mhz": 90.0,
                 }
             },
-        }
-    }
-    assert present_report(report_of("fpga", fpga_detail, 1)).metrics == (
+        },
+        passed=False,
+        failure_reasons=("timing missed",),
+    )
+    assert _blocks_card("fpga", {"top": fpga_run}, 1).metrics == (
         ResultLine("LUTs", "100", ""),
         ResultLine("FFs", "200", ""),
-        ResultLine("Clock clk", "WNS: -1.0 · Fmax: 90", ""),
+        ResultLine("Clock clk", "WNS: -1.0 ns · Fmax: 90.0 MHz", ""),
         ResultLine("Failure reason", "timing missed", "fail"),
     )
     assert present_report(
@@ -1351,51 +1165,16 @@ def test_report_presentation_metrics_highlights():
             "top", "simulation unavailable · collection unavailable · evaluation fail", "fail"
         ),
     )
-    synth_warn = {
-        "implementation": {
-            "grade": "warn",
-            "results": {
-                "top": {
-                    "status": {"grade": "warn", "warning_reasons": [f"warn_{i}" for i in range(6)]}
-                }
-            },
-        }
-    }
-    assert present_report(report_of("synth", synth_warn, 0)).metrics == (
+    warned = target_run({"area_kge": 3}, warning_reasons=tuple(f"warn_{i}" for i in range(6)))
+    assert _blocks_card("synth", {"top": warned}, 0).metrics == (
+        ResultLine("Area", "3", ""),
         ResultLine("Warning", "warn_0", "warn"),
     )
-    synth_warn_count = {
-        "implementation": {
-            "grade": "warn",
-            "results": {
-                "top": {
-                    "status": {"grade": "warn", "warning_reasons": ["high fanout"]},
-                    "metrics": {"warnings": 4},
-                }
-            },
-        }
+    mixed = {
+        "a": target_run(passed=False, failure_reasons=("timing missed", "drc err")),
+        "b": target_run(passed=False, infra_error="yosys crash", failure_reasons=("late fail",)),
     }
-    assert present_report(report_of("synth", synth_warn_count, 0)).metrics == (
-        ResultLine("Warnings", "4", "warn"),
-    )
-    mixed_fail = {
-        "implementation": {
-            "grade": "error",
-            "results": {
-                "a": {
-                    "status": {"grade": "fail", "failure_reasons": ["timing missed", "drc err"]}
-                },
-                "b": {
-                    "status": {
-                        "grade": "error",
-                        "infra_error": "yosys crash",
-                        "failure_reasons": ["late fail"],
-                    }
-                },
-            },
-        }
-    }
-    assert present_report(report_of("synth", mixed_fail, 2)).metrics == (
+    assert _blocks_card("synth", mixed, 2).metrics == (
         ResultLine("b · Infra error", "yosys crash", "fail"),
         ResultLine("a · Failure reason", "timing missed", "fail"),
     )
