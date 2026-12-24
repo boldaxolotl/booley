@@ -2758,7 +2758,6 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
         assert text not in outcome.report_text
     fields = case.get("fields", {})
     assert {key: view.get(key) for key in fields} == fields
-    # The report's own top-level export, which the view's condition would otherwise mask.
     assert report["conditions"].get("io_bound_critical", False) is fields.get(
         "io_bound_critical", False
     )
@@ -3243,7 +3242,6 @@ def test_final_check_structural_findings_fail_and_reach_every_report_surface(
         assert "unknown tool exception" in report["status"]["infra_error"]
         assert "RESULT: ERROR" in outcome.report_text
     assert report["conditions"]["warning_summary"]["total_warnings"] == 2
-    assert report["conditions"]["warning_summary"]["total_warnings"] == 2
 
 
 def _constraint_check_block(scenario: str) -> str:
@@ -3272,7 +3270,7 @@ def _assert_constraint_outcome(
     if scenario == "unchecked":
         # No block means no check ran (logical mode, or OpenROAD died first):
         # no key and no NOTE, not zero counts.
-        assert "unconstrained" not in report
+        assert "unconstrained" not in report["conditions"]
         assert "unconstrained" not in outcome.detail["lite"]
         assert "constrained paths" not in outcome.report_text
         return
@@ -4061,7 +4059,7 @@ def test_no_path_latch_failure_reports_no_slack_and_names_design_check(
         result, report = _run_latch_case(synth_cli, _no_path_physical_case(waived=False))
     assert report["status"]["termination"] == "design_failure"
     assert result.detail["lite"]["wns_ns"] is None
-    assert "wns_ns" not in report
+    assert report["metrics"]["wns_ns"] is None
     assert report["metrics"]["per_clock"]["clk"]["wns_ns"] is None
     run_log = (synth_cli.project / report["artifacts"]["log"]).read_text()
     assert "STA_WORST_SLACK_NS" not in run_log

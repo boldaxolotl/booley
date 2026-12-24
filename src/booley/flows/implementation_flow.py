@@ -261,9 +261,9 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     def _publish_report_evidence(
         self,
         target: str,  # noqa: ARG002 — hook parameters for the Flow's override
-        current: MetricsT,  # noqa: ARG002
+        current: MetricsT,  # noqa: ARG002 — hook parameter
         *,
-        has_baseline: bool,  # noqa: ARG002
+        has_baseline: bool,  # noqa: ARG002 — hook parameter
     ) -> dict[str, str]:
         """Copy the Flow's extra evidence beside the report; return its artifact pointers."""
         return {}
