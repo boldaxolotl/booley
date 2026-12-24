@@ -36,6 +36,7 @@ from booley.flows.eda_failures import (
 from booley.flows.invocation import BudgetPlan
 from booley.flows.job_resources import judged_commands, resolved_source_bytes, resource_phase
 from booley.flows.lint.cli import LintArguments
+from booley.flows.lint.report_blocks import lint_report_blocks
 from booley.flows.lint.request import LintRequest
 from booley.flows.metric_declarations import (
     Better,
@@ -1236,7 +1237,12 @@ class LintFlow(BuiltinFlow[LintRequest]):
             "linted_file_examples": examples,
         }
         artifacts.merge_artifacts(detail, self._log_artifacts(target_results))
-        return EndpointOutcome(exit_code=EXIT_ERROR, report_text=summary, detail=detail)
+        return EndpointOutcome(
+            exit_code=EXIT_ERROR,
+            report_text=summary,
+            detail=detail,
+            report_blocks=lint_report_blocks(detail).as_json(),
+        )
 
     def own_build_trees(self) -> frozenset[Path] | None:
         """The Lint tree of every selected Target; the Flow-start cleanup keeps them."""
@@ -1346,7 +1352,11 @@ class LintFlow(BuiltinFlow[LintRequest]):
             )
 
         return EndpointOutcome(
-            exit_code=exit_code, report_text=summary, detail=detail, display_lines=display
+            exit_code=exit_code,
+            report_text=summary,
+            detail=detail,
+            display_lines=display,
+            report_blocks=lint_report_blocks(detail).as_json(),
         )
 
 

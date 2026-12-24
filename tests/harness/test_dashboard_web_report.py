@@ -304,10 +304,63 @@ def test_malformed_reports_stay_linked_and_render_fallback_html(
     assert 'id="raw-json-text"' in page.text
 
 
+def _lint_blocks(
+    targets: list[tuple[list[str], str | None]],
+    findings: list[tuple[list[str], str | None]] | None = None,
+    *,
+    notes: tuple[str, ...] = (),
+) -> dict[str, Any]:
+    """The ``report_blocks`` a lint run stores: tables of (row, tone) and optional note lines."""
+    sections: list[dict[str, Any]] = [
+        {
+            "title": "Lint Targets",
+            "blocks": [
+                {
+                    "headers": ["Target", "Linter", "Warnings", "Errors", "Status"],
+                    "rows": [row for row, _ in targets],
+                    "tones": [tone for _, tone in targets],
+                }
+            ],
+        }
+    ]
+    if findings is not None:
+        sections.append(
+            {
+                "title": "Lint Findings",
+                "blocks": [
+                    {
+                        "headers": ["Target", "Rule", "Location", "Message", "Severity"],
+                        "rows": [row for row, _ in findings],
+                        "tones": [tone for _, tone in findings],
+                    },
+                    *({"text": note, "tone": None} for note in notes),
+                ],
+            }
+        )
+    return {
+        "headline": "Lint: 1 warnings · verilator",
+        "highlights": [{"label": "Warnings", "value": "1", "tone": "warn"}],
+        "sections": sections,
+    }
+
+
 def _write_flow(
-    world_obj: Any, run_id: str, endpoint: str, detail: dict[str, Any], *, exit_code: int = 0
+    world_obj: Any,
+    run_id: str,
+    endpoint: str,
+    detail: dict[str, Any],
+    *,
+    exit_code: int = 0,
+    blocks: dict[str, Any] | None = None,
 ) -> None:
-    payload = {"run_id": run_id, "flow": endpoint, "passed": exit_code == 0, "detail": detail}
+    payload: dict[str, Any] = {
+        "run_id": run_id,
+        "flow": endpoint,
+        "passed": exit_code == 0,
+        "detail": detail,
+    }
+    if blocks is not None:
+        payload["report_blocks"] = blocks
     _write_raw_job(
         world_obj, run_id, json.dumps(payload).encode(), endpoint=endpoint, exit_code=exit_code
     )
@@ -436,8 +489,23 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         world,
         "run-lint-xss",
         "lint",
-        {"targets": [f"lt-{xss}"], "eda_tools": {f"lt-{xss}": f"t-{xss}"}, "findings": [finding]},
+        {"targets": [f"lt-{xss}"]},
         exit_code=1,
+        blocks=_lint_blocks(
+            [([f"lt-{xss}", f"t-{xss}", "0", "1", "errors"], "fail")],
+            [
+                (
+                    [
+                        f"lt-{xss}",
+                        finding["rule"],
+                        f"{finding['file']}:9",
+                        finding["message"],
+                        "error",
+                    ],
+                    "fail",
+                )
+            ],
+        ),
     )
     st_row = {
         "status": {
@@ -824,108 +892,58 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
 
 
 def test_report_page_renders_lint_flow(world, monkeypatch):
-    f1 = {
-        "severity": "warning",
-        "rule": "WIDTH",
-        "file": "rtl/uart.sv",
-        "line": 12,
-        "target": "uart",
-        "message": "width mismatch",
-    }
-    f2 = {
-        "severity": "error",
-        "rule": "UNDRIVEN",
-        "file": "rtl/spi.sv",
-        "line": 44,
-        "target": "spi",
-        "message": "undriven net",
-    }
+    targets = [
+        (["spi", "verible", "1", "1", "errors"], "fail"),
+        (["uart", "verilator", "2", "0", "warnings"], "warn"),
+        (["gpio", "verilator", "0", "0", "clean"], "met"),
+    ]
+    findings = [
+        (["spi", "—", "—", "undriven net", "error"], "fail"),
+        (["uart", "WIDTH", "rtl/uart.sv:12", "width mismatch", "warning"], "warn"),
+    ]
     _write_flow(
         world,
         "lint-multi",
         "lint",
-        {
-            "targets": ["uart", "spi"],
-            "eda_tools": {"uart": "verilator", "spi": "verible"},
-            "total_warnings": 3,
-            "findings_by_target": {
-                "uart": {"warnings": 2, "errors": 0},
-                "spi": {"warnings": 1, "errors": 1},
-            },
-            "findings_total": 25,
-            "findings_truncated": True,
-            "findings": [f1, f2],
-        },
+        {"targets": ["spi", "uart", "gpio"], "total_warnings": 3},
         exit_code=1,
+        blocks=_lint_blocks(targets, findings, notes=["Showing 2 of 25 findings."]),
     )
     _write_flow(
         world,
-        "lint-scoped",
+        "lint-clean",
         "lint",
-        {
-            "targets": ["uart"],
-            "eda_tools": {"uart": "verilator"},
-            "total_warnings": 1,
-            "findings": [],
-            "metrics": {"uart": {"plain": {"warnings": 10, "errors": 0}}},
-        },
-    )
-    _write_flow(
-        world,
-        "lint-tool-err",
-        "lint",
-        {
-            "targets": ["uart"],
-            "eda_tools": {"uart": "verilator"},
-            "total_warnings": 1,
-            "findings_total": 2,
-            "findings": [f1, {**f2, "target": "uart"}],
-            "metrics": {"uart": {"unavailable": "tool crashed"}},
-        },
-        exit_code=2,
-    )
-    _write_flow(
-        world,
-        "lint-trunc-err",
-        "lint",
-        {
-            "targets": ["uart"],
-            "eda_tools": {"uart": "verilator"},
-            "total_warnings": 20,
-            "findings_total": 21,
-            "findings_truncated": True,
-            "findings": [f1],
-            "metrics": {"uart": {"plain": {"warnings": 20, "errors": 1}}},
-        },
-        exit_code=1,
+        {"targets": ["gpio"], "total_warnings": 0},
+        blocks=_lint_blocks([(["gpio", "verilator", "0", "0", "clean"], "met")]),
     )
 
     pages = _fetch_reports(world, monkeypatch)
+
     multi = pages["lint-multi"].text
     for tok in (
         "<h2>Lint Targets</h2>",
         "<h2>Lint Findings</h2>",
-        "verilator",
-        "verible",
-        "rtl/spi.sv:44",
-        "undriven net",
-        "width mismatch",
-        "row-fail",
-        "Showing 2 of 25",
+        "Back to Dashboard",
+        '<tr class="row-fail"><td>spi</td>',
+        '<tr class="row-warn"><td>uart</td>',
+        '<span class="pill pill-destructive">errors</span>',
+        '<span class="pill pill-warning">warnings</span>',
+        '<span class="pill pill-success">clean</span>',
+        "rtl/uart.sv:12",
+        "Showing 2 of 25 findings.",
     ):
         assert tok in multi, tok
-    assert "<h2>Details</h2>" not in multi and multi.index("UNDRIVEN") < multi.index("WIDTH")
+    assert multi.index("<h2>Lint Targets</h2>") < multi.index("<h2>Lint Findings</h2>")
+    assert multi.index("undriven net") < multi.index("width mismatch")
+    # The blocks are the page body: no generic details, and "Additional fields" is not
+    # repeated; Raw JSON still holds them.
+    assert "<h2>Details</h2>" not in multi and "<h2>Additional fields</h2>" not in multi
+    assert multi.index("Lint: 1 warnings") < multi.index("<h2>Lint Targets</h2>")
+    assert "report_blocks" in multi.partition('<details id="raw-json-section"')[2]
 
-    scoped = pages["lint-scoped"].text
-    assert "<h2>Lint Targets</h2>" in scoped and "No lint findings." in scoped
-    assert "<td>1</td>" in scoped and "<td>10</td>" not in scoped
-
-    tool_err = pages["lint-tool-err"].text
-    assert 'class="row-fail"' in tool_err and "<td>1</td><td>1</td>" in tool_err
-    assert "<td>2</td>" not in tool_err
-
-    trunc_err = pages["lint-trunc-err"].text
-    assert 'class="row-fail"' in trunc_err and "<td>20</td><td>1</td>" in trunc_err
+    clean = pages["lint-clean"].text
+    assert "<h2>Lint Targets</h2>" in clean and "<h2>Lint Findings</h2>" not in clean
+    assert "<h2>Details</h2>" not in clean
 
 
 def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
@@ -1333,6 +1351,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
             {"severity": "warning", "file": "a.sv", "line": "bad", "message": "m"},
         ],
     }
+    malformed_blocks = {"headline": "Lint: 1 warnings", "highlights": [], "sections": [{}]}
     part_synth = {
         "implementation": {
             "results": {"t": {"status": "bad", "metrics": {"per_clock": {"c": "bad"}}}}
@@ -1341,7 +1360,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     part_mut = {"detected": True, "total_valid": 2, "classified": ["bad", {"id": "M1"}]}
     cases = [
         ("part-sim", "sim", part_sim, "<h2>Simulation Targets</h2>", True),
-        ("part-lint", "lint", part_lint, "<h2>Lint Findings</h2>", True),
+        ("part-lint", "lint", part_lint, "<h2>Details</h2>", False),
         ("part-synth", "synth", part_synth, "<h2>ASIC Synthesis Targets</h2>", True),
         ("part-mut", "mutation", part_mut, "<h2>Mutants</h2>", True),
         ("unrec-sim", "sim", {"error": "prep failed"}, "<h2>Details</h2>", False),
@@ -1379,6 +1398,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     ]
     for run_id, endpoint, detail, _, _ in cases:
         _write_flow(world, run_id, endpoint, detail)
+    _write_flow(world, "bad-blocks-lint", "lint", part_lint, blocks=malformed_blocks)
 
     part_rev = {
         "review_outcome": "corrective",
@@ -1464,6 +1484,9 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         if is_structured:
             assert "<h2>Details</h2>" not in resp.text, run_id
     _assert_root_degrade(pages, root_cases)
+    # Malformed blocks are ignored: the page opens with the generic details section.
+    bad_blocks = pages["bad-blocks-lint"].text
+    assert "<h2>Details</h2>" in bad_blocks and "<h2>Lint Targets</h2>" not in bad_blocks
     assert "<td>true</td>" not in pages["part-sim"].text.lower()
     assert "<dd>true</dd>" not in pages["part-mut"].text.lower()
     assert (

@@ -27,6 +27,7 @@ from booley.flows.lint.flow import (
 )
 from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation.report_results import present_report
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import MissingTargetToplevelError, TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
@@ -1078,11 +1079,28 @@ def test_a_late_preparation_error_runs_no_linter(run_lint: LintRun, tmp_path: Pa
             raise RuntimeError("broken full Target")
         return stub_resolved(build_root=tmp_path / handle.selector)
 
-    result, commands = run_lint(_process(), target="lite,full", resolved=resolved)
+    result, commands = run_lint(
+        _process(),
+        target="lite,full",
+        args=("--report-dir", str(tmp_path / "reports")),
+        resolved=resolved,
+    )
 
     assert result.exit_code == EXIT_ERROR
     assert "full: lint setup failed: broken full Target" in result.outcome.report_text
     assert commands == []
+    assert "report_blocks" not in _invocation_report(tmp_path)
+
+
+def _invocation_report(tmp_path: Path) -> dict[str, Any]:
+    """The ``report.json`` of the one invocation a test ran with ``--report-dir reports``."""
+    (path,) = (tmp_path / "reports/lint").glob("*/report.json")
+    report: dict[str, Any] = json.loads(path.read_bytes())
+    return report
+
+
+def _stored_sections(blocks: dict[str, Any]) -> dict[str, list[dict[str, Any]]]:
+    return {section["title"]: section["blocks"] for section in blocks["sections"]}
 
 
 _SHARED_ROW = {"rule": "SHARED", "file": "rtl/top.sv", "line": 4, "message": "message"}
@@ -1305,7 +1323,7 @@ def test_unmatched_scope_is_an_error(
 
     result, _ = run_lint(
         process,
-        args=("--scope", scope),
+        args=("--scope", scope, "--report-dir", str(tmp_path / "reports")),
         resolved=lambda handle, _root: stub_resolved(files=files, build_root=build_root),
     )
 
@@ -1315,6 +1333,23 @@ def test_unmatched_scope_is_an_error(
     assert captured.err.count("RESULT: ERROR") == 1
     assert all(text in captured.err for text in present)
     assert not any(text in captured.err for text in absent)
+    blocks = _invocation_report(tmp_path)["report_blocks"]
+    unmatched = [e for e in scope.split(",") if not any(e in file for file in files)]
+    assert blocks["headline"] == "Lint: warning count unavailable"
+    assert blocks["highlights"] == [
+        {
+            "label": "Unmatched scope",
+            "value": ", ".join(f"'{e}'" for e in unmatched),
+            "tone": "fail",
+        }
+    ]
+    sections = _stored_sections(blocks)
+    texts = [block["text"] for block in sections["Unmatched scope"]]
+    assert texts[: len(unmatched)] == [
+        f"--scope entry '{e}' matches no linted file" for e in unmatched
+    ]
+    assert texts[-1].startswith(("Linted files include: ", "No files were linted"))
+    assert sections["Lint Targets"] == [{"text": "lite", "tone": None}]
 
 
 def test_unmatched_scope_entries() -> None:
@@ -1724,11 +1759,19 @@ def test_job_report_lint_findings_cap(run_lint: LintRun, tmp_path: Path, count: 
     full = json.loads((tmp_path / detail["artifacts"]["report"]).read_bytes())
     assert (len(full["warnings"]), full["errors"], full["passed"]) == (count, [], count == 0)
     assert result.exit_code == (EXIT_FAILURE if count else EXIT_SUCCESS)
+    findings = _stored_sections(_invocation_report(tmp_path)["report_blocks"])["Lint Findings"]
+    if count == 0:
+        assert findings == [{"text": "No lint findings.", "tone": None}]
+        return
+    assert len(findings[0]["rows"]) == min(count, 20)
+    assert findings[1:] == (
+        [{"text": "Showing 20 of 21 findings.", "tone": None}] if count > 20 else []
+    )
 
 
 @pytest.mark.parametrize("warning_count", [1, 19, 20])
 def test_job_report_lists_warnings_then_errors_by_target(
-    run_lint: LintRun, warning_count: int
+    run_lint: LintRun, tmp_path: Path, warning_count: int
 ) -> None:
     """Scoped warnings fill the bounded list first; every Target's warnings and errors are counted."""
     warnings = _width_warnings(warning_count, "rtl/a.sv")
@@ -1738,7 +1781,7 @@ def test_job_report_lists_warnings_then_errors_by_target(
         _process(1, stdout=warnings + "%Error: rtl/b.sv:1:1: bad\n"),
         _process(1, stdout="%Error: rtl/c.sv:1:1: worse\n"),
         target="first,second,empty",
-        args=("--scope", "rtl/"),
+        args=("--scope", "rtl/", "--report-dir", str(tmp_path / "reports")),
     )
 
     detail = result.outcome.detail
@@ -1747,7 +1790,7 @@ def test_job_report_lists_warnings_then_errors_by_target(
     listed = detail["findings"]
     assert len(listed) == min(20, total)
     assert {f["target"] for f in listed[:warning_count]} == {"first"}
-    log = "(full log: build/flow-reports/lint/1/artifacts/{}/run.log)"
+    log = "(full log: reports/lint/1/artifacts/{}/run.log)"
     errors = [(f["severity"], f["target"], f["message"]) for f in listed[warning_count:]]
     assert (
         errors
@@ -1761,6 +1804,41 @@ def test_job_report_lists_warnings_then_errors_by_target(
         "second": {"warnings": warning_count, "errors": 1},
         "empty": {"warnings": 0, "errors": 1},
     }
+    report = _invocation_report(tmp_path)
+    blocks = report["report_blocks"]
+    # An error cut from the 20-entry preview carries the linter's own line, without the log note.
+    listed = min(2, 20 - warning_count)
+    second = errors[0][2] if listed >= 1 else "rtl/b.sv:1: bad"
+    empty = errors[1][2] if listed >= 2 else "rtl/c.sv:1: worse"
+    assert blocks["headline"] == f"Lint: {warning_count} warnings · verilator"
+    assert blocks["highlights"] == [
+        {"label": "Warnings", "value": str(warning_count), "tone": "warn"},
+        {"label": "second · Error", "value": second, "tone": "fail"},
+        {"label": "empty · Error", "value": empty, "tone": "fail"},
+    ]
+    sections = _stored_sections(blocks)
+    (targets,) = sections["Lint Targets"]
+    assert targets["headers"] == ["Target", "Linter", "Warnings", "Errors", "Status"]
+    assert targets["rows"] == [
+        ["second", "verilator", str(warning_count), "1", "errors"],
+        ["empty", "verilator", "0", "1", "errors"],
+        ["first", "verilator", str(warning_count), "0", "warnings"],
+    ]
+    assert targets["tones"] == ["fail", "fail", "warn"]
+    # Every error is shown, also one the 20-entry preview cut; so no "Showing" line follows.
+    (findings,) = sections["Lint Findings"]
+    assert findings["rows"][:2] == [
+        ["second", "—", "—", second, "error"],
+        ["empty", "—", "—", empty, "error"],
+    ]
+    assert findings["tones"] == ["fail", "fail", *["warn"] * warning_count]
+    assert {row[0] for row in findings["rows"][2:]} == {"first"}
+    card = present_report(report)
+    assert (card.headline, [row.label for row in card.metrics]) == (
+        blocks["headline"],
+        ["Warnings", "second · Error", "empty · Error"],
+    )
+    assert {row.label for row in card.result_rows if row.semantic == "fail"} >= {"second", "empty"}
 
 
 def test_lint_label_carries_target_source_bytes(run_lint: LintRun, tmp_path: Path) -> None:
