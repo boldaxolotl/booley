@@ -548,6 +548,8 @@ _TIMING_KEYS = {
     # How a runtime input reached the run directory: the killed attempt left it there.
     "method",
     "owned",
+    # A Test Run's inline Coverage Record row names the attempt that ran it.
+    "owner",
 }
 
 

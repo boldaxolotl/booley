@@ -17,9 +17,7 @@ estimated from the retained records:
 
 Pre-Sim Commands (``sim_pre_run``) are the exception to the Project borrowing:
 they run per Target, so with no record of their own and none for the Target they
-take the Target's ``sim_build`` estimate instead. A coverage merge
-(``sim_postprocess``) borrows as usual and takes that estimate only when the
-Project has no record of it, so a coverage Job need not run alone.
+take the Target's ``sim_build`` estimate instead.
 
 A record's memory value counts what the Job swapped out. Every outcome counts:
 an OOM-killed or timed-out run is a lower bound, so it can raise an estimate
@@ -58,7 +56,6 @@ _SINGLE_PHASE_FLOWS = {"lint": "lint", "fpga": "fpga_impl", "synth": "synth"}
 _COVERAGE_FLAG = "coverage"
 _PRE_SIM_PHASE = "sim_pre_run"
 _BUILD_PHASE = "sim_build"
-_MERGE_PHASE = "sim_postprocess"
 
 #: Phases that borrow only within a Target: their memory grows with the design, so
 #: another Target's peak can be an order of magnitude off (ADR 0087). The split
@@ -156,15 +153,12 @@ def phase_occurrences(request: JobRequest) -> tuple[HistoryKey, ...]:
         return HistoryKey(request.target, phase, flags, test_run)
 
     if request.flow == _SIM_FLOW:
-        coverage = _COVERAGE_FLAG in request.flags
         # FuseSoC setup runs once per prepared build, coverage or not.
         keys = [key("sim_prepare"), key(_BUILD_PHASE)]
         if request.pre_sim_commands and request.test_runs:
             # Listed once, whatever the number of firings, and never reported ended.
             keys.append(key(_PRE_SIM_PHASE))
         keys.extend(key("sim_run", name) for name in request.test_runs)
-        if coverage:
-            keys.append(key(_MERGE_PHASE))
     else:
         # A Custom Flow's unlabelled command is keyed by the Flow's name.
         keys = [key(phase) for phase in request.split_phases] or [
@@ -279,14 +273,10 @@ class _Maxima:
         Pre-Sim Commands and a caller's *stand_in* (a split synthesis phase's
         ``synth``): with no record of their own or the Target's, they take the
         stand-in's estimate, which for Pre-Sim Commands is the Target's
-        ``sim_build``. A coverage merge keeps the Project step and takes
-        ``sim_build`` after it.
+        ``sim_build``.
         """
         skip_project = stand_in is not None or key.phase in {_PRE_SIM_PHASE, *_TARGET_ONLY_PHASES}
-        # A Custom Flow may take the merge's phase name; only a coverage key is the merge.
-        if key.phase == _PRE_SIM_PHASE or (
-            key.phase == _MERGE_PHASE and _COVERAGE_FLAG in key.flags
-        ):
+        if key.phase == _PRE_SIM_PHASE:
             stand_in = stand_in or key._replace(phase=_BUILD_PHASE)
         project = None if skip_project else self._project.get(key.phase)
         for source, found in (

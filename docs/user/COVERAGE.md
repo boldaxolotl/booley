@@ -307,9 +307,9 @@ then the path of the report it saved.
 
 ## Disk space
 
-Coverage runs are large: each one keeps a raw Verilator database per Test Run
-plus a merged one, often tens of megabytes per test. Booley never deletes
-them; see [Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports).
+Coverage runs are large: each one keeps a raw Verilator database per Test Run,
+often tens of megabytes per test. Booley never deletes them; see
+[Cleaning up reports](FLOW_REFERENCE.md#cleaning-up-reports).
 
 ## Configuration
 

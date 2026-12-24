@@ -159,6 +159,7 @@ def _valid_outcomes() -> dict[str, object]:
         ],
         "collection": {
             "status": "complete",
+            # A record Booley 0.6 wrote still loads; its members are kept, not required.
             "merge": {"status": "equivalent", "artifact": "artifact:merged"},
             "diagnostics": [],
         },
@@ -422,7 +423,6 @@ def test_incompatible_native_format_round_trips_without_normalized_evidence() ->
     document["rollups"] = []
     document["collection"] = {
         "status": "incompatible",
-        "merge": {"status": "not_attempted", "artifact": None},
         "diagnostics": ["COV_NATIVE_FORMAT_INCOMPATIBLE"],
     }
     document["evaluation"]["status"] = "blocked"
@@ -493,13 +493,11 @@ def test_decoder_validates_coverage_record_state_sections_before_semantic_checks
     document = _valid_document()
     document["build"]["coverage"] = "yes"
     document["collection"].pop("status")
-    document["collection"]["merge"] = []
     document["evaluation"]["status"] = 1
 
     assert _codes(document) == [
         ("COV_FIELD_TYPE", "/build/coverage"),
         ("COV_FIELD_REQUIRED", "/collection/status"),
-        ("COV_FIELD_TYPE", "/collection/merge"),
         ("COV_FIELD_TYPE", "/evaluation/status"),
     ]
 
@@ -568,11 +566,7 @@ def test_decoder_rejects_unknown_run_states() -> None:
     document = _valid_document()
     document["tests"]["runs"][0]["simulation_verdict"] = "maybe"
     document["tests"]["runs"][0]["collection"] = "sometimes"
-    document["collection"] = {
-        "status": "incomplete",
-        "merge": {"status": "not_attempted", "artifact": None},
-        "diagnostics": [],
-    }
+    document["collection"] = {"status": "incomplete", "diagnostics": []}
     document["rollups"] = []
 
     assert _codes(document) == [

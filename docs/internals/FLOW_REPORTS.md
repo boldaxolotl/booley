@@ -146,7 +146,6 @@ the attempt it measured:
     coverage.json             booley.coverage-record/v1, the Coverage Record manifest
     coverage.sqlite           booley.coverage-sqlite/v1: immutable SQLite Coverage Point database
     native/raw/               one Verilator database per Test Run
-    native/merged/            the merged database
     hooks/                    hook evidence, when collected
 ```
 

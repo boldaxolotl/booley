@@ -35,7 +35,7 @@ from .coverage_sqlite import SQLITE_POINT_STORE_NAME, publish_coverage_record
 from .coverage_waivers import CoverageWaiverValidationError, WaiverSet, load_approved_waiver_set
 from .execution.contract import PreSimStatus, pre_sim_failure_message
 from .live_progress import publish_checkpoint
-from .verilator_coverage import CoverageCollectionResult, SimulationExecutionPort, collect
+from .verilator_coverage import CoverageCollectionResult
 
 
 @dataclass(frozen=True)
@@ -245,68 +245,64 @@ def _normalization(result: CoverageCollectionResult) -> Mapping[str, FrozenJson]
     )
 
 
-def run_coverage_target(
+def publish_coverage_target(
     plan: CoverageTargetPlan,
-    execution: SimulationExecutionPort,
+    result: CoverageCollectionResult,
     *,
     embedded_root: Path,
+    artifact_sources: Mapping[str, Path],
     run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
 ) -> CoverageTargetOutcome:
-    """Collect, evaluate and publish one Target's Coverage Record under the attempt-owned root.
+    """Evaluate and publish one Target's collected Coverage Record under the attempt-owned root.
 
-    The nested ``coverage.json`` manifest is the commit marker: the point store
+    Each of *result*'s artifacts is hard-linked from ``artifact_sources[artifact.path]`` to its
+    path under *embedded_root*, so the record is self-contained without a second copy of the
+    bytes. The nested ``coverage.json`` manifest is the commit marker: the point store
     is written first and removed if the manifest never lands. Late-failure rule:
     before the manifest is published, a persistence error keeps any observed
     simulation verdict but reports collection as ``infrastructure_error`` and
     blocks a requested evaluation; after it, later failures keep the committed
     collection and evaluation and never turn them into ``blocked``.
     """
-    assert plan.invocation_dir is not None and plan.collection_request is not None
-    return _execute_coverage_transaction(
-        plan, execution, embedded_root, run_provenance=run_provenance
-    )
-
-
-def _execute_coverage_transaction(
-    plan: CoverageTargetPlan,
-    execution: SimulationExecutionPort,
-    root: Path,
-    *,
-    run_provenance: Mapping[str, Mapping[str, FrozenJson]] | None = None,
-) -> CoverageTargetOutcome:
-    result = None
+    assert plan.invocation_dir is not None
     coverage_record = None
     coverage_record_published = False
-    request = plan.collection_request
-    assert request is not None
 
     def record_coverage_record_publication() -> None:
         nonlocal coverage_record_published
         coverage_record_published = True
 
     try:
-        _start_target(root)
-        result = collect(replace(request, artifact_root=root), execution)
+        _start_target(embedded_root)
+        _link_artifacts(result, embedded_root, artifact_sources)
         coverage_record = _evaluate(
             plan, _coverage_record(plan, result, run_provenance=run_provenance)
         )
-        outcome = _publish(
+        return _publish(
             plan,
             result,
-            root,
+            embedded_root,
             coverage_record,
             coverage_record_published=record_coverage_record_publication,
         )
     except (OSError, ValueError) as exc:
         return _transaction_error(
             plan,
-            root,
+            embedded_root,
             result,
             exc,
             coverage_record,
             coverage_record_published=coverage_record_published,
         )
-    return outcome
+
+
+def _link_artifacts(
+    result: CoverageCollectionResult, root: Path, sources: Mapping[str, Path]
+) -> None:
+    for artifact in result.artifacts:
+        destination = root / artifact.path
+        make_directories(destination.parent)
+        os.link(sources[artifact.path], destination)
 
 
 def _start_target(root: Path) -> None:
@@ -484,7 +480,6 @@ def _collection_metadata(result: CoverageCollectionResult) -> Mapping[str, Froze
             "status": "incompatible"
             if result.native_format.compatibility == "incompatible"
             else status,
-            "merge": {"status": result.merge.status, "artifact": result.merge.artifact},
             "diagnostics": [
                 {"code": f.code, "pointer": f.pointer, "message": f.message}
                 for f in result.findings
