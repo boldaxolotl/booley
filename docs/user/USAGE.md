@@ -284,7 +284,8 @@ Inside the Waveform Viewer:
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
 - **Inspect values:** click on the waveform to place the cursor and read exact
-  values at that time.
+  values at that time. To move it, drag its line, or its triangle in the time
+  ruler; `Escape` cancels the drag.
 - **Jump to a change:** select one row, then press `.` for its next change or
   `,` for its previous one, or right-click and choose **Next edge** or
   **Previous edge**. The Cursor moves from where it is (or from the window's
