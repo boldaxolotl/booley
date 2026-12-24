@@ -201,12 +201,12 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert page_out["views"][0]["traceTitle"] == str(trace)
         assert page_out["copied"] == [str(trace)] and page_out["traceCopyText"] == "Copied"
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
-            "/api/waveform/scope",
             "/api/waveform/info",
             "/api/waveform/window",
+            "/api/waveform/scope",
         ]
-        info_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
-        win_qs = parse_qs(urlsplit(page_out["fetches"][2]["url"]).query)
+        info_qs = parse_qs(urlsplit(page_out["fetches"][0]["url"]).query)
+        win_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
         assert info_qs == {
             "worktree": [str(world.wt)],
             "trace": [str(trace)],
@@ -217,8 +217,8 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert win_qs["row"] == ["tb.clk%b", "tb.dut.data[7:0]%h"]
         assert len(win_qs["view"]) == 1 and win_qs["view"][0]
         # Replay exact page URLs against the live Starlette routes.
+        assert client.get(page_out["fetches"][0]["url"]).status_code == 200
         assert client.get(page_out["fetches"][1]["url"]).status_code == 200
-        assert client.get(page_out["fetches"][2]["url"]).status_code == 200
     assert [call.args[0] for call in fake.calls()] == ["list", "window"]
     assert "--columns=600" in fake.calls()[1].args
 
@@ -499,6 +499,7 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+    assert not any("/api/waveform/scope" in f["url"] for f in out["fetches"])
 
 
 def _sample_rich_selection() -> dict[str, object]:
@@ -1508,14 +1509,14 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     # The picker's scope request names the record's trace; the other four use ?record= only.
     assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
         "/api/waveform/record",
-        "/api/waveform/scope",
         "/api/waveform/info",
         "/api/waveform/window",
+        "/api/waveform/scope",
         "/api/waveform/point",
     ]
-    scope_qs = parse_qs(urlsplit(out["fetches"][1]["url"]).query)
+    scope_qs = parse_qs(urlsplit(out["fetches"][3]["url"]).query)
     assert scope_qs["trace"] == [rec_resp.json()["selection"]["trace"]]
-    for f in out["fetches"][:1] + out["fetches"][2:]:
+    for f in out["fetches"][:3] + out["fetches"][4:]:
         qs = parse_qs(urlsplit(f["url"]).query)
         assert qs["record"] == [rec.record_id]
         assert "trace" not in qs and "row" not in qs
@@ -1548,7 +1549,7 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
     }
 
 
-def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
+def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1566,6 +1567,8 @@ def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
             "mode": "page",
             "url": url,
             "width": 400,
+            "collapsed": True,
+            "steps": [{"clickTogglePicker": True}] * 3,
             "routes": {
                 "/api/waveform/info": [_ok(info)],
                 "/api/waveform/window": [_ok(win)],
@@ -1574,8 +1577,9 @@ def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
         },
         tmp_path / "on",
     )
-    assert on_out["pickerPresent"] is True and on_out["pickerOpen"] is True
-    assert on_out["linkBarPresent"] is True and on_out["linkBarHidden"] is True
+    shown = [(v["pickerOpen"], v["pickerToggle"]["expanded"]) for v in on_out["views"]]
+    assert shown == [(False, "false"), (True, "true"), (False, "false"), (True, "true")]
+    assert {v["linkBarHidden"] for v in on_out["views"]} == {True}
     scope_fetches = [
         f for f in on_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/scope"
     ]
@@ -2044,17 +2048,30 @@ def _row_scenario(world, **routes: list[dict[str, Any]]) -> dict[str, Any]:
 
 
 def _picked(view: dict[str, Any]) -> str:
-    rows = [x for x in view["labels"] if x["className"] == "wave-label"]
-    return "".join("1" if x["selected"] else "0" for x in rows)
+    """The selected rows, one digit each, once the name, Value cell and waveform agree on them."""
+    lines = list(zip(view["labels"], view["selectedValues"], strict=True))
+    heights = [32 if x["className"] == "wave-label" else 24 for x, _ in lines]
+    tops = itertools.accumulate(heights, initial=int(view["cornerHeight"].removesuffix("px")))
+    picks = [
+        (name["selected"], value, top in view["selectedTops"])
+        for (name, value), top in zip(lines, tops, strict=False)
+        if name["className"] == "wave-label"
+    ]
+    assert all(len(set(parts)) == 1 for parts in picks), picks
+    return "".join("1" if name else "0" for name, _, _ in picks)
 
 
-def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp_path):
+@pytest.mark.parametrize("cell", ["name", "value"])
+def test_row_cells_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp_path, cell):
     steps_and_picks: list[tuple[dict[str, Any], str]] = [
         ({"clickRow": {"index": 0}}, "10000"),
         ({"clickRow": {"index": 3, "shiftKey": True}}, "11110"),
         ({"clickRow": {"index": 1, "ctrlKey": True}}, "10110"),
         ({"clickRow": {"index": 4, "metaKey": True}}, "10111"),
         ({"clickCanvas": {"x": 100}}, "10111"),
+        ({"key": "+"}, "10111"),
+        ({"key": "ArrowRight"}, "10111"),
+        ({"theme": "light"}, "10111"),
         ({"key": "Escape"}, "00000"),
         ({"clickRow": {"index": 2}}, "00100"),
         ({"clickEmpty": True}, "00000"),
@@ -2062,12 +2079,17 @@ def test_row_names_select_one_row_a_range_and_a_toggled_set_and_clear(world, tmp
         ({"key": "Escape", "targetTag": "INPUT"}, "00000"),
     ]
     with wf._client(world) as client:
-        scenario = {**_row_scenario(world), "steps": [step for step, _ in steps_and_picks]}
+        echo = _ok(_picker_window([(f"tb.{x}", 8, "00") for x in "abecd"]), echoTicks=True)
+        scenario = {**_row_scenario(world, windows=[echo]), "rowCell": cell}
+        scenario["url"] += "&bracket=10:90"
+        scenario["steps"] = [step for step, _ in steps_and_picks]
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "pick")
     assert [_picked(v) for v in out["views"][1:]] == [picks for _, picks in steps_and_picks]
     assert out["views"][-2]["rowMenuHidden"] is False and out["rowMenuHidden"] is True
-    # Selecting fetches nothing.
-    assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
+    assert [v["mousePrevented"] for v in out["views"][1:3]] == [False, True]  # Shift: no text
+    # Only the zoom and the pan fetch a window; selecting fetches nothing.
+    assert len(_window_ticks(out)) == 3
+    assert out["views"][4]["fetchCount"] == out["views"][0]["fetchCount"]
 
 
 def test_help_popover_opens_and_closes_by_key_button_escape_and_outside_click(world, tmp_path):
@@ -2293,7 +2315,39 @@ def test_find_bar_steps_through_a_value_x_and_z_and_reopens_at_the_match(
     query = parse_qs(urlsplit(reopened).query)
     assert (query["ticks"], query["cursor"]) == (["40:60"], ["45"])
     hows = [r["how"] for r in out["views"][-1]["help"]["rows"]]
-    assert "Find value… in the row menu" in hows
+    assert "Find value in the header or the row menu" in hows
+
+
+def test_header_button_opens_the_find_bar_for_exactly_one_picked_row(world, tmp_path):
+    scenario = _jump_view(
+        world,
+        [],
+        [
+            {"release": "/api/waveform/window"},
+            {"clickButton": "wave-find-open"},  # 2: no row picked
+            {"clickRow": {"index": 1}},
+            {"clickButton": "wave-find-open"},  # 4: opens on tb.b, and drops the notice
+            {"clickRow": {"index": 0}},
+            {"clickButton": "wave-find-open"},  # 6: the open bar moves to tb.a
+            {"findKey": {"key": "Escape"}},
+            {"clickRow": {"index": 1, "ctrlKey": True}},
+            {"clickButton": "wave-find-open"},  # 9: two rows picked
+        ],
+    )
+    scenario["routes"]["/api/waveform/window"][0]["held"] = True
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find-button")
+
+    views = out["views"]
+    assert [views[i]["findButtonDisabled"] for i in (0, 1)] == [True, False]
+    assert views[2]["notices"] == [_FIND_NOTICE] and views[2]["find"]["hidden"] is True
+    assert views[2]["focusedId"] == "wave-find-open"
+    assert (views[4]["find"]["hidden"], views[4]["find"]["row"]) == (False, "tb.b")
+    assert views[4]["focusedId"] == "wave-find-input" and views[4]["notices"] == []
+    assert (views[6]["find"]["row"], views[6]["notices"]) == ("tb.a", [])
+    assert views[7]["find"]["hidden"] is True
+    assert views[9]["notices"] == [_FIND_NOTICE] and views[9]["find"]["hidden"] is True
+    assert [_picked(views[i]) for i in (2, 4, 6, 9)] == ["00", "01", "10", "11"]
 
 
 def test_find_bar_reports_an_invalid_or_absent_value_and_keeps_keys_to_itself(world, tmp_path):
