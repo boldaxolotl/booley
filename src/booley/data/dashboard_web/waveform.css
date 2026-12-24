@@ -128,7 +128,7 @@
 .wave-tip[hidden] { display: none; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
-#wave-canvas[data-flag="true"] { cursor: ew-resize; }
+#wave-canvas[data-grab="true"] { cursor: ew-resize; }
 .wave-marker-times { display: inline-flex; flex-wrap: wrap; gap: 0.1rem 0.75rem; color: var(--wave-marker); }
 #wave-canvas[data-dragging="zoom"] { cursor: col-resize; }
 .wave-zoom-band { position: absolute; top: 0; pointer-events: none; background: color-mix(in srgb, var(--wave-cursor) 18%, transparent); }

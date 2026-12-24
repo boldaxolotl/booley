@@ -7,7 +7,7 @@ const RECORD_ID_RE = /^[0-9a-f]{32}$/;
 const RADIXES = new Set(['h', 'd', 'b']), COLORS = new Set(['red', 'blue', 'green']);
 const TICKS_RE = /^(0|[1-9][0-9]*):(0|[1-9][0-9]*)$/, TICK_RE = /^(0|[1-9][0-9]*)$/, NEG_RE = /^-[1-9][0-9]*$/;
 const U64_KEYS = new Set(['start', 'end', 'tick', 'count', 'end_tick']), U64_MAX = 18446744073709551615n;
-const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4;
+const AXIS_HEIGHT = 28, MARKER_HEIGHT = 20, GROUP_HEIGHT = 24, ROW_HEIGHT = 32, PAD_Y = 6, DRAG_THRESHOLD_PX = 4, CURSOR_GRAB_PX = 6;
 const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
@@ -419,6 +419,12 @@ function flagsAt(drawing, x, y) {
   if (!(y >= 0 && y < (drawing.markerHeight || 0))) return [];
   return drawing.flags.filter((f) => x >= f.x0 && x < f.x1).map((flag) => ({ flag, part: flag.parts.find((p) => x >= p.x0 && x < p.x1) }));
 }
+// What a plain drag from this point moves. A Marker flag wins; the Cursor's line and triangle start below the flags.
+function grabAt(drawing, x, y) {
+  if (flagsAt(drawing, x, y).length) return 'marker';
+  const onCursor = drawing.cursor?.visible && y >= drawing.markerHeight && Math.abs(x - drawing.cursor.x) <= CURSOR_GRAB_PX;
+  return onCursor ? 'cursor' : null;
+}
 const nextMarkerName = (markers) => {
   const used = new Set(markers.map((m) => m.name));
   let n = 1;
@@ -638,6 +644,7 @@ const SHORTCUTS = [
   { gesture: 'Drag the waveform', does: 'Pan' },
   { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
+  { gesture: 'Drag the cursor line, or its triangle in the time ruler', does: 'Move the cursor' },
   { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
   { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
   { gesture: 'Find value in the header or the row menu', does: 'Find a value, x or z on the selected row: Enter for the next, Shift+Enter for the previous, Escape to close' },
@@ -650,7 +657,7 @@ const SHORTCUTS = [
   { gesture: 'Right-click a row name or value', does: 'Open the row menu: radix, color, move, Remove' },
   { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
-  { keys: ['Escape'], does: 'Cancel a zoom drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
+  { keys: ['Escape'], does: 'Cancel a zoom or cursor drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
   { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
 const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
@@ -999,9 +1006,11 @@ function boot() {
     else requestUpdatedLink(selection, selSeq);
   }
   function refreshLinkWhenIdle() { if (linkTimer === null) { linkDue = true; flushLinkRefresh(); } }
+  // While it is dragged, the Cursor is drawn under the pointer; the placed tick changes only on release.
+  const draggingCursor = () => drag?.mode === 'cursor' && drag.moved;
   const populateValues = (drawnRows) => {
     const activeSel = committed ? committed.sel : selection;
-    const activeCursor = committed && cursorDataSelSeq === committed.seq ? cursorData : null;
+    const activeCursor = !draggingCursor() && committed && cursorDataSelSeq === committed.seq ? cursorData : null;
     const items = [], rowVal = (idx) => {
       const row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
       const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
@@ -1047,9 +1056,10 @@ function boot() {
   function redraw() {
     if (!isReady()) return;
     const activeSel = committed ? committed.sel : selection;
-    const effSel = { ...activeSel, markers, ...(cursorTick !== null ? { cursor: cursorTick.toString() } : {}) };
+    const placed = draggingCursor() ? tickAt(drag.at) : cursorTick;
+    const effSel = { ...activeSel, markers, ...(placed !== null ? { cursor: placed.toString() } : {}) };
     const validCursorWindow = committed && cursorWindowSelSeq === committed.seq ? cursorWindow : null;
-    const cWin = cursorTick !== null ? null : validCursorWindow;
+    const cWin = placed !== null ? null : validCursorWindow;
     const ctx = canvasEl.getContext('2d');
     ctx.font = MONO_FONT;
     const measure = (text) => ctx.measureText(text).width;
@@ -1081,7 +1091,7 @@ function boot() {
     markRows();
     hideTip();
     if (drag?.interval) showZoom();
-    if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
+    if (placed === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
   }
   traceCopyEl?.addEventListener('click', () => {
     const activeSel = committed ? committed.sel : selection;
@@ -1143,9 +1153,9 @@ function boot() {
     removeRows: () => removePickedRows(),
     jump: (direction) => jumpToChange(direction),
     moveRows: (dir) => movePickedRows(dir),
-    // Escape closes the topmost layer only: a zoom drag first, then the help, then the Marker menu, then the find bar, then the row selection.
+    // Escape closes the topmost layer only: a zoom or Cursor drag first, then the help, then the Marker menu, then the find bar, then the row selection.
     escape: () => {
-      if (drag?.mode === 'zoom') endDrag(drag.pointerId); else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true;
+      if (drag?.mode === 'zoom' || drag?.mode === 'cursor') { const undone = drag; endDrag(undone.pointerId); showUndone(undone); } else if (help.isOpen()) help.close(); else if (!markerMenuEl.hidden) markerMenuEl.hidden = true;
       else if (findRow !== null) closeFind(); else clearRows();
     },
     toggleHelp: () => help.toggle(),
@@ -1211,6 +1221,7 @@ function boot() {
   findNextEl.addEventListener('click', () => findValue('next'));
   findCloseEl.addEventListener('click', () => closeFind());
   function seekRow(row, direction, match, what, refused = null) {
+    if (draggingCursor()) return; // the drag is the newer placement
     const target = committed;
     // The cursor the last drawing placed, else the window's edge the jump moves away from.
     const from = shown && shown.cursor ? BigInt(shown.cursor.tick) : (direction === 'next' ? viewStart : viewEnd);
@@ -1336,7 +1347,8 @@ function boot() {
   };
   function showTip(e) {
     const { x, y } = canvasPoint(e);
-    canvasEl.dataset.flag = String(Boolean(shown) && (drag?.mode === 'marker' || flagsAt(shown, x, y).length > 0));
+    const grab = drag ? drag.mode : (shown && grabAt(shown, x, y));
+    canvasEl.dataset.grab = String(grab === 'marker' || grab === 'cursor');
     const text = !drag && shown ? denseTipAt(shown, x, y) : null;
     if (text === null) { hideTip(); return; }
     // Measured at the left edge so its width is not squeezed by the right one.
@@ -1348,6 +1360,8 @@ function boot() {
     tipEl.style.top = `${fits ? y + 12 : Math.max(0, y - 12 - th)}px`;
   }
 
+  // An undone Cursor drag leaves the pointer where it was: refresh the shape shown there.
+  const showUndone = ({ at }) => { redraw(); if (at) showTip(at); };
   function startSelection(sel, notices) {
     selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
     viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
@@ -1394,14 +1408,16 @@ function boot() {
   canvasEl.addEventListener('pointerleave', hideTip);
   const clampTick = (raw) => { const max = BigInt(latestInfo.end_tick); return raw < 0n ? 0n : (raw > max ? max : raw); };
   const tickAt = (e) => clampTick(xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth()));
+  // A click or a Cursor drag is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
+  const dropJump = () => { if (jumpController) jumpController.abort(); jumpSeq += 1; jumpLanding = null; };
   canvasEl.addEventListener('pointerdown', (e) => {
-    if (!isReady() || e.button !== 0) return;
+    if (!isReady() || e.button !== 0 || drag) return; // a second contact cannot replace the drag in progress
     markerMenuEl.hidden = true;
     const { x, y } = canvasPoint(e), top = flagsAt(shown, x, y).at(-1), onRuler = y >= shown.markerHeight && y < shown.headerHeight;
-    const zoom = onRuler || e.shiftKey, w = currentWidth();
+    const grab = e.shiftKey ? null : grabAt(shown, x, y), zoom = !grab && (onRuler || e.shiftKey), w = currentWidth();
     drag = {
       pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: w, moved: false,
-      mode: top && !e.shiftKey ? 'marker' : (zoom ? 'zoom' : 'pan'), index: top ? top.part.index : -1, onFlag: Boolean(top),
+      mode: grab || (zoom ? 'zoom' : 'pan'), index: top ? top.part.index : -1, onFlag: Boolean(top),
       shift: Boolean(e.shiftKey), interval: null,
       startTick: zoom ? xToTick(x, latestWindow.start, latestWindow.end, w) : null,
     };
@@ -1411,9 +1427,11 @@ function boot() {
     if (!drag || e.pointerId !== drag.pointerId) return;
     const dx = e.clientX - drag.startX;
     if (!drag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
+    if (drag.mode === 'cursor' && !drag.moved) dropJump();
     drag.moved = true; canvasEl.dataset.dragging = drag.mode === 'zoom' ? 'zoom' : 'true';
     hideTip();
     if (drag.mode === 'marker') { const at = tickAt(e).toString(); markers = markers.map((m, i) => (i === drag.index ? { ...m, tick: at } : m)); redraw(); return; }
+    if (drag.mode === 'cursor') { drag.at = e; redraw(); return; }
     if (drag.mode === 'zoom') {
       const tick = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
       drag.interval = intervalWindow(drag.startTick, tick, latestInfo.end_tick);
@@ -1422,20 +1440,18 @@ function boot() {
     }
     navigateTo(panWindow(drag.startRange.start, drag.startRange.end, latestInfo.end_tick, dragDeltaTicks(dx, drag.startRange.start, drag.startRange.end, drag.width)));
   });
-  // A moved Marker drag stays where it was dropped, and the link follows; the other ends change nothing.
+  // A moved Marker drag stays where it was dropped, and the link follows; an interrupted Cursor drag is undone.
   const finishDrag = (e, ended) => {
     if (!drag || e.pointerId !== drag.pointerId) return;
     const done = drag;
     endDrag(e.pointerId);
     if (done.mode === 'marker') { if (done.moved) viewChanged(); return; }
-    if (!ended) return;
+    if (!ended) { showUndone(done); return; }
     if (done.interval) { navigateTo(done.interval); return; }
-    if (done.moved || done.onFlag || !isReady()) return;
+    if ((done.moved && done.mode !== 'cursor') || done.onFlag || !isReady()) return;
     const tick = tickAt(e);
     if (done.shift) { setMarkers([...markers, { name: nextMarkerName(markers), tick: tick.toString() }]); return; }
-    // A click is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
-    if (jumpController) jumpController.abort();
-    jumpSeq += 1; jumpLanding = null;
+    dropJump();
     placeJumpCursor(tick);
   };
   window.addEventListener('pointerup', (e) => finishDrag(e, true));
