@@ -75,6 +75,26 @@ def _lint_blocks(target: str) -> dict[str, Any]:
     }
 
 
+def _sim_blocks(target: str) -> dict[str, Any]:
+    """The ``report_blocks`` of a passing Simulation run with two Test Runs."""
+    return {
+        "headline": "2/2 tests passed · grade pass",
+        "highlights": [{"label": "Tests", "value": "2/2 passed", "tone": "met"}],
+        "sections": [
+            {
+                "title": "Simulation Targets",
+                "blocks": [
+                    {
+                        "headers": ["Target", "Passed", "Failed", "Total", "Warnings", "Grade"],
+                        "rows": [[target, "2", "0", "2", "0", "pass"]],
+                        "tones": ["met"],
+                    }
+                ],
+            }
+        ],
+    }
+
+
 def _web():
     """Import lazily so a missing module fails inside the test, not at collection."""
     from booley.harness.dashboard import web
@@ -710,15 +730,11 @@ def test_job_report_shows_the_mode_of_a_built_in_mcp_call(world, monkeypatch):
 def test_results_are_newest_first_capped_with_counts_and_report_links(world, monkeypatch):
     monkeypatch.setenv("BOOLEY_LOCAL_TIMEZONE", "+02:00")
     standalone_build = world.wt / ".booley" / "build"
-    sim_detail = {
-        "records": {
-            "t12": {"grade": "pass", "observation_counts": {"functional": {"pass": 2, "fail": 0}}}
-        }
-    }
     overrides: dict[int, dict] = {
         12: {
             "report": {
-                "detail": sim_detail,
+                "detail": {},
+                "report_blocks": _sim_blocks("t12"),
                 "eda_tool": "verilator",
                 "resources": {"cpu_user_s": 1.25, "cpu_sys_s": 0.75, "peak_rss_mb": 64.0},
             },
@@ -809,7 +825,13 @@ def test_results_are_newest_first_capped_with_counts_and_report_links(world, mon
         "report_url": by_target["t12"]["report_url"],
         "raw_report_url": by_target["t12"]["raw_report_url"],
         "links": [],
-        "facts": [{"label": "t12", "value": "2/2 tests passed · grade pass", "semantic": ""}],
+        "facts": [
+            {
+                "label": "t12",
+                "value": "Passed: 2 · Failed: 0 · Total: 2 · Warnings: 0 · Grade: pass",
+                "semantic": "pass",
+            }
+        ],
         "metrics": [{"label": "Tests", "value": "2/2 passed", "semantic": "pass"}],
     }
     assert by_target["t12"]["report_url"].startswith("/report/job?")
@@ -1518,14 +1540,8 @@ def test_page_renders_the_snapshot_with_results_collapsed_and_polls(world, monke
         report={
             "criterion_key": "k",
             "criterion_met": True,
-            "detail": {
-                "records": {
-                    "t_pass": {
-                        "grade": "pass",
-                        "observation_counts": {"functional": {"pass": 2, "fail": 0}},
-                    }
-                }
-            },
+            "detail": {},
+            "report_blocks": _sim_blocks("t_pass"),
         },
     )
     _job(world, "run-f", world.wt, target="<b>x</b>", exit_code=1)
@@ -1624,6 +1640,7 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
                 "coverage_metrics": {"line": {"percent": 91.5, "threshold": 80.0, "met": True}},
             }
         },
+        "records": {},
     }
     _job(
         world,
@@ -1928,13 +1945,7 @@ def test_dashboard_js_element_ids_exist_in_index_html(world, monkeypatch):
 
 
 def test_results_filters_search_and_clear(world, monkeypatch, tmp_path):
-    sim_report = {
-        "detail": {
-            "records": {
-                "uart": {"observation_counts": {"functional": {"pass": 2}}, "grade": "pass"}
-            }
-        }
-    }
+    sim_report = {"detail": {}, "report_blocks": _sim_blocks("uart")}
     lint_report = {
         "detail": {"total_warnings": 3, "eda_tools": {"lint_rtl": "verilator"}},
         "report_blocks": _lint_blocks("lint_rtl"),

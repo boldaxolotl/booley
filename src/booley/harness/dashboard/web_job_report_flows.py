@@ -300,80 +300,14 @@ def _render_sim_records(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
     ) + "".join(cards)
 
 
-def _render_elab(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
-    rows: list[tuple[str, Sequence[str]]] = []
-    for name, d in sorted(targets, key=lambda t: 0 if t[1].get("passed") is False else 1)[
-        :_MAX_ROWS
-    ]:
-        p = d.get("passed")
-        st = "pass" if p is True else ("fail" if p is False else _s(d, "verdict") or "unknown")
-        sp = _pill(st, _GRADE_TONE.get(st, "neutral"))
-        rows.append(
-            (
-                "row-fail" if p is False else "",
-                (
-                    _mono(name),
-                    sp,
-                    _esc(_s(d, "eda_tool") or "—"),
-                    _esc(_s(d, "failure_class") or "—"),
-                    _detail_cell(d.get("reason")),
-                ),
-            )
-        )
-    return _card(
-        "Elaboration Check",
-        _table(("Target", "Status", "EDA tool", "Failure class", "Reason"), rows),
-    )
-
-
-def _render_legacy_sim(detail: Mapping[str, Any]) -> str:
-    tot, p = _nint(detail.get("targets")), _nint(detail.get("targets_passed"))
-    items = [("Targets passed", f"{p if p is not None else '?'} / {tot}")]
-    if (ef := _nint(detail.get("elab_failed"))) is not None:
-        items.append(("Elaboration failed", str(ef)))
-    body = (
-        '<dl class="overview-grid">'
-        + "".join(f"<div><dt>{_esc(k)}</dt><dd>{_esc(v)}</dd></div>" for k, v in items)
-        + "</dl>"
-    )
-    if cycs := _dicts(detail.get("cycle_counts")):
-        rows: list[tuple[str, Sequence[str]]] = []
-        for r in sorted(cycs, key=lambda x: 0 if _s(x, "verdict").upper() != "PASS" else 1)[
-            :_MAX_ROWS
-        ]:
-            v = _s(r, "verdict") or "unknown"
-            bad, c = v.upper() != "PASS", _nint(r.get("cycles"))
-            vp = _pill(v, "destructive" if bad else "success")
-            rows.append(
-                (
-                    "row-fail" if bad else "",
-                    (
-                        _mono(_s(r, "target") or "—"),
-                        _mono(_s(r, "test") or "—"),
-                        vp,
-                        _mono(str(c)) if c is not None else _DASH,
-                    ),
-                )
-            )
-        body += _table(("Target", "Test", "Verdict", "Cycles"), rows)
-    return _card("Simulation (Legacy)", body)
-
-
 def _render_sim(detail: Mapping[str, Any]) -> str | None:
-    if not as_dict(detail.get("records")) and as_dict(detail.get("campaigns")):
-        return '<section class="card report-warning" role="alert"><strong>Older simulation report</strong><p>Written by an older Booley and no longer supported; delete its Simulation invocation directory and start a fresh run.</p></section>'
-    parts: list[str] = []
-    if detail.get("coverage") is True and (ct := _named_targets(detail.get("targets"))):
-        parts.append(_render_coverage(ct))
-    if rt := _named_targets(detail.get("records")):
-        parts.append(_render_sim_records(rt))
-    if parts:
-        return "".join(parts)
-    if _s(detail, "mode").replace("_", "-").startswith("elab-only") and (
-        et := _named_targets(detail.get("targets"))
-    ):
-        return _render_elab(et)
-    return _render_legacy_sim(detail) if _nint(detail.get("targets")) is not None else None
+    """A coverage run's cards; every other current Simulation report stores its blocks."""
+    if detail.get("coverage") is not True or "records" not in detail:
+        return None
+    if not (targets := _named_targets(detail.get("targets"))):
+        return None
+    records = _named_targets(detail.get("records"))
+    return _render_coverage(targets) + (_render_sim_records(records) if records else "")
 
 
 def _impl_area(ep: str, m: Mapping[str, Any], conds: Mapping[str, Any]) -> str:

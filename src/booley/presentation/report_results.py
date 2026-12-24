@@ -44,8 +44,6 @@ _BAD_ASSERTIONS = frozenset({"fail", "dirty"})
 _JSON_MARKERS = ("{'", '{"', "[{'", '[{"', "json.dumps")
 _JSON_DELIMITERS = frozenset({"{", "}", "[", "]", "},", "],"})
 _Targets = list[tuple[str, Mapping[str, object]]]
-# Headline for a Simulation report an older Booley wrote; matches the Flow's refusal in wording only.
-_OLDER_SIMULATION_REPORT = "written by an older Booley; no longer supported"
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
 _FLOW_ENDPOINTS = frozenset({"sim", "lint", "synth", "fpga", "mutation"})
 _MEASURE_COUNT_KEYS = (
@@ -357,6 +355,14 @@ def _coverage_failed(row: Mapping[str, object]) -> bool:
     return row.get("evaluation") == "fail" or _non_empty_error(row.get("error"))
 
 
+def _is_coverage_run(detail: Mapping[str, object]) -> bool:
+    return (
+        detail.get("coverage") is True
+        and "records" in detail
+        and bool(_targets(detail.get("targets")))
+    )
+
+
 def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     targets = _targets(detail.get("targets"))
     if any(literal(row.get("evaluation")) for _, row in targets):
@@ -396,70 +402,9 @@ def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     return headline, rows
 
 
-def _elab_failed(row: Mapping[str, object]) -> bool:
-    return row.get("passed") is False
-
-
-def _elab_only(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    targets = _targets(detail.get("targets"))
-    passed = sum(row.get("passed") is True for _, row in targets)
-    headline = f"{passed}/{len(targets)} Targets elaborated"
-    listed = _listed(targets, _elab_failed)
-    rows: list[ResultLine] = []
-    for name, row in listed:
-        verdict = "elaborated" if row.get("passed") is True else _value(row.get("verdict"))
-        extras = _fields(row, {"failure_class": "Failure class", "reason": "Reason"})
-        parts = [verdict, *(f"{field.label}: {field.value}" for field in extras)]
-        rows.append(_row(name, " · ".join(parts), "fail" if _elab_failed(row) else ""))
-    rows.extend(_more_targets(targets, listed))
-    return headline, rows
-
-
 def _simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    if not _mapping(detail.get("records")) and _mapping(detail.get("campaigns")):
-        # Booley 0.4.0 wrote ``detail.campaigns``; say so rather than render it as a result.
-        return _OLDER_SIMULATION_REPORT, [
-            _row(
-                "Result",
-                "delete its Simulation invocation directory and start a fresh run",
-                "attention",
-            )
-        ]
-    if detail.get("coverage") is True and _targets(detail.get("targets")):
-        return _coverage(detail)
-    if _mapping(detail.get("records")):
-        return _simulation_records(detail)
-    if literal(detail.get("mode")).replace("_", "-").startswith("elab-only"):
-        return _elab_only(detail)
-    return _legacy_simulation(detail)
-
-
-def _legacy_simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    total, passed = as_int(detail.get("targets")), as_int(detail.get("targets_passed"))
-    if total is None:
-        return "", []
-    passed_text = passed if passed is not None else "unavailable"
-    headline = f"{passed_text}/{total} Targets passed"
-    rows = [
-        _row("Targets", f"{passed_text}/{total} passed"),
-        *_fields(detail, {"elab_failed": "Elaboration failed"}),
-    ]
-    failures = [
-        row
-        for item in _sequence(detail.get("cycle_counts"))
-        if (row := _mapping(item)) and literal(row.get("verdict")).upper() != "PASS"
-    ]
-    for row in failures[:_ITEM_LIMIT]:
-        rows.append(
-            _row(
-                "  Failed",
-                f"{_value(row.get('target'))} · {_value(row.get('test'))} · {_value(row.get('verdict'))}",
-                "fail",
-            )
-        )
-    if len(failures) > _ITEM_LIMIT:
-        rows.append(_row("Failures", f"{len(failures) - _ITEM_LIMIT} more in report"))
-    return headline, rows
+    """A coverage run's facts; every other current Simulation report stores its blocks."""
+    return _coverage(detail) if _is_coverage_run(detail) else ("", [])
 
 
 def _implementation_failed(data: Mapping[str, object]) -> bool:
@@ -1077,18 +1022,10 @@ def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
     return []
 
 
-def _tests_highlight(total: tuple[int, int], flow_word: ResultLine) -> ResultLine:
-    passed, count = total
-    sem = _pass_fail(
-        passed == count and flow_word.semantic == "pass",
-        passed < count or flow_word.semantic in {"fail", "attention"},
-    )
-    return ResultLine("Tests", f"{passed}/{count} passed", sem)
-
-
 def _coverage_highlights(
-    detail: Mapping[str, object], targets: _Targets, rows: Sequence[ResultLine]
+    detail: Mapping[str, object], rows: Sequence[ResultLine]
 ) -> list[ResultLine]:
+    targets = _targets(detail.get("targets"))
     out = [
         ResultLine(row.label.strip(), row.value, row.semantic)
         for row in rows
@@ -1115,34 +1052,6 @@ def _coverage_highlights(
                 ResultLine("Tests", f"{passed}/{count} passed", _pass_fail(rec_ok, rec_bad))
             )
     return out
-
-
-def _sim_highlights(
-    detail: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
-) -> list[ResultLine]:
-    if not _mapping(detail.get("records")) and _mapping(detail.get("campaigns")):
-        return []
-    if detail.get("coverage") is True and (targets := _targets(detail.get("targets"))):
-        return _coverage_highlights(detail, targets, rows)
-    if _mapping(detail.get("records")):
-        targets = _targets(detail.get("records"))
-        total = _simulation_total(targets)
-        out = [_tests_highlight(total, flow_word)] if total is not None else []
-        if len(targets) == 1 and (cyc := next((r for r in rows if r.label == "  Cycles"), None)):
-            out.append(ResultLine("Cycles", cyc.value, ""))
-        return out
-    if literal(detail.get("mode")).replace("_", "-").startswith("elab-only"):
-        targets = _targets(detail.get("targets"))
-        passed = sum(row.get("passed") is True for _, row in targets)
-        sem = _pass_fail(passed == len(targets) and bool(targets), passed < len(targets))
-        return [ResultLine("Elaborated", f"{passed}/{len(targets)} Targets", sem)]
-    if (total_t := as_int(detail.get("targets"))) is not None:
-        passed = as_int(detail.get("targets_passed"))
-        sem = _pass_fail(
-            passed == total_t and total_t > 0, passed is not None and passed < total_t
-        )
-        return [ResultLine("Targets", f"{_value(passed)}/{total_t} passed", sem)]
-    return []
 
 
 def _impl_highlights(
@@ -1256,8 +1165,8 @@ def _highlights(
 ) -> tuple[ResultLine, ...]:
     endpoint = _endpoint(report)
     detail = _mapping(report.get("detail"))
-    if endpoint == "sim" and detail:
-        candidates = _sim_highlights(detail, rows, flow_word)
+    if endpoint == "sim":
+        candidates = _coverage_highlights(detail, rows) if _is_coverage_run(detail) else []
     elif endpoint in {"synth", "fpga"}:
         candidates = _impl_highlights(endpoint, rows, flow_word)
     elif endpoint == "measure":

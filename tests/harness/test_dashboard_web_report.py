@@ -161,6 +161,25 @@ def test_report_page_renders_overview_verdict_resources_and_usage(world, monkeyp
                         {"target": "spi_tb", "passed": True},
                     ],
                 },
+                "report_blocks": {
+                    "headline": "2/2 Targets elaborated",
+                    "highlights": [{"label": "Elaborated", "value": "2/2 Targets", "tone": "met"}],
+                    "sections": [
+                        {
+                            "title": "Elaboration Check",
+                            "blocks": [
+                                {
+                                    "headers": ["Target", "EDA tool", "Status"],
+                                    "rows": [
+                                        ["uart_tb", "verilator", "pass"],
+                                        ["spi_tb", "verilator", "pass"],
+                                    ],
+                                    "tones": ["met", "met"],
+                                }
+                            ],
+                        }
+                    ],
+                },
             }
         ).encode(),
         argv=[],
@@ -678,38 +697,49 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
 
 
 def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
-    obs_pass = {
-        "test": "test_pass_first",
-        "functional": "pass",
-        "execution": "ok",
-        "assertions": "clean",
-        "cycle_count": 120,
+    run_headers = ["Test", "Failure", "Assertions", "Cycles", "Detail", "Functional"]
+    rec_blocks = {
+        "headline": "≤1/5 tests passed · grade fail",
+        "highlights": [{"label": "Tests", "value": "≤1/5 passed", "tone": "fail"}],
+        "sections": [
+            {
+                "title": "Simulation Targets",
+                "blocks": [
+                    {
+                        "headers": ["Target", "Passed", "Failed", "Total", "Warnings", "Grade"],
+                        "rows": [["uart_tb", "≤1", "≥4", "5", "1", "fail (incomplete)"]],
+                        "tones": ["fail"],
+                    },
+                    {"text": "uart_tb: clock skew warning", "tone": "warn"},
+                ],
+            },
+            {
+                "title": "Test Runs",
+                "blocks": [
+                    {
+                        "headers": run_headers,
+                        "rows": [
+                            [
+                                "test_fail_second",
+                                "protocol",
+                                "fail",
+                                "4096",
+                                '{"addr": "0x10"}',
+                                "fail · timeout",
+                            ],
+                            ["test_pass_first", "—", "clean", "120", "—", "pass"],
+                        ],
+                        "tones": ["fail", "met"],
+                    },
+                    {
+                        "text": "Showing 2 of 5 Test Runs; at least 3 of the 3 others failed.",
+                        "tone": "fail",
+                    },
+                ],
+            },
+        ],
     }
-    obs_fail = {
-        "test": "test_fail_second",
-        "functional": "fail",
-        "execution": "timeout",
-        "assertions": "fail",
-        "failure_class": "protocol",
-        "failure_kind": "timeout",
-        "cycle_count": 4096,
-        "detail": {"addr": "0x10"},
-    }
-    counts = {
-        "functional": {"pass": 1, "fail": 1},
-        "execution": {"ok": 2},
-        "assertions": {"clean": 1, "fail": 1},
-    }
-    rec_row = {
-        "grade": "fail",
-        "complete": False,
-        "observation_counts": counts,
-        "warnings": ["clock skew warning"],
-        "observations_truncated": True,
-        "observation_total": 5,
-        "observations": [obs_pass, obs_fail],
-    }
-    _write_flow(world, "sim-rec", "sim", {"records": {"uart_tb": rec_row}}, exit_code=1)
+    _write_flow(world, "sim-rec", "sim", {}, exit_code=1, blocks=rec_blocks)
     cov_metrics = {
         "line": {"percent": 92.5, "threshold": 80.0, "met": True},
         "branch": {"percent": 60.0, "threshold": 75.0, "met": False},
@@ -731,17 +761,26 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
         {"coverage": True, "targets": {"uart_tb": cov_t}, "records": {"uart_tb": cov_rec}},
         exit_code=1,
     )
-    elab_t = [
-        {"target": "ok_tb", "eda_tool": "verilator", "passed": True},
-        {
-            "target": "bad_tb",
-            "eda_tool": "verilator",
-            "passed": False,
-            "failure_class": "compile",
-            "reason": "syntax error",
-        },
-    ]
-    _write_flow(world, "sim-elab", "sim", {"mode": "elab-only", "targets": elab_t}, exit_code=1)
+    elab_blocks = {
+        "headline": "1/2 Targets elaborated",
+        "highlights": [{"label": "Elaborated", "value": "1/2 Targets", "tone": "fail"}],
+        "sections": [
+            {
+                "title": "Elaboration Check",
+                "blocks": [
+                    {
+                        "headers": ["Target", "EDA tool", "Failure class", "Reason", "Status"],
+                        "rows": [
+                            ["bad_tb", "verilator", "compile", "syntax error", "fail"],
+                            ["ok_tb", "verilator", "—", "—", "pass"],
+                        ],
+                        "tones": ["fail", "met"],
+                    }
+                ],
+            }
+        ],
+    }
+    _write_flow(world, "sim-elab", "sim", {}, exit_code=1, blocks=elab_blocks)
     cyc = [
         {"target": "uart", "test": "t_ok", "verdict": "PASS", "cycles": 10},
         {"target": "spi", "test": "t_bad", "verdict": "FAIL", "cycles": 99},
@@ -754,6 +793,7 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
         exit_code=1,
     )
     _write_flow(world, "sim-old", "sim", {"campaigns": {"uart": {}}})
+    _write_flow(world, "sim-bare", "sim", {"records": {"uart": {"grade": "pass"}}})
 
     pages = _fetch_reports(world, monkeypatch)
     rec = pages["sim-rec"].text
@@ -767,6 +807,7 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
         "120",
         "protocol",
         "Showing 2 of 5",
+        "≥4",
     ):
         assert tok in rec, tok
     assert "<h2>Details</h2>" not in rec and rec.index("test_fail_second") < rec.index(
@@ -792,16 +833,16 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
     elab_body = elab[elab.index("<h2>Elaboration Check</h2>") :]
     assert elab_body.index("bad_tb") < elab_body.index("ok_tb") and "syntax error" in elab
 
-    leg = pages["sim-legacy"].text
-    assert "<h2>Simulation (Legacy)</h2>" in leg and "<h2>Details</h2>" not in leg
-    assert leg.index("t_bad") < leg.index("t_ok") and "99" in leg
+    for name in ("sim-legacy", "sim-old", "sim-bare"):
+        older = pages[name].text
+        assert "<h2>Details</h2>" in older, name
+        assert "Simulation (Legacy)" not in older and "Older simulation report" not in older
 
-    old = pages["sim-old"].text
-    assert (
-        'role="alert"' in old
-        and "Older simulation report" in old
-        and "<h2>Details</h2>" not in old
-    )
+
+def _coverage_of(records: dict[str, Any]) -> dict[str, Any]:
+    """A coverage run's detail: the report whose page still reads Simulation Records."""
+    targets = {name: {"simulation": "pass", "evaluation": "pass"} for name in records}
+    return {"coverage": True, "targets": targets, "records": records}
 
 
 def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, monkeypatch):
@@ -809,8 +850,8 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
         world,
         "sim-asrt",
         "sim",
-        {
-            "records": {
+        _coverage_of(
+            {
                 "uart": {
                     "grade": "fail",
                     "observation_counts": {
@@ -823,15 +864,15 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
                     ],
                 }
             }
-        },
+        ),
         exit_code=1,
     )
     _write_flow(
         world,
         "sim-trunc-axes",
         "sim",
-        {
-            "records": {
+        _coverage_of(
+            {
                 "uart": {
                     "grade": "fail",
                     "observation_counts": {
@@ -843,7 +884,7 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
                     "observations": [{"test": "t_fn", "functional": "fail"}],
                 }
             }
-        },
+        ),
         exit_code=1,
     )
     _write_flow(
@@ -860,6 +901,7 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
                     "coverage_metrics": {},
                 }
             },
+            "records": {},
         },
         exit_code=2,
     )
@@ -868,7 +910,7 @@ def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, mo
         "grade": "fail",
         "observations": [{"test": "t_late", "functional": "fail"}],
     }
-    _write_flow(world, "sim-many", "sim", {"records": many_recs}, exit_code=1)
+    _write_flow(world, "sim-many", "sim", _coverage_of(many_recs), exit_code=1)
 
     pages = _fetch_reports(world, monkeypatch)
     asrt = pages["sim-asrt"].text
@@ -1362,7 +1404,7 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     }
     part_mut = {"detected": True, "total_valid": 2, "classified": ["bad", {"id": "M1"}]}
     cases = [
-        ("part-sim", "sim", part_sim, "<h2>Simulation Targets</h2>", True),
+        ("part-sim", "sim", part_sim, "<h2>Details</h2>", False),
         ("part-lint", "lint", part_lint, "<h2>Details</h2>", False),
         ("part-synth", "synth", part_synth, "<h2>ASIC Synthesis Targets</h2>", True),
         ("part-mut", "mutation", part_mut, "<h2>Mutants</h2>", True),

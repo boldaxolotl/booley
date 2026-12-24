@@ -7,7 +7,7 @@ Part 6 of ADR 0090. The Flow's outcome and persisted ``report.json`` report
 ``coverage_record``; ``[flows.sim].run_cwd`` expands ``{record}``; ``coverage_analyst``
 takes ``--record`` (MCP ``record``, ``BOOLEY_COVERAGE_RECORD``). No old spelling is an
 alias. A report Booley 0.4.0 wrote is read from committed bytes under
-``tests/flows/fixtures/booley_0_4_0`` and reported as an older-Booley record.
+``tests/flows/fixtures/booley_0_4_0`` and opens with the generic fallback.
 """
 
 from __future__ import annotations
@@ -27,6 +27,7 @@ from booley.flows.sim.coverage_reference import decode_coverage_record_reference
 # Private seam: the failure detail is only built when projection publication fails mid-run,
 # which a completed public run never does.
 from booley.flows.sim.record_presentation import _coverage_reference_artifact
+from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.mcp.catalog import Exposure
 from booley.mcp.flow_adapter import flow_schema
 from booley.presentation.report_results import present_job_report, present_report
@@ -41,7 +42,6 @@ from tests.flows.sim.test_flow import PASS_PROCESS
 from tests.owned_scratch_support import exited_process_payload, write_marker
 
 _FIXTURES = Path(__file__).parents[1] / "fixtures" / "booley_0_4_0"
-_OLDER = "written by an older Booley; no longer supported"
 _OLD_REPORTS = (
     ("complete", "complete/sim/1/report.json"),
     ("coverage", "coverage/sim/1/report.json"),
@@ -123,6 +123,7 @@ def test_coverage_reports_name_the_coverage_record(
         _coverage_reference_artifact(run.public, run.reports / "sim/1", owner, reference)
         == row["coverage_record"]
     )
+    assert "report_blocks" not in persisted
 
 
 def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(
@@ -193,17 +194,17 @@ def test_coverage_analyst_refuses_the_old_coverage_record_input(tmp_path: Path) 
     assert Exposure.from_mapping({"BOOLEY_COVERAGE_CAMPAIGN": "x"}).coverage_record is False
 
 
-def test_report_listing_reports_a_0_4_0_simulation_report_as_older() -> None:
+def test_older_simulation_reports_open_with_the_generic_fallback() -> None:
     for name, relative in _OLD_REPORTS:
         report = _json(_FIXTURES / relative)
         word = {0: "PASSED", 2: "ERROR"}[report["exit_code"]]
-        expected = f"{word} · {_OLDER}"
 
-        assert present_report(report).flow_result.value == expected, name
+        assert present_report(report).flow_result.value == word, name
         job = present_job_report(
             report, endpoint="sim", exit_code=report["exit_code"], argv=["sim"]
         )
-        assert job.flow_result.value == expected, name
+        assert job.flow_result.value == word, name
+        assert render_flow_sections("sim", report["detail"]) is None, name
 
 
 @requires_procfs

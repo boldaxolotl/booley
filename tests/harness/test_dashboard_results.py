@@ -62,10 +62,9 @@ def report_of(endpoint, detail, exit_code=0):
 HEADLINES = [
     (
         "sim",
-        {"records": {"top": {**simulation_record(), "grade": "inconclusive"}}},
-        "grade inconclusive",
+        {"coverage": True, "targets": ["alpha", "beta"], "records": {}},
+        "Coverage: evaluation unavailable",
     ),
-    ("sim", {"coverage": True, "targets": ["alpha", "beta"]}, "Coverage: evaluation unavailable"),
     *[
         (
             "reviewer",
@@ -74,24 +73,6 @@ HEADLINES = [
         )
         for outcome in ("advisory", "corrective", "no_findings")
     ],
-    ("sim", {"records": {"top": simulation_record()}}, "2/2 tests passed"),
-    (
-        "sim",
-        {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]},
-        "1/1 Targets elaborated",
-    ),
-    (
-        "sim",
-        {
-            "targets": 2,
-            "targets_passed": 1,
-            "elab_failed": True,
-            "cycle_counts": [
-                {"target": "top", "test": "legacy_bad", "verdict": "FAIL", "cycles": None}
-            ],
-        },
-        "1/2 Targets passed",
-    ),
     (
         "sim",
         {
@@ -221,12 +202,6 @@ def test_exit_taxonomy_and_soft_warnings():
 
 
 def test_headlines_aggregate_over_every_target():
-    records = {f"t{i}": simulation_record(2, 1 if i < 5 else 0) for i in range(8)}
-    result = present_report(report_of("sim", {"records": records}))
-    assert "16/21 tests passed" in result.flow_result.value
-
-    result = present_report(report_of("sim", {"records": {"top": {}}}))
-    assert "unavailable" in result.flow_result.value
     targets = {
         "one": {"status": {"grade": "pass"}},
         "two": {"status": {"grade": "warn"}},
@@ -397,14 +372,27 @@ def test_partial_report_keeps_a_headline(endpoint, detail, headline):
     assert result.flow_result.value == f"ERROR · {headline}"
 
 
+def _coverage_detail(records):
+    """A coverage run's detail: the only current report whose card decodes the records."""
+    targets = {name: {"simulation": "pass"} for name in records}
+    return {"coverage": True, "targets": targets, "records": records}
+
+
+def _record_rows(presented):
+    """The rows a coverage card adds for its Simulation Records."""
+    rows = presented.result_rows
+    marker = next(i for i, row in enumerate(rows) if row.label == "Simulation Record")
+    return rows[marker + 1 :]
+
+
 def test_simulation_record_result_rows_and_failure_axes():
     passing = simulation_record(2, 0)
     passing["observations"] = [
         {"test": "t1", "functional": "pass", "cycle_count": 10},
         {"test": "t2", "functional": "pass", "cycle_count": 20},
     ]
-    ok = present_report(report_of("sim", {"records": {"top": passing}}))
-    assert ok.result_rows == (
+    ok = present_report(report_of("sim", _coverage_detail({"top": passing})))
+    assert _record_rows(ok) == (
         ResultLine("top", "2/2 tests passed · grade pass", ""),
         ResultLine("  Cycles", "10, 20", ""),
     )
@@ -442,8 +430,8 @@ def test_simulation_record_result_rows_and_failure_axes():
         ],
         "observations_truncated": True,
     }
-    res = present_report(report_of("sim", {"records": {"top": axes_record}}, 1))
-    assert res.result_rows == (
+    res = present_report(report_of("sim", _coverage_detail({"top": axes_record}), 1))
+    assert _record_rows(res) == (
         ResultLine("top", "1/8 tests passed · grade inconclusive", "fail"),
         ResultLine("  Failed", "t_fn · mismatch", "fail"),
         ResultLine("  Failed", "t_inc · tb_err", "fail"),
@@ -463,8 +451,8 @@ def test_simulation_record_result_rows_and_failure_axes():
         "observations": [{"test": f"f{i}", "functional": "fail"} for i in range(5)],
         "observations_truncated": False,
     }
-    res5 = present_report(report_of("sim", {"records": {"top": exact5}}, 1))
-    assert all(row.label not in {"  Failures", "  Observations"} for row in res5.result_rows)
+    res5 = present_report(report_of("sim", _coverage_detail({"top": exact5}), 1))
+    assert all(row.label not in {"  Failures", "  Observations"} for row in _record_rows(res5))
 
     exec_dom = {
         "grade": "error",
@@ -472,7 +460,9 @@ def test_simulation_record_result_rows_and_failure_axes():
         "observations": [{"test": "t0", "execution": "timeout"}],
         "observations_truncated": False,
     }
-    exec_rows = present_report(report_of("sim", {"records": {"top": exec_dom}}, 1)).result_rows
+    exec_rows = present_report(
+        report_of("sim", _coverage_detail({"top": exec_dom}), 1)
+    ).result_rows
     assert ResultLine("  Failures", "at least 4 more failures in report", "") in exec_rows
     assert (
         ResultLine(
@@ -485,7 +475,9 @@ def test_simulation_record_result_rows_and_failure_axes():
         "observation_counts": {"assertions": {"fail": 2, "dirty": 2}},
         "observations": [{"test": "t0", "assertions": "dirty"}],
     }
-    assert_rows = present_report(report_of("sim", {"records": {"top": assert_dom}}, 1)).result_rows
+    assert_rows = present_report(
+        report_of("sim", _coverage_detail({"top": assert_dom}), 1)
+    ).result_rows
     assert ResultLine("  Failures", "at least 3 more failures in report", "") in assert_rows
     trunc_only = {
         "grade": "fail",
@@ -493,7 +485,9 @@ def test_simulation_record_result_rows_and_failure_axes():
         "observations": [{"test": "t0", "functional": "fail"}],
         "observations_truncated": True,
     }
-    trunc_rows = present_report(report_of("sim", {"records": {"top": trunc_only}}, 1)).result_rows
+    trunc_rows = present_report(
+        report_of("sim", _coverage_detail({"top": trunc_only}), 1)
+    ).result_rows
     assert all(r.label != "  Failures" for r in trunc_rows)
     assert (
         ResultLine(
@@ -504,20 +498,17 @@ def test_simulation_record_result_rows_and_failure_axes():
 
     multi = present_report(
         report_of(
-            "sim", {"records": {"a": simulation_record(1, 1), "b": simulation_record(2, 0)}}, 1
+            "sim",
+            _coverage_detail({"a": simulation_record(1, 1), "b": simulation_record(2, 0)}),
+            1,
         )
     )
-    assert ResultLine("  a · Failed", "test_bad · assertion", "fail") in multi.result_rows
-    assert ResultLine("  a · Cycles", "23", "") in multi.result_rows
+    assert ResultLine("  a · Failed", "test_bad · assertion", "fail") in _record_rows(multi)
+    assert ResultLine("  a · Cycles", "23", "") in _record_rows(multi)
 
     old = present_report(report_of("sim", {"campaigns": {"top": {}}}, 2))
-    assert old.result_rows == (
-        ResultLine(
-            "Result",
-            "delete its Simulation invocation directory and start a fresh run",
-            "attention",
-        ),
-    )
+    assert old.result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
+    assert old.headline == "" and old.flow_result.value == "ERROR"
 
     malformed = {
         "grade": "error",
@@ -526,24 +517,24 @@ def test_simulation_record_result_rows_and_failure_axes():
         ],
     }
     for pres in (
-        present_report(report_of("sim", {"records": {"top": malformed}}, 2)),
+        present_report(report_of("sim", _coverage_detail({"top": malformed}), 2)),
         present_job_report(
-            {"detail": {"records": {"top": malformed}}},
+            {"detail": _coverage_detail({"top": malformed})},
             endpoint="sim",
             exit_code=2,
             argv=["--target", "top"],
         ),
     ):
-        assert pres.result_rows == (
+        assert _record_rows(pres) == (
             ResultLine("top", "test counts unavailable · grade error", "fail"),
         )
     job = present_job_report(
-        {"detail": {"records": {"top": passing}}},
+        {"detail": _coverage_detail({"top": passing})},
         endpoint="sim",
         exit_code=0,
         argv=["--target", "top"],
     )
-    assert job.result_rows == ok.result_rows
+    assert _record_rows(job) == _record_rows(ok)
     assert job.args == (ResultLine("Target", "top"),)
 
 
@@ -639,7 +630,9 @@ def test_coverage_result_rows_and_metrics():
     assert ResultLine("Simulation Record", "1/2 tests passed · grade fail", "") in res.result_rows
     assert ResultLine("  Failed", "test_bad · assertion", "fail") in res.result_rows
 
-    bare = present_report(report_of("sim", {"coverage": True, "targets": ["alpha", "beta"]}))
+    bare = present_report(
+        report_of("sim", {"coverage": True, "targets": ["alpha", "beta"], "records": {}})
+    )
     assert bare.headline == "Coverage: evaluation unavailable"
     assert bare.result_rows == (
         ResultLine("alpha", "evaluation unavailable", "unknown"),
@@ -672,56 +665,6 @@ def test_coverage_result_rows_and_metrics():
     )
     assert ResultLine("  Coverage line", "0% (met)", "pass") in partial.result_rows
     assert ResultLine("  Failed", "test_bad · assertion", "fail") in partial.result_rows
-
-
-def test_elab_only_and_legacy_simulation_result_rows():
-    elab = present_report(
-        report_of(
-            "sim",
-            {
-                "mode": "elab-only",
-                "targets": [
-                    {"target": "ok_t", "passed": True},
-                    {
-                        "target": "bad_t",
-                        "passed": False,
-                        "verdict": "fail",
-                        "failure_class": "syntax",
-                        "reason": "bad port",
-                    },
-                ],
-            },
-            1,
-        )
-    )
-    assert elab.result_rows == (
-        ResultLine("ok_t", "elaborated", ""),
-        ResultLine("bad_t", "fail · Failure class: syntax · Reason: bad port", "fail"),
-    )
-
-    legacy = present_report(
-        report_of(
-            "sim",
-            {
-                "targets": 2,
-                "targets_passed": 1,
-                "elab_failed": True,
-                "cycle_counts": [
-                    {"target": "ok", "test": "t_pass", "verdict": "PASS"},
-                    *[{"target": "top", "test": f"t{i}", "verdict": "FAIL"} for i in range(6)],
-                ],
-            },
-            1,
-        )
-    )
-    assert legacy.result_rows == (
-        ResultLine("Targets", "1/2 passed", ""),
-        ResultLine("Elaboration failed", "yes", ""),
-        *[ResultLine("  Failed", f"top · t{i} · FAIL", "fail") for i in range(5)],
-        ResultLine("Failures", "1 more in report", ""),
-    )
-    legacy_counts = present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1))
-    assert legacy_counts.result_rows == (ResultLine("Targets", "1/2 passed", ""),)
 
 
 def test_failure_reason_fallback_and_sanitization_rows():
@@ -808,7 +751,7 @@ def test_row_cap_and_failed_target_preservation():
         {
             "flow": "sim",
             "exit_code": 1,
-            "detail": {"coverage": True, "targets": mixed_cov},
+            "detail": {"coverage": True, "targets": mixed_cov, "records": {}},
             "failure_reason": "boom",
         }
     )
@@ -820,49 +763,24 @@ def test_row_cap_and_failed_target_preservation():
         "Failure reason",
     ]
 
-    all_fail = present_report(
-        report_of(
-            "sim",
-            {
-                "mode": "elab-only",
-                "targets": [
-                    {"target": f"f{i}", "passed": False, "verdict": "fail"} for i in range(26)
-                ],
-            },
-            1,
-        )
-    )
+    def coverage_card(targets):
+        detail = {"coverage": True, "targets": targets, "records": {}}
+        return present_report(report_of("sim", detail, 1))
+
+    all_fail = coverage_card({f"f{i}": {"evaluation": "fail"} for i in range(26)})
     assert len(all_fail.result_rows) == 26
     assert all(r.label != "More" for r in all_fail.result_rows)
 
-    over_fail_plus_ok = present_report(
-        report_of(
-            "sim",
-            {
-                "mode": "elab-only",
-                "targets": [
-                    {"target": "ok0", "passed": True},
-                    {"target": "ok1", "passed": True},
-                    *[{"target": f"f{i}", "passed": False, "verdict": "fail"} for i in range(25)],
-                ],
-            },
-            1,
-        )
+    over_fail_plus_ok = coverage_card(
+        {
+            "ok0": {"evaluation": "pass"},
+            "ok1": {"evaluation": "pass"},
+            **{f"f{i}": {"evaluation": "fail"} for i in range(25)},
+        }
     )
     assert len(over_fail_plus_ok.result_rows) == 26
     assert over_fail_plus_ok.result_rows[-1] == ResultLine("More", "2 facts in report", "")
     assert sum(r.semantic == "fail" for r in over_fail_plus_ok.result_rows) == 25
-
-    sim_records = {
-        f"t{i}": {**simulation_record(1, 0), "grade": "inconclusive"}
-        if i == 6
-        else simulation_record(1, 0)
-        for i in range(7)
-    }
-    sim_res = present_report(report_of("sim", {"records": sim_records}, 1))
-    assert any(r.label == "t6" and r.semantic == "fail" for r in sim_res.result_rows)
-    assert all(r.label != "t5" for r in sim_res.result_rows)
-    assert ResultLine("Targets", "1 more Targets in report", "") in sim_res.result_rows
 
     cov_targets = {
         f"t{i}": {
@@ -873,22 +791,13 @@ def test_row_cap_and_failed_target_preservation():
         }
         for i in range(8)
     }
-    cov_res = present_report(report_of("sim", {"coverage": True, "targets": cov_targets}, 1))
+    cov_res = coverage_card(cov_targets)
     assert any(r.label == "t6" and r.semantic == "fail" for r in cov_res.result_rows)
     assert any(r.label == "t7" and r.semantic == "fail" for r in cov_res.result_rows)
     assert ResultLine("Targets", "1 more Targets in report", "") in cov_res.result_rows
 
-    all_late_fail = present_report(
-        report_of(
-            "sim",
-            {
-                "mode": "elab-only",
-                "targets": [
-                    {"target": f"t{i}", "passed": i < 5, "verdict": "fail"} for i in range(7)
-                ],
-            },
-            1,
-        )
+    all_late_fail = coverage_card(
+        {f"t{i}": {"evaluation": "pass" if i < 5 else "fail"} for i in range(7)}
     )
     assert len(all_late_fail.result_rows) == 7
     assert all(r.label != "Targets" for r in all_late_fail.result_rows)
@@ -1192,24 +1101,6 @@ def test_mutation_and_specialist_result_rows():
 
 
 def test_report_presentation_metrics_highlights():
-    assert present_report(
-        report_of("sim", {"records": {"top": simulation_record(2, 0)}}, 0)
-    ).metrics == (ResultLine("Tests", "2/2 passed", "pass"),)
-    assert present_report(
-        report_of("sim", {"records": {"top": simulation_record(1, 1)}}, 1)
-    ).metrics == (
-        ResultLine("Tests", "1/2 passed", "fail"),
-        ResultLine("Cycles", "23", ""),
-        ResultLine("Failed", "test_bad · assertion", "fail"),
-    )
-    exec_only = {
-        "grade": "fail",
-        "observation_counts": {"execution": {"timeout": 1}},
-        "observations": [{"test": "t0", "execution": "timeout", "failure_kind": "timeout"}],
-    }
-    assert present_report(report_of("sim", {"records": {"top": exec_only}}, 1)).metrics == (
-        ResultLine("Failed", "t0 · timeout", "fail"),
-    )
     cov_detail = {
         "coverage": True,
         "targets": {
@@ -1230,9 +1121,6 @@ def test_report_presentation_metrics_highlights():
         ResultLine("Tests", "3/3 passed", "pass"),
         ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
     )
-    assert present_report(
-        report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
-    ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
     synth_detail = {
         "implementation": {
             "grade": "error",
@@ -1319,18 +1207,12 @@ def test_report_presentation_metrics_highlights():
         {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}
     ).metrics == (ResultLine("Failure reason", "docker lost", "fail"),)
     assert present_report({"flow": "sim", "exit_code": 0}).metrics == ()
-    assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == (
-        ResultLine(
-            "Result",
-            "delete its Simulation invocation directory and start a fresh run",
-            "attention",
-        ),
-    )
-    assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == (
-        ResultLine("Targets", "1/2 passed", "fail"),
-    )
+    assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == ()
+    assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == ()
     assert present_report(
-        report_of("sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}}, 1)
+        report_of(
+            "sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}, "records": {}}, 1
+        )
     ).metrics == (
         ResultLine("Coverage", "0/1 Targets met", "fail"),
         ResultLine(

@@ -309,7 +309,7 @@ def test_infrastructure_simulation_record_reaches_persisted_endpoint_reports(
     )
     flow = SimulateFlow()
     flow._reserved_invocation_dir = invocation
-    flow._args = SimpleNamespace(target=["sim"], report_dir=invocation.parent)
+    flow._args = SimpleNamespace(target=["sim"], report_dir=invocation.parent, coverage=False)
     # Private seam: projects a returned record; the fixture runs no flow around it.
     result = flow._simulation_record_endpoint_outcome([simulation_record])
     endpoint = _report_endpoint(flow, invocation, "verilator")
