@@ -76,7 +76,7 @@ from booley.targets.parameter_integrity import validate_top_parameter_intent
 from .. import artifacts, run_evidence
 from .. import edam as edam_layer
 from ..base import SubprocessResult
-from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
+from ..baseline_worktree import BaselineWorktreeError, baseline_worktree
 from ..implementation_comparison import (
     ImplementationComparisonError,
     TargetPairPlan,
@@ -91,6 +91,7 @@ from ..implementation_report import (
     ImplementationReport,
 )
 from ..invocation import resolve_timeout_ms
+from ..run_evidence import git_full_sha
 from .backends.vivado import cache as fpga_cache
 from .backends.vivado import edam as fpga_edam
 from .backends.vivado import structural as fpga_structural

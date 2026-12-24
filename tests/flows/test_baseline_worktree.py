@@ -15,7 +15,9 @@ from pathlib import Path
 import pytest
 
 from booley.flows.baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
+from booley.flows.run_evidence import git_full_sha
 from tests.conftest import symlink_or_skip
+from tests.git_support import repository
 from tests.subprocess_budget import run_bounded_child
 
 
@@ -131,8 +133,9 @@ def _make_baseline_topology_project(tmp_path: Path, topology: str) -> tuple[Path
     return project, revision, Path(".booley/config/cores/ip/rtl/top.v")
 
 
+@pytest.mark.parametrize("git_hook", [False, True], ids=["shell", "git-hook"])
 def test_yields_baseline_content_and_leaves_tree_untouched(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, git_hook: bool
 ) -> None:
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -141,13 +144,15 @@ def test_yields_baseline_content_and_leaves_tree_untouched(
     # A dirty working-tree edit that an in-place checkout would clobber.
     (repo / "f.txt").write_text("dirty\n", encoding="utf-8")
 
+    if git_hook:  # Git runs a hook with its own repository selected
+        monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
     with baseline_worktree(repo, "HEAD~1") as wt:
         assert (wt / "f.txt").read_text(encoding="utf-8") == "v1\n"
         assert wt.resolve().is_relative_to(temp_root.resolve())
         assert not (wt / ".git").exists()
-        assert _worktree_count(repo) == 1
         assert (repo / "f.txt").read_text(encoding="utf-8") == "dirty\n"
 
+    monkeypatch.delenv("GIT_DIR", raising=False)
     assert not wt.exists()
     assert list(temp_root.iterdir()) == []
     assert not list((repo / ".booley").glob(".baseline-wt-*"))
@@ -577,12 +582,16 @@ def test_nonstealth_ignored_project_baseline_keeps_live_tests_resolution(tmp_pat
         ).read_bytes() == tests.read_bytes()
 
 
-def test_git_short_sha_falls_back_on_bad_ref(tmp_path: Path) -> None:
+def test_git_shas_come_from_the_given_checkout(tmp_path: Path, monkeypatch) -> None:
     _init_repo(tmp_path)
-    # A resolvable ref returns a real short sha (hex, <= 40 chars).
-    sha = git_short_sha("HEAD", tmp_path)
-    assert sha and all(c in "0123456789abcdef" for c in sha)
-    # An unresolvable ref degrades to a truncated echo rather than raising.
+    head = _git(tmp_path, "rev-parse", "HEAD")
+    monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
+    assert git_full_sha("HEAD", tmp_path) == head
+    short = git_short_sha("HEAD", tmp_path)
+    assert head.startswith(short)
+    assert len(short) >= 7
+    # An unresolvable ref degrades instead of raising.
+    assert git_full_sha("no-such-ref", tmp_path) is None
     assert git_short_sha("no-such-ref", tmp_path) == "no-such-"
 
 
@@ -844,7 +853,7 @@ def test_main_booley_dir_ignores_other_project_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     from booley.core.booley_dir import BooleyPaths
-    from booley.flows.baseline_worktree import _main_booley_dir
+    from booley.flows.baseline_worktree import main_booley_dir
 
     project_a = tmp_path / "project_a"
     project_b = tmp_path / "project_b"
@@ -852,7 +861,7 @@ def test_main_booley_dir_ignores_other_project_env(
     (project_b / ".booley").mkdir(parents=True)
     monkeypatch.setenv("BOOLEY_DIR", str(project_a / ".booley"))
     assert BooleyPaths.from_ambient().checkout_dir == (project_a / ".booley").resolve()
-    assert _main_booley_dir(project_b) == (project_b / ".booley").resolve()
+    assert main_booley_dir(project_b) == (project_b / ".booley").resolve()
 
 
 def _write_old_layout_case(booley: Path, case: str) -> None:

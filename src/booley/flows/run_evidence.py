@@ -9,12 +9,21 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
-from .baseline_worktree import git_full_sha
+from booley.runtime.pinned_history import FileCommitError, resolve_commit
+
 from .source_fingerprint import compute_source_fingerprint
 
 FLOW_RUN_EVIDENCE_VERSION = 1
 RUN_EVIDENCE_DETAIL = "_run_evidence"
 BASELINE_RUN_EVIDENCE_DETAIL = "_baseline_run_evidence"
+
+
+def git_full_sha(ref: str, cwd: Path) -> str | None:
+    """Resolve *ref* to a full commit SHA, returning None when Git cannot."""
+    try:
+        return resolve_commit(cwd, ref)
+    except FileCommitError:
+        return None
 
 
 def _source_digest(work_dir: Path, target: str) -> str:

@@ -8,7 +8,13 @@ from pathlib import Path
 import pytest
 from tests.git_support import git, hostile, repository
 
-from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
+from booley.runtime.pinned_history import (
+    FileCommitError,
+    raw_git,
+    resolve_commit,
+    tree_rows,
+    validate_pin,
+)
 
 
 def _repository(root: Path, algorithm: str = "sha1") -> Path:
@@ -57,6 +63,17 @@ def test_validate_pin_accepts_only_a_full_canonical_existing_commit(tmp_path, al
         validate_pin(root, git(root, "rev-parse", "HEAD^{tree}"))
     with pytest.raises(FileCommitError):
         validate_pin(root, "0" * len(head))
+
+
+def test_a_revision_resolves_in_the_explicit_repository(repo, tmp_path, monkeypatch):
+    head = git(repo, "rev-parse", "HEAD")
+    git(repo, "tag", "-a", "v1", "-m", "tagged")
+    for key, value in hostile(repository(tmp_path / "foreign")).items():
+        monkeypatch.setenv(key, value)
+    assert resolve_commit(repo, "v1") == head
+    for bad in ("no-such-ref", "--all"):
+        with pytest.raises(FileCommitError):
+            resolve_commit(repo, bad)
 
 
 def test_raw_git_ignores_inherited_repository_selection(repo, tmp_path, monkeypatch):

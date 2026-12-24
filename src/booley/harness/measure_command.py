@@ -36,7 +36,6 @@ from __future__ import annotations
 import json
 import signal
 import sys
-import tempfile
 import time
 import traceback
 from collections.abc import Callable, Iterator, Sequence
@@ -49,7 +48,6 @@ from types import FrameType
 from typing import Any, NoReturn, TypeVar
 
 from booley.core.booley_dir import BooleyPaths
-from booley.core.directories import safe_rmtree
 from booley.core.exit_codes import EXIT_CANCELLED
 from booley.harness.checkout_flow import CheckoutFlowError, run_post_setup_hook
 from booley.harness.measure_children import (
@@ -81,8 +79,13 @@ from booley.measurement.run_store import (
 from booley.measurement.run_view import run_view
 from booley.measurement.toolchain import ToolchainFingerprint, collect_toolchain_fingerprint
 from booley.measurement.verdicts import measure_exit_code
-from booley.runtime.commit_export import CommitExportError, SubmoduleDrift, export_commit
-from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.runtime.commit_export import (
+    CommitExportError,
+    SubmoduleDrift,
+    export_commit,
+    export_scratch,
+)
+from booley.runtime.pinned_history import FileCommitError, raw_git, resolve_commit
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
 
@@ -243,12 +246,9 @@ def _resolve_commit(project_root: Path, request: MeasureRequest) -> str:
     """The full sha of the requested revision; ``--base`` is checked now, before any export."""
     revision = request.revision
     try:
-        if revision.startswith("-"):
-            raise FileCommitError(f"{revision!r} is not a revision")
-        raw = raw_git(project_root, "rev-parse", "--verify", f"{revision}^{{commit}}")
+        commit = resolve_commit(project_root, revision)
     except FileCommitError as exc:
         raise MeasureRefusedError(f"{revision!r} is not a commit of this Project: {exc}") from exc
-    commit = raw.decode("utf-8", "replace").strip()
     if request.base is not None:
         try:
             resolve_base(project_root, commit, request.base)
@@ -470,8 +470,7 @@ def _measure_commit(
     run_id = hooks.run_id
     started_at = datetime.now(UTC)
     started = time.monotonic()
-    scratch = Path(tempfile.mkdtemp(prefix="booley-measure-"))
-    try:
+    with export_scratch("booley-measure-") as scratch:
         checkout = scratch / "checkout"
         try:
             export = export_commit(project_root, commit, checkout)
@@ -514,9 +513,6 @@ def _measure_commit(
         # A ``--target`` run is kept with its Job and never reaches the Project's store.
         kept = main if preflight.scope is None else standalone_log_root(main) / run_id
         stored = MeasurementStore(kept).write(run, flow_reports)
-    finally:
-        with suppress(OSError):
-            safe_rmtree(scratch, protect_git_root=False)
     build_view = _view_builder(project_root, main, stored, commit, request, preflight.scope)
     # A signal while storing leaves a complete run: the exit must agree with what is stored.
     if status is RunStatus.CANCELLED:

@@ -28,12 +28,7 @@ from booley.targets.domain import TargetHandle
 from . import edam
 from .base import BuiltinFlow, RequestT
 from .baseline_reuse import ReusedBaseline, resolve_reused_baseline
-from .baseline_worktree import (
-    BaselineWorktreeError,
-    baseline_worktree,
-    git_full_sha,
-    git_short_sha,
-)
+from .baseline_worktree import BaselineWorktreeError, baseline_worktree, git_short_sha
 from .implementation_comparison import (
     ImplementationComparisonError,
     TargetPairPlan,
@@ -60,6 +55,7 @@ from .invocation import BudgetPlan
 from .plan import FlowPlan, WorkUnitPlan
 from .progress_lifecycle import ProgressPublicationError
 from .result_table import compose_result, note_line
+from .run_evidence import git_full_sha
 from .run_log import RUN_LOG_NAME, persist_run_log
 from .terminal_progress import announce_unit
 

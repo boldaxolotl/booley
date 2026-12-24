@@ -4,15 +4,13 @@ from __future__ import annotations
 
 import subprocess
 import sys
-import tempfile
 from collections.abc import Iterator
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from booley.core.booley_dir import BooleyPaths
-from booley.core.directories import safe_rmtree
 from booley.flows.cli_selection import CliInvocation
 from booley.flows.prepared_invocation import PreparedInvocation
 from booley.harness.checkout_flow import run_post_setup_hook
@@ -23,9 +21,10 @@ from booley.measurement.run_key import KeyedCommit, RulesNotVersionedError, reso
 from booley.review.declared_reviews import ReviewsFileError
 from booley.review.review_resolution import DeclaredReview, load_declared_reviews
 from booley.review.review_run import load_review_runs
-from booley.runtime.commit_export import CommitExportError, export_commit
+from booley.runtime import pinned_history
+from booley.runtime.commit_export import CommitExportError, export_commit, export_scratch
 from booley.runtime.endpoint_execution import EndpointOutcome
-from booley.runtime.pinned_history import FileCommitError, raw_git
+from booley.runtime.pinned_history import FileCommitError
 from booley.specialists.review_change import under_folder
 from booley.specialists.reviewer import ReviewerSpecialist
 from booley.specialists.specialist_workspace import initialize_snapshot_git
@@ -76,12 +75,9 @@ class ReviewProgress:
 def resolve_commit(project_root: Path, revision: str) -> str:
     """The full sha of *revision*; an option-like or unknown revision is a refusal."""
     try:
-        if revision.startswith("-"):
-            raise FileCommitError(f"{revision!r} is not a revision")
-        raw = raw_git(project_root, "rev-parse", "--verify", f"{revision}^{{commit}}")
+        return pinned_history.resolve_commit(project_root, revision)
     except FileCommitError as exc:
         raise ReviewRefusedError(f"{revision!r} is not a commit of this Project: {exc}") from exc
-    return raw.decode("utf-8", "replace").strip()
 
 
 def resolve_base_of(project_root: Path, commit: str, requested: str | None) -> tuple[Base, str]:
@@ -223,8 +219,7 @@ def load_live_settings(project_root: Path) -> None:
 @contextmanager
 def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) -> Iterator[Path]:
     """A clean, prepared export of *commit*; it goes on exit."""
-    scratch = Path(tempfile.mkdtemp(prefix="booley-review-"))
-    try:
+    with export_scratch("booley-review-") as scratch:
         checkout = scratch / "checkout"
         try:
             export_commit(project_root, commit, checkout)
@@ -232,9 +227,6 @@ def exported_commit(project_root: Path, commit: str, main: Path, run_id: str) ->
             raise ReviewRefusedError(f"the commit cannot be exported: {exc}") from exc
         _prepare_checkout(checkout, main, run_id)
         yield checkout
-    finally:
-        with suppress(OSError):
-            safe_rmtree(scratch, protect_git_root=False)
 
 
 def _prepare_checkout(checkout: Path, main: Path, run_id: str) -> None:

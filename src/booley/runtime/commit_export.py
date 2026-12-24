@@ -14,6 +14,7 @@ point for the measurement environment.
 
 from __future__ import annotations
 
+import logging
 import os
 import shlex
 import shutil
@@ -21,7 +22,7 @@ import stat
 import tempfile
 import tomllib
 import unicodedata
-from collections.abc import Generator, Mapping
+from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath, PureWindowsPath
@@ -31,7 +32,10 @@ from booley.core.booley_dir import BOOLEY_DIR_NAME
 from booley.core.booley_layout import configured_project_data_waiver_dirs, old_layout_error
 from booley.core.boundary import is_str_list, require_dict
 from booley.core.config_paths import resolve_toml
+from booley.core.directories import safe_rmtree
 from booley.runtime.pinned_history import FileCommitError, raw_git, tree_rows, validate_pin
+
+logger = logging.getLogger(__name__)
 
 CHECKOUT_ATTRIBUTES = ("text", "eol", "filter", "working-tree-encoding", "ident", "crlf")
 
@@ -278,6 +282,48 @@ def configured_submodule_paths(config: Path) -> tuple[str, ...] | None:
     return tuple(paths)
 
 
+@contextmanager
+def export_scratch(prefix: str) -> Generator[Path]:
+    """A scratch directory in system temp for one commit export; it goes on exit."""
+    scratch = Path(tempfile.mkdtemp(prefix=prefix))
+    try:
+        yield scratch
+    finally:
+        try:
+            safe_rmtree(scratch, protect_git_root=False)
+        except OSError as exc:
+            logger.warning("commit export cleanup failed for %s: %s", scratch, exc)
+
+
+def _symlinks_under(root: Path) -> list[Path]:
+    """Every symlink in *root*'s tree, links to directories included; none is followed."""
+    return [
+        entry
+        for dirpath, dirnames, filenames in os.walk(root)
+        for name in (*dirnames, *filenames)
+        if (entry := Path(dirpath) / name).is_symlink()
+    ]
+
+
+def _replace_symlink(link: Path, text: str, *, target_is_directory: bool) -> None:
+    link.unlink()
+    link.symlink_to(text, target_is_directory=target_is_directory)
+
+
+def retarget_symlinks(
+    root: Path, retarget: Callable[[Path, Path], tuple[str, bool] | None]
+) -> None:
+    """Rewrite each symlink in *root*'s tree as *retarget* says.
+
+    ``retarget(link, target)`` returns the link's new text and whether it names a
+    directory, or None to leave the link alone.
+    """
+    for link in _symlinks_under(root):
+        replacement = retarget(link, link.readlink())
+        if replacement is not None:
+            _replace_symlink(link, replacement[0], target_is_directory=replacement[1])
+
+
 def export_commit(repository: Path, commit: str, destination: Path) -> CommitExport:
     """Export *commit* of *repository* to a new *destination* directory, atomically.
 
@@ -460,31 +506,27 @@ def _collect_retargeted_links(
 ) -> list[tuple[Path, str]]:
     """Compute new relative targets for symlinks inside *booley_dir* before entries move."""
     retargets: list[tuple[Path, str]] = []
-    for dirpath, dirnames, filenames in os.walk(booley_dir, followlinks=False):
-        for name in (*dirnames, *filenames):
-            entry = Path(dirpath) / name
-            if not entry.is_symlink():
-                continue
-            raw_target = entry.readlink()
-            if raw_target.is_absolute():
-                continue
-            old_rel = PurePosixPath(*entry.relative_to(booley_dir).parts)
-            new_rel = _map_moved_path(old_rel, move_rules)
-            old_resolved = Path(os.path.normpath(entry.parent / raw_target))
-            if old_resolved.is_relative_to(booley_dir):
-                target_old_rel = PurePosixPath(*old_resolved.relative_to(booley_dir).parts)
-                mapped_target = _map_moved_path(target_old_rel, move_rules)
-                if mapped_target == target_old_rel:
-                    mapped_target = booley_dir_parts.current_relative_path(target_old_rel)
-                target_new_path = booley_dir / mapped_target
-            else:
-                target_new_path = old_resolved
-            new_link_path = booley_dir / new_rel
-            new_target = PurePosixPath(
-                *Path(os.path.relpath(target_new_path, new_link_path.parent)).parts
-            ).as_posix()
-            if new_target != raw_target.as_posix():
-                retargets.append((new_link_path, new_target))
+    for entry in _symlinks_under(booley_dir):
+        raw_target = entry.readlink()
+        if raw_target.is_absolute():
+            continue
+        old_rel = PurePosixPath(*entry.relative_to(booley_dir).parts)
+        new_rel = _map_moved_path(old_rel, move_rules)
+        old_resolved = Path(os.path.normpath(entry.parent / raw_target))
+        if old_resolved.is_relative_to(booley_dir):
+            target_old_rel = PurePosixPath(*old_resolved.relative_to(booley_dir).parts)
+            mapped_target = _map_moved_path(target_old_rel, move_rules)
+            if mapped_target == target_old_rel:
+                mapped_target = booley_dir_parts.current_relative_path(target_old_rel)
+            target_new_path = booley_dir / mapped_target
+        else:
+            target_new_path = old_resolved
+        new_link_path = booley_dir / new_rel
+        new_target = PurePosixPath(
+            *Path(os.path.relpath(target_new_path, new_link_path.parent)).parts
+        ).as_posix()
+        if new_target != raw_target.as_posix():
+            retargets.append((new_link_path, new_target))
     return retargets
 
 
@@ -538,8 +580,8 @@ def _prune_empty_parents(directory: Path, *, stop: Path) -> None:
 
 def _apply_retargeted_links(retargets: list[tuple[Path, str]]) -> None:
     for link_path, new_target in retargets:
-        link_path.unlink()
-        link_path.symlink_to(
+        _replace_symlink(
+            link_path,
             new_target,
             target_is_directory=Path(os.path.normpath(link_path.parent / new_target)).is_dir(),
         )
