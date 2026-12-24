@@ -2267,7 +2267,39 @@ def test_find_bar_steps_through_a_value_x_and_z_and_reopens_at_the_match(
     query = parse_qs(urlsplit(reopened).query)
     assert (query["ticks"], query["cursor"]) == (["40:60"], ["45"])
     hows = [r["how"] for r in out["views"][-1]["help"]["rows"]]
-    assert "Find value… in the row menu" in hows
+    assert "Find value in the header or the row menu" in hows
+
+
+def test_header_button_opens_the_find_bar_for_exactly_one_picked_row(world, tmp_path):
+    scenario = _jump_view(
+        world,
+        [],
+        [
+            {"release": "/api/waveform/window"},
+            {"clickButton": "wave-find-open"},  # 2: no row picked
+            {"clickRow": {"index": 1}},
+            {"clickButton": "wave-find-open"},  # 4: opens on tb.b, and drops the notice
+            {"clickRow": {"index": 0}},
+            {"clickButton": "wave-find-open"},  # 6: the open bar moves to tb.a
+            {"findKey": {"key": "Escape"}},
+            {"clickRow": {"index": 1, "ctrlKey": True}},
+            {"clickButton": "wave-find-open"},  # 9: two rows picked
+        ],
+    )
+    scenario["routes"]["/api/waveform/window"][0]["held"] = True
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "find-button")
+
+    views = out["views"]
+    assert [views[i]["findButtonDisabled"] for i in (0, 1)] == [True, False]
+    assert views[2]["notices"] == [_FIND_NOTICE] and views[2]["find"]["hidden"] is True
+    assert views[2]["focusedId"] == "wave-find-open"
+    assert (views[4]["find"]["hidden"], views[4]["find"]["row"]) == (False, "tb.b")
+    assert views[4]["focusedId"] == "wave-find-input" and views[4]["notices"] == []
+    assert (views[6]["find"]["row"], views[6]["notices"]) == ("tb.a", [])
+    assert views[7]["find"]["hidden"] is True
+    assert views[9]["notices"] == [_FIND_NOTICE] and views[9]["find"]["hidden"] is True
+    assert [_picked(views[i]) for i in (2, 4, 6, 9)] == ["00", "01", "10", "11"]
 
 
 def test_find_bar_reports_an_invalid_or_absent_value_and_keeps_keys_to_itself(world, tmp_path):

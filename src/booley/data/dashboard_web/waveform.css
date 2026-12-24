@@ -140,6 +140,8 @@
 .wave-main[data-picker-open="true"] > .wave-header,
 .wave-main[data-picker-open="true"] > .wave-notice { margin-bottom: 0; }
 @media (max-width: 720px) {
+  /* The default split preview is 540px wide (#8028): the full Find value label would squeeze the trace name away. */
+  .wave-wide-only { display: none; }
   .wave-main[data-picker-open="true"] { grid-template-columns: minmax(0, 1fr); }
   .wave-main[data-picker-open="true"] > #wave-picker { order: 1; }
 }
