@@ -12,7 +12,6 @@ from booley.flows.implementation_report import (
     build_implementation_aggregate,
     build_implementation_report,
 )
-from booley.flows.implementation_report_blocks import implementation_report_blocks
 
 _QUIET = {
     "has_critical": False,
@@ -48,6 +47,9 @@ def implementation_report(
     baselines: Mapping[str, ImplementationRun] | None = None,
 ) -> dict[str, Any]:
     """The ``detail`` and ``report_blocks`` a *flow* run stores for these Targets."""
+    # Imported here so the tests that do not call this still import on a base without the builder.
+    from booley.flows.implementation_report_blocks import implementation_report_blocks
+
     policy = MetricPolicy((), required_comparison_metrics=_REQUIRED[flow])
     reports = {
         target: build_implementation_report(
