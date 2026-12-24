@@ -302,7 +302,9 @@ Inside the Waveform Viewer:
   one for the exact tick difference.
 - **Resize columns:** drag the borders between the signal names, the Value
   column, and the waveform. The viewer remembers the widths in this browser.
-- **Add or remove signals:** click a signal in the **Signals** panel.
+- **Add or remove signals:** the **Signals** panel starts collapsed. Click
+  **Add signals** in the header to open it, then click a signal to add or remove
+  it. Click **Add signals** again to collapse the panel.
 - **Share the view:** after any zoom, pan, cursor, marker, signal, radix, or
   color change, **View changed** in the header opens the view as it is now; the
   copy button beside it copies its link to share.

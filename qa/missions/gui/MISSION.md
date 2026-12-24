@@ -223,15 +223,17 @@ Try:
   returned URL in T3 Code's preview panel (testing zoom, pan, fit, and cursor
   readout), and open that finished traced simulation Job's **Waveform** link
   from the Dashboard.
-- Hierarchy signal picker: confirm the **Signals** panel opens by default
-  (below the waveform at the default split) with the collapsed top-level scope
-  (`▸`), row count (`N/256`), and `View changed` hidden before any signal
-  toggle. Expand the top-level scope and a
-  nested child scope (`▸` to `▾`), then check signal names and `<width>b`
-  widths against `bwave @<alias> list` (runbook step 8), filter loaded scopes
-  with `Filter loaded scopes…` (a matching substring, a non-matching query
-  showing `No matching signals in loaded scopes.`, then clear), and toggle the
-  **Signals** header button to hide and reopen the panel.
+- Hierarchy signal picker: confirm the view opens with the **Signals** panel
+  collapsed, then press **Add signals** in the header and confirm the panel
+  opens (below the waveform at the default split) with the collapsed top-level
+  scope (`▸`), row count (`N/256`), and `View changed` hidden before any signal
+  toggle. Expand the top-level scope and a nested child scope (`▸` to `▾`),
+  then check signal names and `<width>b` widths against `bwave @<alias> list`
+  (runbook step 8), filter loaded scopes with `Filter loaded scopes…` (a
+  matching substring, a non-matching query showing `No matching signals in
+  loaded scopes.`), press **Add signals** twice to collapse and reopen the
+  panel, confirm the filter text is kept, then clear the filter and confirm the
+  expanded scopes are kept.
 - Add/remove signals, updated link, and last-row guard: with a zoomed range and
   placed cursor, click an unselected signal (`+`) to add it (check `✓`,
   incremented count, new waveform row, and cursor value against `bwave @<alias>
@@ -241,11 +243,11 @@ Try:
   gap). Click `View changed` (by x/y position in the preview panel) and confirm
   the reopened view loads cleanly with the modified signal list, viewport
   range, and cursor values matching the CLI oracle (and `View changed` hidden
-  again). Re-expand the scope and click a selected signal (`✓`) to remove it
-  (check `+`, decremented count, row removal, and that `View changed`
-  reappears); once one row remains (or on a single-signal view), click that
-  last selected signal and confirm the panel keeps the row and shows `At least
-  one signal row must remain in the view.`.
+  again). Press **Add signals**, re-expand the scope and click a selected
+  signal (`✓`) to remove it (check `+`, decremented count, row removal, and
+  that `View changed` reappears); once one row remains (or on a single-signal
+  view), click that last selected signal and confirm the panel keeps the row
+  and shows `At least one signal row must remain in the view.`.
 - CLI faults: run `bwave gui` with a missing trace, `--append`, `-s` globs that
   all match nothing, bare `--time`/`--cursor` without `-s`, and `-s` with a
   `--time` start past the trace end or a `--cursor` past the trace end.
