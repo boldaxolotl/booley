@@ -16,7 +16,6 @@ from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
 from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
-from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
 from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.harness.dashboard.web_snapshot import job_label
 from booley.presentation.report_blocks import Section
@@ -337,15 +336,13 @@ def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None)
 
 
 def _body_sections(
-    endpoint: str, report: Mapping[str, Any], *, mode: str = "", blocks: Sequence[Section] = ()
+    endpoint: str, report: Mapping[str, Any], *, blocks: Sequence[Section] = ()
 ) -> str:
     budget, sections = [_MAX_NODES], []
     if blocks:
         sections.append(render_sections(blocks))
     elif detail := as_dict(report.get("detail")):
-        if flow_html := render_flow_sections(endpoint, detail) or render_specialist_sections(
-            endpoint, detail, mode=mode
-        ):
+        if flow_html := render_flow_sections(endpoint, detail):
             sections.append(flow_html)
         else:
             sections.append(
@@ -438,9 +435,7 @@ def _valid_body(
     content = (
         root_view.body_html
         if root_view is not None
-        else _body_sections(
-            job.record.endpoint, report, mode=_resolved_mode(job, report), blocks=blocks
-        )
+        else _body_sections(job.record.endpoint, report, blocks=blocks)
     )
     return banner + overview + content + raw_section
 

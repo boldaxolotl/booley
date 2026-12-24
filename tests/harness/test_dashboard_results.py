@@ -67,14 +67,6 @@ HEADLINES = [
         "grade inconclusive",
     ),
     ("sim", {"coverage": True, "targets": ["alpha", "beta"]}, "Coverage: evaluation unavailable"),
-    *[
-        (
-            "reviewer",
-            {"contract": {"mode": "done"}, "review_outcome": outcome, "issues": 0},
-            f"Review: {outcome}",
-        )
-        for outcome in ("advisory", "corrective", "no_findings")
-    ],
     ("sim", {"records": {"top": simulation_record()}}, "2/2 tests passed"),
     (
         "sim",
@@ -105,22 +97,6 @@ HEADLINES = [
         "Coverage: 0/1 Targets met",
     ),
     (
-        "reviewer",
-        {"mode": "clean", "gate_passed": True, "issues": 0, "CRITICAL": 0},
-        "Review: 0 pending",
-    ),
-    (
-        "reviewer",
-        {
-            "mode": "done",
-            "review_outcome": "advisory",
-            "issues": 2,
-            "MAJOR": 1,
-            "gate_passed": True,
-        },
-        "Review: advisory",
-    ),
-    (
         "mutation",
         {
             "detected": 3,
@@ -133,17 +109,6 @@ HEADLINES = [
         },
         "Mutation: 3/4 detected",
     ),
-    (
-        "coverage_analyst",
-        {
-            "closure_recommendation": "coverage_not_ready",
-            "eligibility": "eligible",
-            "recommendations": ["change workload"],
-            "waiver_candidates": ["w"],
-            "hypotheses": ["h1", "h2"],
-        },
-        "Coverage analysis: coverage_not_ready",
-    ),
 ]
 
 
@@ -154,10 +119,6 @@ def test_each_flow_report_headline():
         assert headline in result.headline, "each Flow needs its own compact headline"
         assert "{'" not in result.flow_result.value and '{"' not in result.flow_result.value
         assert "{'" not in result.headline and '{"' not in result.headline
-        if endpoint == "coverage_analyst" or (
-            endpoint == "reviewer" and detail.get("mode") == "done"
-        ):
-            assert not result.flow_result.value.startswith("PASSED")
 
 
 def test_exit_taxonomy_and_soft_warnings():
@@ -208,7 +169,7 @@ def test_headlines_aggregate_over_every_target():
     assert "unavailable" in result.flow_result.value
 
 
-@pytest.mark.parametrize("endpoint", ["sim", "synth", "reviewer", "mutation", "coverage_analyst"])
+@pytest.mark.parametrize("endpoint", ["sim", "synth", "mutation"])
 @pytest.mark.parametrize(
     "detail",
     [{"eda_tool_error": "launch failed"}, {"total_warnings": {"bad": 1}}, {"issues": None}],
@@ -272,17 +233,17 @@ def test_report_blocks_supply_headline_facts_and_highlights():
 
     assert result.headline == "Lint: 0 warnings · verilator"
     assert result.flow_result.value == "FAILED · Lint: 0 warnings · verilator"
-    # Five rows and every failing one; a "—" cell is left out; a code block is page-only.
+    # Five rows, failing ones first; a "—" cell is left out; a code block is page-only.
     assert result.result_rows == (
         ResultLine("bad", "Linter: verilator · Warnings: 0 · Errors: 1 · Status: errors", "fail"),
         *[
             ResultLine(
                 f"t{i}", "Linter: verilator · Warnings: 0 · Errors: 0 · Status: clean", "pass"
             )
-            for i in range(4)
+            for i in range(3)
         ],
         ResultLine("worse", "Warnings: 0 · Errors: 1 · Status: errors", "fail"),
-        ResultLine("Lint Targets", "2 more rows in report", ""),
+        ResultLine("Lint Targets", "3 more rows in report", ""),
         ResultLine("Notes", "see the log", "warn"),
     )
     # A met highlight is muted on a failed run.
@@ -298,6 +259,126 @@ def test_report_blocks_supply_headline_facts_and_highlights():
     )
     assert passed.metrics[-1] == ResultLine("Clean", "6", "pass")
     assert passed.flow_word.value == "PASSED"
+
+
+def specialist_finding(index, severity, status="current", **extra):
+    return {
+        "finding_id": f"F-{index}",
+        "severity": severity,
+        "status": status,
+        "file": f"unit{index}.sv",
+        "line": index,
+        "summary": f"finding {index}",
+        **extra,
+    }
+
+
+def review_detail(findings, *, gate_passed=True):
+    counts = dict.fromkeys(("CRITICAL", "MAJOR", "MINOR"), 0)
+    for finding in findings:
+        counts[finding["severity"]] += 1
+    return {
+        "review_outcome": "corrective",
+        "gate_passed": gate_passed,
+        "issues": len(findings),
+        "observation_count": len(findings),
+        "issue_list": findings,
+        "contract": {"mode": "done", "category": "rtl", "focus": "", "scope": ["a.sv"]},
+        **counts,
+    }
+
+
+def analysis_detail():
+    return {
+        "closure_recommendation": "coverage_not_ready",
+        "eligibility": "eligible",
+        "source_access": "verified",
+        "target": {"selector": "top", "identity": "abc"},
+        "coverage_record_id": "cov-1",
+        "limitations": [],
+        "recommendations": [{"action": "add a test", "point_ids": ["p1"]}],
+        "hypotheses": [],
+        "waiver_candidates": [],
+    }
+
+
+def test_specialist_blocks_supply_card_headline_facts_and_highlights():
+    from booley.specialists.report_blocks import (
+        coverage_analyst_report_blocks,
+        reviewer_report_blocks,
+    )
+
+    findings = [
+        *[specialist_finding(i, "MINOR", "fixed") for i in range(5)],
+        *[specialist_finding(5 + i, "CRITICAL") for i in range(7)],
+    ]
+    detail = review_detail(findings)
+    stored = reviewer_report_blocks(detail).as_json()
+    report = {"mcp_tool": "reviewer", "detail": detail, "report_blocks": stored}
+
+    passed = present_report({**report, "exit_code": 0})
+    assert passed.headline == "Review: corrective"
+    assert passed.flow_word.value == "corrective"
+    assert passed.metrics == (
+        ResultLine("Verdict", "corrective", "pass"),
+        ResultLine("Gate", "passed", "pass"),
+        ResultLine("Critical", "7", "fail"),
+        ResultLine("Minor", "5", ""),
+    )
+    # Every failing CRITICAL row stays past the fifth row; the fixed MINOR ones are counted.
+    labels = [(row.label, row.semantic) for row in passed.result_rows if row.label == "CRITICAL"]
+    assert labels == [("CRITICAL", "fail")] * 7
+    assert ResultLine("Findings", "5 more rows in report", "") in passed.result_rows
+
+    failed = present_report({**report, "exit_code": 1})
+    assert failed.metrics == (
+        ResultLine("Verdict", "corrective", ""),
+        ResultLine("Gate", "passed", ""),
+        ResultLine("Critical", "7", "fail"),
+        ResultLine("Minor", "5", ""),
+    )
+
+    analysis = analysis_detail()
+    card = present_report(
+        {
+            "mcp_tool": "coverage_analyst",
+            "exit_code": 0,
+            "detail": analysis,
+            "report_blocks": coverage_analyst_report_blocks(analysis).as_json(),
+        }
+    )
+    assert card.headline == "Coverage analysis: coverage_not_ready"
+    assert card.flow_word.value == "coverage_not_ready"
+    assert card.metrics == (
+        ResultLine("Verdict", "coverage_not_ready", ""),
+        ResultLine("Eligibility", "eligible", ""),
+        ResultLine("Recommendations", "1", ""),
+    )
+
+
+def test_card_shows_the_open_finding_before_fixed_ones_past_the_row_limit():
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    findings = [
+        *[specialist_finding(i, "CRITICAL", "fixed") for i in range(5)],
+        specialist_finding(5, "MAJOR"),
+    ]
+    detail = review_detail(findings)
+    card = present_report(
+        {
+            "mcp_tool": "reviewer",
+            "exit_code": 1,
+            "detail": detail,
+            "report_blocks": reviewer_report_blocks(detail).as_json(),
+        }
+    )
+
+    shown = [
+        (row.label, row.semantic) for row in card.result_rows if row.label in {"CRITICAL", "MAJOR"}
+    ]
+    assert ("MAJOR", "warn") in shown
+    assert shown.count(("CRITICAL", "pass")) == 4
+    assert ResultLine("Findings", "1 more rows in report", "") in card.result_rows
 
 
 @pytest.mark.parametrize(
@@ -328,17 +409,42 @@ def test_report_blocks_supply_headline_facts_and_highlights():
         ),
         pytest.param(lint_blocks(sections=[]), id="no-sections"),
         pytest.param(lint_blocks(headline=""), id="no-headline"),
-        pytest.param("older-synth", id="older-synth"),
     ],
 )
-def test_report_without_valid_blocks_shows_report_text(stored):
-    flow, detail = ("lint", {"total_warnings": 2})
-    if stored == "older-synth":
-        # An envelope written before the Flow stored blocks.
-        flow, detail, stored = "synth", {"implementation": implementation("warn")}, None
-    report = {**report_of(flow, detail, 0), "report_text": "RESULT: FAIL - 2 warnings"}
+@pytest.mark.parametrize(
+    "endpoint,detail,word",
+    [
+        pytest.param("lint", {"total_warnings": 2}, "PASSED with warnings", id="lint"),
+        pytest.param(
+            "reviewer", {"mode": "done", "review_outcome": "advisory"}, "advisory", id="reviewer"
+        ),
+        pytest.param(
+            "coverage_analyst",
+            {"closure_recommendation": "coverage_not_ready"},
+            "coverage_not_ready",
+            id="analyst",
+        ),
+    ],
+)
+def test_report_without_valid_blocks_shows_report_text(stored, endpoint, detail, word):
+    report = {**report_of(endpoint, detail, 0), "report_text": "RESULT: FAIL - 2 warnings"}
     if stored is not None:
         report["report_blocks"] = stored
+
+    result = present_report(report)
+
+    assert result.headline == ""
+    assert result.sections == ()
+    assert result.flow_word.value == word
+    assert result.result_rows == (ResultLine("Report", "RESULT: FAIL - 2 warnings", ""),)
+
+
+def test_synth_report_without_blocks_shows_report_text():
+    # An envelope written before the Flow stored blocks.
+    report = {
+        **report_of("synth", {"implementation": implementation("warn")}, 0),
+        "report_text": "RESULT: FAIL - 2 warnings",
+    }
 
     result = present_report(report)
 
@@ -351,8 +457,6 @@ def test_report_without_valid_blocks_shows_report_text(stored):
 @pytest.mark.parametrize(
     "endpoint,detail,headline",
     [
-        ("reviewer", {"MAJOR": 1}, "Review: unavailable pending"),
-        ("reviewer", {"gate_passed": False}, "Review: unavailable pending"),
         ("mutation", {"total_valid": 4}, "Mutation: unavailable/4 detected"),
         ("mutation", {"not_detected": 1}, "Mutation: unavailable/unavailable detected"),
         ("mutation", {"min_detected": 3}, "Mutation: unavailable/unavailable detected (min 3)"),
@@ -362,8 +466,6 @@ def test_report_without_valid_blocks_shows_report_text(stored):
             {"classified": [{"status": "not_detected"}]},
             "Mutation: unavailable/unavailable detected",
         ),
-        ("coverage_analyst", {"eligibility": "eligible"}, "Coverage analysis: unavailable"),
-        ("coverage_analyst", {"hypotheses": []}, "Coverage analysis: unavailable"),
     ],
 )
 def test_partial_report_keeps_a_headline(endpoint, detail, headline):
@@ -897,7 +999,7 @@ def _assert_flow_row_caps():
     ]
 
 
-def test_mutation_and_specialist_result_rows():
+def test_mutation_result_rows():
     mc = present_report(
         report_of(
             "mutation",
@@ -948,54 +1050,6 @@ def test_mutation_and_specialist_result_rows():
     }
     assert present_report(report_of("mutation", mb_detail, 1)).result_rows[-1] == ResultLine(
         "Survivors", "2 more in report", ""
-    )
-
-    rev_d = {
-        "mode": "done",
-        "review_outcome": "advisory",
-        "CRITICAL": 0,
-        "MAJOR": 1,
-        "MINOR": 2,
-        "observation_count": 3,
-        "gate_passed": True,
-    }
-    assert present_report(report_of("reviewer", rev_d, 0)).result_rows == (
-        ResultLine("Critical", "0", ""),
-        ResultLine("Major", "1", ""),
-        ResultLine("Minor", "2", ""),
-        ResultLine("Observations", "3", ""),
-        ResultLine("Gate", "passed", "pass"),
-    )
-    assert present_report(report_of("reviewer", {"gate_passed": False}, 1)).result_rows == (
-        ResultLine("Gate", "failed", "fail"),
-    )
-    assert (
-        present_report(report_of("reviewer", {"issues": 1, "gate_passed": "yes"}, 0)).result_rows
-        == ()
-    )
-
-    cov_d = {
-        "closure_recommendation": "coverage_not_ready",
-        "eligibility": "eligible",
-        "recommendations": ["r1"],
-        "waiver_candidates": [],
-        "hypotheses": ["h1", "h2"],
-    }
-    cov = present_report(report_of("coverage_analyst", cov_d, 0))
-    assert cov.result_rows == (
-        ResultLine("Eligibility", "eligible", ""),
-        ResultLine("Recommendations", "1", ""),
-        ResultLine("Waiver candidates", "0", ""),
-        ResultLine("Hypotheses", "2", ""),
-    )
-    assert present_report(
-        report_of("coverage_analyst", {"eligibility": "eligible", "hypotheses": "not_a_list"}, 0)
-    ).result_rows == (ResultLine("Eligibility", "eligible", ""),)
-    assert (
-        present_job_report(
-            {"detail": cov_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
-        ).result_rows
-        == cov.result_rows
     )
 
 
@@ -1089,33 +1143,6 @@ def test_report_presentation_metrics_highlights():
         ResultLine("Detected", "3/4 (min 3)", "pass"),
         ResultLine("Not detected", "1", "warn"),
     )
-    rev_d = {
-        "mode": "done",
-        "review_outcome": "corrective",
-        "gate_passed": False,
-        "CRITICAL": 1,
-        "MAJOR": 2,
-    }
-    assert present_job_report(
-        {"detail": rev_d}, endpoint="reviewer", exit_code=1, argv=[]
-    ).metrics == (
-        ResultLine("Verdict", "corrective", "fail"),
-        ResultLine("Critical", "1", "fail"),
-        ResultLine("Major", "2", "warn"),
-        ResultLine("Gate", "failed", "fail"),
-    )
-    ca_d = {
-        "closure_recommendation": "coverage_not_ready",
-        "eligibility": "eligible",
-        "recommendations": ["r1"],
-    }
-    assert present_job_report(
-        {"detail": ca_d}, endpoint="coverage_analyst", exit_code=0, argv=[]
-    ).metrics == (
-        ResultLine("Verdict", "coverage_not_ready", ""),
-        ResultLine("Eligibility", "eligible", ""),
-        ResultLine("Recommendations", "1", ""),
-    )
     assert present_report(
         {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}
     ).metrics == (ResultLine("Failure reason", "docker lost", "fail"),)
@@ -1151,9 +1178,6 @@ def test_report_presentation_metrics_highlights():
         ResultLine("b · Infra error", "yosys crash", "fail"),
         ResultLine("a · Failure reason", "timing missed", "fail"),
     )
-    assert present_job_report(
-        {"detail": {"mode": "clean", "issues": 2}}, endpoint="reviewer", exit_code=0, argv=[]
-    ).metrics == (ResultLine("Pending", "2", "warn"),)
 
 
 def test_measure_report_and_result_summary_presentation():
