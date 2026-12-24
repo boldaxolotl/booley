@@ -152,7 +152,7 @@ def collect_toolchain_fingerprint(environ: Mapping[str, str] = os.environ) -> To
     )
 
 
-def _load_measurement_run(path: Path) -> StoredMeasurementRun:
+def load_measurement_run(path: Path) -> StoredMeasurementRun:
     try:
         document = require_dict(json.loads(path.read_text(encoding="utf-8")))
         if document["schema"] != MEASUREMENT_RUN_SCHEMA:
@@ -182,7 +182,7 @@ def latest_completed_measurement_run(
     if not directory.is_dir():
         return None
     runs = sorted(
-        (_load_measurement_run(path) for path in directory.glob("*.json")),
+        (load_measurement_run(path) for path in directory.glob("*.json")),
         key=lambda run: (run.finished_at, run.started_at, run.run_id),
     )
     completed = [run for run in runs if run.key == key and run.status == "completed"]

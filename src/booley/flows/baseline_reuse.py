@@ -19,7 +19,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, TypeVar
 
-from booley.core.booley_dir import BooleyPaths
 from booley.evidence.measurement_runs import (
     MeasurementStoreError,
     RulesNotVersionedError,
@@ -31,7 +30,12 @@ from booley.evidence.measurement_runs import (
 from booley.runtime.execution_identity import IdentityError
 from booley.runtime.pinned_history import FileCommitError
 
-from .baseline_worktree import BaselineWorktreeError, git_short_sha, resolve_baseline_commit
+from .baseline_worktree import (
+    BaselineWorktreeError,
+    git_short_sha,
+    main_booley_dir,
+    resolve_baseline_commit,
+)
 from .implementation_comparison import TargetPairPlan
 from .implementation_report import validate_implementation_baseline
 from .request import FlowRequest
@@ -69,13 +73,6 @@ def _has_cli_overrides(request: object, request_type: type[FlowRequest]) -> bool
         if getattr(request, field.name, default) != default:
             return True
     return False
-
-
-def _main_booley_dir(project_root: Path) -> Path | None:
-    try:
-        return BooleyPaths.for_checkout(project_root).common_dir
-    except (OSError, RuntimeError, ValueError):
-        return None
 
 
 def _stored_baseline_payload(
@@ -148,10 +145,10 @@ def _lookup_matching_run(
     try:
         full_sha = resolve_baseline_commit(project_root, baseline_ref)
         keyed = resolve_measurement_key(project_root, full_sha)
-        main_booley_dir = _main_booley_dir(project_root)
-        if main_booley_dir is None:
+        main = main_booley_dir(project_root)
+        if main is None:
             return None
-        stored = latest_completed_measurement_run(main_booley_dir, keyed.key)
+        stored = latest_completed_measurement_run(main, keyed.key)
         current_toolchain = collect_toolchain_fingerprint() if stored is not None else None
     except (
         BaselineWorktreeError,

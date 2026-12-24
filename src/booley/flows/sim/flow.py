@@ -77,8 +77,8 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, TargetHandle
 
 from ..base import BuiltinFlow
-from ..baseline_worktree import git_full_sha
 from ..invocation import default_timeout_ms
+from ..run_evidence import git_full_sha
 from .build import SimulationBuildPreparationError
 from .coverage_provenance import coverage_preflight_digest
 from .coverage_transaction import (

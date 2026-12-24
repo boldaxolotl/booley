@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import cast
 
 from booley.flows.artifact_durability import discard_published_staging
-from booley.flows.baseline_worktree import git_full_sha
+from booley.flows.run_evidence import git_full_sha
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 from booley.flows.sim.record_reports import report_link_ancestor
 from booley.targets.catalog import TargetCatalog

@@ -24,8 +24,6 @@ from __future__ import annotations
 import logging
 import os
 import shutil
-import subprocess
-import tempfile
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -39,7 +37,14 @@ from booley.core.booley_layout import BooleyLayoutError
 from booley.core.config_paths import resolve_toml
 from booley.core.directories import safe_rmtree
 from booley.flows import job_resources
-from booley.runtime.commit_export import CommitExportError, export_commit, require_real_placement
+from booley.runtime.commit_export import (
+    CommitExportError,
+    export_commit,
+    export_scratch,
+    require_real_placement,
+    retarget_symlinks,
+)
+from booley.runtime.pinned_history import FileCommitError, raw_git, resolve_commit
 from booley.runtime.project_prepare import find_post_setup_hook, prepare_project
 from booley.runtime.worktrees import (
     WorktreeError,
@@ -69,21 +74,10 @@ class BaselineWorktreeError(RuntimeError):
 
 def git_short_sha(ref: str, cwd: Path) -> str:
     """Resolve *ref* to its short SHA, falling back to a truncated ref string."""
-    result = subprocess.run(
-        ["git", "rev-parse", "--short", ref],
-        cwd=cwd,
-        capture_output=True,
-        text=True,
-        timeout=30,
-        check=False,
-    )
-    return result.stdout.strip() if result.returncode == 0 else ref[:8]
-
-
-def git_full_sha(ref: str, cwd: Path) -> str | None:
-    """Resolve *ref* to a full commit SHA, returning None on invalid input."""
-    result = _git(cwd, "rev-parse", "--verify", f"{ref}^{{commit}}", timeout=30)
-    return result.stdout.strip() if result.returncode == 0 else None
+    try:
+        return raw_git(cwd, "rev-parse", "--short", ref).decode("utf-8", "replace").strip()
+    except FileCommitError:
+        return ref[:8]
 
 
 @contextmanager
@@ -92,9 +86,8 @@ def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
     project_root = Path(project_root)
     commit = resolve_baseline_commit(project_root, ref)
     short = git_short_sha(commit, project_root)
-    scratch = Path(tempfile.mkdtemp(prefix="booley-baseline-"))
-    checkout = scratch / f"baseline-{short}"
-    try:
+    with export_scratch("booley-baseline-") as scratch:
+        checkout = scratch / f"baseline-{short}"
         try:
             export_commit(project_root, commit, checkout)
         except CommitExportError as exc:
@@ -108,15 +101,13 @@ def baseline_worktree(project_root: Path, ref: str) -> Iterator[Path]:
             raise BaselineWorktreeError(str(exc)) from exc
         marker.touch(exist_ok=True)
         copy_root_fusesoc_ignore(project_root, checkout)
-        with job_resources.common_booley_dir_scope(_main_booley_dir(project_root)):
+        with job_resources.common_booley_dir_scope(main_booley_dir(project_root)):
             _run_post_setup(checkout, ref)
             _refuse_dangling_links(dangling, checkout, ref)
             yield checkout
-    finally:
-        _cleanup_baseline_export(scratch)
 
 
-def _main_booley_dir(project_root: Path) -> Path | None:
+def main_booley_dir(project_root: Path) -> Path | None:
     try:
         return BooleyPaths.for_checkout(project_root).common_dir
     except (OSError, RuntimeError, ValueError):
@@ -124,22 +115,10 @@ def _main_booley_dir(project_root: Path) -> Path | None:
 
 
 def resolve_baseline_commit(project_root: Path, ref: str) -> str:
-    result = _git(
-        project_root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}", timeout=30
-    )
-    if result.returncode != 0 or not result.stdout.strip():
-        detail = (result.stderr or result.stdout or "").strip()
-        raise BaselineWorktreeError(
-            f"cannot resolve baseline ref {ref!r}: {detail or result.returncode}"
-        )
-    return result.stdout.strip()
-
-
-def _cleanup_baseline_export(scratch: Path) -> None:
     try:
-        safe_rmtree(scratch, protect_git_root=False)
-    except OSError as exc:
-        logger.warning("baseline export cleanup failed for %s: %s", scratch, exc)
+        return resolve_commit(project_root, ref)
+    except FileCommitError as exc:
+        raise BaselineWorktreeError(f"cannot resolve baseline ref {ref!r}: {exc}") from exc
 
 
 def _run_post_setup(wt_dir: Path, ref: str) -> None:
@@ -277,17 +256,6 @@ def _refuse_dangling_links(links: list[Path], wt_dir: Path, ref: str) -> None:
         )
 
 
-def _symlinks_under(root: Path) -> list[Path]:
-    """Every symlink in *root*'s tree, links to directories included."""
-    found: list[Path] = []
-    for dirpath, dirnames, filenames in os.walk(root):
-        for name in (*dirnames, *filenames):
-            entry = Path(dirpath) / name
-            if entry.is_symlink():
-                found.append(entry)
-    return found
-
-
 def _source_link_target(state_dir: Path, rel: Path, link_text: Path) -> Path:
     """Resolve *link_text* lexically as it would resolve from *state_dir* / *rel*."""
     return _lexical_path((state_dir / rel).parent / link_text)
@@ -326,27 +294,26 @@ def _retarget_links(project_root: Path, checkout: Path, src: Path, dst: Path) ->
     src_lex = _lexical_path(src)
     dst_lex = _lexical_path(dst)
     missing: list[str] = []
-    for link in _symlinks_under(dst_lex):
+
+    def retarget(link: Path, text: Path) -> tuple[str, bool] | None:
         rel = link.relative_to(dst_lex)
-        target = _source_link_target(src, rel, link.readlink())
+        target = _source_link_target(src, rel, text)
         if _is_within(target, src_lex):
             rel_in_src = target.relative_to(src_lex)
-            mirrored = dst_lex / rel_in_src
-            if os.path.lexists(mirrored):
-                _repoint(link, mirrored)
-            elif _is_transient_booley_target(rel_in_src):
-                _repoint(link, target, external=True)
-            else:
-                _repoint(link, mirrored, as_directory=target.is_dir())
-                if not mirrored.exists() and target.exists():
-                    missing.append(str(rel))
-            continue
-        if not _is_within(target, project_lex):
-            continue
-        in_checkout = checkout_lex / target.relative_to(project_lex)
-        _repoint(link, in_checkout, as_directory=target.is_dir())
-        if not in_checkout.exists() and target.exists():
+            copy = dst_lex / rel_in_src
+            if os.path.lexists(copy):
+                return _link_text(link, copy), copy.is_dir()
+            if _is_transient_booley_target(rel_in_src):
+                return _live_link_text(link, target), target.is_dir()
+        elif _is_within(target, project_lex):
+            copy = checkout_lex / target.relative_to(project_lex)
+        else:
+            return None
+        if not copy.exists() and target.exists():
             missing.append(str(rel))
+        return _link_text(link, copy), target.is_dir()
+
+    retarget_symlinks(dst_lex, retarget)
     return sorted(missing)
 
 
@@ -355,26 +322,14 @@ def _is_within(path: Path, root: Path) -> bool:
     return path == root or root in path.parents
 
 
-def _repoint(
-    link: Path, target: Path, *, as_directory: bool | None = None, external: bool = False
-) -> None:
-    """Replace *link* with a relative symlink to *target*."""
-    link.unlink()
-    if external:
-        resolved_target = target.resolve()
-        try:
-            link_value = os.path.relpath(resolved_target, link.parent.resolve())
-        except ValueError:
-            link_value = str(resolved_target)
-    else:
-        link_value = os.path.relpath(target, link.parent)
-    link.symlink_to(
-        link_value, target_is_directory=target.is_dir() if as_directory is None else as_directory
-    )
+def _link_text(link: Path, target: Path) -> str:
+    return os.path.relpath(target, link.parent)
 
 
-def _git(cwd: Path, *args: str, timeout: int) -> subprocess.CompletedProcess[str]:
-    """Run a git subcommand under *cwd*, never raising on non-zero exit."""
-    return subprocess.run(
-        ["git", *args], cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
-    )
+def _live_link_text(link: Path, target: Path) -> str:
+    """The text that names *target*, which stays in the live Booley Directory, from *link*."""
+    resolved = target.resolve()
+    try:
+        return os.path.relpath(resolved, link.parent.resolve())
+    except ValueError:  # another Windows drive
+        return str(resolved)
