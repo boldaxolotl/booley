@@ -323,7 +323,10 @@ def test_tty_lanes_are_summarised_once_after_an_intermediate_drain(
     assert "[booley-progress]" not in text
     # The permanent output, live-panel clears applied; lanes may finish in either order.
     assert sorted(settled_lines(text)) == sorted(f"done   {lane}   0s" for lane in labels.values())
-    assert all(_segments_with(sink, line) for line in ("alpha out", "beta one", "beta two"))
+    # The transcript still holds every tool output line, once.
+    assert all(
+        len(_segments_with(sink, line)) == 1 for line in ("alpha out", "beta one", "beta two")
+    )
 
 
 def test_silent_heartbeat_reports_the_output_lines_it_has_not_shown_yet(tmp_path: Path) -> None:
