@@ -412,6 +412,7 @@ const snap = () => ({
   lastBg: [...ops].reverse().find((o) => o.op === 'fillRect' && o.args[0] === 0 && o.args[1] === 0)?.fill || '',
   pickerPresent: Boolean(els['wave-picker']),
   pickerOpen: mainEl.dataset.pickerOpen === 'true',
+  pickerToggle: { text: els['wave-picker-toggle'].textContent, expanded: els['wave-picker-toggle'].getAttribute('aria-expanded') },
   pickerCount: els['wave-picker-count'] ? els['wave-picker-count'].textContent : '',
   pickerScopes: treeBtns('wave-picker-scope').map((b) => ({
     path: b.dataset.scope || '',
@@ -461,6 +462,9 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
 
 (async () => {
   vm.runInNewContext(source, context);
+  await settle();
+  // Pages open with the panel collapsed; a scenario presses Add signals first unless it says `collapsed` or the view failed to load.
+  if (!scenario.collapsed && byId('wave-error').hidden && els['wave-picker-toggle']) els['wave-picker-toggle']._emit('click', { preventDefault() {} });
   await settle();
   const views = [snap()];
   // The page's own SHORTCUTS list, read live (a top-level const of the page script).

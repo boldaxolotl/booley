@@ -201,12 +201,12 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert page_out["views"][0]["traceTitle"] == str(trace)
         assert page_out["copied"] == [str(trace)] and page_out["traceCopyText"] == "Copied"
         assert [urlsplit(f["url"]).path for f in page_out["fetches"]] == [
-            "/api/waveform/scope",
             "/api/waveform/info",
             "/api/waveform/window",
+            "/api/waveform/scope",
         ]
-        info_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
-        win_qs = parse_qs(urlsplit(page_out["fetches"][2]["url"]).query)
+        info_qs = parse_qs(urlsplit(page_out["fetches"][0]["url"]).query)
+        win_qs = parse_qs(urlsplit(page_out["fetches"][1]["url"]).query)
         assert info_qs == {
             "worktree": [str(world.wt)],
             "trace": [str(trace)],
@@ -217,8 +217,8 @@ def test_page_requests_match_the_waveform_routes_for_url_and_width(world, tmp_pa
         assert win_qs["row"] == ["tb.clk%b", "tb.dut.data[7:0]%h"]
         assert len(win_qs["view"]) == 1 and win_qs["view"][0]
         # Replay exact page URLs against the live Starlette routes.
+        assert client.get(page_out["fetches"][0]["url"]).status_code == 200
         assert client.get(page_out["fetches"][1]["url"]).status_code == 200
-        assert client.get(page_out["fetches"][2]["url"]).status_code == 200
     assert [call.args[0] for call in fake.calls()] == ["list", "window"]
     assert "--columns=600" in fake.calls()[1].args
 
@@ -499,6 +499,7 @@ def test_page_shows_error_message_without_a_blank_canvas(
     assert out["errorHidden"] is False
     assert out["viewHidden"] is True
     assert expected in out["error"]
+    assert not any("/api/waveform/scope" in f["url"] for f in out["fetches"])
 
 
 def _sample_rich_selection() -> dict[str, object]:
@@ -1462,14 +1463,14 @@ def test_page_opens_view_record_uses_record_routes_and_warns_before_drawing_when
     # The picker's scope request names the record's trace; the other four use ?record= only.
     assert [urlsplit(f["url"]).path for f in out["fetches"]] == [
         "/api/waveform/record",
-        "/api/waveform/scope",
         "/api/waveform/info",
         "/api/waveform/window",
+        "/api/waveform/scope",
         "/api/waveform/point",
     ]
-    scope_qs = parse_qs(urlsplit(out["fetches"][1]["url"]).query)
+    scope_qs = parse_qs(urlsplit(out["fetches"][3]["url"]).query)
     assert scope_qs["trace"] == [rec_resp.json()["selection"]["trace"]]
-    for f in out["fetches"][:1] + out["fetches"][2:]:
+    for f in out["fetches"][:3] + out["fetches"][4:]:
         qs = parse_qs(urlsplit(f["url"]).query)
         assert qs["record"] == [rec.record_id]
         assert "trace" not in qs and "row" not in qs
@@ -1502,7 +1503,7 @@ def _picker_point(rows: list[tuple[str, int, str]], *, tick: int = 25) -> dict[s
     }
 
 
-def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
+def test_add_signals_opens_a_collapsed_panel_that_loads_once_and_keeps_the_link(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
     info = {"time_unit": "1ns", "end_tick": 100, "rows": [{"name": "tb.clk", "width": 1}]}
@@ -1520,6 +1521,8 @@ def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
             "mode": "page",
             "url": url,
             "width": 400,
+            "collapsed": True,
+            "steps": [{"clickTogglePicker": True}] * 3,
             "routes": {
                 "/api/waveform/info": [_ok(info)],
                 "/api/waveform/window": [_ok(win)],
@@ -1528,8 +1531,9 @@ def test_hierarchy_picker_mounts_on_the_served_page(world, tmp_path):
         },
         tmp_path / "on",
     )
-    assert on_out["pickerPresent"] is True and on_out["pickerOpen"] is True
-    assert on_out["linkBarPresent"] is True and on_out["linkBarHidden"] is True
+    shown = [(v["pickerOpen"], v["pickerToggle"]["expanded"]) for v in on_out["views"]]
+    assert shown == [(False, "false"), (True, "true"), (False, "false"), (True, "true")]
+    assert {v["linkBarHidden"] for v in on_out["views"]} == {True}
     scope_fetches = [
         f for f in on_out["fetches"] if urlsplit(f["url"]).path == "/api/waveform/scope"
     ]
