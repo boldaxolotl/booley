@@ -32,7 +32,7 @@ from fusesoc.vlnv import Vlnv
 from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import as_float, as_int, as_str, require_bool
 from booley.core.build_paths import work_root_for
-from booley.core.timefmt import format_duration, utc_now_rfc3339
+from booley.core.timefmt import format_duration
 from booley.evidence.timing import per_clock_from_json, worst_clock
 from booley.flows import synth_waivers
 from booley.flows.cli_help import CliHelp
@@ -69,7 +69,6 @@ from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import target_setup
 from booley.presentation import colors
 from booley.presentation.terminal_table import render_table
-from booley.runtime.platform_paths import posix_relpath
 from booley.targets.domain import FuseSocError
 from booley.targets.parameter_integrity import validate_top_parameter_intent
 
@@ -100,7 +99,6 @@ from .backends.vivado.metrics import (
     FpgaMetrics,
     delta_pct,
     first_valid_display,
-    metrics_detail,
     resolved_sources,
     unique_strings,
 )
@@ -1235,53 +1233,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     ) -> ImplementationReport:
         """Adapt native FPGA evidence to the shared canonical schema."""
         return build_fpga_implementation_report(context, current, baseline)
-
-    def _target_report_payload(
-        self,
-        target: str,
-        current: FpgaMetrics,
-        baseline: FpgaMetrics | None,
-        baseline_ref: str | None,
-        report_path: Path,
-    ) -> dict[str, Any]:
-        plan = self._target_plan(target)
-        report = {
-            "flow": self.name,
-            "target": target,
-            "eda_tool": "vivado",
-            "timestamp": utc_now_rfc3339(),
-            "passed": current.passed,
-            "returncode": current.returncode,
-            "timed_out": current.timed_out,
-            "infra_error": current.infra_error,
-            "cached": current.cached,
-            "cache_fingerprint": current.cache_fingerprint or None,
-            "metrics": metrics_detail(current),
-            "recipe_fingerprint": current.recipe_fingerprint or None,
-            "recipe_snapshot": current.recipe_snapshot or None,
-            "run_evidence": current.run_evidence or None,
-            "cache_consumer_run_id": current.cache_consumer_run_id or None,
-            "baseline_ref": baseline_ref,
-            "baseline_reused": self._baseline_reused if baseline else None,
-            "baseline_measurement_run_id": self._baseline_measurement_run_id if baseline else None,
-            "baseline_metrics": metrics_detail(baseline, baseline=True) if baseline else None,
-            "baseline_recipe_fingerprint": baseline.recipe_fingerprint if baseline else None,
-            "baseline_recipe_snapshot": baseline.recipe_snapshot if baseline else None,
-            "baseline_run_evidence": baseline.run_evidence if baseline else None,
-            "baseline_target": plan.baseline.selector,
-            "candidate_target": plan.candidate.selector,
-            "baseline_target_identity": plan.baseline.identity,
-            "candidate_target_identity": plan.candidate.identity,
-        }
-        # Top-level ``artifacts`` mirrors the block inside ``metrics`` and adds
-        # this file's own path, matching what the other Booley Flows emit — a
-        # consumer holding only the report can find the log and the rest.
-        report["artifacts"] = {
-            "report": posix_relpath(report_path, self.args.work_dir),
-            **({"log": current.log_path} if current.log_path else {}),
-            **({"live_dirs": dict(current.dirs)} if current.dirs else {}),
-        }
-        return report
 
 
 if __name__ == "__main__":

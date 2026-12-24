@@ -41,6 +41,7 @@ from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.booley_dir import BOOLEY_DIR_NAME, BooleyPaths, contains, is_main_checkout
 from booley.core.boundary import (
     BoundaryError,
+    as_dict,
     require_dict,
     require_int,
     require_list,
@@ -2065,22 +2066,26 @@ def _synth_report_evidence_error(report: object) -> str:
     """Validate logical mapped area or physical/legacy constrained timing."""
     if not isinstance(report, dict):
         return "report is not a JSON object"
-    if report.get("ppa_complete") is not True:
-        return "ppa_complete is not true"
-    mode = report.get("synth_mode", "")
+    implementation = as_dict(report.get("implementation")) or {}
+    status = as_dict(implementation.get("status")) or {}
+    completion = as_dict(status.get("completion")) or {}
+    metrics = as_dict(implementation.get("metrics")) or {}
+    if completion.get("ppa") is not True:
+        return "PPA did not complete"
+    mode = metrics.get("synth_mode", "")
     if mode == "logical":
-        return _logical_synth_evidence_error(report)
+        return _logical_synth_evidence_error(status, metrics)
     if mode not in ("", "physical"):
         return f"unknown synthesis mode {mode!r}"
-    if report.get("timing_complete") is not True or not report.get("per_clock"):
+    if completion.get("timing") is not True or not metrics.get("per_clock"):
         return "no completed constrained-clock timing result"
     return ""
 
 
-def _logical_synth_evidence_error(report: dict) -> str:
-    if report.get("termination") != "completed":
+def _logical_synth_evidence_error(status: dict[str, Any], metrics: dict[str, Any]) -> str:
+    if status.get("termination") != "completed":
         return "logical synthesis did not complete"
-    if report.get("area_source") != "yosys_mapped":
+    if metrics.get("area_source") != "yosys_mapped":
         return "no completed Yosys mapped-area result"
     return ""
 

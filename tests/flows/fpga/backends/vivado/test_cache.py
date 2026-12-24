@@ -184,12 +184,12 @@ def test_second_run_reuses_the_verified_route_unless_told_not_to(
     outcome, second = run_fpga(project, *args)
 
     assert outcome.exit_code == EXIT_SUCCESS
-    assert second["cached"] is cached
+    assert second["cache"]["cached"] is cached
     assert vivado.calls() == calls
-    assert second["recipe_fingerprint"] == first["recipe_fingerprint"] != ""
-    producer = first["run_evidence"]["run_id"]
-    assert (second["run_evidence"]["run_id"] == producer) is cached
-    assert (second["cache_consumer_run_id"] not in {None, producer}) is cached
+    assert second["recipe"]["fingerprint"] == first["recipe"]["fingerprint"] != ""
+    producer = first["provenance"]["producer"]["run_id"]
+    assert (second["provenance"]["producer"]["run_id"] == producer) is cached
+    assert (second["provenance"].get("consumer_run_id") not in {None, producer}) is cached
 
 
 @EDALIZE_LEAKS_HANDLE
@@ -212,7 +212,7 @@ def test_cached_reports_cannot_replace_missing_route_witness(
 
     _, report = run_fpga(project)
 
-    assert report["cached"] is False
+    assert report["cache"]["cached"] is False
     assert len(vivado.calls()) == 2
 
 

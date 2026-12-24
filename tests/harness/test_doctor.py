@@ -461,14 +461,29 @@ def test_doctor_mcp_server_rows_and_exit_are_pinned(tmp_path, monkeypatch, capsy
     assert "[sandbox].memory" in rows[1]
 
 
-_COMPLETE_LOGICAL_SYNTH_REPORT = {
-    "synth_mode": "logical",
-    "termination": "completed",
-    "ppa_complete": True,
-    "area_source": "yosys_mapped",
-    "timing_complete": False,
-    "per_clock": [],
-}
+def _synth_report(
+    mode: str = "logical",
+    *,
+    ppa: bool = True,
+    timing: bool = False,
+    termination: str = "completed",
+    area_source: str = "yosys_mapped",
+    per_clock: dict | None = None,
+) -> dict:
+    """The parts of a per-Target synthesis report Doctor grades."""
+    completion = {"ppa": ppa, "timing": timing}
+    return {
+        "implementation": {
+            "status": {"termination": termination, "completion": completion},
+            "metrics": {
+                "synth_mode": mode,
+                "area_source": area_source,
+                "per_clock": per_clock or {},
+            },
+        }
+    }
+
+
 _CONTAINER_CLI = "doc" + "ker"
 
 
@@ -487,7 +502,7 @@ def _write_complete_synth_report(report_dir: Path, target: str = "synth_fast") -
     It carries no ``peak_rss_mb``, so Doctor's memory calibration reports the
     measurement as unavailable instead of depending on host memory.
     """
-    _write_synth_report(report_dir, _COMPLETE_LOGICAL_SYNTH_REPORT, target)
+    _write_synth_report(report_dir, _synth_report(), target)
 
 
 def _deep_synth_writes_complete_report(monkeypatch, booley_dir: Path) -> None:
@@ -2441,26 +2456,20 @@ def test_flow_check_doctor_output_is_stable(tmp_path, monkeypatch, capsys, verbo
     assert result.exit_code == 1
 
 
+_CLOCK = {"clk": {"wns_ns": 0.1}}
 _SYNTH_EVIDENCE_REPORTS: dict[str, dict | str | None] = {
-    "s_logical": _COMPLETE_LOGICAL_SYNTH_REPORT,
-    "s_no_ppa": {**_COMPLETE_LOGICAL_SYNTH_REPORT, "ppa_complete": False},
-    "s_unfinished": {**_COMPLETE_LOGICAL_SYNTH_REPORT, "termination": "timeout"},
-    "s_unmapped": {**_COMPLETE_LOGICAL_SYNTH_REPORT, "area_source": "other"},
-    "s_unknown_mode": {**_COMPLETE_LOGICAL_SYNTH_REPORT, "synth_mode": "unknown"},
-    "s_physical_untimed": {**_COMPLETE_LOGICAL_SYNTH_REPORT, "synth_mode": "physical"},
-    "s_physical_no_clock": {
-        **_COMPLETE_LOGICAL_SYNTH_REPORT,
-        "synth_mode": "physical",
-        "timing_complete": True,
-    },
-    "s_physical": {
-        **_COMPLETE_LOGICAL_SYNTH_REPORT,
-        "synth_mode": "physical",
-        "timing_complete": True,
-        "per_clock": [{"clock": "clk"}],
-    },
-    "s_legacy": {"ppa_complete": True, "timing_complete": True, "per_clock": [{"clock": "clk"}]},
-    "s_legacy_untimed": {"ppa_complete": True},
+    "s_logical": _synth_report(),
+    "s_no_ppa": _synth_report(ppa=False),
+    "s_unfinished": _synth_report(termination="timeout"),
+    "s_unmapped": _synth_report(area_source="other"),
+    "s_unknown_mode": _synth_report("unknown"),
+    "s_physical_untimed": _synth_report("physical"),
+    "s_physical_no_clock": _synth_report("physical", timing=True),
+    "s_physical": _synth_report("physical", timing=True, per_clock=_CLOCK),
+    "s_no_mode": _synth_report("", timing=True, per_clock=_CLOCK),
+    "s_no_mode_untimed": _synth_report(""),
+    # A report without the envelope proves nothing.
+    "s_no_envelope": {"ppa_complete": True, "synth_mode": "logical"},
     "s_not_object": "[]",
     "s_malformed": "[",
     "s_missing": None,
@@ -2543,15 +2552,16 @@ def test_deep_synthesis_evidence_is_graded_per_target(tmp_path, monkeypatch, cap
     no_timing = _incomplete("no completed constrained-clock timing result")
     assert graded == {
         "s_logical": passed,
-        "s_no_ppa": _incomplete("ppa_complete is not true"),
+        "s_no_ppa": _incomplete("PPA did not complete"),
+        "s_no_envelope": _incomplete("PPA did not complete"),
         "s_unfinished": _incomplete("logical synthesis did not complete"),
         "s_unmapped": _incomplete("no completed Yosys mapped-area result"),
         "s_unknown_mode": _incomplete("unknown synthesis mode 'unknown'"),
         "s_physical_untimed": no_timing,
         "s_physical_no_clock": no_timing,
         "s_physical": passed,
-        "s_legacy": passed,
-        "s_legacy_untimed": no_timing,
+        "s_no_mode": passed,
+        "s_no_mode_untimed": no_timing,
         "s_not_object": _incomplete("report is not a JSON object"),
         "s_malformed": unreadable,
         "s_missing": unreadable,

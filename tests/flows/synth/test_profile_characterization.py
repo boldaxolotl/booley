@@ -119,7 +119,8 @@ def _run_profile(project: Path, profile: str) -> dict[str, Any]:
         check=False,
     )
     assert completed.returncode == 0, completed.stdout + completed.stderr
-    return json.loads((report_dir / "synth_synth_core.json").read_text(encoding="utf-8"))
+    saved = json.loads((report_dir / "synth_synth_core.json").read_text(encoding="utf-8"))
+    return saved["implementation"]
 
 
 @pytest.mark.slow
@@ -130,7 +131,9 @@ def test_profiles_reproduce_checked_in_measurement() -> None:
     paths: dict[str, float] = {}
     for profile in _PROFILES:
         report = _run_profile(project, profile)
-        paths[profile] = report["per_clock"]["clk"]["critical_path_ps"]
+        paths[profile] = report["metrics"]["per_clock"]["clk"]["critical_path_ps"]
         assert paths[profile] == pytest.approx(expected[profile]["critical_path_ps"], rel=0.02)
-        assert report["area_kge"] == pytest.approx(expected[profile]["area_kge"], rel=0.02)
+        assert report["metrics"]["area_kge"] == pytest.approx(
+            expected[profile]["area_kge"], rel=0.02
+        )
     assert paths["max_frequency"] < paths["balanced"]

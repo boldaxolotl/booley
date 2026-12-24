@@ -14,7 +14,7 @@ from typing import Any
 
 from booley.config import synth_waivers as waiver_config
 from booley.core.boundary import as_dict, as_float, as_int, as_str
-from booley.evidence.timing import ClockTiming, per_clock_from_json, per_clock_to_json
+from booley.evidence.timing import ClockTiming, per_clock_from_json
 from booley.flows import synth_waivers
 from booley.flows.edam import EdamFile
 from booley.flows.metric_declarations import (
@@ -259,53 +259,6 @@ class FpgaMetrics:
             and not self.has_critical
             and self.structural_trace_complete
         )
-
-
-def metrics_detail(metrics: FpgaMetrics, *, baseline: bool = False) -> dict[str, Any]:
-    """Detail dict for one run's metrics; *baseline* suppresses the pointers.
-
-    A ``--baseline`` run happens inside a throwaway commit export that is
-    deleted on context exit, and its report paths were relativized against
-    THAT root — so the same relative string, read back against the real
-    Project Root, lands on the CURRENT run's report files. Not a dangling
-    path: a silently wrong one, which would make a baseline-vs-current
-    comparison read two copies of the same numbers.
-
-    ``log_path`` for baseline runs points at the log persisted under the
-    Project's baseline work root; ``dirs`` points inside the deleted export,
-    so the artifact block is suppressed here instead of being filtered key by key.
-    """
-    pointers: dict[str, Any] = (
-        {}
-        if baseline
-        else {
-            "artifacts": {
-                **({"log": metrics.log_path} if metrics.log_path else {}),
-                **({"live_dirs": dict(metrics.dirs)} if metrics.dirs else {}),
-            }
-        }
-    )
-    return {
-        "lut_count": metrics.lut_count,
-        "ff_count": metrics.ff_count,
-        "bram_count": metrics.bram_count,
-        "dsp_count": metrics.dsp_count,
-        "wns_ns": metrics.wns_ns,
-        "whs_ns": metrics.whs_ns,
-        "per_clock": per_clock_to_json(metrics.per_clock),
-        "latches": metrics.latches,
-        "comb_loops": metrics.comb_loops,
-        "multi_driven": metrics.multi_driven,
-        "elapsed_s": metrics.elapsed_s,
-        "cached": metrics.cached,
-        "cache_fingerprint": metrics.cache_fingerprint or None,
-        "failure_output": metrics.failure_output,
-        "log_path": metrics.log_path,
-        # The pointers under the shared cross-Flow key, so a consumer can read
-        # ``artifacts`` from any Booley Flow without a per-Flow special case.
-        # ``log_path`` stays as the flat spelling of the same run.log.
-        **pointers,
-    }
 
 
 def delta_pct(current: int | float | None, baseline: int | float | None) -> float | None:

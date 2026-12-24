@@ -930,7 +930,7 @@ def test_implementation_result_rows_and_overflow():
         "area_kge": 12.5,
         "area_um2": 1000,
         "cell_count": 50,
-        "cells": 49,
+        "cells": 49,  # not an envelope field, so not shown
         "wire_count": 60,
         "lut_count": 10,
         "ff_count": 20,
@@ -962,12 +962,12 @@ def test_implementation_result_rows_and_overflow():
         },
     }
     synth = present_report(synth_rep)
-    assert len(synth.result_rows) == 20
+    assert len(synth.result_rows) == 19
     for expected in (
         ResultLine("top", "error", "fail"),
         ResultLine("Area", "12.5", ""),
         ResultLine("Area µm²", "1000", ""),
-        ResultLine("Cells", "49", ""),
+        ResultLine("Cells", "50", ""),
         ResultLine("  Clock clk", "WNS: -0.2 · Period: 5", ""),
         ResultLine("  Infra error", "license timeout", "fail"),
         ResultLine("Warnings", "4", ""),

@@ -126,6 +126,7 @@ def _published_canonical(
     publisher: ImplementationPublisher,
     invocation_path: Path | None,
     stable_path: Path,
+    evidence: Mapping[str, str],
 ) -> dict[str, Any]:
     canonical = report.canonical
     source_artifacts = canonical.get("artifacts", {})
@@ -139,6 +140,7 @@ def _published_canonical(
         log = source_artifacts.get("log")
         if isinstance(log, str) and log:
             published["log"] = log
+    published.update(evidence)
     canonical["artifacts"] = published
     return canonical
 
@@ -185,22 +187,20 @@ class ImplementationPublisher:
     invocation_dir: Path | None
 
     def publish_report(
-        self, report: ImplementationReport, legacy_payload: Mapping[str, Any]
+        self, report: ImplementationReport, evidence: Mapping[str, str] | None = None
     ) -> PublishedReport:
-        """Atomically publish immutable evidence, then its stable alias."""
+        """Atomically publish the envelope, then its stable alias.
+
+        *evidence* adds the Flow's published artifact pointers to ``artifacts``.
+        """
         if self.report_dir is None:
-            return PublishedReport(None, None, report.envelope(legacy_payload))
+            return PublishedReport(None, None, {ENVELOPE_KEY: report.canonical})
         flow = str(report.canonical["identity"]["flow"])
         stable = target_report_path(flow, report.target, self.report_dir)
         invocation = self._invocation_path(report.target)
-        canonical = _published_canonical(report, self, invocation, stable)
-        payload = copy.deepcopy(dict(legacy_payload))
-        legacy_artifacts = payload.get("artifacts")
-        if isinstance(legacy_artifacts, dict):
-            legacy_artifacts["report"] = posix_relpath(invocation or stable, self.work_dir)
-            if "dirs" in legacy_artifacts:
-                legacy_artifacts["live_dirs"] = legacy_artifacts.pop("dirs")
-        payload[ENVELOPE_KEY] = canonical
+        payload = {
+            ENVELOPE_KEY: _published_canonical(report, self, invocation, stable, evidence or {})
+        }
         _validate_numbered_logs(payload, self, invocation)
         if invocation is not None:
             _publish_json(invocation, payload)

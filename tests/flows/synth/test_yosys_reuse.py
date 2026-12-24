@@ -65,21 +65,21 @@ def test_unchanged_sv2v_rerun_reuses_yosys_with_producer_label(bench: Bench, cas
 
     outcome, second = bench.run_yosys_hit(*argv)
 
-    producer = first["run_evidence"]["run_id"]
-    assert second["yosys_reuse"]["producer_run_id"] == producer
-    assert second["run_evidence"]["run_id"] != producer
+    producer = first["provenance"]["producer"]["run_id"]
+    assert second["cache"]["yosys_reuse"]["producer_run_id"] == producer
+    assert second["identity"]["invocation_run_id"] != producer
     assert outcome.detail[TARGET]["yosys_reuse"]["producer_run_id"] == producer
     assert f"REUSED -- Yosys results reused from run {producer}" in outcome.report_text
     log = (bench.root / second["artifacts"]["log"]).read_text()
     assert f"BOOLEY_YOSYS_REUSED: run_id={producer} started_at=" in log
     # The producer's Yosys result, not a second call's (that would count 102 cells).
-    assert second["cell_count"] == first["cell_count"] == 101
+    assert second["metrics"]["cell_count"] == first["metrics"]["cell_count"] == 101
     assert _without_volatile(second) == _without_volatile(first)
     if case == "physical":
         assert bench.openroad_calls == openroad_calls  # both stages hit
-        assert second["openroad_reuse"]["producer_run_id"] == producer
+        assert second["cache"]["openroad_reuse"]["producer_run_id"] == producer
     else:
-        assert second["termination"] == "design_failure"
+        assert second["status"]["termination"] == "design_failure"
         assert (
             second["conditions"]["unexpected_latches"]
             == first["conditions"]["unexpected_latches"]
@@ -103,14 +103,14 @@ def test_unusable_yosys_slot_runs_yosys(bench: Bench, damage: str) -> None:
     outcome, report = bench.run_yosys_fresh()
 
     assert outcome.exit_code == EXIT_SUCCESS
-    assert report["infra_error"] == ""
+    assert report["status"]["infra_error"] is None
     bench.run_yosys_hit()
 
 
 def test_fallback_yosys_cannot_pass_on_restored_outputs(bench: Bench) -> None:
     bench.abc_log = True
     _, fresh = bench.run_yosys_fresh(*_LOGICAL)
-    assert fresh["estimated_fmax_mhz"] > 0
+    assert fresh["metrics"]["estimated_fmax_mhz"] > 0
     bench.run_yosys_hit(*_LOGICAL)
     (_generation(bench) / "stat_dut.txt").write_text("")
     bench.abc_log = False  # the fallback Yosys fails before writing the ABC log
@@ -118,9 +118,9 @@ def test_fallback_yosys_cannot_pass_on_restored_outputs(bench: Bench) -> None:
 
     _, report = bench.run(*_LOGICAL)
 
-    assert "yosys_reuse" not in report
-    assert report.get("estimated_fmax_mhz") is None
-    assert report["termination"] != "completed"
+    assert "yosys_reuse" not in bench.cache(report)
+    assert report["metrics"].get("estimated_fmax_mhz") is None
+    assert report["status"]["termination"] != "completed"
 
 
 def _change_environment(_: Bench, mp: pytest.MonkeyPatch) -> None:
@@ -158,11 +158,17 @@ def test_logical_run_fills_the_yosys_slot_a_physical_run_reuses(bench: Bench) ->
 
     _, physical = bench.run_yosys_hit()
 
-    assert physical["yosys_reuse"]["producer_run_id"] == logical["run_evidence"]["run_id"]
+    assert (
+        physical["cache"]["yosys_reuse"]["producer_run_id"]
+        == logical["provenance"]["producer"]["run_id"]
+    )
     assert bench.openroad_calls == 1
     outcome, third = bench.run_yosys_hit()
     assert bench.openroad_calls == 1
-    assert third["openroad_reuse"]["producer_run_id"] == physical["run_evidence"]["run_id"]
+    assert (
+        third["cache"]["openroad_reuse"]["producer_run_id"]
+        == physical["provenance"]["producer"]["run_id"]
+    )
     assert "Yosys results reused" in outcome.report_text
     assert "OpenROAD results reused" in outcome.report_text
 
@@ -238,7 +244,7 @@ def test_unkeyable_input_always_runs_yosys(
         before = bench.yosys_calls
         _, report = bench.run()
         assert bench.yosys_calls == before + 1
-        assert "yosys_reuse" not in report
+        assert "yosys_reuse" not in bench.cache(report)
     assert not (bench.yosys_slot_root / "slot.json").exists()
 
 
@@ -291,9 +297,9 @@ def test_no_cache_runs_yosys_and_refreshes_its_slot(bench: Bench) -> None:
     _, refreshed = bench.run_yosys_fresh("--no-cache")
     _, reused = bench.run_yosys_hit()
 
-    producer = refreshed["run_evidence"]["run_id"]
-    assert producer != first["run_evidence"]["run_id"]
-    assert reused["yosys_reuse"]["producer_run_id"] == producer
+    producer = refreshed["provenance"]["producer"]["run_id"]
+    assert producer != first["provenance"]["producer"]["run_id"]
+    assert reused["cache"]["yosys_reuse"]["producer_run_id"] == producer
 
 
 def test_measurement_child_never_reuses_yosys(
@@ -334,7 +340,7 @@ def test_baseline_neither_reads_nor_writes_the_yosys_slot(bench: Bench) -> None:
     _, report = bench.run("--baseline", "HEAD")
 
     assert bench.yosys_calls == before + 1  # the baseline's own Yosys; the candidate hits
-    assert "yosys_reuse" in report
+    assert "yosys_reuse" in bench.cache(report)
     assert _slot_files(bench) == slot
 
 
@@ -345,4 +351,4 @@ def test_flag_off_runs_yosys_every_time(tmp_path: Path, monkeypatch: pytest.Monk
         assert "Yosys results reused" not in outcome.report_text
     assert not bench.yosys_slot_root.exists()
     assert bench.openroad_calls == 1  # OpenROAD reuse is unchanged: the second run hit
-    assert "yosys_reuse" not in report
+    assert "yosys_reuse" not in bench.cache(report)

@@ -86,7 +86,7 @@ The run's files are under `build/flow-reports/` in the Booley Directory (or
 
 | File | What it holds |
 |---|---|
-| `fpga/<N>/targets/<target>.json` | Per Target: `passed`, and under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `infra_error` says why and `metrics.failure_output` holds Vivado's last output. With `--baseline`, `baseline_reused` and `baseline_measurement_run_id` record whether a stored Measurement Run was reused, `baseline_metrics` has the baseline's numbers, and on a fresh baseline run `baseline_metrics.log_path` points to the baseline run log at `.booley/build/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` beside `fpga/`. |
+| `fpga/<N>/targets/<target>.json` | Per Target, everything is under `implementation`: `status.passed`; under `metrics` the `lut_count`, `ff_count`, `bram_count` and `dsp_count`; `per_clock`, each clock's `period_ns`, `wns_ns`, `whs_ns`, `critical_path_ps` and `fmax_mhz`; and under `conditions` the `latches`, `comb_loops` and `multi_driven`. On an `ERROR`, `status.infra_error` says why and `status.diagnostic_excerpt` holds Vivado's last output. With `--baseline`, `comparison` has `baseline_reused` and `baseline_measurement_run_id`, which record whether a stored Measurement Run was reused, `deltas`, and `baseline.metrics` with the baseline's numbers. A fresh baseline run's log is at `.booley/build/edalize/fpga/<target>-baseline/run.log`. A copy of the newest run's file is kept as `fpga_<target>.json` beside `fpga/`. |
 | `fpga/<N>/artifacts/fpga_<target>/run.log` | The build's output, followed by Vivado's placed utilization report and its routed timing-summary and DRC reports. |
 
 For the rest of Vivado's output, such as the full timing paths or
@@ -94,7 +94,7 @@ checkpoints to open in the Vivado GUI, go to the build directory in your
 checkout, `.booley/build/edalize/fpga/<target>/`. It holds the Vivado
 project, with each stage's reports, logs and checkpoints under
 `fpga_<target>.runs/synth_1/` and `fpga_<target>.runs/impl_1/`; the JSON
-report lists these directories under `metrics.artifacts.live_dirs`. The next
+report lists these directories under `implementation.artifacts.live_dirs`. The next
 build of the same Target overwrites them, and a `--baseline` build's are
 deleted when the run ends. When a Flow starts, Booley deletes the directory
 once no run has used it for 14 days (`[retention] build_trees_days`; see

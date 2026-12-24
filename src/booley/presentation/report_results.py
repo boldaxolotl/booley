@@ -54,7 +54,6 @@ _METRICS: dict[str, str] = {
     "area_kge": "Area",
     "area_um2": "Area µm²",
     "cell_count": "Cells",
-    "cells": "Cells",  # Legacy v0.4.0 synth report field.
     "wire_count": "Wires",
     "lut_count": "LUTs",
     "ff_count": "FFs",

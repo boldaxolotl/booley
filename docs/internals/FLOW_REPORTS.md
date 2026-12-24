@@ -178,16 +178,19 @@ there are findings, even when `warnings_as_errors = false` lets the CLI exit
 ## `synth`
 
 `synth_<slug>.json` (also `synth/<N>/targets/<slug>.json`) is the per-Target
-report. Its `artifacts.live_dirs` are overwritten by the next run, so read the
+report. It holds one key, `implementation`: the envelope of the invocation
+report plus `recipe.snapshot` and `status.diagnostic_excerpt`. Its
+`implementation.artifacts.live_dirs` are overwritten by the next run, so read the
 numbered STA copies under `artifacts/synth_<slug>/timing/`. Advisory warnings
-set the grade to `warn` but keep `passed: true`. `informational` (loop and
+set the grade to `warn` but keep `status.passed` true. `informational` (loop and
 multi-driven) warnings never set `warn`; the structure check judges them.
 
 ## `fpga`
 
 `fpga_<slug>.json` (also `fpga/<N>/targets/<slug>.json`) is the per-Target
-report. On a cache hit (`cached: true`), `run_evidence` describes the run that
-produced the results, and `cache_consumer_run_id` is this run.
+report. It holds one key, `implementation`, as for `synth`. On a cache hit
+(`implementation.cache.cached` is true), `provenance.producer` describes the run
+that produced the results, and `provenance.consumer_run_id` is this run.
 
 ## `mutation`
 

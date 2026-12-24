@@ -34,14 +34,13 @@ from booley.core.boundary import (
     as_float,
     as_int,
     as_str,
-    as_str_list,
     require_bool,
     require_positive_int,
 )
 from booley.core.build_paths import prepare_work_roots, work_root_for
 from booley.core.directories import make_directories
 from booley.core.file_hash import file_sha256_or_none
-from booley.core.timefmt import format_clock, format_duration, rfc3339_from_epoch, utc_now_rfc3339
+from booley.core.timefmt import format_clock, format_duration, rfc3339_from_epoch
 from booley.evidence.timing import (
     ClockTiming,
     make_clock_timing,
@@ -162,6 +161,7 @@ from ..implementation_comparison import (
 from ..implementation_flow import ImplementationFlow
 from ..implementation_publication import target_report_slug
 from ..implementation_report import (
+    ENVELOPE_KEY,
     ImplementationAggregate,
     ImplementationContext,
     ImplementationReport,
@@ -1023,75 +1023,11 @@ _BASELINE_DETAIL_FIELDS = (
     "per_clock",
     "estimated_fmax_mhz",
 )
-_REPORT_QOR_FIELDS = (
-    "area_kge",
-    "area_um2",
-    "area_source",
-    "cell_count",
-    "cell_count_source",
-    "synth_mode",
-    "per_clock",
-    "estimated_fmax_mhz",
-    "wns_ns",
-    "whs_ns",
-    "reg2reg_slack_ns",
-    "reg2reg_fmax_mhz",
-)
-_REPORT_BASELINE_FIELDS = (
-    "area_kge",
-    "area_um2",
-    "area_source",
-    "synth_mode",
-    "cell_count",
-    "cell_count_source",
-    "per_clock",
-    "estimated_fmax_mhz",
-)
 
 
 def _select_present(detail: dict[str, Any], fields: tuple[str, ...]) -> dict[str, Any]:
     """Select named fields, retaining explicit None values when present."""
     return {name: detail[name] for name in fields if name in detail}
-
-
-def _report_qor_detail(metrics: SynthMetrics) -> dict[str, Any]:
-    """Return canonical QoR fields with absent optional timing values omitted."""
-    detail = _select_present(metrics.qor_detail(), _REPORT_QOR_FIELDS)
-    optional = {"estimated_fmax_mhz", "wns_ns", "whs_ns", "reg2reg_slack_ns", "reg2reg_fmax_mhz"}
-    return {
-        name: value for name, value in detail.items() if name not in optional or value is not None
-    }
-
-
-def _baseline_report_detail(
-    metrics: SynthMetrics,
-    baseline_ref: str,
-    *,
-    reused: bool = False,
-    measurement_run_id: str | None = None,
-) -> dict[str, Any]:
-    """Return the baseline subset used by per-target JSON reports."""
-    return {
-        "ref": baseline_ref,
-        "reused": reused,
-        "measurement_run_id": measurement_run_id,
-        **_select_present(metrics.qor_detail(), _REPORT_BASELINE_FIELDS),
-        **metrics.warning_detail(),
-    }
-
-
-def _add_report_deltas(
-    report: dict[str, Any], current: SynthMetrics, baseline: SynthMetrics, compute_delta: Any
-) -> None:
-    """Add meaningful area and timing deltas to a per-target report."""
-    area_delta = compute_delta(current.area_kge, baseline.area_kge)
-    timing_delta = compute_delta(
-        _worst_critical_path_ps(current), _worst_critical_path_ps(baseline)
-    )
-    if area_delta is not None:
-        report["delta_pct"] = round(area_delta, 1)
-    if timing_delta is not None:
-        report["timing_delta_pct"] = round(timing_delta, 1)
 
 
 def _target_summary(metrics: SynthMetrics, baseline: SynthMetrics | None = None) -> dict[str, Any]:
@@ -1163,15 +1099,15 @@ def _aggregate_detail(
     return detail
 
 
-def _incomplete_reason(summary: dict[str, Any]) -> str | None:
-    """Why a Target summary's run did not complete, or ``None`` when it did.
+def _incomplete_reason(status: dict[str, Any]) -> str | None:
+    """Why a Target's run did not complete, or ``None`` when it did.
 
-    A summary without ``ppa_complete`` is not a completed run: the reader fails closed.
+    A status without ``completion.ppa`` is not a completed run: the reader fails closed.
     """
-    if infra_error := as_str(summary.get("infra_error")):
+    if infra_error := as_str(status.get("infra_error")):
         return infra_error
-    if summary.get("ppa_complete") is not True:
-        termination = as_str(summary.get("termination"))
+    if (as_dict(status.get("completion")) or {}).get("ppa") is not True:
+        termination = as_str(status.get("termination"))
         return (
             f"the synthesis run did not complete{f' ({termination})' if termination else ''}; "
             "its partial numbers are not final QoR"
@@ -1184,29 +1120,31 @@ def report_metric_values(
 ) -> dict[str, FlowMetricValues | MetricsUnavailable]:
     """Read each Target's :data:`SYNTH_METRIC_DECLARATIONS` values from an aggregate *detail*.
 
-    The inverse of :func:`_aggregate_detail`. A Target whose summary is missing or
-    malformed is skipped: judging an absent measurement belongs to the caller. A Target
-    whose run did not complete (timeout, out of memory, infrastructure error, partial
-    PPA) is :class:`MetricsUnavailable` with the reason, never its partial numbers.
+    Reads the implementation block's per-Target ``metrics``. A Target without that block
+    is skipped: judging an absent measurement belongs to the caller. A Target whose run did
+    not complete (timeout, out of memory, infrastructure error, partial PPA) is
+    :class:`MetricsUnavailable` with the reason, never its partial numbers.
     """
+    implementation = as_dict(detail.get(ENVELOPE_KEY)) or {}
     values: dict[str, FlowMetricValues | MetricsUnavailable] = {}
-    for target in as_str_list(detail.get("targets")):
-        summary = as_dict(detail.get(target))
-        if summary is None:
+    for target, raw in (as_dict(implementation.get("results")) or {}).items():
+        entry = as_dict(raw) or {}
+        metrics = as_dict(entry.get("metrics"))
+        if metrics is None:
             continue
-        reason = _incomplete_reason(summary)
+        reason = _incomplete_reason(as_dict(entry.get("status")) or {})
         if reason is not None:
             values[target] = MetricsUnavailable(reason)
             continue
         values[target] = metric_values(
             SYNTH_METRIC_DECLARATIONS,
             plain={
-                "area_um2": as_float(summary.get("area_um2")),
-                "area_kge": as_float(summary.get("area_kge")),
-                "cell_count": as_int(summary.get("cell_count")),
-                "reg2reg_fmax_mhz": as_float(summary.get("reg2reg_fmax_mhz")),
+                "area_um2": as_float(metrics.get("area_um2")),
+                "area_kge": as_float(metrics.get("area_kge")),
+                "cell_count": as_int(metrics.get("cell_count")),
+                "reg2reg_fmax_mhz": as_float(metrics.get("reg2reg_fmax_mhz")),
             },
-            per_clock=per_clock_from_json(summary.get("per_clock")),
+            per_clock=per_clock_from_json(metrics.get("per_clock")),
         )
     return values
 
@@ -1239,56 +1177,6 @@ def _publish_timing_dir(
         logger.warning("could not publish %s", label, exc_info=True)
         return None
     return posix_relpath(destination, root) if copied_any else ""
-
-
-def _build_report_dict(
-    flow_name: str,
-    target: str,
-    metrics: SynthMetrics,
-    baseline_metrics: SynthMetrics | None,
-    baseline_ref: str | None,
-    compute_delta: Any,
-    eda_tool: str | None = None,
-    *,
-    baseline_reused: bool = False,
-    baseline_measurement_run_id: str | None = None,
-) -> dict[str, Any]:
-    """Build the per-target report dict for JSON serialization.
-
-    *eda_tool* is the underlying EDA binary ("yosys" on the builtin flow).
-    """
-    report: dict[str, Any] = {
-        "flow": flow_name,
-        "target": target,
-        "eda_tool": eda_tool,
-        "timestamp": utc_now_rfc3339(),
-        "elapsed_s": round(metrics.elapsed_s, 1),
-        **metrics.status_detail(),
-        **_report_qor_detail(metrics),
-    }
-    if _is_io_bound_critical(metrics):
-        report["io_bound_critical"] = True
-    if metrics.unconstrained is not None:
-        report["unconstrained"] = metrics.unconstrained.to_detail()
-    if metrics.yosys_reuse:
-        report["yosys_reuse"] = dict(metrics.yosys_reuse)
-    if metrics.openroad_reuse:
-        report["openroad_reuse"] = dict(metrics.openroad_reuse)
-    if "synth_mode_override" in metrics.recipe_snapshot:
-        report["synth_mode_override"] = dict(metrics.recipe_snapshot["synth_mode_override"])
-    if baseline_metrics and baseline_ref:
-        report["baseline"] = _baseline_report_detail(
-            baseline_metrics,
-            baseline_ref,
-            reused=baseline_reused,
-            measurement_run_id=baseline_measurement_run_id,
-        )
-        _add_report_deltas(report, metrics, baseline_metrics, compute_delta)
-    if metrics.failure_output:
-        report["failure_output"] = metrics.failure_output
-    report["conditions"] = metrics.structural_detail()
-    report.update(metrics.warning_detail())
-    return report
 
 
 # ---------------------------------------------------------------------------
@@ -2447,95 +2335,42 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             fatal_timing=getattr(self, "_timing_violation_is_fatal", False),
         )
 
-    def _target_report_payload(
-        self,
-        target: str,
-        current: SynthMetrics,
-        baseline: SynthMetrics | None,
-        baseline_ref: str | None,
-        report_path: Path,
-    ) -> dict[str, Any]:
-        """Return the per-Target JSON report before the canonical verdict is set."""
-        report = _build_report_dict(
-            self.name,
-            target,
-            current,
-            baseline,
-            baseline_ref,
-            self._compute_delta_pct,
-            eda_tool=self._eda_tool,
-            baseline_reused=self._baseline_reused,
-            baseline_measurement_run_id=self._baseline_measurement_run_id,
-        )
-        plan = self._target_plan(target)
-        report["baseline_target"] = plan.baseline.selector
-        report["candidate_target"] = plan.candidate.selector
-        report["baseline_target_identity"] = plan.baseline.identity
-        report["candidate_target_identity"] = plan.candidate.identity
-        report["run_evidence"] = current.run_evidence or None
-        report["baseline_run_evidence"] = baseline.run_evidence if baseline else None
-        run_id = os.environ.get("BOOLEY_RUN_ID", "")
-        if run_id:
-            report["run_id"] = run_id
-        self._add_report_artifacts(report, report_path, target, current)
-        return report
+    def _publish_report_evidence(
+        self, target: str, current: SynthMetrics, *, has_baseline: bool
+    ) -> dict[str, str]:
+        """Copy the live STA reports beside the numbered report; point at the baseline's copy."""
+        root = Path(self.args.work_dir)
+        invocation_dir = self.reserve_invocation_dir()
+        assert invocation_dir is not None
+        evidence: dict[str, str] = {}
+        if timing := current.dirs.get("timing"):
+            slug = synth_target_report_slug(target)
+            published = _publish_timing_dir(
+                invocation_dir,
+                root / timing,
+                ("artifacts", f"synth_{slug}", "timing"),
+                root,
+                f"numbered synth timing evidence for {slug}",
+            )
+            if published:
+                evidence["timing"] = published
+        if has_baseline:
+            evidence.update(self._baseline_timing_pointer(target))
+        return evidence
 
-    def _add_report_artifacts(
-        self, report: dict[str, Any], report_path: Path, target: str, metrics: SynthMetrics
-    ) -> None:
-        """Set ``report["artifacts"]``: this file, the run log, and preserved evidence."""
-        # The run.log pointer lived only in the stdout ``log:`` line, which the
-        # MCP layer tail-truncates; ``reports`` was already here but not the log
-        # itself. Both now travel together in the shared ``artifacts`` shape,
-        # alongside this file's own path.
-        preserved = self._snapshot_report_artifacts(synth_target_report_slug(target), metrics)
-        report["artifacts"] = {
-            "report": posix_relpath(report_path, self.args.work_dir),
-            **preserved,
-        }
-        if "baseline" in report:
-            self._add_baseline_timing_pointer(report, target)
-
-    def _add_baseline_timing_pointer(self, report: dict[str, Any], target: str) -> None:
+    def _baseline_timing_pointer(self, target: str) -> dict[str, str]:
         """Name the published baseline timing reports, or say why there are none."""
         # A missing entry means the baseline wrote no timing reports.
         published = getattr(self, "_baseline_timing", {}).get(target, "")
         if published:
-            report["artifacts"]["baseline_timing"] = published
-        elif self._baseline_reused:
-            report["baseline"]["timing_unavailable"] = (
-                f"baseline reused from Measurement Run {self._baseline_measurement_run_id}"
-            )
+            return {"baseline_timing": published}
+        if self._baseline_reused:
+            reason = f"baseline reused from Measurement Run {self._baseline_measurement_run_id}"
         elif published is None:
-            report["baseline"]["timing_unavailable"] = (
-                "baseline timing reports could not be published"
-            )
+            reason = "baseline timing reports could not be published"
         else:
-            report["baseline"]["timing_unavailable"] = "baseline run produced no timing reports"
-
-    def _snapshot_report_artifacts(
-        self, safe_target: str, metrics: SynthMetrics
-    ) -> dict[str, Any]:
-        """Copy mutable log/timing evidence beside this invocation's report."""
-        root = Path(self.args.work_dir)
-        invocation_dir = self.reserve_invocation_dir()
-        assert invocation_dir is not None
-        result: dict[str, Any] = {
-            **({"log": metrics.log_path} if metrics.log_path else {}),
-            **({"live_dirs": dict(metrics.dirs)} if metrics.dirs else {}),
-        }
-        timing = metrics.dirs.get("timing") if metrics.dirs else None
-        if timing:
-            published = _publish_timing_dir(
-                invocation_dir,
-                root / timing,
-                ("artifacts", f"synth_{safe_target}", "timing"),
-                root,
-                f"numbered synth timing evidence for {safe_target}",
-            )
-            if published:
-                result["timing"] = published
-        return result
+            reason = "baseline run produced no timing reports"
+        return {"baseline_timing_unavailable": reason}
 
     # -- Main run logic -------------------------------------------------------
 

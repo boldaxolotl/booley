@@ -42,9 +42,9 @@ from .implementation_publication import (
     ImplementationProgress,
     ImplementationProgressRun,
     ImplementationPublisher,
-    target_report_path,
 )
 from .implementation_report import (
+    ENVELOPE_KEY,
     ImplementationAggregate,
     ImplementationContext,
     ImplementationReport,
@@ -258,16 +258,15 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Adapt the Flow's native evidence to the canonical report."""
         raise NotImplementedError
 
-    def _target_report_payload(
+    def _publish_report_evidence(
         self,
-        target: str,
-        current: MetricsT,
-        baseline: MetricsT | None,
-        baseline_ref: str | None,
-        report_path: Path,
-    ) -> dict[str, Any]:
-        """Return the Flow's per-Target JSON report before the verdict is set."""
-        raise NotImplementedError
+        target: str,  # noqa: ARG002 — hook parameters for the Flow's override
+        current: MetricsT,  # noqa: ARG002
+        *,
+        has_baseline: bool,  # noqa: ARG002
+    ) -> dict[str, str]:
+        """Copy the Flow's extra evidence beside the report; return its artifact pointers."""
+        return {}
 
     # -- Run sequence ---------------------------------------------------------
 
@@ -587,20 +586,18 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         self,
         target: str,
         current: MetricsT,
-        baseline: MetricsT | None,
-        baseline_ref: str | None,
         implementation: ImplementationReport,
+        *,
+        has_baseline: bool,
     ) -> ImplementationReport:
-        """Publish the per-Target JSON report; the canonical verdict wins over the payload."""
+        """Publish the per-Target JSON report and return it with its published pointers."""
         report_dir = self.args.report_dir
         if report_dir is None:
             return implementation
         self.make_report_dir(report_dir)
-        report_path = target_report_path(self.name, target, report_dir)
-        report = self._target_report_payload(target, current, baseline, baseline_ref, report_path)
-        report["passed"] = implementation.passed
-        published = self._publisher().publish_report(implementation, report)
-        return ImplementationReport(published.payload["implementation"])
+        evidence = self._publish_report_evidence(target, current, has_baseline=has_baseline)
+        published = self._publisher().publish_report(implementation, evidence)
+        return ImplementationReport(published.payload[ENVELOPE_KEY])
 
     def _write_progress_report(
         self,
@@ -632,7 +629,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Durably record one terminal Target before the next one starts."""
         implementation = self._implementation_report(target, current, baseline, baseline_ref)
         implementation = self._write_target_report(
-            target, current, baseline, baseline_ref, implementation
+            target, current, implementation, has_baseline=baseline is not None
         )
         self._implementation_reports[target] = implementation
 
