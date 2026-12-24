@@ -2639,11 +2639,11 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
         {"drag": {"fromX": 300, "fromY": 10, "toX": 100}},  # 28
     ]
     answers = [_ok(_picker_point([("tb.clk", 1, "0")], tick=t)) for t in (70, 100)]
-    link = _ok({"url": "/waveform?x=1", "record": None})
     # Ticks 51 to 74 share a thinned column, so the window alone has no exact value there.
     dense = _win_range(0, 1, cols=4)
     dense["rows"][0]["changes"] = [{"tick": 75, "count": 7, "bits": "1", "value": "1"}]
-    routes = {win: [_ok(dense, echoTicks=True)], point: answers, _LINK_PATH: [link]}
+    routes = {win: [_ok(dense, echoTicks=True)], point: answers}
+    routes[_LINK_PATH] = [_ok({"url": "/waveform?x=1", "record": None})]
     scenario = _marker_scenario(world, "&cursor=50&marker=M:50", steps, **routes)
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
@@ -2664,7 +2664,7 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
     assert [q["tick"] for q in _requests(out, point)] == [["70"], ["100"]]
     # A window that lands mid-drag keeps the Cursor under the pointer.
     assert (cursors[19], cursors[20], cursors[22]) == ("50 ns", "100 ns", "100 ns")
-    assert v[24]["grab"] is False  # another drag over the Cursor keeps its own pointer shape
+    assert v[24]["grab"] is False
     # Shift on the Cursor zooms; away from it a plain drag pans and a ruler drag zooms.
     assert _window_ticks(out) == ["0:100", "0:200", "100:150", "125:175", "138:163"]
 
