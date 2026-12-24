@@ -2670,22 +2670,14 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
 
 
 def test_a_second_contact_cannot_replace_a_cursor_drag(world, tmp_path):
-    def pointer(kind: str, x: int, pointer_id: int) -> dict[str, Any]:
+    def touch(kind: str, x: int, pointer_id: int) -> dict[str, Any]:
         return {"pointer": {"type": kind, "x": x, "y": 60, "id": pointer_id}}
 
-    steps: list[Any] = [
-        pointer("down", 202, 1),  # 1
-        pointer("move", 240, 1),  # 2
-        pointer("down", 100, 2),  # 3: a second touch lands elsewhere
-        pointer("up", 100, 2),  # 4
-        pointer("up", 240, 1),  # 5
-        {"advance": 300},  # 6
-    ]
-    link = _ok({"url": "/waveform?x=1", "record": None})
-    answer = _ok(_picker_point([("tb.clk", 1, "0")], tick=60))
-    scenario = _marker_scenario(
-        world, "&cursor=50", steps, **{"/api/waveform/point": [answer], _LINK_PATH: [link]}
-    )
+    steps: list[Any] = [touch("down", 202, 1), touch("move", 240, 1)]
+    steps += [touch("down", 100, 2), touch("up", 100, 2), touch("up", 240, 1), {"advance": 300}]
+    routes = {"/api/waveform/point": [_ok(_picker_point([("tb.clk", 1, "0")], tick=60))]}
+    routes[_LINK_PATH] = [_ok({"url": "/waveform?x=1", "record": None})]
+    scenario = _marker_scenario(world, "&cursor=50", steps, **routes)
     with wf._client(world) as client:
         out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
     cursors = [view["cursorText"].removeprefix("Cursor: ") for view in out["views"]]
