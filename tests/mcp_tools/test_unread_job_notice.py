@@ -19,7 +19,7 @@ except ImportError:
     pytest.skip("mcp package not installed", allow_module_level=True)
 
 from booley.core.timefmt import utc_now_rfc3339
-from booley.mcp import _bootstrap, _job_dispatch, server
+from booley.mcp import _bootstrap, _job_dispatch, job_notice, server
 from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
@@ -199,7 +199,8 @@ async def test_notice_is_bounded():
 
 
 @pytest.mark.asyncio
-async def test_notice_line_facts():
+async def test_notice_line_facts(monkeypatch):
+    monkeypatch.setattr(job_notice, "_MAX_NOTICE_LINES", 20)
     _write(
         "pass-job",
         argv=[
@@ -211,17 +212,26 @@ async def test_notice_line_facts():
             '{"target":"tb_top"}',
         ],
     )
+    _report("pass-job", {"flow": "sim", "detail": {"targets": 1, "targets_passed": 1}})
+    _write(
+        "sim-job",
+        status=jobrec.STATUS_FAILED,
+        exit_code=1,
+        ended_at="2026-01-01T00:07:00Z",
+        argv=["python", "-m", "booley.flows.sim.flow", "--target", "tb_top"],
+    )
     _report(
-        "pass-job",
+        "sim-job",
         {
             "flow": "sim",
             "detail": {},
             "report_blocks": {
-                "headline": "4/4 tests passed · grade pass",
-                "highlights": [{"label": "Tests", "value": "4/4 passed", "tone": "met"}],
+                "headline": "3/4 tests passed · grade fail",
+                "highlights": [{"label": "Tests", "value": "3/4 passed", "tone": "fail"}],
                 "sections": [{"title": "Test Runs", "blocks": [{"text": "none", "tone": None}]}],
             },
         },
+        3,
     )
     _write(
         "fail-job",
@@ -332,7 +342,7 @@ async def test_notice_line_facts():
     lines = _notice_lines(await _call(_application(), "booley_targets"))
 
     assert lines == [
-        f"{NOTICE} pass-job · sim · Target tb_top · PASSED · 4/4 tests passed · grade pass"
+        f"{NOTICE} pass-job · sim · Target tb_top · PASSED"
         " · call 'booley_poll' with run_id=pass-job for the full result.",
         f"{NOTICE} fail-job · sim · Target tb_old · FAILED"
         " · call 'booley_poll' with run_id=fail-job for the full result.",
@@ -347,6 +357,8 @@ async def test_notice_line_facts():
         f"{NOTICE} lint-job · lint · Target lint_top · PASSED with warnings"
         " · Lint: 3 warnings · verilator"
         " · call 'booley_poll' with run_id=lint-job for the full result.",
+        f"{NOTICE} sim-job · sim · Target tb_top · FAILED · 3/4 tests passed · grade fail"
+        " · call 'booley_poll' with run_id=sim-job for the full result.",
         f"{NOTICE} synth-job · synth · Target core · PASSED with warnings"
         " · Synthesis: 1 Target · grade warn"
         " · call 'booley_poll' with run_id=synth-job for the full result.",
