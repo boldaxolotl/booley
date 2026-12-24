@@ -484,6 +484,10 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
         raise pytest.UsageError(str(exc)) from exc
     config.add_cleanup(stack.close)
 
+    from tests import fusesoc_launcher_pool
+
+    fusesoc_launcher_pool.install()
+
 
 # (report, fingerprint) of a controller run that writes Cobertura XML; see
 # .github/scripts/changed_line_coverage.py.
@@ -511,6 +515,10 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 def pytest_unconfigure(config: pytest.Config) -> None:
     """Stamp a green run's coverage report, then remove the worker-only temp root."""
     global _XDIST_WORKER_TEMP
+
+    from tests import fusesoc_launcher_pool
+
+    fusesoc_launcher_pool.shutdown()
 
     stamp = config.stash.get(_COVERAGE_STAMP, None)
     if stamp is not None and config.stash.get(_SESSION_PASSED, False):
