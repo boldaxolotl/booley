@@ -1058,7 +1058,7 @@ _TODAYS_LINUX_FULL_COMMAND = (
 )
 
 
-def test_default_linux_inputs_shard_ubuntu_in_six_and_keep_linux_command(tmp_path: Path) -> None:
+def test_default_linux_inputs_shard_ubuntu_in_eight_and_keep_linux_command(tmp_path: Path) -> None:
     repo, base, head = _merged_source_change(tmp_path)
     workflow = yaml.safe_load((_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     full_step = next(
@@ -1070,17 +1070,17 @@ def test_default_linux_inputs_shard_ubuntu_in_six_and_keep_linux_command(tmp_pat
         "include": [
             *(
                 {
-                    "name": f"ubuntu-{python}-shard-{index + 1}-of-6",
+                    "name": f"ubuntu-{python}-shard-{index + 1}-of-8",
                     "os": "ubuntu-latest",
                     "python": python,
                     "mode": "shard",
                     "group": f"linux-{python}",
                     "shard_index": index + 1,
-                    "shard_count": 6,
+                    "shard_count": 8,
                     "mark_expression": "not native_bwave",
                 }
                 for python in ("3.11",)
-                for index in range(6)
+                for index in range(8)
             ),
             {
                 "name": "windows-3.11-compatibility",
@@ -1112,7 +1112,7 @@ def test_default_linux_inputs_shard_ubuntu_in_six_and_keep_linux_command(tmp_pat
         ]
     }
     assert build_test_matrix(10) == todays_matrix
-    default_opts = {"shard-count": "6", "scheduler": "worksteal", "shard-benchmark": "false"}
+    default_opts = {"shard-count": "8", "scheduler": "worksteal", "shard-benchmark": "false"}
 
     for event in ("pull_request", "push", "workflow_call"):
         outputs = _classify(
@@ -1128,7 +1128,7 @@ def test_default_linux_inputs_shard_ubuntu_in_six_and_keep_linux_command(tmp_pat
         rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
-        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("6", "worksteal")
+        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("8", "worksteal")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
 
 
