@@ -301,7 +301,7 @@ def _render_sim_records(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
 
 
 def _render_sim(detail: Mapping[str, Any]) -> str | None:
-    """A coverage run's cards; every other current Simulation report stores its blocks."""
+    """A coverage run's cards; a report without coverage stores its blocks."""
     if detail.get("coverage") is not True or "records" not in detail:
         return None
     if not (targets := _named_targets(detail.get("targets"))):

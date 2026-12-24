@@ -403,7 +403,7 @@ def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
 
 
 def _simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    """A coverage run's facts; every other current Simulation report stores its blocks."""
+    """A coverage run's facts; a report without coverage stores its blocks."""
     return _coverage(detail) if _is_coverage_run(detail) else ("", [])
 
 
