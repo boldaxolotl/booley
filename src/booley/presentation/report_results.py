@@ -568,33 +568,6 @@ def _preparation_failures(detail: Mapping[str, object]) -> list[ResultLine]:
     return rows
 
 
-def _review(detail: Mapping[str, object], mode: str) -> tuple[str, list[ResultLine]]:
-    outcome = literal(detail.get("review_outcome")) if mode == "done" else ""
-    issues = as_int(detail.get("issues"))
-    rows = _fields(
-        detail,
-        {
-            "CRITICAL": "Critical",
-            "MAJOR": "Major",
-            "MINOR": "Minor",
-            "observation_count": "Observations",
-        },
-    )
-    gate_passed = detail.get("gate_passed")
-    if isinstance(gate_passed, bool):
-        rows.append(
-            _row("Gate", "passed" if gate_passed else "failed", "pass" if gate_passed else "fail")
-        )
-    if not (outcome or issues is not None or rows):
-        return "", []
-    headline = (
-        f"Review: {outcome}"
-        if outcome
-        else f"Review: {issues if issues is not None else 'unavailable'} pending"
-    )
-    return headline, rows
-
-
 def _mutation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     rows = _fields(detail, {"not_detected": "Not detected", "min_detected": "Minimum detected"})
     classified_survivors = [
@@ -616,21 +589,6 @@ def _mutation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     )
     minimum = literal(detail.get("min_detected"))
     return headline + (f" (min {minimum})" if minimum else ""), rows
-
-
-def _analysis(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    rows = _fields(detail, {"eligibility": "Eligibility"})
-    for key, label in (
-        ("recommendations", "Recommendations"),
-        ("waiver_candidates", "Waiver candidates"),
-        ("hypotheses", "Hypotheses"),
-    ):
-        if isinstance(detail.get(key), (list, tuple)):
-            rows.append(_row(label, len(_sequence(detail[key]))))
-    outcome = literal(detail.get("closure_recommendation"))
-    if not (outcome or rows):
-        return "", []
-    return f"Coverage analysis: {outcome or 'unavailable'}", rows
 
 
 def configuration(argv: object) -> tuple[ResultLine, ...]:
@@ -937,10 +895,10 @@ def _block_rows(blocks: ReportBlocks) -> list[ResultLine]:
 
 
 def _block_highlights(
-    highlights: Sequence[tuple[str, str, Tone]], flow_word: ResultLine
+    highlights: Sequence[tuple[str, str, Tone]], *, passed: bool
 ) -> tuple[ResultLine, ...]:
     """The stored highlights; a ``met`` one shows as passing only when the run passed."""
-    pass_tone = "pass" if flow_word.semantic == "pass" else ""
+    pass_tone = "pass" if passed else ""
     return tuple(
         _row(label, value, pass_tone if tone == "met" else _TONE_SEMANTIC[tone])
         for label, value, tone in highlights[:_METRIC_LIMIT]
@@ -956,13 +914,10 @@ def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
         return "", []
     if endpoint in {"synth", "fpga"}:
         return _implementation(endpoint, detail)
-    if endpoint == "reviewer":
-        return _review(detail, _mode(report))
     renderer = {
         "sim": _simulation,
         "lint": lambda d: ("", _preparation_failures(d)),
         "mutation": _mutation,
-        "coverage_analyst": _analysis,
     }.get(endpoint)
     return renderer(detail) if renderer is not None else ("", [])
 
@@ -1049,7 +1004,7 @@ def _failure_priority(row: ResultLine) -> int | None:
         return _FAILURE_LEAF_PRIORITY[leaf]
     if leaf.startswith("Coverage ") and leaf != "Coverage metrics":
         return 4
-    return 5 if clean == "Gate" else None
+    return None
 
 
 def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
@@ -1182,35 +1137,6 @@ def _impl_highlights(
     return out
 
 
-def _reviewer_highlights(
-    detail: Mapping[str, object], mode: str, flow_word: ResultLine
-) -> list[ResultLine]:
-    out: list[ResultLine] = []
-    outcome = literal(detail.get("review_outcome")) if mode == "done" else ""
-    gate_passed = detail.get("gate_passed")
-    if outcome:
-        out.append(
-            ResultLine("Verdict", outcome, _pass_fail(gate_passed is True, gate_passed is False))
-        )
-    elif (issues := as_int(detail.get("issues"))) is not None:
-        sem = "warn" if issues > 0 else "pass" if flow_word.semantic == "pass" else ""
-        out.append(ResultLine("Pending", str(issues), sem))
-    if isinstance(gate_passed, bool):
-        out.append(
-            ResultLine(
-                "Gate", "passed" if gate_passed else "failed", _pass_fail(gate_passed, True)
-            )
-        )
-    for key, label, sem in (
-        ("CRITICAL", "Critical", "fail"),
-        ("MAJOR", "Major", "warn"),
-        ("MINOR", "Minor", ""),
-    ):
-        if (count := as_int(detail.get(key))) is not None and count > 0:
-            out.append(ResultLine(label, str(count), sem))
-    return out
-
-
 def _mutation_highlights(detail: Mapping[str, object], flow_word: ResultLine) -> list[ResultLine]:
     detected, total = as_int(detail.get("detected")), as_int(detail.get("total_valid"))
     out: list[ResultLine] = []
@@ -1236,18 +1162,6 @@ def _other_highlights(
         return []
     if endpoint == "mutation":
         return _mutation_highlights(detail, flow_word)
-    if endpoint == "reviewer":
-        return _reviewer_highlights(detail, _mode(report), flow_word)
-    if endpoint == "coverage_analyst":
-        out = [
-            ResultLine(lbl, val, "")
-            for key, lbl in (("closure_recommendation", "Verdict"), ("eligibility", "Eligibility"))
-            if (val := literal(detail.get(key)))
-        ]
-        recs = detail.get("recommendations")
-        if isinstance(recs, (list, tuple)):
-            out.append(ResultLine("Recommendations", str(len(recs)), ""))
-        return out
     return []
 
 
@@ -1313,7 +1227,7 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
         headline,
         configuration(report.get("argv")),
         capped,
-        _block_highlights(blocks.highlights, flow_word)
+        _block_highlights(blocks.highlights, passed=code == EXIT_SUCCESS)
         if blocks
         else _highlights(report, capped, flow_word),
         blocks.sections if blocks else (),

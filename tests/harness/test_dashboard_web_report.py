@@ -374,6 +374,7 @@ def _write_specialist(
     *,
     exit_code: int = 0,
     argv: list[str] | None = None,
+    blocks: dict[str, Any] | None = None,
 ) -> None:
     payload: dict[str, Any] = {
         "run_id": run_id,
@@ -381,6 +382,8 @@ def _write_specialist(
         "passed": exit_code == 0,
         "detail": detail,
     }
+    if blocks is not None:
+        payload["report_blocks"] = blocks
     if argv is not None:
         payload["argv"] = argv
     _write_raw_job(
@@ -392,6 +395,18 @@ def _write_specialist(
         argv=[] if argv is None else argv,
         location="jobs",
     )
+
+
+def _review_blocks(detail: dict[str, Any]) -> dict[str, Any]:
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    return reviewer_report_blocks(detail).as_json()
+
+
+def _analysis_blocks(detail: dict[str, Any]) -> dict[str, Any]:
+    from booley.specialists.report_blocks import coverage_analyst_report_blocks
+
+    return coverage_analyst_report_blocks(detail).as_json()
 
 
 def _fetch_reports(world_obj: Any, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
@@ -564,7 +579,7 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
     )
     rev_issue = {
         "finding_id": f"F-{xss}",
-        "severity": f"sev-{xss}",
+        "severity": "CRITICAL",
         "status": f"st-{xss}",
         "category": xss,
         "file": f"rtl/{xss}.sv",
@@ -586,20 +601,26 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         "spec_source": f"specs/{xss}.md",
         "declared_guides": [f"guide-{xss}"],
     }
+    rev_detail = {
+        "review_outcome": xss,
+        "gate_passed": False,
+        "recheck_of": f"ref-{xss}",
+        "CRITICAL": 1,
+        "MAJOR": 0,
+        "MINOR": 0,
+        "issues": 1,
+        "observation_count": 1,
+        "contract": rev_contract,
+        "issue_list": [rev_issue],
+        "refused_waivers": [{"finding_id": f"F-{xss}", "ruling": xss}],
+    }
     _write_specialist(
         world,
         "run-rev-xss",
         "reviewer",
-        {
-            "review_outcome": xss,
-            "gate_passed": False,
-            "recheck_of": f"ref-{xss}",
-            "CRITICAL": 1,
-            "contract": rev_contract,
-            "issue_list": [rev_issue],
-            "refused_waivers": [{"finding_id": f"F-{xss}", "ruling": xss}],
-        },
+        rev_detail,
         exit_code=1,
+        blocks=_review_blocks(rev_detail),
     )
     waiver = {
         "point_id": f"W-{xss}",
@@ -609,22 +630,24 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         "screening": xss,
         "screening_reason": xss,
     }
+    cov_detail = {
+        "closure_recommendation": xss,
+        "eligibility": xss,
+        "source_access": xss,
+        "target": {"selector": f"sel-{xss}", "identity": f"id-{xss}"},
+        "coverage_record_id": f"rec-{xss}",
+        "limitations": [xss],
+        "recommendations": [{"action": xss, "point_ids": [f"P-{xss}"]}],
+        "hypotheses": [{"explanation": xss, "point_ids": [f"H-{xss}"]}],
+        "waiver_candidates": [waiver],
+    }
     _write_specialist(
         world,
         "run-cov-xss",
         "coverage_analyst",
-        {
-            "closure_recommendation": xss,
-            "eligibility": xss,
-            "source_access": xss,
-            "target": {"selector": f"sel-{xss}", "identity": f"id-{xss}"},
-            "coverage_record_id": f"rec-{xss}",
-            "limitations": [xss],
-            "recommendations": [{"action": xss, "point_ids": [f"P-{xss}"]}],
-            "hypotheses": [{"explanation": xss, "point_ids": [f"H-{xss}"]}],
-            "waiver_candidates": [waiver],
-        },
+        cov_detail,
         exit_code=1,
+        blocks=_analysis_blocks(cov_detail),
     )
     _write_root_job(world, "run-measure-xss", "measure", _measure_doc(xss=xss), exit_code=1)
     _write_root_job(
@@ -1141,8 +1164,7 @@ def test_report_page_renders_reviewer_specialist(world, monkeypatch):
         "CRITICAL": 1,
         "MAJOR": 1,
         "MINOR": 1,
-        "NIT": 2,
-        "issues": 5,
+        "issues": 3,
         "observation_count": 12,
         "contract": {
             "category": "rtl",
@@ -1154,22 +1176,35 @@ def test_report_page_renders_reviewer_specialist(world, monkeypatch):
         },
         "issue_list": [
             _rev_issue("MINOR", "open", "rtl/b.sv", 10, "minor-item", cat="style"),
-            _rev_issue("NIT", "open", "rtl/b.sv", 2, "nit-item", cat="naming"),
             _rev_issue("CRITICAL", "current", "rtl/top.sv", 42, "crit-item", cat="cdc", fix="2FF"),
             _rev_issue(
                 "MAJOR", "open", "rtl/a.sv", 18, "major-item", cat="reset", fix="Reset reg"
             ),
         ],
     }
+    regraded = {
+        **_rev_issue("MINOR", "still_open", "rtl/c.sv", 3, "regraded-item"),
+        "finding_id": "F-REG",
+        "regrade": {"original_severity": "major", "severity": "minor", "reason": "cosmetic"},
+    }
     recheck_detail = {
         "review_outcome": "corrective",
         "gate_passed": False,
         "recheck_of": "rev-done",
         "CRITICAL": 1,
-        "issues": 1,
-        "contract": {"guides": [{"name": "style-guide"}]},
+        "MAJOR": 0,
+        "MINOR": 1,
+        "issues": 2,
+        "observation_count": 3,
+        "contract": {
+            "category": "rtl",
+            "focus": "",
+            "scope": [f"rtl/{'long' * 40}{i}.sv" for i in range(6)],
+            "declared_guides": ["style-guide"],
+        },
         "issue_list": [
             _rev_issue("CRITICAL", "fixed", "rtl/top.sv", 42, "fixed-crit"),
+            regraded,
             _rev_issue("CRITICAL", "still_open", "rtl/top.sv", 99, "open-crit"),
         ],
         "refused_waivers": [{"finding_id": "F-01", "ruling": "insufficient justification"}],
@@ -1181,67 +1216,78 @@ def test_report_page_renders_reviewer_specialist(world, monkeypatch):
         "MAJOR": 0,
         "MINOR": 0,
         "issues": 0,
-        "contract": {"spec_text": "inline spec requirement"},
+        "observation_count": 0,
+        "contract": {"category": "rtl", "focus": "", "scope": [], "spec_text": "inline spec"},
         "issue_list": [],
     }
-    _write_specialist(world, "rev-done", "reviewer", done_detail, exit_code=1)
-    _write_specialist(
-        world, "rev-recheck", "reviewer", recheck_detail, exit_code=1, argv=["--mode", "recheck"]
-    )
-    _write_specialist(world, "rev-clean", "reviewer", clean_detail)
+    for run_id, detail, code, argv in (
+        ("rev-done", done_detail, 1, None),
+        ("rev-recheck", recheck_detail, 1, ["--mode", "recheck"]),
+        ("rev-clean", clean_detail, 0, None),
+    ):
+        _write_specialist(
+            world,
+            run_id,
+            "reviewer",
+            detail,
+            exit_code=code,
+            argv=argv,
+            blocks=_review_blocks(detail),
+        )
 
     pages = _fetch_reports(world, monkeypatch)
     done_html = pages["rev-done"].text
     done_toks = (
         "<h2>Review Summary</h2>",
         "<h2>Findings</h2>",
-        "corrective",
-        "failed",
-        "<dt>Mode</dt><dd>done</dd>",
-        "rtl",
-        "clocking",
-        "rtl/a.sv, rtl/b.sv",
-        "specs/uart.md",
-        "cdc-guide",
-        "NIT",
-        "Pending issues",
-        "Observations",
+        "<h2>Review Contract</h2>",
+        '<li class="row-warn">Outcome: corrective</li>',
+        '<li class="row-fail">Gate: failed</li>',
+        "<li>Pending issues: 3</li>",
+        "<li>Observations: 12</li>",
+        "<li>Mode: done</li>",
+        "<li>Scope: rtl/a.sv, rtl/b.sv</li>",
+        "<li>Spec: specs/uart.md</li>",
+        "<li>Guides: cdc-guide</li>",
         "rtl/top.sv:42",
         "2FF",
         "Reset reg",
         "row-fail",
         "row-warn",
     )
-    assert all(t in done_html for t in done_toks) and "<h2>Details</h2>" not in done_html
-    order = [done_html.index(k) for k in ("crit-item", "major-item", "minor-item", "nit-item")]
+    for token in done_toks:
+        assert token in done_html, token
+    assert "<h2>Details</h2>" not in done_html
+    order = [done_html.index(k) for k in ("crit-item", "major-item", "minor-item")]
     assert order == sorted(order)
 
     recheck_html = pages["rev-recheck"].text
     recheck_toks = (
-        "<h2>Review Summary</h2>",
+        "<h2>Re-grades</h2>",
         "<h2>Refused Waivers</h2>",
-        "rev-done",
-        "recheck",
-        "style-guide",
-        "F-01",
-        "insufficient justification",
-        "fixed",
-        "still_open",
+        "<li>Re-check of: rev-done</li>",
+        "<li>Guides: style-guide</li>",
+        '<li class="row-warn">F-01: insufficient justification</li>',
+        "MAJOR → MINOR",
+        "cosmetic",
     )
-    assert all(t in recheck_html for t in recheck_toks)
-    fixed_row = '<tr class="row-fail"><td><span class="pill pill-destructive">CRITICAL</span></td><td><span class="pill pill-success">fixed</span></td>'
-    assert fixed_row not in recheck_html
+    for token in recheck_toks:
+        assert token in recheck_html, token
+    # Open findings come before the fixed one of the same severity, which does not fail.
+    assert recheck_html.index("open-crit") < recheck_html.index("fixed-crit")
+    assert recheck_html.index("fixed-crit") < recheck_html.index("regraded-item")
+    fixed_row = (
+        "<tr><td>CRITICAL</td><td>rtl/top.sv:42</td><td>—</td><td>fixed-crit</td><td>—</td>"
+        '<td><span class="pill pill-success">fixed</span></td></tr>'
+    )
+    assert fixed_row in recheck_html
+    # Six long paths: the clip comes first and the count of the hidden path after it.
+    assert "…" in recheck_html and "… (+1 more)</li>" in recheck_html
 
     clean_html = pages["rev-clean"].text
-    clean_toks = (
-        "<h2>Review Summary</h2>",
-        "<h2>Findings</h2>",
-        "No findings.",
-        "no_findings",
-        "passed",
-        "inline spec requirement",
-    )
-    assert all(t in clean_html for t in clean_toks) and "<h2>Details</h2>" not in clean_html
+    for token in ("<h2>Findings</h2>", "No findings.", "Outcome: no_findings", "Gate: passed"):
+        assert token in clean_html, token
+    assert "inline spec" in clean_html and "<h2>Details</h2>" not in clean_html
 
 
 def test_report_page_renders_coverage_analyst_specialist(world, monkeypatch):
@@ -1268,6 +1314,7 @@ def test_report_page_renders_coverage_analyst_specialist(world, monkeypatch):
                 "point_id": "P-05",
                 "reason": "untested reset",
                 "evidence": "manual inspect",
+                "source_lines_sha256": None,
                 "screening": "forbidden",
                 "screening_reason": "safety-critical",
             },
@@ -1277,14 +1324,19 @@ def test_report_page_renders_coverage_analyst_specialist(world, monkeypatch):
         "closure_recommendation": "coverage_ready",
         "eligibility": "eligible",
         "source_access": "report_only",
-        "target": "spi_tb",
+        "target": {"selector": "spi_tb", "identity": "sim:spi_tb:verilator"},
+        "coverage_record_id": "cov-rec-002",
         "limitations": [],
         "recommendations": [],
         "hypotheses": [],
         "waiver_candidates": [],
     }
-    _write_specialist(world, "cov-full", "coverage_analyst", full_detail)
-    _write_specialist(world, "cov-empty", "coverage_analyst", empty_detail)
+    _write_specialist(
+        world, "cov-full", "coverage_analyst", full_detail, blocks=_analysis_blocks(full_detail)
+    )
+    _write_specialist(
+        world, "cov-empty", "coverage_analyst", empty_detail, blocks=_analysis_blocks(empty_detail)
+    )
 
     pages = _fetch_reports(world, monkeypatch)
     full_html = pages["cov-full"].text
@@ -1318,6 +1370,9 @@ def test_report_page_renders_coverage_analyst_specialist(world, monkeypatch):
         "row-fail",
     )
     assert all(t in full_html for t in full_toks) and "<h2>Details</h2>" not in full_html
+    # The forbidden candidate comes first, as a failing row.
+    assert full_html.index("P-05") < full_html.index("P-04")
+    assert '<tr class="row-fail"><td>untested reset</td>' in full_html
     before_raw, _, after_raw = full_html.partition('<details id="raw-json-section"')
     assert (
         "OBSERVED_EVIDENCE_RAW_ONLY" not in before_raw
@@ -1419,68 +1474,20 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         "hypotheses": [123],
         "waiver_candidates": [None],
     }
-    spec_cases: list[tuple[str, str, dict[str, Any], str, bool, list[str] | None]] = [
-        ("part-rev", "reviewer", part_rev, "<h2>Review Summary</h2>", True, None),
-        (
-            "part-rev-mal",
-            "reviewer",
-            {
-                "review_outcome": "corrective",
-                "issues": 1,
-                "issue_list": [None],
-                "refused_waivers": [None],
-            },
-            "<h2>Review Summary</h2>",
-            True,
-            None,
-        ),
-        (
-            "unrec-rev-dry",
-            "reviewer",
-            {"mode": "dry_run", "review_outcome": "advisory"},
-            "<h2>Details</h2>",
-            False,
-            None,
-        ),
-        (
-            "unrec-rev-guides",
-            "reviewer",
-            {"guide_calls": [{"name": "g"}]},
-            "<h2>Details</h2>",
-            False,
-            ["--mode", "done"],
-        ),
-        ("unrec-rev-badlist", "reviewer", {"issue_list": [None]}, "<h2>Details</h2>", False, None),
-        ("part-cov-mal", "coverage_analyst", part_cov, "<h2>Coverage Analysis</h2>", True, None),
-        (
-            "unrec-cov-badlist",
-            "coverage_analyst",
-            {"limitations": [], "recommendations": ["bad"]},
-            "<h2>Details</h2>",
-            False,
-            None,
-        ),
-        (
-            "unrec-cov-empty",
-            "coverage_analyst",
-            {"note": "skipped"},
-            "<h2>Details</h2>",
-            False,
-            None,
-        ),
+    # Specialist reports carry their blocks; without them the page shows the generic details.
+    spec_cases: list[tuple[str, str, dict[str, Any], str, bool]] = [
+        ("part-rev", "reviewer", part_rev, "<h2>Details</h2>", False),
+        ("part-cov", "coverage_analyst", part_cov, "<h2>Details</h2>", False),
     ]
-    for run_id, endpoint, detail, _, _, argv in spec_cases:
-        _write_specialist(world, run_id, endpoint, detail, argv=argv)
+    for run_id, endpoint, detail, _, _ in spec_cases:
+        _write_specialist(world, run_id, endpoint, detail)
 
     root_cases = _root_degrade_cases()
     for run_id, endpoint, doc, _, _ in root_cases:
         _write_root_job(world, run_id, endpoint, doc)
 
     pages = _fetch_reports(world, monkeypatch)
-    for run_id, _, _, expected, is_structured in [
-        *cases,
-        *((r, e, d, x, s) for r, e, d, x, s, _ in spec_cases),
-    ]:
+    for run_id, _, _, expected, is_structured in [*cases, *spec_cases]:
         resp = pages[run_id]
         assert resp.status_code == 200, run_id
         assert expected in resp.text, (run_id, expected)
@@ -1492,24 +1499,8 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     assert "<h2>Details</h2>" in bad_blocks and "<h2>Lint Targets</h2>" not in bad_blocks
     assert "<td>true</td>" not in pages["part-sim"].text.lower()
     assert "<dd>true</dd>" not in pages["part-mut"].text.lower()
-    assert (
-        "a.sv:1" not in pages["part-rev"].text
-        and "<dd>true</dd>" not in pages["part-rev"].text.lower()
-    )
-    assert "Omitted 1 malformed findings" in pages["part-rev"].text
-    assert "Omitted 1 malformed refused waivers" in pages["part-rev"].text
-    assert "Malformed findings entries omitted; inspect Raw JSON." in pages["part-rev-mal"].text
-    assert (
-        "Malformed refused waivers entries omitted; inspect Raw JSON."
-        in pages["part-rev-mal"].text
-    )
-    assert "No findings." not in pages["part-rev-mal"].text
-    cov_mal = pages["part-cov-mal"].text
-    assert "<dt>Target</dt>" not in cov_mal
-    for noun in ("limitations", "recommendations", "hypotheses", "Waiver Candidates"):
-        assert f"Malformed {noun} entries omitted; inspect Raw JSON." in cov_mal, noun
-    for false_empty in ("No recommendations.", "No hypotheses.", "No Waiver Candidates."):
-        assert false_empty not in cov_mal, false_empty
+    for run_id, heading in (("part-rev", "Review Summary"), ("part-cov", "Coverage Analysis")):
+        assert f"<h2>{heading}</h2>" not in pages[run_id].text, run_id
 
 
 def test_raw_json_disclosure_truncation_copy_js_and_api_report(world, monkeypatch, tmp_path):
@@ -2320,38 +2311,6 @@ def test_report_page_renders_review_reports(world, monkeypatch):
     view = _render_root_report_without_fs(monkeypatch, verify_doc)
     assert view is not None and "F-FIX" in view.body_html
     assert view.body_html.index("<h2>Waivers</h2>") < view.body_html.index("<h2>Re-grades</h2>")
-
-    from booley.harness.dashboard.web_job_report_specialists import render_specialist_sections
-
-    spec_html = render_specialist_sections(
-        "reviewer",
-        {
-            "issue_list": [
-                {
-                    **_rrow("F-R1", "MINOR", "still_open", "downgraded", 3),
-                    "regrade": {
-                        "original_severity": "MAJOR",
-                        "severity": "MINOR",
-                        "reason": "bounded <ok>",
-                        "actor": "reviewer",
-                    },
-                },
-                {
-                    **_rrow("F-R2", "MAJOR", "still_open", "restored", 4),
-                    "regrade": {
-                        "original_severity": "MAJOR",
-                        "severity": "MAJOR",
-                        "reason": "back to major",
-                        "actor": "reviewer",
-                    },
-                },
-            ]
-        },
-    )
-    assert spec_html is not None
-    assert "<h2>Re-grades</h2>" in spec_html
-    assert "MAJOR → MINOR" in spec_html and "bounded &lt;ok&gt;" in spec_html
-    assert "MAJOR → MAJOR (restored)" in spec_html
 
 
 def test_verify_report_malformed_regrade_needs_review() -> None:

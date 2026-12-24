@@ -889,6 +889,32 @@ def test_snapshot_rejects_invalid_results_limit(world, monkeypatch):
             assert "leak" not in response.text, value
 
 
+def _reviewer_report() -> dict[str, Any]:
+    """A failed review with one open MAJOR finding, with the blocks the Reviewer stores."""
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    detail = {
+        "review_outcome": "corrective",
+        "gate_passed": False,
+        "CRITICAL": 0,
+        "MAJOR": 1,
+        "MINOR": 0,
+        "issues": 1,
+        "observation_count": 1,
+        "contract": {"category": "rtl", "focus": "", "scope": ["a.sv"], "mode": "done"},
+        "issue_list": [
+            {
+                "severity": "MAJOR",
+                "status": "current",
+                "file": "a.sv",
+                "line": 3,
+                "summary": "stale read",
+            }
+        ],
+    }
+    return {"detail": detail, "report_blocks": reviewer_report_blocks(detail).as_json()}
+
+
 def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
     cov_t = {
         "simulation": "pass",
@@ -914,12 +940,7 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
             2,
             {"detail": {"implementation": {"grade": "error", "results": {"top": synth_r}}}},
         ),
-        (
-            "r-rev",
-            "reviewer",
-            1,
-            {"detail": {"mode": "done", "review_outcome": "corrective", "gate_passed": False}},
-        ),
+        ("r-rev", "reviewer", 1, _reviewer_report()),
         ("r-bare", "sim", 0, None),
     ]
     for idx, (run_id, ep, code, rep) in enumerate(cases):
@@ -1025,6 +1046,7 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
     assert jobs["r-rev"]["metrics"] == [
         {"label": "Verdict", "value": "corrective", "semantic": "fail"},
         {"label": "Gate", "value": "failed", "semantic": "fail"},
+        {"label": "Major", "value": "1", "semantic": "warn"},
     ]
     assert jobs["r-bare"]["facts"] == [] and jobs["r-bare"]["metrics"] == []
     assert jobs["r-meas"]["result"] == "PASSED"

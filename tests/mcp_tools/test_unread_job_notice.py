@@ -254,6 +254,39 @@ async def test_notice_line_facts():
         },
         endpoint="lint",
     )
+    # A Specialist Job takes its headline from its blocks; without them only the word shows.
+    from booley.specialists.report_blocks import reviewer_report_blocks
+
+    review_detail = {
+        "review_outcome": "no_findings",
+        "gate_passed": True,
+        "CRITICAL": 0,
+        "MAJOR": 0,
+        "MINOR": 0,
+        "issues": 0,
+        "observation_count": 0,
+        "contract": {"category": "rtl", "focus": "", "scope": [], "mode": "done"},
+        "issue_list": [],
+    }
+    _write("review-job", endpoint="reviewer", ended_at="2026-01-01T00:07:00Z", argv=[])
+    _report(
+        "review-job",
+        {
+            "mcp_tool": "reviewer",
+            "detail": review_detail,
+            "report_blocks": reviewer_report_blocks(review_detail).as_json(),
+        },
+        endpoint="reviewer",
+    )
+    _write("analysis-job", endpoint="coverage_analyst", ended_at="2026-01-01T00:08:00Z", argv=[])
+    _report(
+        "analysis-job",
+        {
+            "mcp_tool": "coverage_analyst",
+            "detail": {"closure_recommendation": "coverage_ready", "eligibility": "eligible"},
+        },
+        endpoint="coverage_analyst",
+    )
     measure_result = session_jobs_dir() / "measure-job" / "result.json"
     measure_result.parent.mkdir(parents=True, exist_ok=True)
     measure_result.write_bytes(
@@ -285,6 +318,10 @@ async def test_notice_line_facts():
         f"{NOTICE} lint-job · lint · Target lint_top · PASSED with warnings"
         " · Lint: 3 warnings · verilator"
         " · call 'booley_poll' with run_id=lint-job for the full result.",
+        f"{NOTICE} review-job · reviewer · Target default · no_findings · Review: no_findings"
+        " · call 'booley_poll' with run_id=review-job for the full result.",
+        f"{NOTICE} analysis-job · coverage_analyst · Target default · coverage_ready"
+        " · call 'booley_poll' with run_id=analysis-job for the full result.",
     ]
 
 
