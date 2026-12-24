@@ -46,6 +46,7 @@ CATEGORIES = (
     "cargo_deny",
     "full",
 )
+STANDARD_SMOKE_JOBS = ("bwave-smoke", "bwave-smoke-verilator", "bwave-smoke-coverage")
 CONDITIONAL_JOBS = (
     "docs-check",
     "site-build",
@@ -60,7 +61,7 @@ CONDITIONAL_JOBS = (
     "build-dist",
     "package-artifacts",
     "sidecar-smoke",
-    "bwave-smoke",
+    *STANDARD_SMOKE_JOBS,
     "riscv-image",
     "scanner-smoke",
     "renovate-config",
@@ -76,7 +77,7 @@ RISCV_IMAGE_JOB = "riscv-image"
 # exactly when a job that consumes `pr-dist` is: the image jobs then start
 # on the bare build instead of waiting for package-artifacts' validations.
 DIST_JOB = "build-dist"
-DIST_CONSUMERS = frozenset({"package-artifacts", "bwave-smoke", RISCV_IMAGE_JOB})
+DIST_CONSUMERS = frozenset({"package-artifacts", *STANDARD_SMOKE_JOBS, RISCV_IMAGE_JOB})
 ALWAYS_JOBS = ("changes", "release-semantic")
 # A push to main runs only these jobs. Mergify merges a batch's PRs one by one:
 # the merge of the batch's last PR reproduces the tree its queue candidate
@@ -94,7 +95,7 @@ MAIN_REF = "refs/heads/main"
 CI_TOOLING_JOBS = (
     "package-artifacts",
     "sidecar-smoke",
-    "bwave-smoke",
+    *STANDARD_SMOKE_JOBS,
     "scanner-smoke",
     "lint",
     "test",
@@ -419,7 +420,7 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
     if categories & {"python_source", "python_tests"}:
         jobs.update({"lint", "test", "test-verify", "coverage-shards", "coverage"})
     if "rust" in categories:
-        jobs.update({"rust-test", "bwave-integration", "package-artifacts", "bwave-smoke"})
+        jobs.update({"rust-test", "bwave-integration", "package-artifacts", *STANDARD_SMOKE_JOBS})
     if categories & {"rust", "cargo_deny"}:
         jobs.add("cargo-deny")
     if "native_bwave" in categories:
@@ -427,9 +428,9 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
     if "python_source" in categories:
         jobs.add("package-artifacts")
     if categories & {"docker_toolchain", "image_tests"}:
-        jobs.update({"package-artifacts", "bwave-smoke"})
+        jobs.update({"package-artifacts", *STANDARD_SMOKE_JOBS})
     if categories & {"standard_image", "riscv_image"}:
-        jobs.update({"package-artifacts", "bwave-smoke"})
+        jobs.update({"package-artifacts", *STANDARD_SMOKE_JOBS})
     if "sidecar" in categories:
         jobs.add("sidecar-smoke")
     if "renovate" in categories:

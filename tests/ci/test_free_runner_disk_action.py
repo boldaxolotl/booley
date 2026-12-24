@@ -82,3 +82,39 @@ def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> 
     # the toolcache itself, its trailing-slash form, or a glob over its entries.
     removed = sudo_log.read_text(encoding="utf-8").splitlines()
     assert removed == ["rm", "-rf", *_REMOVED]
+
+
+def test_free_runner_disk_skips_removal_when_space_meets_threshold(tmp_path: Path) -> None:
+    steps = yaml.safe_load(_ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_df_plenty = (
+        "#!/usr/bin/env bash\n"
+        'if [ "$1" = "-kP" ]; then\n'
+        '  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+        '  echo "/dev/root 150000000 50000000 94371840 35% /"\n'
+        "else\n"
+        '  echo "DF $*"\n'
+        "fi\n"
+    )
+    for name, body in (("sudo", _FAKE_SUDO), ("docker", _FAKE_DOCKER), ("df", fake_df_plenty)):
+        fake = bin_dir / name
+        fake.write_text(body, encoding="utf-8")
+        fake.chmod(0o755)
+    docker_root = tmp_path / "docker-root"
+    docker_root.mkdir()
+    sudo_log = tmp_path / "sudo.log"
+    result = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps[0]["run"]],
+        env={
+            **{key: value for key, value in os.environ.items() if key != "BASH_ENV"},
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "DOCKER_ROOT": str(docker_root),
+            "SUDO_LOG": str(sudo_log),
+        },
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert not sudo_log.exists()
+    assert "Skipping runner disk cleanup: 90 GiB free" in result.stdout

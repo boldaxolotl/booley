@@ -467,15 +467,16 @@ _SITE_JOBS = _BASE_JOBS | {"site-build", "lint"}
 _PACKAGE_JOBS = {"build-dist", "package-artifacts"}
 
 
+_STANDARD_SMOKE_JOBS = {"bwave-smoke", "bwave-smoke-verilator", "bwave-smoke-coverage"}
 _PURE_DOCKER_JOBS = {
     "changes",
     "release-semantic",
     "build-dist",
     "package-artifacts",
-    "bwave-smoke",
+    *_STANDARD_SMOKE_JOBS,
     "riscv-image",
 }
-_STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | {"bwave-smoke", "riscv-image"}
+_STABLE_BASE_JOBS = _ORDINARY_PYTHON_JOBS | _STANDARD_SMOKE_JOBS | {"riscv-image"}
 
 
 @pytest.mark.parametrize(
@@ -541,7 +542,7 @@ def test_readme_and_website_pull_request_outputs_the_narrow_set(tmp_path: Path) 
 
 _NOT_SELECTED_BY_SOURCE = {
     "bwave-integration",
-    "bwave-smoke",
+    *_STANDARD_SMOKE_JOBS,
     "cargo-deny",
     "renovate-config",
     "riscv-image",
@@ -1165,7 +1166,7 @@ def test_linux_shard_dispatch_emits_matrix_for_a_count_and_scheduler(
 
 
 # The jobs that download the `pr-dist` artifact in test.yml.
-_DIST_CONSUMERS = {"package-artifacts", "bwave-smoke", "riscv-image"}
+_DIST_CONSUMERS = {"package-artifacts", *_STANDARD_SMOKE_JOBS, "riscv-image"}
 
 
 @pytest.mark.parametrize("stress", [False, True], ids=["plain", "stress"])

@@ -1405,19 +1405,9 @@ jobs:
           if-no-files-found: ignore
 
       - name: Build standard wheel overlay
-        shell: bash
-        run: |
-          parent_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
-          wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
-          input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${parent_id}" --wheel-source-fingerprint "${wheel_source}")"
-          docker buildx build --builder default --load \
-            --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
-            --build-arg BOOLEY_IMAGE_SCHEMA=1 \
-            --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
-            --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
-            --file src/booley/data/docker/Dockerfile.wheel \
-            --tag booley-test \
-            --build-context booley-substrate=docker-image://booley-standard-substrate:ci .
+        uses: ./.github/actions/build-standard-wheel-overlay # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+        with:
+          write-bwave-cache: "true"
 
       # The duration budget times validation, not image builds: the substrate
       # build swings 50-545 s with runner and cache-network speed while the
@@ -1459,33 +1449,42 @@ jobs:
             cmp "${evidence}/base-package-inventory.json" "${evidence}/standard-package-inventory.json"
           fi
 
-      - name: Validate standard Sandbox contract
-        run: |
-          PYTHONPATH=src python .github/scripts/image_contract.py \
-            --image booley-test \
-            --flavor standard \
-            --contract .github/contracts/session-runtime.toml \
-            --evidence "${RUNNER_TEMP}/docker-build-evidence/runtime-contract.json"
+      - parallel:
+          - name: Validate standard Sandbox contract
+            run: |
+              PYTHONPATH=src python .github/scripts/image_contract.py \
+                --image booley-test \
+                --flavor standard \
+                --contract .github/contracts/session-runtime.toml \
+                --evidence "${RUNNER_TEMP}/docker-build-evidence/runtime-contract.json"
 
-      - name: Enforce standard image size ceiling
-        run: |
-          PYTHONPATH=src python .github/scripts/image_size_report.py \
-            --runtime-image sandbox=booley-test \
-            --limits .github/contracts/image-size-limits.toml \
-            --limit-image sandbox \
-            --json "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.json" \
-            --markdown "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.md"
-          cat "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.md" \
-            >> "${GITHUB_STEP_SUMMARY}"
+          - name: Enforce standard image size ceiling
+            run: |
+              PYTHONPATH=src python .github/scripts/image_size_report.py \
+                --runtime-image sandbox=booley-test \
+                --limits .github/contracts/image-size-limits.toml \
+                --limit-image sandbox \
+                --json "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.json" \
+                --markdown "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.md"
+              cat "${RUNNER_TEMP}/docker-build-evidence/standard-image-size.md" \
+                >> "${GITHUB_STEP_SUMMARY}"
 
-      - name: Record standard runtime resource observations
-        run: |
-          python .github/scripts/image_runtime_resources.py \
-            --image sandbox=booley-test \
-            --json "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.json" \
-            --markdown "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.md"
-          cat "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.md" \
-            >> "${GITHUB_STEP_SUMMARY}"
+          - name: Record standard runtime resource observations
+            run: |
+              python .github/scripts/image_runtime_resources.py \
+                --image sandbox=booley-test \
+                --json "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.json" \
+                --markdown "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.md"
+              cat "${RUNNER_TEMP}/docker-build-evidence/runtime-resources.md" \
+                >> "${GITHUB_STEP_SUMMARY}"
+
+          - name: Prepare and verify sandbox image test prerequisites
+            shell: bash
+            run: |
+              docker tag booley-test booley-sandbox
+              docker image inspect booley-sandbox >/dev/null
+              docker run --rm booley-sandbox sh -c 'command -v verible-verilog-lint'
+              docker run --rm booley-sandbox python3 -c 'import edalize.tools.verible'
 
       - name: Upload Docker build evidence
         if: always()
@@ -1494,14 +1493,6 @@ jobs:
           name: docker-build-evidence
           path: ${{ runner.temp }}/docker-build-evidence/
           if-no-files-found: error
-
-      - name: Prepare and verify sandbox image test prerequisites
-        shell: bash
-        run: |
-          docker tag booley-test booley-sandbox
-          docker image inspect booley-sandbox >/dev/null
-          docker run --rm booley-sandbox sh -c 'command -v verible-verilog-lint'
-          docker run --rm booley-sandbox python3 -c 'import edalize.tools.verible'
 
       # Use the same checksum-pinned fetcher as `booley init`. The payload is
       # deliberately not cached or baked into the image; it includes the
@@ -1516,7 +1507,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst verilator coverage-release simulator cocotb; do
+          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst simulator cocotb ccache; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1667,47 +1658,10 @@ jobs:
               python -m pytest /work/tests/bwave/test_waveform_store_streaming.py
               -v -k 'not slow' -o cache_dir=/validation-tmp/pytest-cache"
 
-          - name: Run Verilator compiler and native coverage acceptance
-            env:
-              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/verilator
-            run: >-
-              .github/scripts/run_with_container_cleanup.sh
-              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-verilator
-              docker run --rm --init --network none
-              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-verilator
-              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
-              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
-              booley-test python /work/tests/docker/verilator_acceptance.py
-              --work-dir /validation-tmp
-
-          - name: Run Coverage Record release matrix and production collector
-            env:
-              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/coverage-release
-            run: >-
-              .github/scripts/run_with_container_cleanup.sh
-              booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage-release
-              docker run --rm --init
-              --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage-release
-              --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
-              --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
-              -e TMPDIR=/validation-tmp -e BOOLEY_CONTAINER=1
-              -e BOOLEY_PYTEST_TIMING_FILE=/validation-tmp/test-timings.jsonl
-              booley-test bash -c "pip install --break-system-packages
-              -r /work/.github/ci/requirements-runners-release.txt &&
-              python -m pytest
-              /work/tests/smoke/test_verilator_release_matrix.py
-              /work/tests/smoke/test_verilator_coverage_collector_smoke.py
-              /work/tests/smoke/test_verilator_compiler_cache_smoke.py
-              /work/tests/smoke/test_mutation_equivalence_smoke.py
-              --timeout=900 -q -rs --durations=30 --junitxml=/validation-tmp/coverage-release.xml
-              -o cache_dir=/validation-tmp/pytest-cache &&
-              python /work/.github/scripts/assert_junit.py
-              /validation-tmp/coverage-release.xml --label coverage-release
-              --min-tests 1 --max-skips 0"
-
           - name: Run native FST/Verilator cross-validation
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/native-fst
+              CCACHE_TMP: ${{ runner.temp }}/bwave-smoke/ccache
             run: >-
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-native-fst
@@ -1715,7 +1669,10 @@ jobs:
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-native-fst
               --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
               --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              --mount type=bind,src="${CCACHE_TMP}",dst=/ccache
               -e TMPDIR=/validation-tmp
+              -e BOOLEY_COMPILER_CACHE_ROOT=/ccache -e CCACHE_DIR=/ccache
+              -e OBJCACHE=ccache -e CCACHE_COMPILERCHECK=content
               booley-test python /work/crates/bwave/tests/native_fst_verilator_test.py
 
           - name: Run simulator ground-truth tests
@@ -1736,6 +1693,7 @@ jobs:
           - name: Run cocotb Icarus/Verilator production-image flows
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/cocotb
+              CCACHE_TMP: ${{ runner.temp }}/bwave-smoke/ccache
             run: >-
               .github/scripts/run_with_container_cleanup.sh
               booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-cocotb
@@ -1743,6 +1701,9 @@ jobs:
               --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-cocotb
               --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
               --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+              --mount type=bind,src="${CCACHE_TMP}",dst=/ccache
+              -e BOOLEY_COMPILER_CACHE_ROOT=/ccache -e CCACHE_DIR=/ccache
+              -e OBJCACHE=ccache -e CCACHE_COMPILERCHECK=content
               booley-test bash -c "cp -a /work/tests/fixtures/cocotb_counter /validation-tmp/project &&
               cd /validation-tmp/project &&
               git init -q &&
@@ -1785,36 +1746,12 @@ jobs:
             docker rm -f "${containers[@]}"
           fi
 
-      - name: Upload coverage release test timing
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: junit-coverage-release-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/bwave-smoke/coverage-release/coverage-release.xml
-            ${{ runner.temp }}/bwave-smoke/coverage-release/test-timings.jsonl
-          if-no-files-found: warn
-          retention-days: 14
-
       - name: Upload OpenROAD runtime evidence
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: openroad-runtime-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/bwave-smoke/openroad/
-          if-no-files-found: warn
-          retention-days: 14
-
-      - name: Upload Verilator acceptance evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: verilator-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ runner.temp }}/bwave-smoke/verilator/**/commands.log
-            ${{ runner.temp }}/bwave-smoke/verilator/**/*.dat
-            ${{ runner.temp }}/bwave-smoke/verilator/**/*.xml
-            ${{ runner.temp }}/bwave-smoke/verilator/**/verdicts.json
           if-no-files-found: warn
           retention-days: 14
 
@@ -1899,6 +1836,189 @@ jobs:
             --warn-seconds "${STANDARD_WARN_SECONDS}" \
             --budget-seconds "${STANDARD_BUDGET_SECONDS}" \
             --summary "${GITHUB_STEP_SUMMARY}"
+
+  # Dedicated standard-image Verilator acceptance lane. Split from bwave-smoke
+  # so its heavy C++ builds run concurrently on their own runner rather than
+  # competing with the other image probes for the same 4 vCPUs.
+  bwave-smoke-verilator:
+    needs: [changes, build-dist]
+    if: fromJSON(needs.changes.outputs.jobs)['bwave-smoke-verilator']
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free unused runner disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-dist
+          path: dist/
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build standard substrate
+        id: runtime-base
+        uses: ./.github/actions/build-standard-substrate # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+        with:
+          build-stable-base: >-
+            ${{ needs.changes.outputs.build_stable_base == 'true' ||
+                (github.event_name == 'pull_request' && github.base_ref != 'main') }}
+          published-base: ghcr.io/boldaxolotl/booley-sandbox-base:main
+
+      - name: Build standard wheel overlay
+        uses: ./.github/actions/build-standard-wheel-overlay # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Prepare isolated validation temp directories
+        shell: bash
+        run: |
+          install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/verilator"
+          install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/ccache"
+
+      - name: Run Verilator compiler and native coverage acceptance
+        env:
+          VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/verilator
+          CCACHE_TMP: ${{ runner.temp }}/bwave-smoke/ccache
+        run: >-
+          .github/scripts/run_with_container_cleanup.sh
+          booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-verilator
+          docker run --rm --init --network none
+          --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-verilator
+          --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+          --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+          --mount type=bind,src="${CCACHE_TMP}",dst=/ccache
+          -e BOOLEY_COMPILER_CACHE_ROOT=/ccache -e CCACHE_DIR=/ccache
+          -e OBJCACHE=ccache -e CCACHE_COMPILERCHECK=content
+          booley-test python /work/tests/docker/verilator_acceptance.py
+          --work-dir /validation-tmp
+
+      - name: Clean up image validation containers
+        if: always()
+        shell: bash
+        run: |
+          prefix="^/booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-"
+          mapfile -t containers < <(docker ps -aq --filter "name=${prefix}")
+          if (( ${#containers[@]} )); then
+            docker rm -f "${containers[@]}"
+          fi
+
+      - name: Upload Verilator acceptance evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: verilator-acceptance-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bwave-smoke/verilator/**/commands.log
+            ${{ runner.temp }}/bwave-smoke/verilator/**/*.dat
+            ${{ runner.temp }}/bwave-smoke/verilator/**/*.xml
+            ${{ runner.temp }}/bwave-smoke/verilator/**/verdicts.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  # Dedicated standard-image Coverage Record release matrix and collector lane.
+  bwave-smoke-coverage:
+    needs: [changes, build-dist]
+    if: fromJSON(needs.changes.outputs.jobs)['bwave-smoke-coverage']
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Free unused runner disk
+        uses: ./.github/actions/free-runner-disk # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: pr-dist
+          path: dist/
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build standard substrate
+        id: runtime-base
+        uses: ./.github/actions/build-standard-substrate # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+        with:
+          build-stable-base: >-
+            ${{ needs.changes.outputs.build_stable_base == 'true' ||
+                (github.event_name == 'pull_request' && github.base_ref != 'main') }}
+          published-base: ghcr.io/boldaxolotl/booley-sandbox-base:main
+
+      - name: Build standard wheel overlay
+        uses: ./.github/actions/build-standard-wheel-overlay # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
+
+      - name: Prepare isolated validation temp directories
+        shell: bash
+        run: |
+          install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/coverage-release"
+          install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/ccache"
+
+      - name: Run Coverage Record release matrix and production collector
+        env:
+          VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/coverage-release
+          CCACHE_TMP: ${{ runner.temp }}/bwave-smoke/ccache
+        run: >-
+          .github/scripts/run_with_container_cleanup.sh
+          booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage-release
+          docker run --rm --init
+          --name booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-coverage-release
+          --mount type=bind,src="${{ github.workspace }}",dst=/work,readonly
+          --mount type=bind,src="${VALIDATION_TMP}",dst=/validation-tmp
+          --mount type=bind,src="${CCACHE_TMP}",dst=/ccache
+          -e TMPDIR=/validation-tmp -e BOOLEY_CONTAINER=1
+          -e BOOLEY_COMPILER_CACHE_ROOT=/ccache -e CCACHE_DIR=/ccache
+          -e OBJCACHE=ccache -e CCACHE_COMPILERCHECK=content
+          -e BOOLEY_PYTEST_TIMING_FILE=/validation-tmp/test-timings.jsonl
+          booley-test bash -c "pip install --break-system-packages
+          -r /work/.github/ci/requirements-runners-release.txt &&
+          python -m pytest
+          /work/tests/smoke/test_verilator_release_matrix.py
+          /work/tests/smoke/test_verilator_coverage_collector_smoke.py
+          /work/tests/smoke/test_verilator_compiler_cache_smoke.py
+          /work/tests/smoke/test_mutation_equivalence_smoke.py
+          -n 4 --dist=worksteal
+          --timeout=900 -q -rs --durations=30 --junitxml=/validation-tmp/coverage-release.xml
+          -o cache_dir=/validation-tmp/pytest-cache &&
+          python /work/.github/scripts/assert_junit.py
+          /validation-tmp/coverage-release.xml --label coverage-release
+          --min-tests 1 --max-skips 0"
+
+      - name: Clean up image validation containers
+        if: always()
+        shell: bash
+        run: |
+          prefix="^/booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-"
+          mapfile -t containers < <(docker ps -aq --filter "name=${prefix}")
+          if (( ${#containers[@]} )); then
+            docker rm -f "${containers[@]}"
+          fi
+
+      - name: Upload coverage release test timing
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-coverage-release-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/bwave-smoke/coverage-release/coverage-release.xml
+            ${{ runner.temp }}/bwave-smoke/coverage-release/test-timings.jsonl
+          if-no-files-found: warn
+          retention-days: 14
 
   # The RISC-V candidate image lane (ADR 0070), on its own runner. Inside
   # bwave-smoke it was the last validation to finish and took CPU from the
@@ -2248,6 +2368,8 @@ jobs:
       - scanner-smoke
       - renovate-config
       - bwave-smoke
+      - bwave-smoke-verilator
+      - bwave-smoke-coverage
       - riscv-image
       - flake-stress
       - test-ratio

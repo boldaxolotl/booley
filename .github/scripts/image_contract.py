@@ -13,6 +13,7 @@ import tempfile
 import threading
 import tomllib
 from collections.abc import Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import BinaryIO, NotRequired, TypedDict
 
@@ -566,11 +567,14 @@ def validate(
     identity = _image_identity(image)
     base = _image_identity(base_image) if base_image else None
     layer_contract = _layer_contract(identity, base)
-    probe = _probe_image(image, contract)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        probe_future = pool.submit(_probe_image, image, contract)
+        audit_future = pool.submit(
+            _layer_link_audit, image, contract["hard_link_groups"], contract["absent_paths"]
+        )
+        probe = probe_future.result()
+        layer_links, layer_link_errors = audit_future.result()
     errors = _string_list(probe, "errors")
-    layer_links, layer_link_errors = _layer_link_audit(
-        image, contract["hard_link_groups"], contract["absent_paths"]
-    )
     errors.extend(layer_link_errors)
     if base is not None and not layer_contract["prefix_match"]:
         errors.append("derived image RootFS layers do not prefix-match its base image")
