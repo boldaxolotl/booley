@@ -172,7 +172,7 @@ def coverage_metrics(coverage_record: _CoverageMetricsInput) -> dict[str, dict[s
     ``met``. Reads only the score's rows: a thresholded metric with no row has an
     empty denominator and cannot meet its floor.
     """
-    # The Coverage Record validator admits only an object of finite numbers here.
+    # Booley writes an object of finite numbers here.
     stored = cast(Mapping[str, int | float], coverage_record.evaluation["thresholds"])
     thresholds = tuple(
         coverage_threshold(rollup.metric, stored[rollup.metric])

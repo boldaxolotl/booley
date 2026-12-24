@@ -382,7 +382,7 @@ def decode_manifest(manifest: Mapping[str, object]) -> CoverageRecord:
     tests = _members(manifest, "tests", "declared", "selected", "runs")
     collection = _members(manifest, "collection", "status", "diagnostics")
     evaluation = _members(manifest, "evaluation", "status", "diagnostics", "metrics", "thresholds")
-    _members(manifest, "normalization", "status")
+    _members(manifest, "normalization", "status", "unrecognized_records")
     _members(manifest, "source_closure", "rtl", "testbench")
     runs = require_list(tests["runs"], field="tests.runs")
     return CoverageRecord(

@@ -197,7 +197,7 @@ def test_nested_manifest_cannot_mutate_borrowed_file(tmp_path: Path, link_kind: 
 
 
 def test_wrong_evaluation_refuses_a_scored_evaluation(tmp_path: Path) -> None:
-    """A scored verdict is rescored on load, so forging it would be accepted silently."""
+    """A scored verdict has no blocked or not-requested evaluation to forge."""
     owned = _owned_copy(tmp_path)
     manifest = owned / NESTED
     manifest.parent.mkdir(parents=True)

@@ -301,6 +301,20 @@ def _assert_projection_tamper_rejected(coverage_record_path: Path) -> None:
     projection_path.write_bytes(projection_raw)
 
 
+def _assert_evaluation_verdict_must_match_the_projection(coverage_record_path: Path) -> None:
+    """The stored verdict is trusted on read, so the Analyst compares it with simulation.json."""
+    from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
+
+    projection_path = coverage_record_path.with_name("simulation.json")
+    projection_raw = projection_path.read_bytes()
+    projection = json.loads(projection_raw)
+    projection["evaluation"] = "forged"
+    projection_path.write_text(json.dumps(projection), encoding="utf-8")
+    with pytest.raises(ValueError, match="matching completed Simulation projection"):
+        open_coverage_point_query(coverage_record_path)
+    projection_path.write_bytes(projection_raw)
+
+
 def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_path, monkeypatch):
     from booley.flows.sim.coverage_analysis_input import open_coverage_point_query
 
@@ -333,6 +347,7 @@ def test_flow_produces_numbered_target_reports_with_public_coverage_input(tmp_pa
         assert query.metadata.coverage_record_id
     _assert_enclosing_result_is_authenticated(coverage_record_path)
     _assert_projection_tamper_rejected(coverage_record_path)
+    _assert_evaluation_verdict_must_match_the_projection(coverage_record_path)
     assert not (tmp_path / "reports/sim_sim_0.json").exists()
     properties = flow_schema(SimulateFlow())["properties"]
     assert properties["coverage"]["type"] == "boolean"
@@ -881,6 +896,23 @@ def test_nested_coverage_publication_failure_preserves_simulation_truth(tmp_path
     assert detail["simulation"] == "pass"
     assert detail["collection"] == "infrastructure_error"
     assert detail["evaluation"] == "not_requested"
+
+
+def test_failed_build_whose_record_publication_also_fails_reports_the_real_cause(
+    tmp_path, monkeypatch
+):
+    _coverage_project(tmp_path, monkeypatch, '[sim_0]\ntests = ["reset"]\n')
+
+    def checkpoint(boundary):
+        if boundary == "before:coverage_record":
+            raise OSError("injected nested Coverage Record publication failure")
+
+    result = _coverage(
+        tmp_path, _pre_change_execution("error: boom", False, "build"), checkpoint=checkpoint
+    )
+
+    assert result.exit_code == 2
+    assert "injected nested Coverage Record publication failure" in result.outcome.report_text
 
 
 def test_atomic_preflight_creates_no_report_or_build_path(tmp_path, monkeypatch):

@@ -182,9 +182,7 @@ def _load_json_dict(raw: str) -> dict[str, object]:
 def _canonical_path(path: Path) -> Path:
     resolved = path.absolute()
     if report_link_ancestor(resolved) is not None:
-        raise CoverageRecordStoreError(
-            "COV_PATH_UNSAFE", f"Coverage Record path contains a link: {path}"
-        )
+        raise _unreadable("COV_PATH_UNSAFE", path, "Coverage Record path contains a link")
     return resolved
 
 
@@ -608,6 +606,7 @@ def _hydrate_one_point(r: tuple[object, ...], hits: dict[str, int]) -> IndexedCo
     col: dict[str, object] = {"record_type": rec_t, "native_key": nat_k}
     if isinstance(col_ex, str):
         col.update(_load_json_dict(col_ex))
+        col.update(record_type=rec_t, native_key=nat_k)
     disp: dict[str, object] = {"kind": d_kind}
     if d_kind == "waived":
         disp["waiver_file"], disp["waiver_fingerprint"] = w_f, w_fp
@@ -619,6 +618,7 @@ def _hydrate_one_point(r: tuple[object, ...], hits: dict[str, int]) -> IndexedCo
             disp.update(_load_json_dict(w_ex))
     elif isinstance(d_ex, str):
         disp.update(_load_json_dict(d_ex))
+    disp["kind"] = d_kind
     loc = {"source": src, "start": {"line": sl, "column": sc}, "end": {"line": el, "column": ec}}
     ident = CoveragePointIdentity(
         metric,
