@@ -55,6 +55,7 @@ from tests.canned_process_support import canned_command
 from tests.conftest import symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
 from tests.flows.work_root_lease_support import is_work_root_leased
+from tests.git_support import repository
 from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
@@ -5499,7 +5500,7 @@ def _setup_synth_reuse_project(
     return temp_root, project, revision, runs
 
 
-@pytest.mark.parametrize("verdict", ["met", "unmet"])
+@pytest.mark.parametrize("verdict", ["met", "unmet", "met-in-git-hook"])
 def test_synth_baseline_reuses_stored_measurement_run(
     synth_cli: SynthCli, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, verdict: str
 ) -> None:
@@ -5512,6 +5513,9 @@ def test_synth_baseline_reuses_stored_measurement_run(
     temp_root, project, revision, runs = _setup_synth_reuse_project(
         synth_cli, tmp_path, monkeypatch
     )
+    if verdict == "met-in-git-hook":  # Git runs a hook with its own repository selected
+        monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
+    (project / "f.txt").write_text("dirty\n", encoding="utf-8")
     fresh = synth_cli.run(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "fresh-reports")
     )
@@ -5530,7 +5534,7 @@ def test_synth_baseline_reuses_stored_measurement_run(
         identity=fresh_report["baseline_target_identity"],
         payload=baseline_payload_from_report(fresh_report, flow="synth"),
         run_id=run_id,
-        verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
+        verdict=Verdict.UNMET if verdict == "unmet" else Verdict.MET,
     )
 
     runs.clear()

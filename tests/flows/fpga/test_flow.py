@@ -51,6 +51,7 @@ from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.flows.work_root_lease_support import is_work_root_leased
+from tests.git_support import repository
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -2405,7 +2406,7 @@ def _setup_fpga_reuse_project(
     return temp_root, project, revision, runs
 
 
-@pytest.mark.parametrize("verdict", ["met", "unmet"])
+@pytest.mark.parametrize("verdict", ["met", "unmet", "met-in-git-hook"])
 def test_fpga_baseline_reuses_stored_measurement_run(
     tmp_path: Path, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch, verdict: str
 ) -> None:
@@ -2420,6 +2421,9 @@ def test_fpga_baseline_reuses_stored_measurement_run(
     temp_root, project, revision, runs = _setup_fpga_reuse_project(
         tmp_path, resolution, monkeypatch
     )
+    if verdict == "met-in-git-hook":  # Git runs a hook with its own repository selected
+        monkeypatch.setenv("GIT_DIR", str(repository(tmp_path / "foreign") / ".git"))
+    (project / "f.txt").write_text("dirty\n", encoding="utf-8")
     fresh_outcome, fresh_report = _run_fpga(project, "--baseline", revision, "--no-cache")
     assert fresh_outcome.exit_code == EXIT_SUCCESS, fresh_outcome.report_text
     assert fresh_report is not None
@@ -2436,7 +2440,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         identity=fresh_report["baseline_target_identity"],
         payload=baseline_payload_from_report(fresh_report, flow="fpga"),
         run_id=run_id,
-        verdict=Verdict.MET if verdict == "met" else Verdict.UNMET,
+        verdict=Verdict.UNMET if verdict == "unmet" else Verdict.MET,
     )
     shutil.rmtree(work_root_for(project, "fpga", "default"), ignore_errors=True)
 

@@ -120,7 +120,7 @@ class CheckoutStub(BooleyFlow):
             return EndpointOutcome(detail={{"records": {{"top": top, "gone": gone}}}})
         if target == "presim":
             # Pre-Sim Commands of core Target ``probe``, then the run evidence's Git lookup.
-            from booley.flows.baseline_worktree import git_full_sha
+            from booley.flows.run_evidence import git_full_sha
             from booley.flows.sim.execution.pre_sim import run_pre_sim_commands
             from booley.targets.catalog import TargetCatalog
 

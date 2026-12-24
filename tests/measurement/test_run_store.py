@@ -488,9 +488,7 @@ def test_non_text_timestamp_is_refused(tmp_path: Path) -> None:
         store.measured(keyed.key)
 
 
-def test_implementation_baseline_persists_round_trips_and_loads_older_runs_as_absent(
-    tmp_path: Path,
-) -> None:
+def test_implementation_baseline_persists_and_round_trips(tmp_path: Path) -> None:
     from tests.flows.test_implementation_report import _sample_fpga_metrics, _sample_synth_metrics
 
     _, store, keyed = store_world(tmp_path)
@@ -528,38 +526,23 @@ def test_implementation_baseline_persists_round_trips_and_loads_older_runs_as_ab
         (),
     )
 
-    stored = store.write(run, [])
+    store.write(run, [])
     reloaded = store.history(keyed.key)[-1]
-    assert reloaded.implementation_baseline("acme:ip:x:1#asic", "synth") == synth_payload
-    assert reloaded.implementation_baseline("acme:ip:x:1#board", "fpga") == fpga_payload
-    assert reloaded.implementation_baseline("acme:ip:x:1#tb", "sim") is None
-    assert reloaded.implementation_baseline("missing", "synth") is None
-    assert "implementation_baseline" not in reloaded.document["tables"][2]
+    asic, board, tb = reloaded.document["tables"]
+    assert (asic["implementation_baseline"], board["implementation_baseline"]) == (
+        synth_payload,
+        fpga_payload,
+    )
+    assert "implementation_baseline" not in tb
     assert (
         synth_impl_report.synth_metrics_from_baseline_payload(
-            reloaded.implementation_baseline("acme:ip:x:1#asic", "synth")
+            asic["implementation_baseline"]
         ).qor_detail()
         == synth_metrics.qor_detail()
     )
     assert (
         fpga_impl_report.fpga_metrics_from_baseline_payload(
-            reloaded.implementation_baseline("acme:ip:x:1#board", "fpga")
+            board["implementation_baseline"]
         ).per_clock
         == fpga_metrics.per_clock
     )
-
-    # Older documents lacking the key (or with explicit null) load cleanly as absent.
-    doc = json.loads(stored.path.read_text(encoding="utf-8"))
-    doc["tables"][0].pop("implementation_baseline")
-    doc["tables"][1]["implementation_baseline"] = None
-    stored.path.write_bytes(json.dumps(doc).encode())
-    older = store.history(keyed.key)[-1]
-    assert older.implementation_baseline("acme:ip:x:1#asic", "synth") is None
-    assert older.implementation_baseline("acme:ip:x:1#board", "fpga") is None
-
-    # A corrupt non-null stored payload fails closed.
-    doc["tables"][0]["implementation_baseline"] = {"schema_version": 1, "flow": "synth"}
-    stored.path.write_bytes(json.dumps(doc).encode())
-    corrupt = store.history(keyed.key)[-1]
-    with pytest.raises(MeasurementStoreError):
-        corrupt.implementation_baseline("acme:ip:x:1#asic", "synth")

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
 import tracemalloc
@@ -17,6 +18,7 @@ from booley.runtime.commit_export import (
     CommitExportError,
     SubmoduleDrift,
     export_commit,
+    export_scratch,
 )
 from booley.runtime.pinned_history import raw_git
 from booley.targets.catalog import TargetCatalog
@@ -178,6 +180,23 @@ def test_export_applies_only_committed_attributes(
         if path.is_file()
     }
     assert exported == expected
+
+
+@pytest.mark.parametrize("body_fails", [False, True], ids=["returns", "raises"])
+def test_export_scratch_goes_on_exit_and_a_failed_cleanup_only_warns(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture, body_fails: bool
+) -> None:
+    with contextlib.suppress(KeyboardInterrupt), export_scratch("booley-t-") as scratch:
+        write(scratch / "checkout/rtl/a.v", "x")
+        if body_fails:
+            raise KeyboardInterrupt
+    assert not scratch.exists() and caplog.text == ""
+
+    with export_scratch("booley-t-") as scratch:
+        scratch.rmdir()
+        write(scratch, "not a directory")
+    scratch.unlink()
+    assert "commit export cleanup failed" in caplog.text
 
 
 @pytest.mark.parametrize("place", ["working-tree", "booley-directory", "exists"])

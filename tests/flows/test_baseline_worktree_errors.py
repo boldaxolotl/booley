@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 from pathlib import Path
 from types import SimpleNamespace
 from typing import cast
@@ -20,19 +19,7 @@ def test_main_booley_dir_returns_none_on_resolution_error(tmp_path: Path) -> Non
         "[tool.booley]\nsource_checkout = true\n", encoding="utf-8"
     )
 
-    assert bw._main_booley_dir(tmp_path) is None
-
-
-def test_cleanup_baseline_export_logs_warning_on_oserror(
-    tmp_path: Path, caplog: pytest.LogCaptureFixture
-) -> None:
-    not_a_dir = tmp_path / "scratch-file"
-    not_a_dir.write_text("not a directory\n", encoding="utf-8")
-
-    with caplog.at_level(logging.WARNING, logger=bw.logger.name):
-        bw._cleanup_baseline_export(not_a_dir)
-
-    assert "baseline export cleanup failed" in caplog.text
+    assert bw.main_booley_dir(tmp_path) is None
 
 
 def test_run_post_setup_wraps_flow_config_error(tmp_path: Path) -> None:
@@ -100,22 +87,19 @@ def test_is_transient_booley_target_handles_root_and_unclassified_paths() -> Non
     assert bw._is_transient_booley_target(Path("custom-unclassified")) is False
 
 
-def test_repoint_external_falls_back_to_absolute_path_on_relpath_value_error(
+def test_live_link_text_falls_back_to_absolute_path_on_relpath_value_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     target = tmp_path / "target.v"
     target.write_text("module t; endmodule\n", encoding="utf-8")
     link = tmp_path / "link.v"
-    link.symlink_to("old.v")
 
     def _cross_drive(_path: object, _start: object = None) -> str:
         raise ValueError("path is on mount 'D:', start on mount 'C:'")
 
     monkeypatch.setattr(bw.os.path, "relpath", _cross_drive)
 
-    bw._repoint(link, target, external=True)
-
-    assert link.readlink() == target.resolve()
+    assert bw._live_link_text(link, target) == str(target.resolve())
 
 
 def test_admission_root_returns_none_without_booley_dir_or_work_dir(

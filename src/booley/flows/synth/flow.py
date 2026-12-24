@@ -152,7 +152,7 @@ from booley.targets.flow_names import config_section
 
 from .. import artifacts
 from ..base import ChildIo, SubprocessResult
-from ..baseline_worktree import BaselineWorktreeError, baseline_worktree, git_full_sha
+from ..baseline_worktree import BaselineWorktreeError, baseline_worktree
 from ..implementation_comparison import (
     ImplementationComparisonError,
     TargetPairPlan,
@@ -167,7 +167,7 @@ from ..implementation_report import (
     ImplementationReport,
 )
 from ..invocation import resolve_timeout_ms
-from ..run_evidence import build_flow_run_evidence
+from ..run_evidence import build_flow_run_evidence, git_full_sha
 from ..target_parameters import vlogdefine_args as _vlogdefine_args
 from .implementation_report import (
     build_synth_implementation_report,

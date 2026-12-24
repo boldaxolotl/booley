@@ -29,12 +29,8 @@ from typing import Any
 from booley.core import booley_dir_parts
 from booley.core.atomic_files import WriteOnceConflictError, atomic_write_once
 from booley.core.booley_dir import common_path
-from booley.core.boundary import require_dict
-from booley.core.timefmt import parse_timestamp
-from booley.evidence.measurement_runs import MeasurementStoreError
-from booley.flows.implementation_report import validate_implementation_baseline
+from booley.evidence.measurement_runs import MeasurementStoreError, load_measurement_run
 from booley.measurement.run_document import (
-    SCHEMA,
     MeasurementRun,
     RunStatus,
     is_measured,
@@ -71,43 +67,23 @@ class StoredRun:
         """Where ``booley measure`` publishes this run's Markdown Measurement Report."""
         return self.path.with_suffix(".md")
 
-    def implementation_baseline(self, identity: str, flow: str) -> dict[str, Any] | None:
-        """Return the validated implementation baseline payload for *(identity, flow)*, or None."""
-        for table in self.document.get("tables", ()):
-            if not isinstance(table, dict):
-                continue
-            if (table.get("identity"), table.get("flow")) != (identity, flow):
-                continue
-            raw = table.get("implementation_baseline")
-            if raw is None:
-                return None
-            try:
-                return validate_implementation_baseline(raw, expected_flow=flow)
-            except ValueError as error:
-                raise MeasurementStoreError(
-                    f"invalid implementation_baseline in {self.path} for {identity} {flow}: {error}"
-                ) from error
-        return None
-
 
 def _load(path: Path) -> StoredRun:
+    stored = load_measurement_run(path)
     try:
-        document = require_dict(json.loads(path.read_text(encoding="utf-8")))
-        if document["schema"] != SCHEMA:
-            raise ValueError(f"unknown schema {document['schema']!r}")
-        key = document["key"]
-        return StoredRun(
-            run_id=str(document["run_id"]),
-            path=path,
-            key=MeasurementKey(str(key["project_tree"]), key["booley_tree"]),
-            status=RunStatus(document["status"]),
-            started_at=parse_timestamp(document["started_at"]),
-            finished_at=parse_timestamp(document["finished_at"]),
-            measured=is_measured(document),
-            document=document,
-        )
-    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+        status, measured = RunStatus(stored.status), is_measured(stored.document)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
         raise MeasurementStoreError(f"unreadable Measurement Run {path}: {error}") from error
+    return StoredRun(
+        run_id=stored.run_id,
+        path=path,
+        key=stored.key,
+        status=status,
+        started_at=stored.started_at,
+        finished_at=stored.finished_at,
+        measured=measured,
+        document=stored.document,
+    )
 
 
 def _clock_names_of(document: dict[str, Any], identity: str, flow: str) -> tuple[str, ...]:

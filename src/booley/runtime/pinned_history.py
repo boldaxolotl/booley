@@ -85,6 +85,14 @@ def validate_pin(repository: Path, pin: str) -> None:
         raise FileCommitError("publication pin must name an existing commit")
 
 
+def resolve_commit(repository: Path, revision: str) -> str:
+    """The full id of the commit *revision* names; an option-like or unknown one raises."""
+    if revision.startswith("-"):
+        raise FileCommitError(f"{revision!r} is not a revision")
+    raw = raw_git(repository, "rev-parse", "--verify", f"{revision}^{{commit}}")
+    return raw.decode("utf-8", "replace").strip()
+
+
 def tree_rows(repository: Path, commit: str) -> dict[bytes, bytes]:
     """Literal recursive tree rows, preserving every path byte."""
     result: dict[bytes, bytes] = {}
