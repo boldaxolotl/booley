@@ -531,10 +531,12 @@ function denseTipAt(drawing, x, y) {
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
-function renderWaveform(ctx, drawing, p) {
+function renderWaveform(ctx, drawing, p, picked = new Set()) {
   const { width, height, axisHeight, rowHeight, axis, rows } = drawing;
   const mh = drawing.markerHeight || 0, hh = drawing.headerHeight || axisHeight;
   ctx.fillStyle = p.bg; ctx.fillRect(0, 0, width, height);
+  ctx.fillStyle = p.selectedBg;
+  rows.forEach((row, i) => { if (picked.has(i)) ctx.fillRect(0, row.y, width, row.height); });
   if (drawing.bracket?.visible) {
     const b = drawing.bracket;
     ctx.fillStyle = p.bracketFill; ctx.fillRect(b.x0, hh, Math.max(1, b.x1 - b.x0), height - hh);
@@ -582,7 +584,7 @@ function readPalette() {
   const s = getComputedStyle(document.documentElement), g = (n) => s.getPropertyValue(n).trim();
   const c = (n) => ({ stroke: g(`--wave-color-${n}`), fill: g(`--wave-color-${n}-fill`) });
   return {
-    bg: g('--wave-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
+    bg: g('--wave-bg'), selectedBg: g('--wave-selected-bg'), grid: g('--wave-grid'), axis: g('--wave-axis'), text: g('--wave-text'),
     known: g('--wave-known'), knownFill: g('--wave-known-fill'), x: g('--wave-x'),
     xFill: g('--wave-x-fill'), xText: g('--wave-x-text'), z: g('--wave-z'),
     zFill: g('--wave-z-fill'),
@@ -642,10 +644,10 @@ const SHORTCUTS = [
   { gesture: 'Shift-click the waveform', does: 'Place a marker' },
   { gesture: 'Drag a marker flag', does: 'Move the marker' },
   { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
-  { gesture: 'Click a row name', does: 'Select the row' },
-  { gesture: 'Shift-click a row name', does: 'Select a range of rows' },
-  { gesture: 'Ctrl-click or Cmd-click a row name', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name', does: 'Open the row menu: radix, color, move, Remove' },
+  { gesture: 'Click a row name or value', does: 'Select the row' },
+  { gesture: 'Shift-click a row name or value', does: 'Select a range of rows' },
+  { gesture: 'Ctrl-click or Cmd-click a row name or value', does: 'Add or drop a row' },
+  { gesture: 'Right-click a row name or value', does: 'Open the row menu: radix, color, move, Remove' },
   { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
   { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
   { keys: ['Escape'], does: 'Cancel a zoom drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
@@ -845,11 +847,12 @@ function boot() {
   const pickedRows = () => (rowsEditable() && rowPick.seq === committed.seq ? rowPick.rows : new Set());
   const markRows = () => {
     const picked = pickedRows();
-    for (const el of namesEl.children) {
+    for (const el of [...namesEl.children, ...valuesEl.children]) {
       if (el.dataset.row === undefined) continue;
       el.dataset.selected = String(picked.has(Number(el.dataset.row)));
       el.setAttribute('aria-selected', el.dataset.selected);
     }
+    if (shown) renderWaveform(canvasEl.getContext('2d'), shown, readPalette(), picked);
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
@@ -994,6 +997,7 @@ function boot() {
       const row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
       const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
       const el = Object.assign(document.createElement('div'), { className: 'wave-value', textContent: text, title: text });
+      el.dataset.row = String(idx);
       if (row) el.dataset.state = valueState(row.bits);
       else if (drawn?.cursorState) el.dataset.state = drawn.cursorState;
       return el;
@@ -1064,9 +1068,8 @@ function boot() {
     canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
     canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    renderWaveform(ctx, drawing, readPalette());
-    markRows();
     shown = drawing;
+    markRows();
     hideTip();
     if (drag?.interval) showZoom();
     if (cursorTick === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
@@ -1154,7 +1157,7 @@ function boot() {
       })
       .catch((err) => {
         if (fatal || seq !== pointSeq || (err && err.name === 'AbortError') || (target.seq !== selSeq && (!committed || target.seq !== committed.seq))) return;
-        cursorPending = false; cursorData = null; populateValues(); showTransientError(err);
+        cursorPending = false; cursorData = null; populateValues(); markRows(); showTransientError(err);
       })
       .finally(() => { if (pointController === ctrl) pointController = null; });
   }
@@ -1455,12 +1458,15 @@ function boot() {
   });
   window.addEventListener('pointerup', (e) => finishColumnDrag(e.pointerId));
   window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
+  const rowCell = (e) => e.target.closest('.wave-label, .wave-value');
+  // Shift-click extends the row selection; the browser would extend its text selection over the values.
+  document.addEventListener('mousedown', (e) => { if (e.shiftKey && rowCell(e)) e.preventDefault(); });
   document.addEventListener('click', (e) => {
     if (!e.target.closest('#wave-help, #wave-help-popover')) help.close();
-    const label = e.target.closest('.wave-label');
+    const cell = rowCell(e);
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (!e.target.closest('.wave-marker-menu')) markerMenuEl.hidden = true;
-    if (label) { if (rowsEditable()) pickRow(Number(label.dataset.row), e); }
+    if (cell) { if (rowsEditable()) pickRow(Number(cell.dataset.row), e); }
     // A canvas click places the cursor, so it keeps the selection.
     else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-find, .wave-splitter, button, input, a, canvas')) clearRows();
   });
@@ -1480,10 +1486,10 @@ function boot() {
     const { x, y } = canvasPoint(e), hits = e.target === canvasEl && shown ? flagsAt(shown, x, y) : [];
     markerMenuEl.hidden = true;
     if (hits.length) { e.preventDefault(); openMarkerMenu(hits, e); return; }
-    const label = e.target.closest('.wave-label');
-    if (!label || !rowsEditable()) { menuEl.hidden = true; return; }
+    const cell = rowCell(e);
+    if (!cell || !rowsEditable()) { menuEl.hidden = true; return; }
     e.preventDefault();
-    const idx = Number(label.dataset.row);
+    const idx = Number(cell.dataset.row);
     if (!pickedRows().has(idx)) pickRow(idx, {});
     for (const { btn, field, value } of choiceBtns) btn.setAttribute('aria-checked', String(sharedValue(field) === value));
     menuEl.hidden = false;
