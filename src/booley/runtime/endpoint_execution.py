@@ -51,7 +51,9 @@ class EndpointOutcome:
     2 (``EXIT_ERROR``) when it could not reach a verdict; only 1 counts against
     the design. ``detail`` is structured evidence written into ``report.json``,
     and ``report_text`` is the human-readable output, usually a log tail. The
-    ``Specialist`` base fills the token and cost fields.
+    ``Specialist`` base fills the token and cost fields. ``report_blocks`` is the JSON
+    form of the headline, highlights and sections that the report page, result card and
+    Job notice show; when set, ``report.json`` stores it under ``report_blocks``.
     """
 
     exit_code: int = EXIT_SUCCESS
@@ -73,6 +75,7 @@ class EndpointOutcome:
     # The endpoint refused the Job before any of its work: a
     # memory-admission warning says the Job ran, so a refused Job carries none.
     refused: bool = False
+    report_blocks: dict[str, Any] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,6 +17,7 @@ import urllib.request
 from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
+from typing import Any
 from urllib.parse import parse_qs, quote, urlparse
 
 import pytest
@@ -52,6 +53,26 @@ class World:
     booley: Path
     proc: Path
     cgroup: Path
+
+
+def _lint_blocks(target: str) -> dict[str, Any]:
+    """The ``report_blocks`` of a lint run with three warnings."""
+    return {
+        "headline": "Lint: 3 warnings · verilator",
+        "highlights": [{"label": "Warnings", "value": "3", "tone": "warn"}],
+        "sections": [
+            {
+                "title": "Lint Targets",
+                "blocks": [
+                    {
+                        "headers": ["Target", "Linter", "Warnings", "Errors", "Status"],
+                        "rows": [[target, "verilator", "3", "0", "warnings"]],
+                        "tones": ["warn"],
+                    }
+                ],
+            }
+        ],
+    }
 
 
 def _web():
@@ -1653,7 +1674,10 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         target="t_warn",
         ended="2026-10-08T10:00:14Z",
         exit_code=0,
-        report={"detail": {"total_warnings": 3, "eda_tools": {"t_warn": "verilator"}}},
+        report={
+            "detail": {"total_warnings": 3, "eda_tools": {"t_warn": "verilator"}},
+            "report_blocks": _lint_blocks("t_warn"),
+        },
     )
     with _client(world, monkeypatch) as client:
         first = _reply(client, world.wt)
@@ -1911,7 +1935,10 @@ def test_results_filters_search_and_clear(world, monkeypatch, tmp_path):
             }
         }
     }
-    lint_report = {"detail": {"total_warnings": 3, "eda_tools": {"lint_rtl": "verilator"}}}
+    lint_report = {
+        "detail": {"total_warnings": 3, "eda_tools": {"lint_rtl": "verilator"}},
+        "report_blocks": _lint_blocks("lint_rtl"),
+    }
     _job(world, "r-sim", world.wt, endpoint="sim", target="uart_tb", report=sim_report)
     _job(
         world,

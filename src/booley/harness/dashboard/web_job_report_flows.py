@@ -376,109 +376,6 @@ def _render_sim(detail: Mapping[str, Any]) -> str | None:
     return _render_legacy_sim(detail) if _nint(detail.get("targets")) is not None else None
 
 
-def _lint_counts(
-    t: str, n_t: int, detail: Mapping[str, Any], findings: Sequence[Mapping[str, Any]]
-) -> tuple[int | None, int | None]:
-    if by_t := as_dict((as_dict(detail.get("findings_by_target")) or {}).get(t)):
-        return _nint(by_t.get("warnings")), _nint(by_t.get("errors"))
-    tm = as_dict((as_dict(detail.get("metrics")) or {}).get(t)) or {}
-    pl = as_dict(tm.get("plain")) or {}
-    tw = _nint(detail.get("total_warnings"))
-    if n_t == 1 and (tw is not None or isinstance(detail.get("findings"), list)):
-        err_rows = sum(1 for f in findings if _s(f, "severity") == "error")
-        ft = _nint(detail.get("findings_total"))
-        rem = max(0, ft - tw) if ft is not None and tw is not None else 0
-        unavail = 1 if tm.get("unavailable") is not None else 0
-        m_err = _nint(pl.get("errors")) or 0
-        return (tw if tw is not None else _nint(pl.get("warnings"))), max(
-            err_rows, rem, unavail, m_err
-        )
-    return _nint(pl.get("warnings")), _nint(pl.get("errors"))
-
-
-def _render_lint_findings(detail: Mapping[str, Any], findings: Sequence[Mapping[str, Any]]) -> str:
-    if not findings:
-        return _card("Lint Findings", '<p class="muted">No lint findings.</p>')
-    shown = sorted(findings, key=lambda f: 0 if _s(f, "severity") == "error" else 1)[:_MAX_ROWS]
-    rows: list[tuple[str, Sequence[str]]] = []
-    for r in shown:
-        sev = _s(r, "severity") or "info"
-        tone = "destructive" if sev == "error" else ("warning" if sev == "warning" else "neutral")
-        c_rule, c_loc, c_tgt = (
-            _mono(_s(r, "rule") or "—"),
-            _loc(r.get("file"), r.get("line")),
-            _mono(_s(r, "target") or "—"),
-        )
-        rows.append(
-            (
-                "row-fail" if sev == "error" else "",
-                (_pill(sev, tone), c_rule, c_loc, c_tgt, _detail_cell(r.get("message"))),
-            )
-        )
-    total = max(_nint(detail.get("findings_total")) or 0, len(findings))
-    note = _trunc(len(shown), total, detail.get("findings_truncated") is True, "findings")
-    return _card(
-        "Lint Findings", _table(("Severity", "Rule", "Location", "Target", "Message"), rows) + note
-    )
-
-
-def _render_lint_targets(
-    names: Sequence[str],
-    tools: Mapping[str, Any],
-    detail: Mapping[str, Any],
-    findings: Sequence[Mapping[str, Any]],
-) -> str:
-    rows: list[tuple[str, Sequence[str]]] = []
-    for n in names[:_MAX_ROWS]:
-        w, e = _lint_counts(n, len(names), detail, findings)
-        cls = "row-fail" if (e or 0) > 0 else ("row-warn" if (w or 0) > 0 else "")
-        c_tool = _esc(as_str(tools.get(n), "") or "—")
-        cw, ce = str(w) if w is not None else _DASH, str(e) if e is not None else _DASH
-        rows.append((cls, (_mono(n), c_tool, cw, ce)))
-    return _card(
-        "Lint Targets",
-        _table(("Target", "Linter", "Warnings", "Errors"), rows)
-        + _trunc(len(rows), len(names), False, "targets"),
-    )
-
-
-def _render_lint(detail: Mapping[str, Any]) -> str | None:
-    if "plan" in detail:
-        return None
-    tw = _nint(detail.get("total_warnings"))
-    tools = as_dict(detail.get("eda_tools")) or {}
-    by_t = as_dict(detail.get("findings_by_target")) or {}
-    has_f, findings, t_list = (
-        isinstance(detail.get("findings"), list),
-        _dicts(detail.get("findings")),
-        _strs(detail.get("targets")),
-    )
-    if tw is None and not (tools or by_t or has_f or t_list):
-        return None
-    names = list(
-        dict.fromkeys(
-            [
-                *[k.strip() for k in (*by_t, *tools) if isinstance(k, str) and k.strip()],
-                *t_list,
-                *[t for f in findings if (t := _s(f, "target"))],
-            ]
-        )
-    )
-    sections: list[str] = []
-    if names:
-        sections.append(_render_lint_targets(names, tools, detail, findings))
-    elif tw is not None:
-        sections.append(
-            _card(
-                "Lint Targets",
-                f'<dl class="overview-grid"><div><dt>Total warnings</dt><dd>{tw}</dd></div></dl>',
-            )
-        )
-    if has_f:
-        sections.append(_render_lint_findings(detail, findings))
-    return "".join(sections)
-
-
 def _impl_area(ep: str, m: Mapping[str, Any], conds: Mapping[str, Any]) -> str:
     specs = (
         (
@@ -704,8 +601,6 @@ def render_flow_sections(endpoint: str, detail: Mapping[str, Any]) -> str | None
     """Render structured HTML cards for a built-in Booley Flow, or ``None`` for generic fallback."""
     if endpoint == "sim":
         return _render_sim(detail)
-    if endpoint == "lint":
-        return _render_lint(detail)
     if endpoint in {"synth", "fpga"}:
         return _render_implementation(endpoint, detail)
     if endpoint == "mutation":

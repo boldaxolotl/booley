@@ -103,11 +103,6 @@ HEADLINES = [
         },
         "Coverage: 0/1 Targets met",
     ),
-    (
-        "lint",
-        {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "verilator"}},
-        "Lint: 3 warnings",
-    ),
     ("synth", {"implementation": implementation()}, "Synthesis: 1 Target"),
     (
         "fpga",
@@ -241,9 +236,7 @@ def test_headlines_aggregate_over_every_target():
     assert "2/3 Targets passed" in result.flow_result.value
 
 
-@pytest.mark.parametrize(
-    "endpoint", ["sim", "synth", "lint", "reviewer", "mutation", "coverage_analyst"]
-)
+@pytest.mark.parametrize("endpoint", ["sim", "synth", "reviewer", "mutation", "coverage_analyst"])
 @pytest.mark.parametrize(
     "detail",
     [{"eda_tool_error": "launch failed"}, {"total_warnings": {"bad": 1}}, {"issues": None}],
@@ -255,20 +248,135 @@ def test_unrecognized_detail_adds_no_headline(endpoint, detail):
 
 
 def test_lint_preparation_failure_adds_no_headline():
-    detail = {"plan": {}, "metrics": {"t0": {"unavailable": "lint setup failed: boom"}}}
+    long_reason = "lint setup failed: " + "x" * 150
+    detail = {
+        "plan": {},
+        "metrics": {"t0": {"unavailable": long_reason}, "t1": {"unavailable": "second boom"}},
+    }
     result = present_report(report_of("lint", detail, 2))
     assert result.flow_result.value == "ERROR"
     assert result.headline == ""
+    assert result.result_rows == (
+        ResultLine("t0", "unavailable", "fail"),
+        ResultLine("t1", "unavailable", "fail"),
+        ResultLine("  t0 · Error", long_reason, "fail"),
+        ResultLine("  t1 · Error", "second boom", "fail"),
+    )
+    assert result.metrics == (
+        ResultLine("t0 · Error", long_reason, "fail"),
+        ResultLine("t1 · Error", "second boom", "fail"),
+    )
+
+
+def lint_blocks(**overrides):
+    """The ``report_blocks`` a lint run stores: one failing and one clean Target."""
+    table = {
+        "headers": ["Target", "Linter", "Warnings", "Errors", "Status"],
+        "rows": [
+            ["bad", "verilator", "0", "1", "errors"],
+            *[[f"t{i}", "verilator", "0", "0", "clean"] for i in range(6)],
+            ["worse", "—", "0", "1", "errors"],
+        ],
+        "tones": ["fail", *["met"] * 6, "fail"],
+    }
+    blocks = {
+        "headline": "Lint: 0 warnings · verilator",
+        "highlights": [
+            {"label": "Warnings", "value": "0", "tone": None},
+            {"label": "bad · Error", "value": "undriven net", "tone": "fail"},
+            {"label": "Clean", "value": "6", "tone": "met"},
+        ],
+        "sections": [
+            {"title": "Lint Targets", "blocks": [table]},
+            {"title": "Notes", "blocks": [{"text": "see the log", "tone": "warn"}, {"code": "x"}]},
+        ],
+    }
+    return {**blocks, **overrides}
+
+
+def test_report_blocks_supply_headline_facts_and_highlights():
+    report = report_of("lint", {"total_warnings": 0}, 1)
+    result = present_report({**report, "report_blocks": lint_blocks()})
+
+    assert result.headline == "Lint: 0 warnings · verilator"
+    assert result.flow_result.value == "FAILED · Lint: 0 warnings · verilator"
+    # Five rows and every failing one; a "—" cell is left out; a code block is page-only.
+    assert result.result_rows == (
+        ResultLine("bad", "Linter: verilator · Warnings: 0 · Errors: 1 · Status: errors", "fail"),
+        *[
+            ResultLine(
+                f"t{i}", "Linter: verilator · Warnings: 0 · Errors: 0 · Status: clean", "pass"
+            )
+            for i in range(4)
+        ],
+        ResultLine("worse", "Warnings: 0 · Errors: 1 · Status: errors", "fail"),
+        ResultLine("Lint Targets", "2 more rows in report", ""),
+        ResultLine("Notes", "see the log", "warn"),
+    )
+    # A met highlight is muted on a failed run.
+    assert result.metrics == (
+        ResultLine("Warnings", "0", ""),
+        ResultLine("bad · Error", "undriven net", "fail"),
+        ResultLine("Clean", "6", ""),
+    )
+    assert [title for title, _ in result.sections] == ["Lint Targets", "Notes"]
+
+    passed = present_report(
+        {**report_of("lint", {"total_warnings": 0}, 0), "report_blocks": lint_blocks()}
+    )
+    assert passed.metrics[-1] == ResultLine("Clean", "6", "pass")
+    assert passed.flow_word.value == "PASSED"
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        pytest.param(None, id="absent"),
+        pytest.param("Lint: 0 warnings", id="wrong-type"),
+        pytest.param(
+            lint_blocks(
+                sections=[
+                    {
+                        "title": "T",
+                        "blocks": [{"headers": ["a", "b"], "rows": [["1"]], "tones": [None]}],
+                    }
+                ]
+            ),
+            id="short-row",
+        ),
+        pytest.param(
+            lint_blocks(
+                sections=[{"title": "T", "blocks": [{"headers": [], "rows": [], "tones": []}]}]
+            ),
+            id="zero-columns",
+        ),
+        pytest.param(
+            lint_blocks(highlights=[{"label": "W", "value": "0", "tone": "loud"}]),
+            id="unknown-tone",
+        ),
+        pytest.param(lint_blocks(sections=[]), id="no-sections"),
+        pytest.param(lint_blocks(headline=""), id="no-headline"),
+    ],
+)
+def test_report_without_valid_blocks_shows_report_text(stored):
+    report = {
+        **report_of("lint", {"total_warnings": 2}, 0),
+        "report_text": "RESULT: FAIL - 2 warnings",
+    }
+    if stored is not None:
+        report["report_blocks"] = stored
+
+    result = present_report(report)
+
+    assert result.headline == ""
+    assert result.sections == ()
+    assert result.flow_word.value == "PASSED with warnings"
+    assert result.result_rows == (ResultLine("Report", "RESULT: FAIL - 2 warnings", ""),)
 
 
 @pytest.mark.parametrize(
     "endpoint,detail,headline",
     [
-        ("lint", {"eda_tools": {"t": "verible"}}, "Lint: warning count unavailable · verible"),
-        ("lint", {"eda_tools": {"t": "v\nb\tc"}}, "Lint: warning count unavailable · v b c"),
-        ("lint", {"eda_tools": {"t": "\x1b[31mv"}}, "Lint: warning count unavailable"),
-        ("lint", {"total_warnings": "many"}, "Lint: warning count unavailable"),
-        ("lint", {"targets": ["t"]}, "Lint: warning count unavailable"),
         ("reviewer", {"MAJOR": 1}, "Review: unavailable pending"),
         ("reviewer", {"gate_passed": False}, "Review: unavailable pending"),
         ("mutation", {"total_valid": 4}, "Mutation: unavailable/4 detected"),
@@ -850,80 +958,6 @@ def _assert_flow_row_caps():
         "Failure reason",
     ]
 
-    lint_cap = present_report(
-        {
-            "flow": "lint",
-            "exit_code": 1,
-            "detail": {
-                "eda_tools": {f"ok{i}": "verilator" for i in range(2)}
-                | {f"b{i}": "verible" for i in range(14)},
-                "metrics": {f"b{i}": {"unavailable": f"e{i}"} for i in range(14)},
-                "total_warnings": 0,
-            },
-            "failure_reason": "lint failed",
-        }
-    )
-    assert sum(r.semantic == "fail" for r in lint_cap.result_rows) == 29
-    assert lint_cap.result_rows[-1] == ResultLine("More", "3 facts in report", "")
-
-
-def test_lint_result_rows_errors_and_overflow():
-    detail = {
-        "eda_tools": {f"t{i}": "verilator" if i % 2 == 0 else "verible" for i in range(7)},
-        "metrics": {
-            "t1": {"unavailable": "tool missing"},
-            "t2": {"counted_items": {"errors": ["syntax error"]}},
-            "t4": {"unavailable": "\x1b[31mbad", "plain": {"errors": 1}},
-        },
-        "findings": [
-            {"severity": "warning", "target": "t3", "message": "unused wire"},
-            {"severity": "error", "target": "t3", "message": "undriven net"},
-        ],
-        "findings_by_target": {"t6": {"errors": 2}},
-        "total_warnings": 3,
-    }
-    res = present_report(report_of("lint", detail, 1))
-    assert res.result_rows == (
-        ResultLine("t0", "verilator", ""),
-        ResultLine("t1", "verible", "fail"),
-        ResultLine("t2", "verilator", "fail"),
-        ResultLine("t3", "verible", "fail"),
-        ResultLine("t4", "verilator", "fail"),
-        ResultLine("t6", "verilator", "fail"),
-        ResultLine("Targets", "1 more Targets in report", ""),
-        ResultLine("  t1 · Error", "tool missing", "fail"),
-        ResultLine("  t2 · Error", "syntax error", "fail"),
-        ResultLine("  t3 · Error", "undriven net", "fail"),
-        ResultLine("  t4 · Error", "error message not in report", "fail"),
-        ResultLine("  t6 · Error", "error message not in report", "fail"),
-        ResultLine("Warnings", "3", ""),
-    )
-
-    prep = present_report(
-        report_of("lint", {"plan": {}, "metrics": {"prep_t": {"unavailable": "setup failed"}}}, 2)
-    )
-    assert prep.headline == ""
-    assert prep.result_rows == (
-        ResultLine("prep_t", "unavailable", "fail"),
-        ResultLine("  Error", "setup failed", "fail"),
-    )
-
-    long_t = "t" * 190
-    long_d = {"eda_tools": {long_t: "verilator"}, "metrics": {long_t: {"unavailable": "long err"}}}
-    assert present_report(report_of("lint", long_d, 1)).result_rows == (
-        ResultLine("t" * 180 + "…", "verilator", "fail"),
-        ResultLine("  Error", "long err", "fail"),
-    )
-
-    fb = present_report(
-        report_of("lint", {"targets": [f"ft{i}" for i in range(7)], "total_warnings": 1}, 0)
-    )
-    assert len(fb.result_rows) < 24 and fb.result_rows == (
-        ResultLine("Warnings", "1", ""),
-        *[ResultLine("Target", f"ft{i}", "") for i in range(5)],
-        ResultLine("Targets", "2 more Targets in report", ""),
-    )
-
 
 def test_implementation_result_rows_and_overflow():
     metrics = {
@@ -1199,18 +1233,6 @@ def test_report_presentation_metrics_highlights():
     assert present_report(
         report_of("sim", {"mode": "elab-only", "targets": [{"target": "top", "passed": True}]}, 0)
     ).metrics == (ResultLine("Elaborated", "1/1 Targets", "pass"),)
-    assert present_report(
-        report_of("lint", {"targets": ["top"], "total_warnings": 3, "eda_tools": {"top": "v"}}, 0)
-    ).metrics == (ResultLine("Warnings", "3", "warn"),)
-    lint_err = {
-        "total_warnings": 1,
-        "eda_tools": {"top": "verilator"},
-        "metrics": {"top": {"unavailable": "tool crashed"}},
-    }
-    assert present_report(report_of("lint", lint_err, 2)).metrics == (
-        ResultLine("Warnings", "1", "warn"),
-        ResultLine("Error", "tool crashed", "fail"),
-    )
     synth_detail = {
         "implementation": {
             "grade": "error",
