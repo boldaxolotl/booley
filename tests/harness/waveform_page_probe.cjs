@@ -520,7 +520,7 @@ const rowName = (index) => byId('wave-names').children.filter((c) => c.className
       }
       if (d.afterMoveX !== undefined) emitWin('pointermove', { pointerId: 1, clientX: d.afterMoveX });
     } else if (s.pointer !== undefined) {
-      const { type, x, y, shiftKey } = s.pointer, evt = { button: 0, pointerId: 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
+      const { type, x, y, shiftKey, id } = s.pointer, evt = { button: 0, pointerId: id ?? 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
       if (type !== 'up') canvas._emit(`pointer${type}`, evt); // a move reaches the canvas, then the window
       if (type !== 'down') emitWin(`pointer${type}`, evt);
     } else if (s.splitter !== undefined) {

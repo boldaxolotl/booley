@@ -2579,6 +2579,30 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
     assert _window_ticks(out) == ["0:100", "0:200", "100:150", "125:175", "138:163"]
 
 
+def test_a_second_contact_cannot_replace_a_cursor_drag(world, tmp_path):
+    def pointer(kind: str, x: int, pointer_id: int) -> dict[str, Any]:
+        return {"pointer": {"type": kind, "x": x, "y": 60, "id": pointer_id}}
+
+    steps: list[Any] = [
+        pointer("down", 202, 1),  # 1
+        pointer("move", 240, 1),  # 2
+        pointer("down", 100, 2),  # 3: a second touch lands elsewhere
+        pointer("up", 100, 2),  # 4
+        pointer("up", 240, 1),  # 5
+        {"advance": 300},  # 6
+    ]
+    link = _ok({"url": "/waveform?x=1", "record": None})
+    answer = _ok(_picker_point([("tb.clk", 1, "0")], tick=60))
+    scenario = _marker_scenario(
+        world, "&cursor=50", steps, **{"/api/waveform/point": [answer], _LINK_PATH: [link]}
+    )
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    cursors = [view["cursorText"].removeprefix("Cursor: ") for view in out["views"]]
+    assert cursors[2:7] == ["60 ns"] * 5
+    assert _link_posts(out)[0][1]["cursor"] == "60"
+
+
 def test_wide_shared_flag_keeps_every_marker_draggable(world, tmp_path):
     markers = "&cursor=0&marker=a:50&marker=" + "w" * 100 + ":50&marker=z:50"
     steps: list[Any] = [

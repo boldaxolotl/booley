@@ -1384,7 +1384,7 @@ function boot() {
   // A click or a Cursor drag is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
   const dropJump = () => { if (jumpController) jumpController.abort(); jumpSeq += 1; jumpLanding = null; };
   canvasEl.addEventListener('pointerdown', (e) => {
-    if (!isReady() || e.button !== 0) return;
+    if (!isReady() || e.button !== 0 || drag) return; // a second contact cannot replace the drag in progress
     markerMenuEl.hidden = true;
     const { x, y } = canvasPoint(e), top = flagsAt(shown, x, y).at(-1), onRuler = y >= shown.markerHeight && y < shown.headerHeight;
     const grab = e.shiftKey ? null : grabAt(shown, x, y), zoom = !grab && (onRuler || e.shiftKey), w = currentWidth();
