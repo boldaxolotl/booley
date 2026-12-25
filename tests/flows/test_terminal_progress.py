@@ -1580,11 +1580,15 @@ WIDE = "w" * 95 + "!"  # indented under a result line, it fills a 100-cell row e
 
 
 @contextmanager
-def _live_region(tmp_path, *, height=24):
+def _live_region(tmp_path, *, height=24, width=100, flow="sim"):
     """A running step's region below a prompt; yields the sink, its screen and ``redraw``."""
-    now, size = [0.0], [100, height]
+    now, size = [0.0], [width, height]
     sink = observer(
-        tmp_path, tty=True, clock=lambda: now[0], dimensions=lambda: os.terminal_size(size)
+        tmp_path,
+        flow=flow,
+        tty=True,
+        clock=lambda: now[0],
+        dimensions=lambda: os.terminal_size(size),
     )
     screen = TerminalScreen(*size).feed(PROMPT + "\n")
 
@@ -1598,7 +1602,9 @@ def _live_region(tmp_path, *, height=24):
         change()
         pump()
         output = sink.stream.getvalue()[start:]
-        states = [screen.feed(piece).lines() for piece in re.findall(r"\x1b\[\d*\w|.|\n", output)]
+        states = [
+            screen.feed(piece).lines() for piece in re.findall(r"\x1b\[[\d;]*\w|.|\n", output)
+        ]
         kept = min(len(before), len(screen.lines()))
         assert all(len(state) >= kept and all(state[:kept]) for state in states), (
             f"blank row: {states}"
@@ -1632,6 +1638,7 @@ def test_tty_redraw_leaves_no_stale_text(tmp_path, height):
             status = "sim · sim_demo · 1 lane   15s   last output just now"
             lane = ["  a/1   building   last output just now", "    lane line"]
             assert screen.lines() == [PROMPT, status, "ab", WIDE, *lane]
+            # Private seam: a new command clears the tail but also changes the status row.
             redraw(sink.tail.clear)  # a shrinking region, with indented rows over "ab"
             status = "sim · sim_demo · 1 lane   20s   last output 5s ago"
             lane[0] = "  a/1   building   last output 5s ago"
@@ -1654,3 +1661,22 @@ def test_tty_redraw_after_a_window_resize(tmp_path, size):
         redraw(lambda: sink._say("note"), resize=(100, 24))
         status = "sim · sim_demo · simulation: reset   15s   last output 10s ago"
         assert screen.lines() == [PROMPT, "note", status, "ab", WIDE]
+
+
+def test_tty_redraw_keeps_a_short_row_under_an_indented_line(tmp_path):
+    with _live_region(tmp_path, width=8, flow="lint") as (sink, screen, redraw):
+        assert screen.lines()[1] == "lint"
+        # Private seam: only a failed step prints an indented line, after its wrapped result.
+        redraw(lambda: sink._say("    ab"))
+        assert screen.lines() == [PROMPT, "    ab", "lint", "ab", WIDE[:7]]
+
+
+def test_tty_redraw_counts_cells_not_bytes_after_narrowing(tmp_path, monkeypatch):
+    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)
+    wide = "\u6f22" * 30  # two cells each: more than one row once narrowed
+    with _live_region(tmp_path) as (sink, screen, redraw):
+        redraw(lambda: sink.observe("stdout", f"{wide}\n".encode()))
+        assert "\x1b[" in sink.stream.getvalue().split("sim_demo")[0]  # colored
+        redraw(resize=(45, 24))
+        status = "sim · sim_demo · simulation: reset   15s"
+        assert screen.lines() == [PROMPT, status, "ab", WIDE[:44], wide[:22]]

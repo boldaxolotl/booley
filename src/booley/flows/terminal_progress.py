@@ -165,7 +165,7 @@ def _wrap(text: str, width: int) -> tuple[int, int]:
     return rows, column
 
 
-def _overwrite(row: str) -> str:
+def _overwrite(row: str, erase: str = "\x1b[K") -> str:
     """Replace the screen row under the cursor so that no prefix of the bytes blanks it.
 
     The text goes first, the leftover of a longer row next, and the indent last:
@@ -174,8 +174,8 @@ def _overwrite(row: str) -> str:
     text = row.lstrip(" ")
     indent = len(row) - len(text)
     if not indent:
-        return f"{text}\x1b[K"
-    return f"\x1b[{indent}C{text}\x1b[K\r{' ' * indent}"
+        return f"{text}{erase}"
+    return f"\x1b[{indent}C{text}{erase}\r{' ' * indent}"
 
 
 def _cut(text: str, cells: int) -> str:
@@ -886,9 +886,12 @@ class TerminalProgress:
         rows = self.rows
         if (width, height) != self._drawn_size:  # rows cut for another window could wrap
             rows = self._live_rows(self.clock(), width, height) if tty else []
+        covered, column = _wrap(line, width)
         # A full row leaves nothing to erase, and erasing there would eat its last character.
-        ending = "\n" if _wrap(line, width)[1] == width else "\x1b[K\n"
-        self._redraw(rows, (width, height), above=line + ending, history=line + "\n")
+        erase = "" if column == width else "\x1b[K"
+        # A wrapped line keeps its indent first: "\r" would return to its last row only.
+        painted = _overwrite(line, erase) if covered == 1 else line + erase
+        self._redraw(rows, (width, height), above=painted + "\n", history=line + "\n")
 
     def _redraw(
         self, rows: list[str], size: tuple[int, int], *, above: str = "", history: str = ""
@@ -896,7 +899,9 @@ class TerminalProgress:
         """Turn the live region into *above* plus *rows* by overwriting it in place.
 
         Nothing is erased before its replacement is on screen, so a terminal may
-        paint after any byte. The cursor rests on the line below the region.
+        paint after any byte; only a wrapped permanent line, or a window under 8
+        columns, can blank a shorter old row until the next character of the write.
+        The cursor rests on the line below the region.
         """
         old, resized = self.rows, size != self._drawn_size
         # A terminal rewraps the rows it already shows when its width changes.
