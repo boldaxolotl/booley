@@ -75,6 +75,8 @@ def test_windows_worker_temp_shares_workspace_drive(monkeypatch, pytestconfig) -
 _EXPECTED_NATIVE_BWAVE_NODES = {
     "tests/bwave/test_cli.py::test_marker_names_resolve_in_time_range",
     "tests/bwave/test_cli.py::test_gui_guidance_describes_preview_panel",
+    "tests/bwave/test_cli.py::test_waveform_recipe_finds_and_opens_the_bus[skill]",
+    "tests/bwave/test_cli.py::test_waveform_recipe_finds_and_opens_the_bus[tool]",
     "tests/bwave/test_contract.py::test_native_list_metadata_crosses_single_root_python_decoder",
     "tests/bwave/test_contract.py::test_native_list_crosses_trace_info_python_decoder",
     "tests/bwave/test_contract.py::test_native_window_answers_the_dashboard_window_command",
