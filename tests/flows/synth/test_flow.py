@@ -3183,6 +3183,25 @@ def _report_log(synth_cli: SynthCli, report: dict[str, Any]) -> str:
             {"exit_code": EXIT_FAILURE, "timing": False, "ppa": False},
             id="all-na-clock",
         ),
+        # The failure tail skips Booley's constraint check block; the log keeps it.
+        pytest.param(
+            "physical",
+            {
+                **_yosys_outputs(_STAT_AREA),
+                **_PHYSICAL_FILES,
+                "yosys.log": _YOSYS_AREA,
+                "openroad.log": "last tool line\nSTA_CONSTRAINT_CHECK: begin\n"
+                + "STA_CONSTRAINT_CHECK:   data[3]\n" * 12
+                + "STA_CONSTRAINT_CHECK: end\n",
+            },
+            (),
+            1,
+            ["last tool line"],
+            ["STA_CONSTRAINT_CHECK"],
+            ["STA_CONSTRAINT_CHECK:   data[3]"],
+            {"exit_code": EXIT_ERROR},
+            id="failure-after-constraint-check",
+        ),
     ],
 )
 def test_stage_files_decide_the_verdict(
@@ -3287,9 +3306,10 @@ def _assert_constraint_outcome(
         return
     note = next(line for line in outcome.report_text.splitlines() if "constrained paths" in line)
     assert "NOTE" in note
-    assert "14 unconstrained endpoints" in note
-    assert "12 inputs without set_input_delay (in0, in1, in2, +9 more)" in note
-    assert "1 output without set_output_delay (y)" in note
+    assert note.endswith(
+        "14 unconstrained endpoints; 12 inputs without set_input_delay; "
+        f"1 output without set_output_delay; full lists: {report['artifacts']['log']}"
+    )
     assert detail["inputs_without_delay"] == {"count": 12, "sample": [f"in{i}" for i in range(10)]}
     assert detail["endpoints"]["count"] == 14
     assert len(detail["endpoints"]["sample"]) == 10

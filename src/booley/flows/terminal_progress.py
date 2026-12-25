@@ -49,7 +49,8 @@ _ENVELOPE = re.compile(
     r"^\[(?:COCOTB_RESULTS|BOOLEY_[A-Z_]+|SIM_RESULTS|SIM_SUMMARY|SIM_INFRA_ERROR)\]"
 )
 _OWNED_RECORD = re.compile(
-    r"^BOOLEY_(?:(?:BUILD|RUN)_STAGE\s|BUILD_(?:MILLISECONDS|SECONDS):|SIM_CPU_SECONDS:)"
+    r"^(?:BOOLEY_(?:(?:BUILD|RUN)_STAGE\s|BUILD_(?:MILLISECONDS|SECONDS):|SIM_CPU_SECONDS:)"
+    r"|STA_CONSTRAINT_CHECK:)"
 )
 _STAGE_LINES = re.compile(r"(?m)^BOOLEY_STAGE:[^\n]*$")
 _STAGE = re.compile(r"^BOOLEY_STAGE:\s*([\w.-]+)\s*$")
@@ -200,8 +201,11 @@ class _Lines:
         if tail_only and len(parts) > 8:
             # Preserve the pending line and every stage marker, but coalesce
             # presentation of floods before doing per-line Unicode sanitation.
-            markers = _STAGE_LINES.findall("\n".join(parts[1:-7]))
-            parts = [parts[0], *markers, *parts[-7:]]
+            # Hidden records go first, so they never push tool output out.
+            head, *middle, last = parts
+            middle = [part for part in middle if not _OWNED_RECORD.match(part)]
+            markers = _STAGE_LINES.findall("\n".join(middle[:-6]))
+            parts = [head, *markers, *middle[-6:], last]
         lines = []
         for index, part in enumerate(parts):
             available = max(0, 2048 - len(self.pending))
