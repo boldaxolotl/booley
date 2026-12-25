@@ -391,6 +391,10 @@ const selectedTops = () => {
   return frame.slice(0, end).filter((o) => o.args[0] === 0 && o.args[2] === parseFloat(canvas.style.width)).map((o) => o.args[1]);
 };
 const treeBtns = (cls) => walkEls(els['wave-picker-tree']).filter((e) => e.className === cls);
+const helpRows = (root) => walkEls(root).filter((e) => e.className === 'wave-help-row').map((row) => {
+  const [how, does] = row.children;
+  return { keys: how.children.map((k) => k.dataset.key), text: how.children.map((k) => k.textContent), how: how.children.length ? '' : how.textContent, does: does.textContent };
+});
 const snap = () => ({
   url: context.location.pathname + context.location.search,
   error: byId('wave-error').textContent,
@@ -479,10 +483,11 @@ const snap = () => ({
   help: els['wave-help-popover'] ? {
     hidden: els['wave-help-popover'].hidden,
     expanded: els['wave-help'] ? els['wave-help'].getAttribute('aria-expanded') : null,
-    rows: els['wave-help-popover'].children.map((row) => {
-      const [how, does] = row.children;
-      return { keys: how.children.map((k) => k.dataset.key), text: how.children.map((k) => k.textContent), how: how.children.length ? '' : how.textContent, does: does.textContent };
-    }),
+    rows: helpRows(els['wave-help-popover']),
+    groups: els['wave-help-popover'].children.filter((g) => g.getAttribute('role') === 'group').map((g) => ({
+      title: g.children[0].textContent, titleTag: g.children[0].tagName,
+      labelled: g.getAttribute('aria-labelledby') === g.children[0].id, rows: helpRows(g),
+    })),
   } : null,
 });
 
@@ -592,8 +597,9 @@ const rowCell = (index) => (scenario.rowCell === 'value'
     } else if (s.findKey !== undefined && els['wave-find']) {
       // The bar's own listener runs first; the key reaches the window handler only if the bar lets it bubble.
       let stopped = false;
+      lastKeyPrevented = false;
       const evt = { key: s.findKey.key, shiftKey: Boolean(s.findKey.shiftKey), ctrlKey: false, metaKey: false, altKey: false,
-        target: els['wave-find-input'], preventDefault() {}, stopPropagation() { stopped = true; } };
+        target: els['wave-find-input'], preventDefault() { lastKeyPrevented = true; }, stopPropagation() { stopped = true; } };
       els['wave-find']._emit('keydown', evt);
       if (!stopped) emitWin('keydown', evt);
     } else if (s.clickScope !== undefined) {

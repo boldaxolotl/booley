@@ -748,34 +748,32 @@ function errorMessage(err) {
 function copyText(text) {
   return Promise.resolve().then(() => navigator.clipboard.writeText(text)).then(() => 'Copied').catch(() => 'Copy failed');
 }
-// The one shortcut list: the keydown handler in boot acts only on the `keys` of these entries, and the
-// help popover lists every entry. An entry without `keys` is a mouse gesture, listed for help only.
+// The one shortcut list: the keydown handler in boot acts only on the `keys` of these entries, and the help
+// shows the entries with a `group`, in this order. An entry without `keys` is a mouse gesture, listed for help
+// only. One without a `group` works unlisted. `shows` replaces `keys` in the help, for a line that covers
+// several entries or leaves out a key's alternatives.
 const SHORTCUTS = [
-  { keys: ['ArrowLeft', 'ArrowRight'], does: 'Pan left or right; hold Shift for a larger step', run: (act, e) => act.pan(e.key === 'ArrowLeft' ? -1n : 1n, e.shiftKey) },
-  { keys: ['Home', 'End'], does: 'Pan to the start or the end', run: (act, e) => act.panToEnd(e.key === 'End') },
-  { keys: ['+', '='], does: 'Zoom in around the cursor, or around the center when no cursor is in view', run: (act) => act.zoom(0.5) },
-  { keys: ['-', '_'], does: 'Zoom out around the cursor, or around the center when no cursor is in view', run: (act) => act.zoom(2) },
-  { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
-  { gesture: 'Scroll wheel', does: 'Zoom around the cursor, or around the pointer when no cursor is in view' },
-  { gesture: 'Drag the waveform', does: 'Pan' },
-  { gesture: 'Drag or click the scroll bar under the waveform', does: 'Pan, or center the view there; marks show the Cursor and the Markers' },
-  { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
-  { gesture: 'Click the waveform', does: 'Place the cursor' },
-  { gesture: 'Drag the cursor line, or its triangle in the time ruler', does: 'Move the cursor' },
-  { keys: [','], does: 'Jump the cursor to the previous change of the selected row', run: (act) => act.jump('previous') },
-  { keys: ['.'], does: 'Jump the cursor to the next change of the selected row', run: (act) => act.jump('next') },
-  { gesture: 'Find value in the header or the row menu', does: 'Find a value, x or z on the selected row: Enter for the next, Shift+Enter for the previous, Escape to close' },
-  { gesture: 'Shift-click the waveform', does: 'Place a marker' },
-  { gesture: 'Drag a marker flag', does: 'Move the marker' },
-  { gesture: 'Right-click a marker flag', does: 'Open the Remove Marker menu' },
-  { gesture: 'Click a row name or value', does: 'Select the row' },
-  { gesture: 'Shift-click a row name or value', does: 'Select a range of rows' },
-  { gesture: 'Ctrl-click or Cmd-click a row name or value', does: 'Add or drop a row' },
-  { gesture: 'Right-click a row name or value', does: 'Open the row menu: radix, color, move, Remove' },
-  { keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected rows up or down', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
-  { keys: ['Delete', 'Backspace'], does: 'Remove the selected rows', run: (act) => act.removeRows() },
-  { keys: ['Escape'], does: 'Cancel a zoom or cursor drag, close this list or the find bar, or clear the row selection', run: (act) => act.escape(), whileTyping: true },
-  { keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
+  { group: 'Navigate', gesture: 'Scroll wheel', does: 'Zoom in or out around the cursor' },
+  { group: 'Navigate', keys: ['+', '='], shows: ['+', '-'], does: 'Zoom in or out', run: (act) => act.zoom(0.5) },
+  { keys: ['-', '_'], run: (act) => act.zoom(2) },
+  { group: 'Navigate', gesture: 'Drag the time ruler', does: 'Zoom to that time span' },
+  { group: 'Navigate', keys: ['0', 'f', 'F'], shows: ['f'], does: 'Show the whole trace', run: (act) => act.fit() },
+  { group: 'Navigate', keys: ['ArrowLeft', 'ArrowRight'], does: 'Pan left or right', run: (act, e) => act.pan(e.key === 'ArrowLeft' ? -1n : 1n, e.shiftKey) },
+  { group: 'Navigate', gesture: 'Drag the waveform', does: 'Pan' },
+  { group: 'Navigate', keys: ['Home', 'End'], does: 'Go to the start or the end', run: (act, e) => act.panToEnd(e.key === 'End') },
+  { group: 'Cursor and markers', gesture: 'Click the waveform', does: 'Place the cursor' },
+  { group: 'Cursor and markers', gesture: 'Drag the cursor', does: 'Move the cursor' },
+  { group: 'Cursor and markers', keys: ['.'], shows: ['.', ','], does: 'Next or previous change on the selected signal', run: (act) => act.jump('next') },
+  { keys: [','], run: (act) => act.jump('previous') },
+  { group: 'Cursor and markers', gesture: 'Find value in the header', does: 'Find a value on the selected signal' },
+  { group: 'Cursor and markers', gesture: 'Shift-click the waveform', does: 'Add a marker' },
+  { group: 'Cursor and markers', gesture: 'Drag a marker flag', does: 'Move the marker' },
+  { group: 'Cursor and markers', gesture: 'Right-click a marker flag', does: 'Remove the marker' },
+  { group: 'Signals', gesture: 'Right-click a name', does: 'Change its radix or color, or remove it' },
+  { group: 'Signals', keys: ['ArrowUp', 'ArrowDown'], alt: true, does: 'Move the selected signals', run: (act, e) => act.moveRows(e.key === 'ArrowUp' ? -1 : 1) },
+  { group: 'Signals', keys: ['Delete', 'Backspace'], shows: ['Delete'], does: 'Remove the selected signals', run: (act) => act.removeRows() },
+  { group: 'Other', keys: ['Escape'], does: 'Cancel or close', run: (act) => act.escape(), whileTyping: true },
+  { group: 'Other', keys: ['?'], does: 'Show or hide this list', run: (act) => act.toggleHelp() },
 ];
 const JUMP_ONE_ROW_NOTICE = 'Select exactly one row to jump to its previous or next change.';
 const FIND_ONE_ROW_NOTICE = 'Select exactly one row to find a value on it.';
@@ -787,13 +785,21 @@ function createShortcutHelp(controlsEl) {
   btn.setAttribute('aria-label', label); btn.setAttribute('aria-controls', 'wave-help-popover'); btn.setAttribute('aria-expanded', 'false');
   const pop = mk('div', { id: 'wave-help-popover', className: 'wave-help', hidden: true });
   pop.setAttribute('role', 'dialog'); pop.setAttribute('aria-label', label);
-  pop.replaceChildren(...SHORTCUTS.map((entry) => {
+  const helpRow = (entry) => {
     const how = mk('span', { className: 'wave-help-how' });
-    if (entry.keys) how.replaceChildren(...entry.keys.map((k) => { const kbd = mk('kbd', { textContent: (entry.alt ? 'Alt+' : '') + (KEY_LABELS[k] || k) }); kbd.dataset.key = k; return kbd; }));
+    if (entry.keys) how.replaceChildren(...(entry.shows || entry.keys).map((k) => { const kbd = mk('kbd', { textContent: (entry.alt ? 'Alt+' : '') + (KEY_LABELS[k] || k) }); kbd.dataset.key = k; return kbd; }));
     else how.textContent = entry.gesture;
     const row = mk('div', { className: 'wave-help-row' });
     row.replaceChildren(how, mk('span', { className: 'wave-help-does', textContent: entry.does }));
     return row;
+  };
+  const listed = SHORTCUTS.filter((entry) => entry.group);
+  pop.replaceChildren(...[...new Set(listed.map((entry) => entry.group))].map((title, i) => {
+    const head = mk('h2', { id: `wave-help-group-${i}`, className: 'wave-help-title', textContent: title });
+    const group = mk('div', { className: 'wave-help-group' });
+    group.setAttribute('role', 'group'); group.setAttribute('aria-labelledby', head.id);
+    group.replaceChildren(head, ...listed.filter((entry) => entry.group === title).map(helpRow));
+    return group;
   }));
   const setOpen = (open) => { pop.hidden = !open; btn.setAttribute('aria-expanded', String(open)); };
   const api = { isOpen: () => !pop.hidden, close: () => setOpen(false), toggle: () => setOpen(pop.hidden) };
