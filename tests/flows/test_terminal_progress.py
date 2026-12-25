@@ -33,6 +33,7 @@ from booley.flows.terminal_progress import (
 )
 from booley.runtime.endpoint_execution import EndpointOutcome, ExecutionResult
 from tests.adapter_call_support import adapter_call
+from tests.flows.terminal_screen_support import TerminalScreen
 from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
 from tests.time_budget import hang_guard_s, scaled
 
@@ -1094,7 +1095,7 @@ def _frame(sink):
     """Render one frame and return its physical rows (no clear prefix)."""
     sink.stream.seek(0)
     sink.stream.truncate()
-    sink.rows = 0
+    sink.rows = []
     sink.tick()
     return sink.stream.getvalue().splitlines()
 
@@ -1234,7 +1235,7 @@ REDIRECTED_GOLDEN = "\n".join(
 def test_redirected_progress_records_are_byte_identical(tmp_path, monkeypatch):
     from booley.presentation.colors import strip_ansi
 
-    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)
+    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)  # boundary: color tty
     monkeypatch.setattr(
         "booley.flows.terminal_progress.utc_now_rfc3339", lambda: "2026-10-05T13:00:00Z"
     )
@@ -1268,7 +1269,7 @@ def test_redirected_progress_records_are_byte_identical(tmp_path, monkeypatch):
     assert normalized == REDIRECTED_GOLDEN
     # The same state on a terminal renders the compact row instead of the records.
     sink.stream = Screen(tty=True)
-    sink.rows = 0
+    sink.rows = []
     sink.last_render = -1.0
     sink.tick()
     assert "sim · sim_demo · " in strip_ansi(sink.stream.getvalue())
@@ -1281,15 +1282,8 @@ HEX_32 = re.compile(r"[0-9a-f]{32}")
 
 
 def settled_lines(text):
-    """Lines left on screen once every live-panel clear sequence has been applied."""
-    lines = []
-    for chunk in re.split(r"(\x1b\[\d+A\x1b\[J)", text):
-        clear = re.fullmatch(r"\x1b\[(\d+)A\x1b\[J", chunk)
-        if clear:
-            del lines[-int(clear[1]) :]
-        else:
-            lines.extend(chunk.splitlines())
-    return lines
+    """Lines left on screen once every live-panel redraw has been applied."""
+    return TerminalScreen().feed(text).lines()
 
 
 def test_tty_sim_attempt_leaves_compact_summary(tmp_path):
@@ -1536,7 +1530,7 @@ def test_raw_terminal_lines_reach_job_log_without_frames(tmp_path, monkeypatch, 
             dimensions=lambda: os.terminal_size((120, 24)),
         )
         sink.tick()  # a pty draws the live status panel; a pipe draws nothing
-        assert (sink.rows > 0) == (terminal == "pty")
+        assert bool(sink.rows) == (terminal == "pty")
         # Private seam: the only public writers of a permanent line also redraw the panel or
         # print records, which the test must keep apart.
         sink._say("permanent \x1b[1mline\x1b[0m")
@@ -1579,3 +1573,110 @@ def test_checkout_runtime_and_per_checkout_config(
     plain.mkdir()
     monkeypatch.setenv("BOOLEY_DIR", str(wt / ".booley"))
     assert sim_runs_root(plain).resolve() == wt_build / "sim-runs"
+
+
+PROMPT = "$ booley flow sim"
+WIDE = "w" * 95 + "!"  # indented under a result line, it fills a 100-cell row exactly
+
+
+@contextmanager
+def _live_region(tmp_path, *, height=24, width=100, flow="sim"):
+    """A running step's region below a prompt; yields the sink, its screen and ``redraw``."""
+    now, size = [0.0], [width, height]
+    sink = observer(
+        tmp_path,
+        flow=flow,
+        tty=True,
+        clock=lambda: now[0],
+        dimensions=lambda: os.terminal_size(size),
+    )
+    screen = TerminalScreen(*size).feed(PROMPT + "\n")
+
+    def redraw(change=lambda: None, *, resize=None):
+        """Apply *change*, then replay the output byte by byte: no kept row is ever blank."""
+        if resize:
+            size[:] = resize
+            screen.resize(*resize)
+        start, before = sink.stream.tell(), screen.lines()
+        now[0] += 5
+        change()
+        pump()
+        output = sink.stream.getvalue()[start:]
+        states = [
+            screen.feed(piece).lines() for piece in re.findall(r"\x1b\[[\d;]*\w|.|\n", output)
+        ]
+        kept = min(len(before), len(screen.lines()))
+        assert all(len(state) >= kept and all(state[:kept]) for state in states), (
+            f"blank row: {states}"
+        )
+        return output
+
+    with frozen_worker(sink) as pump:
+        sink.begin_command("simulation: reset")
+        sink.observe("stdout", f"ab\n{WIDE}\n".encode())
+        redraw()
+        yield sink, screen, redraw
+
+
+def test_tty_redraw_sends_only_the_row_with_the_elapsed_time(tmp_path):
+    with _live_region(tmp_path) as (_, screen, redraw):
+        output = redraw()
+    row = "sim · sim_demo · simulation: reset   10s   last output 5s ago"
+    assert re.sub(r"\x1b\[\d*\w|\n", "", output) == row
+    assert screen.lines() == [PROMPT, row, "ab", WIDE]
+
+
+@pytest.mark.parametrize("height", [24, 8], ids=["room-below", "scrolling"])
+def test_tty_redraw_leaves_no_stale_text(tmp_path, height):
+    with _live_region(tmp_path, height=height) as (sink, screen, redraw):
+        redraw(lambda: sink.stage_changed("lint"))  # a shorter row
+        status = "sim · sim_demo · lint   10s   last output 5s ago"
+        assert screen.lines() == [PROMPT, status, "ab", WIDE]
+        with progress_lane("a/1"):
+            announce_unit("building")
+            redraw(lambda: sink.observe("stdout", b"lane line\n"))  # a growing region
+            status = "sim · sim_demo · 1 lane   15s   last output just now"
+            lane = ["  a/1   building   last output just now", "    lane line"]
+            assert screen.lines() == [PROMPT, status, "ab", WIDE, *lane]
+            # Private seam: a new command clears the tail but also changes the status row.
+            redraw(sink.tail.clear)  # a shrinking region, with indented rows over "ab"
+            status = "sim · sim_demo · 1 lane   20s   last output 5s ago"
+            lane[0] = "  a/1   building   last output 5s ago"
+            assert screen.lines() == [PROMPT, status, *lane]
+        redraw()  # the lane's rows go
+        sink.end_command("exit 3")
+        redraw(sink._drain_end)  # a finished step's lines; the frozen worker does not drain
+        result = ["exit 3   sim_demo · lint   30s", "    ab", f"    {WIDE}"]
+        assert screen.lines() == [PROMPT, *result]
+
+
+@pytest.mark.parametrize("size", [(45, 24), (140, 24), (100, 8)], ids=["narrow", "wide", "short"])
+def test_tty_redraw_after_a_window_resize(tmp_path, size):
+    with _live_region(tmp_path) as (sink, screen, redraw):
+        redraw(resize=size)
+        age = "" if size[0] == 45 else "   last output 5s ago"
+        status = f"sim · sim_demo · simulation: reset   10s{age}"
+        assert screen.lines() == [PROMPT, status, "ab", WIDE[: size[0] - 1]]
+        # Private seam: mid-command, only a transcript write failure prints a line here.
+        redraw(lambda: sink._say("note"), resize=(100, 24))
+        status = "sim · sim_demo · simulation: reset   15s   last output 10s ago"
+        assert screen.lines() == [PROMPT, "note", status, "ab", WIDE]
+
+
+def test_tty_redraw_keeps_a_short_row_under_an_indented_line(tmp_path):
+    with _live_region(tmp_path, width=8, flow="lint") as (sink, screen, redraw):
+        assert screen.lines()[1] == "lint"
+        # Private seam: only a failed step prints an indented line, after its wrapped result.
+        redraw(lambda: sink._say("    ab"))
+        assert screen.lines() == [PROMPT, "    ab", "lint", "ab", WIDE[:7]]
+
+
+def test_tty_redraw_counts_cells_not_bytes_after_narrowing(tmp_path, monkeypatch):
+    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)  # boundary: color tty
+    wide = "\u6f22" * 30  # two cells each: more than one row once narrowed
+    with _live_region(tmp_path) as (sink, screen, redraw):
+        redraw(lambda: sink.observe("stdout", f"{wide}\n".encode()))
+        assert "\x1b[" in sink.stream.getvalue().split("sim_demo")[0]  # colored
+        redraw(resize=(45, 24))
+        status = "sim · sim_demo · simulation: reset   15s"
+        assert screen.lines() == [PROMPT, status, "ab", WIDE[:44], wide[:22]]

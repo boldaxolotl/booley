@@ -154,6 +154,30 @@ def fit_width(text: str, width: int) -> str:
     return text
 
 
+def _wrap(text: str, width: int) -> tuple[int, int]:
+    """Screen rows *text* covers at *width*, and the column after its last character."""
+    rows, column = 1, 0
+    for char in _ANSI.sub("", text):
+        size = _char_cells(char)
+        if column + size > width:
+            rows, column = rows + 1, 0
+        column += size
+    return rows, column
+
+
+def _overwrite(row: str, erase: str = "\x1b[K") -> str:
+    """Replace the screen row under the cursor so that no prefix of the bytes blanks it.
+
+    The text goes first, the leftover of a longer row next, and the indent last:
+    leading spaces could otherwise wipe a short old row before any new text shows.
+    """
+    text = row.lstrip(" ")
+    indent = len(row) - len(text)
+    if not indent:
+        return f"{text}{erase}"
+    return f"\x1b[{indent}C{text}{erase}\r{' ' * indent}"
+
+
 def _cut(text: str, cells: int) -> str:
     """Fit *text* into *cells*, marking a cut with an ellipsis."""
     if _cells(text) <= cells:
@@ -332,7 +356,9 @@ class TerminalProgress:
         self._source_stages: dict[str, str] = {}
         self.closed: bool = False
         self.abandoned: bool = False
-        self.rows: int = 0
+        # The live rows on screen and the window size they were drawn for.
+        self.rows: list[str] = []
+        self._drawn_size: tuple[int, int] = (0, 0)
         self.log: BinaryIO | None = None
         self.log_path: Path | None = None
         self.directory: Path | None = None
@@ -350,8 +376,8 @@ class TerminalProgress:
             self.close()
             _CURRENT.reset(token)
 
-    def _write(self, text: str, *, frame: bool = False) -> None:
-        """Write to the human terminal. *frame* marks live-region redraws, which are not history."""
+    def _write(self, text: str, *, history: str | None = None) -> None:
+        """Write to the human terminal. *history* is the part to keep, by default all of it."""
         try:
             try:
                 fd = self.stream.fileno()
@@ -364,8 +390,8 @@ class TerminalProgress:
             ):
                 self._write_ready_fd(fd, text)
                 # Raw fd writes bypass a Standalone Job's tee: copy what the human keeps.
-                if isinstance(self.stream, JobLogStream) and not frame:
-                    self.stream.log_only(text)
+                if isinstance(self.stream, JobLogStream):
+                    self.stream.log_only(text if history is None else history)
             else:
                 self.stream.write(text)
                 self.stream.flush()
@@ -395,24 +421,22 @@ class TerminalProgress:
         stage: str | None = None,
         lane: _Lane | None = None,
     ) -> None:
-        self._clear()
         # A lane record defaults to the lane's own Target and stage, never the shared ones.
         default_target = self.target if lane is None else lane.target
         default_stage = self.stage if lane is None else lane.stage
         lane_field = "" if lane is None else f"lane={lane.label} "
-        self._write(
+        self._print(
             f"[booley-progress] {utc_now_rfc3339()} {self.flow} "
             f"Target={sanitize(default_target if target is None else target)} "
             f"{lane_field}"
             f"stage={sanitize(_record_text(default_stage if stage is None else stage))} "
             f"elapsed={int(self.clock() - self.started)}s "
-            f"{sanitize(text)}\n"
+            f"{sanitize(text)}"
         )
 
     def _say(self, text: str) -> None:
         """Print one permanent human line (the compact counterpart of ``_record``)."""
-        self._clear()
-        self._write(sanitize(text) + "\n")
+        self._print(sanitize(text))
 
     def stage_changed(self, stage: str, *, target: str | None = None) -> None:
         """Record a stage change from the producing thread.
@@ -707,8 +731,7 @@ class TerminalProgress:
         where = accent(_human(sanitize(name)))
         if stage is not None:
             where += f" · {_human(sanitize(stage))}"
-        self._clear()
-        self._write(f"{status}   {where}   {dim(format_duration(elapsed))}\n")
+        self._print(f"{status}   {where}   {dim(format_duration(elapsed))}")
         if status != "done":
             for line in tail:
                 self._say(_LANE_TAIL_INDENT + _human(line))
@@ -767,21 +790,13 @@ class TerminalProgress:
         """Render from monotonic time, even when the command emits no output."""
         now = self.clock()
         width, height, tty = self._terminal()
-        open_lanes = self._open_lanes()
         if tty and not self.tool_output:
             if now - self.last_render < 0.25:
                 return
-            self._clear()
-            budget = max(1, width - 1)
-            rows = [
-                self._status_row(now, budget, open_lanes),
-                *(fit_width(_human(sanitize(line)), budget) for line in self.tail),
-                *self._lane_rows(open_lanes, now, budget),
-            ][: max(1, height - 1)]
-            self._write("\n".join(rows) + "\n", frame=True)
-            self.rows = len(rows)
+            self._redraw(self._live_rows(now, width, height), (width, height))
             self.last_render = now
         elif not self.compact and now - self.last_record >= 5:
+            open_lanes = self._open_lanes()
             self._record(
                 "heartbeat (elapsed time; process health unknown)",
                 stage=f"lanes={len(open_lanes)}" if open_lanes else None,
@@ -793,6 +808,16 @@ class TerminalProgress:
                     self._flush_lane(lane)
             self.new_lines.clear()
             self.last_record = now
+
+    def _live_rows(self, now: float, width: int, height: int) -> list[str]:
+        """Every live row, cut to a *width* by *height* window."""
+        lanes = self._open_lanes()
+        budget = max(1, width - 1)
+        return [
+            self._status_row(now, budget, lanes),
+            *(fit_width(_human(sanitize(line)), budget) for line in self.tail),
+            *self._lane_rows(lanes, now, budget),
+        ][: max(1, height - 1)]
 
     def _status_row(self, now: float, budget: int, lanes: list[_Lane]) -> str:
         """``flow · Target · stage   elapsed   last output age`` within *budget* cells."""
@@ -850,8 +875,54 @@ class TerminalProgress:
 
     def _clear(self) -> None:
         if self.rows:
-            self._write(f"\x1b[{self.rows}A\x1b[J", frame=True)
-            self.rows = 0
+            self._redraw([], self._terminal()[:2])
+
+    def _print(self, line: str) -> None:
+        """Print one permanent *line* above the live region, which stays on screen."""
+        if not self.rows:
+            self._write(line + "\n")
+            return
+        width, height, tty = self._terminal()
+        rows = self.rows
+        if (width, height) != self._drawn_size:  # rows cut for another window could wrap
+            rows = self._live_rows(self.clock(), width, height) if tty else []
+        covered, column = _wrap(line, width)
+        # A full row leaves nothing to erase, and erasing there would eat its last character.
+        erase = "" if column == width else "\x1b[K"
+        # A wrapped line keeps its indent first: "\r" would return to its last row only.
+        painted = _overwrite(line, erase) if covered == 1 else line + erase
+        self._redraw(rows, (width, height), above=painted + "\n", history=line + "\n")
+
+    def _redraw(
+        self, rows: list[str], size: tuple[int, int], *, above: str = "", history: str = ""
+    ) -> None:
+        """Turn the live region into *above* plus *rows* by overwriting it in place.
+
+        Nothing is erased before its replacement is on screen, so a terminal may
+        paint after any byte; only a wrapped permanent line, or a window under 8
+        columns, can blank a shorter old row until the next character of the write.
+        The cursor rests on the line below the region.
+        """
+        old, resized = self.rows, size != self._drawn_size
+        # A terminal rewraps the rows it already shows when its width changes.
+        up = sum(_wrap(row, size[0])[0] for row in old) if resized else len(old)
+        everything = bool(above) or resized
+        changed = [
+            index
+            for index, row in enumerate(rows)
+            if everything or index >= len(old) or row != old[index]
+        ]
+        line = 0 if everything else min([*changed, len(rows)])
+        output = (f"\x1b[{up - line}A" if up > line else "") + above
+        for index in changed:
+            output += "\n" * (index - line) + (_overwrite(rows[index]) if old else rows[index])
+            line = index
+        output += "\n" * (len(rows) - line)
+        if old and (resized or len(rows) < len(old)):
+            output += "\x1b[J"
+        self.rows, self._drawn_size = rows, size
+        if output:
+            self._write(output, history=history)
 
     def _poll(self) -> None:
         if self.abandoned:
@@ -944,7 +1015,6 @@ class TerminalProgress:
             self._source_lanes.clear()
             self._source_stages.clear()
             self.files.clear()
-            self._clear()
             if self.compact:
                 self._summarize_serial_unit()
             elif not self.tool_output:
@@ -952,6 +1022,7 @@ class TerminalProgress:
                     self._record(f"output: {line}")
                 self.new_lines.clear()
             self._finish_lanes()
+            self._clear()
 
     def _summarize_serial_unit(self) -> None:
         """Compact terminal: one result line for the serial commands since the last drain."""
@@ -979,9 +1050,9 @@ class TerminalProgress:
                 self.closed = True
                 return
         with self.lock:
-            self._clear()
             if self.compact:
                 self._summarize_closed_lanes()
+            self._clear()
             self._release_transcript()
             self.closed = True
 
