@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from decimal import Decimal
 from fractions import Fraction
@@ -25,6 +25,7 @@ from booley.flows.sim.record.test_run_report import (
 )
 from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.test_runs import DEFAULT_SEED
+from booley.presentation import colors
 from booley.runtime.endpoint_execution import (
     EXIT_CANCELLED,
     EXIT_ERROR,
@@ -99,11 +100,13 @@ def _failed_metric_detail(metrics: FrozenJson) -> str | None:
     )
 
 
-def _coverage_report_suffix(coverage_record: CoverageRecordMetadata) -> str:
+def _coverage_report_suffix(
+    coverage_record: CoverageRecordMetadata, paint: Callable[[str], str]
+) -> str:
     collection = coverage_record.collection
     evaluation = coverage_record.evaluation
     collection_status = str(collection["status"]).upper()
-    evaluation_status = str(evaluation["status"]).upper()
+    evaluation_status = paint(str(evaluation["status"]).upper())
     collection_detail = None
     if collection["status"] != "complete":
         collection_detail = _coverage_diagnostic_detail(collection["diagnostics"])
@@ -349,6 +352,25 @@ def _result_error_exit_code(outcomes: Sequence[SimulationRecordOutcome]) -> int:
     return 0
 
 
+def _result_line(
+    outcome: SimulationRecordOutcome,
+    coverage_records: Mapping[str, CoverageRecordMetadata],
+    paint: Callable[[str], str] = str,
+) -> str:
+    """The first line of a Target's block; *paint* styles its verdict words."""
+    selector = outcome.target.selector
+    label = paint(outcome.aggregate_grade.upper())
+    if outcome.coverage_reference is not None:
+        label = (
+            f"simulation {label} · {_coverage_report_suffix(coverage_records[selector], paint)}"
+        )
+    line = f"{selector}: {label}"
+    reasons = _observation_reasons(outcome)
+    if reasons and _simulation_record_build_infrastructure_detail([outcome]):
+        line += f": {reasons[0].splitlines()[0]}"
+    return line
+
+
 def _simulation_record_report_blocks(
     outcomes: Sequence[SimulationRecordOutcome],
     coverage_records: Mapping[str, CoverageRecordMetadata],
@@ -357,26 +379,18 @@ def _simulation_record_report_blocks(
 ) -> list[tuple[list[str], list[str]]]:
     blocks = []
     for outcome in outcomes:
-        simulation_record_id = outcome.simulation_record_id
         selector = outcome.target.selector
-        label = outcome.aggregate_grade.upper()
-        if outcome.coverage_reference is not None:
-            coverage_record = coverage_records[selector]
-            label = f"simulation {label} · {_coverage_report_suffix(coverage_record)}"
-        line = f"{selector}: {label} (Simulation Record {simulation_record_id})"
         reasons = _observation_reasons(outcome)
-        build_detail = _simulation_record_build_infrastructure_detail([outcome])
-        if build_detail and reasons:
-            line += f": {reasons[0].splitlines()[0]}"
         coverage_lines: list[str] = []
         if outcome.coverage_reference is not None:
+            coverage_record = coverage_records[selector]
             metrics_line = _coverage_metrics_line(coverage_record)
             coverage_lines = [
                 *([metrics_line] if metrics_line else []),
                 *_coverage_record_lines([outcome]),
             ]
         report_lines = [
-            line,
+            _result_line(outcome, coverage_records),
             f"  manifest: {outcome.simulation_report_path.resolve()}",
             *([f"  report: {report_path.resolve()}"] if report_path is not None else []),
             *coverage_lines,
@@ -954,7 +968,14 @@ def simulation_record_report(
     lines.extend(hook_lines)
     if coverage_targets:
         detail.update(coverage=True, targets=coverage_targets, pending_targets=[])
-    return EndpointOutcome(exit_code=exit_code, detail=detail, report_text="\n".join(lines))
+    return EndpointOutcome(
+        exit_code=exit_code,
+        detail=detail,
+        report_text="\n".join(lines),
+        console_report_text="\n".join(
+            _result_line(outcome, coverage_records, colors.verdict) for outcome in outcomes
+        ),
+    )
 
 
 def coverage_target_outcome(outcome: SimulationRecordOutcome) -> CoverageTargetOutcome:

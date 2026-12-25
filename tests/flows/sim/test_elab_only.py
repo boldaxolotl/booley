@@ -42,6 +42,7 @@ from booley.presentation.report_blocks import Rows, parse_report_blocks
 from booley.presentation.report_results import ResultLine, present_report
 from booley.targets.catalog import TargetCatalog
 from tests.adapter_call_support import adapter_call
+from tests.conftest import VERDICTS, attach_color_terminal
 from tests.memory_budget_support import fail_budget
 from tests.subprocess_budget import run_bounded_child
 
@@ -510,8 +511,12 @@ def test_simulation_record_runs_every_target_and_reports_the_worst_class(
 
 
 @pytest.mark.parametrize(
-    ("build", "expected"),
-    [(_PASS, EXIT_SUCCESS), (_DESIGN_FAIL, EXIT_FAILURE), (_SETUP_ERROR, EXIT_ERROR)],
+    ("build", "expected", "verdict"),
+    [
+        (_PASS, EXIT_SUCCESS, "PASS"),
+        (_DESIGN_FAIL, EXIT_FAILURE, "FAIL"),
+        (_SETUP_ERROR, EXIT_ERROR, "ERROR"),
+    ],
     ids=["pass", "design-failure", "setup-error"],
 )
 def test_simulation_record_exit_precedence(
@@ -519,10 +524,15 @@ def test_simulation_record_exit_precedence(
     monkeypatch: pytest.MonkeyPatch,
     build: SubprocessResult | Exception,
     expected: int,
+    verdict: str,
 ) -> None:
+    terminal = attach_color_terminal(monkeypatch)
+
     result, _seen = elab_cli(tmp_path, monkeypatch, {"sim_dut": build})
 
     assert result.exit_code == expected
+    assert f"\nRESULT: {VERDICTS[verdict]} (" in terminal.getvalue()
+    assert "\x1b" not in _report(tmp_path).read_text(encoding="utf-8")
 
 
 def test_missing_executable_is_typed_in_elab_only_result(

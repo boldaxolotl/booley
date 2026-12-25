@@ -86,7 +86,7 @@ Target in one run. The easiest way to read it is to ask the agent, for example
 Target. Example (Verilator):
 
 ```text
-sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS (Simulation Record …)
+sim_soc: simulation PASS · coverage collection COMPLETE · evaluation PASS
   manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/build/flow-reports/sim/12/report.json
   coverage: line 92.3% · branch 81.0% (min 80%, met) · toggle 64.2%

@@ -121,6 +121,7 @@ from booley.flows.target_test_suite import (
 )
 from booley.flows.tool_runs import oom_context_of, oom_kill_of
 from booley.fusesoc import target_setup, target_sources
+from booley.presentation import colors
 from booley.runtime import job_slots
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
@@ -2863,6 +2864,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         # recompute valid_count internally, so the explicit arg fan-out is gone.
         display = self._format_display_line(plan, inputs)
         report_text = self._format_report_text(plan, inputs)
+        verdict_line = report_text.rpartition("\n")[2]
         artifact_lines = self._artifact_display_lines(detail)
         if artifact_lines:
             report_text += "\n\nArtifacts:\n" + "\n".join(f"  {line}" for line in artifact_lines)
@@ -2871,6 +2873,7 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             exit_code=EXIT_SUCCESS if summary.detected_count >= min_detected else EXIT_FAILURE,
             detail=detail,
             report_text=report_text,
+            console_report_text=colors.result_line(verdict_line),
             display_lines=[display, *artifact_lines],
         )
 
@@ -3180,9 +3183,11 @@ def _error_outcome(
     an exception raised without a message gives ``no detail``.
     """
     first_line = (reason.strip().splitlines() or ["no detail"])[0].removeprefix("mutation: ")
+    verdict_line = f"RESULT: ERROR ({phase}: {first_line})"
     return EndpointOutcome(
         exit_code=EXIT_ERROR,
-        report_text=f"{report_text}\n\nRESULT: ERROR ({phase}: {first_line})",
+        report_text=f"{report_text}\n\n{verdict_line}",
+        console_report_text=colors.result_line(verdict_line),
         detail=detail or {},
         display_lines=display_lines or [],
     )

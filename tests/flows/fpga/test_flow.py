@@ -51,6 +51,7 @@ from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionEr
 from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
+from tests.conftest import TtyOut
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
@@ -1913,13 +1914,6 @@ _RED = "\x1b[31m"
 _DIM = "\x1b[2m"
 
 
-class _TtyOut(io.StringIO):
-    """In-memory stdout that claims to be a terminal (never read from the host)."""
-
-    def isatty(self) -> bool:
-        return True
-
-
 def _passing_fpga(**overrides) -> FpgaMetrics:
     fields = {
         "lut_count": 12034,
@@ -1962,7 +1956,7 @@ def test_summary_table_aligns_targets_and_colors_only_the_console(
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    err = _TtyOut()
+    err = TtyOut()
     monkeypatch.setattr("sys.stderr", err)
     _write_project_config(tmp_path)
     long_name = "a_very_long_target_name_" * 3
@@ -2055,7 +2049,7 @@ def test_baseline_summary_rows_notes_and_result(
     from booley.presentation import colors
 
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    err = _TtyOut()
+    err = TtyOut()
     monkeypatch.setattr("sys.stderr", err)
     _commit_project(tmp_path)
     clocks = per_clock_to_json(
@@ -2166,12 +2160,21 @@ def test_baseline_summary_rows_notes_and_result(
 
 
 @pytest.mark.parametrize("tty", [True, False])
-def test_summary_failure_prints_once_on_stderr(
+@pytest.mark.parametrize(
+    ("wns_ns", "verdict", "color", "stream"),
+    [(-0.5, "FAIL", _RED, "stderr"), (0.5, "PASS", _GREEN, "stdout")],
+    ids=["fail", "pass"],
+)
+def test_summary_verdict_prints_once_on_its_stream(
     tmp_path: Path,
     vivado: FakeVivado,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     tty: bool,
+    wns_ns: float,
+    verdict: str,
+    color: str,
+    stream: str,
 ) -> None:
     from booley.presentation import colors
 
@@ -2180,9 +2183,9 @@ def test_summary_failure_prints_once_on_stderr(
     # memory note after the report; a run that claims its own slot is reported separately.
     monkeypatch.setenv("BOOLEY_INHERITED_SLOT", "caller-slot")
     monkeypatch.setattr(colors, "COLORS_ENABLED", True)
-    vivado.answer(metrics={"wns_ns": -0.5})
-    sink = _TtyOut() if tty else io.StringIO()
-    monkeypatch.setattr("sys.stderr", sink)
+    vivado.answer(metrics={"lut_count": 77, "wns_ns": wns_ns})
+    sink = TtyOut() if tty else io.StringIO()
+    monkeypatch.setattr(f"sys.{stream}", sink)
     capsys.readouterr()  # argument-parsing notices are not the report under test
     monkeypatch.chdir(tmp_path)
 
@@ -2191,10 +2194,12 @@ def test_summary_failure_prints_once_on_stderr(
     )
 
     printed = sink.getvalue()
-    assert result.exit_code == EXIT_FAILURE
-    assert printed.count("RESULT: FAIL") == 1
-    assert (f"{_RED}FAIL\x1b[0m" in printed) is tty
-    assert capsys.readouterr().out.count("RESULT: FAIL") == 0
+    assert result.exit_code == (EXIT_FAILURE if verdict == "FAIL" else EXIT_SUCCESS)
+    shown = f"{color}{verdict}\x1b[0m" if tty else verdict
+    assert printed.count(f"RESULT: {shown}") == 1
+    assert ("\x1b" in printed) is tty
+    captured = capsys.readouterr()
+    assert "RESULT:" not in captured.out + captured.err
 
 
 @pytest.mark.parametrize("case", ["plain", "baseline"])

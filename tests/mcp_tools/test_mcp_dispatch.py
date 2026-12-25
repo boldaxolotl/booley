@@ -352,8 +352,7 @@ def test_structured_view_carries_card_and_unread_notice(
 
 _COVERAGE_HEADLINE = (
     "sim_custom: simulation PASS · coverage collection COMPLETE · "
-    "evaluation FAIL (branch: observed 1/2 points; displayed 50%; minimum 80%) "
-    "(Simulation Record record-123)"
+    "evaluation FAIL (branch: observed 1/2 points; displayed 50%; minimum 80%)"
 )
 
 
