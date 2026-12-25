@@ -320,25 +320,20 @@ def _format_result_failures(name: str, result: unittest.TestResult) -> list[str]
 
 
 def _run_parallel_acceptance() -> int:
-    loader = unittest.TestLoader()
-    names = sorted(loader.getTestCaseNames(Acceptance))
+    names = sorted(unittest.TestLoader().getTestCaseNames(Acceptance))
     if not names:
         print("No Verilator acceptance tests discovered", file=sys.stderr)
         return 1
-    # Run identity check first, then execute remaining independent tests concurrently.
-    ordered = [name for name in names if name != "test_00_identity"]
     failures: list[str] = []
-    for name in [n for n in names if n == "test_00_identity"]:
+    ordered = [name for name in names if name != "test_00_identity"]
+    for name in (n for n in names if n == "test_00_identity"):
         _, result = _run_test_method(name)
         if not result.wasSuccessful():
-            failures.extend(_format_result_failures(name, result))
-            print("\n".join(failures), file=sys.stderr)
+            print("\n".join(_format_result_failures(name, result)), file=sys.stderr)
             return 1
         print(f"{name} ... ok", flush=True)
-    workers = min(4, len(ordered), os.cpu_count() or 2)
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        future_map = {pool.submit(_run_test_method, name): name for name in ordered}
-        for future in as_completed(future_map):
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(ordered), os.cpu_count() or 2))) as pool:
+        for future in as_completed({pool.submit(_run_test_method, n) for n in ordered}):
             name, result = future.result()
             if result.wasSuccessful():
                 print(f"{name} ... ok", flush=True)

@@ -162,35 +162,25 @@ def _run_one_case(work_dir: Path, harness: str, outcome: str) -> tuple[str, str,
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args()
-    work_dir = args.work_dir.resolve()
+    work_dir = parser.parse_args().work_dir.resolve()
     work_dir.mkdir(parents=True, exist_ok=True)
     _configure_shared_ccache(work_dir)
-    cases = [
-        (harness, outcome)
-        for harness in ("generated", "custom", "cocotb")
-        for outcome in _EXPECTED
-    ]
+    cases = [(h, o) for h in ("generated", "custom", "cocotb") for o in _EXPECTED]
     failures: list[str] = []
-    # Run one case first to warm Verilator runtime objects in ccache, then parallelize the rest.
-    first_harness, first_outcome = cases[0]
-    _, _, first_result = _run_one_case(work_dir, first_harness, first_outcome)
-    if isinstance(first_result, str):
-        failures.append(first_result)
-    else:
-        print(json.dumps(first_result), flush=True)
-    workers = min(4, os.cpu_count() or 2)
-    with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
-        futures = [
-            pool.submit(_run_one_case, work_dir, harness, outcome)
-            for harness, outcome in cases[1:]
-        ]
-        for future in as_completed(futures):
-            _, _, outcome_result = future.result()
-            if isinstance(outcome_result, str):
-                failures.append(outcome_result)
-            else:
-                print(json.dumps(outcome_result), flush=True)
+
+    def record(outcome_result: dict | str) -> None:
+        if isinstance(outcome_result, str):
+            failures.append(outcome_result)
+        else:
+            print(json.dumps(outcome_result), flush=True)
+
+    # Warm Verilator runtime objects in ccache on the first case, then parallelize the rest.
+    record(_run_one_case(work_dir, *cases[0])[2])
+    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as pool:
+        for future in as_completed(
+            pool.submit(_run_one_case, work_dir, h, o) for h, o in cases[1:]
+        ):
+            record(future.result()[2])
     assert not failures, "\n".join(failures)
     print("15 real ordinary/coverage verdict pairs passed", flush=True)
 

@@ -167,21 +167,19 @@ def _extract_launcher_argv(args: Any, kwargs: Mapping[str, Any]) -> list[str] | 
 
 def _is_writable_file_stream(stream: Any) -> bool:
     return (
-        stream not in _SAFE_STREAMS
-        and stream != subprocess.STDOUT
+        stream not in (*_SAFE_STREAMS, subprocess.STDOUT)
         and hasattr(stream, "fileno")
         and hasattr(stream, "flush")
     )
 
 
 def _can_serve(kwargs: Mapping[str, Any]) -> bool:
-    if any(kwargs.get(name) is not None for name in _DISALLOWED_KWARGS):
-        return False
-    if kwargs.get("stdin") not in (None, subprocess.DEVNULL):
-        return False
     out, err = kwargs.get("stdout"), kwargs.get("stderr")
-    return (out in _SAFE_STREAMS or _is_writable_file_stream(out)) and (
-        err in (*_SAFE_STREAMS, subprocess.STDOUT) or _is_writable_file_stream(err)
+    return (
+        all(kwargs.get(name) is None for name in _DISALLOWED_KWARGS)
+        and kwargs.get("stdin") in (None, subprocess.DEVNULL)
+        and (out in _SAFE_STREAMS or _is_writable_file_stream(out))
+        and (err in (*_SAFE_STREAMS, subprocess.STDOUT) or _is_writable_file_stream(err))
     )
 
 
@@ -264,7 +262,12 @@ def _run_fallback_popen(
 ) -> tuple[int, bytes, bytes]:
     assert _INSTALLED_REAL_POPEN is not None
     with _INSTALLED_REAL_POPEN(args, **kwargs) as fallback:
-        out, err = fallback.communicate(timeout=timeout)
+        try:
+            out, err = fallback.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            fallback.kill()
+            fallback.communicate()
+            raise
         out_b = out.encode("utf-8", "replace") if isinstance(out, str) else (out or b"")
         err_b = err.encode("utf-8", "replace") if isinstance(err, str) else (err or b"")
         return fallback.returncode or 0, out_b, err_b
