@@ -1505,9 +1505,17 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """Run the campaign, keeping the staged logs of a run that does not publish."""
         staging = self._campaign_staging(plan)
         try:
-            return self._campaign_outcome(plan)
+            outcome = self._campaign_outcome(plan)
         finally:
             self._keep_unpublished_logs(staging)
+        # Only an unpublished campaign leaves its baseline log in the workspace.
+        _artifacts.merge_artifacts(
+            outcome.detail,
+            _artifacts.artifacts_block(
+                self.args.work_dir, baseline_log=workspace.baseline_log_path()
+            ),
+        )
+        return outcome
 
     def _campaign_staging(self, plan: MutationRunPlan) -> Path | None:
         """The folder a report-directory run publishes its campaign from, else ``None``."""

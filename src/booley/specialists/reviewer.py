@@ -1466,6 +1466,7 @@ LOW confidence — downgrade to MINOR or omit.
             detail.setdefault(name, [])
         # The audit file and the detail it backs must name the same model.
         self._stamp_model_note(detail)
+        self._stamp_transcript(detail)
         path = self._review_evidence_path
         detail["audit_evidence"] = str(path)
         detail["artifacts"] = {**detail.get("artifacts", {}), "reviewer_evidence": str(path)}

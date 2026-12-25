@@ -2202,6 +2202,8 @@ def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) ->
     assert "mutation baseline was inconclusive" in result.report_text
     assert "simulation timed out" in result.report_text
     assert fake.runs == [None]  # no Mutant ran
+    log = tmp_path / result.detail["artifacts"]["baseline_log"]
+    assert "simulation timed out" in log.read_text("utf-8")
 
 
 @pytest.mark.parametrize(
@@ -3348,7 +3350,8 @@ def test_run_whose_every_candidate_builds_the_baseline_has_nothing_to_score(
     assert "; scope files whose modules" not in result.report_text
     assert "choose files whose modules 'design_top_tb' elaborates" in result.report_text
     assert "replaced" not in result.report_text
-    assert "failed_build_specs" not in result.detail.get("artifacts", {})
+    assert "failed_build_specs" not in result.detail["artifacts"]
+    assert (tmp_path / result.detail["artifacts"]["baseline_log"]).is_file()
     assert result.detail["equivalent_dropped"] == [m.id for m in ranked]
     assert fake.runs == [None]  # no Mutant was simulated
     _assert_logs_kept_unpublished(tmp_path)

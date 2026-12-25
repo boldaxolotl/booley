@@ -1018,6 +1018,8 @@ def test_default_wrapper_keeps_role_usage_and_exposes_only_evidence_tool(tmp_pat
     assert server_env["BOOLEY_COVERAGE_RECORD"] == str(path)
     assert not Path(options_seen[0].cwd).exists()
     assert list((tmp_path / "transcripts").rglob("*.jsonl"))
+    transcript = Path(result.outcome.detail["artifacts"]["transcript"])
+    assert "# System Prompt" in transcript.read_text(encoding="utf-8")
 
 
 class _TrackedPointQuery:

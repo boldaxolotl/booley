@@ -50,6 +50,7 @@ from booley.flows.sim.verilator_coverage_execution import (
 )
 from booley.flows.target_test_plan_loading import load_target_test_plan
 from booley.fusesoc.target_setup import ResolvedFile
+from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime import resource_history
 from booley.runtime.sandbox_apply import UNKNOWN_SANDBOX_STEPS
 from booley.targets.catalog import TargetCatalog
@@ -1678,11 +1679,14 @@ def test_unwritable_run_log_does_not_stop_a_coverage_test_run(tmp_path: Path, mo
         assert (result.verdict, result.infrastructure_error) == ("pass", False)
 
 
-def test_coverage_flow_card_and_results_show_no_test_run_files(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("verdict", ["pass", "fail"])
+def test_coverage_flow_names_the_run_log_of_its_test_runs(
+    tmp_path: Path, monkeypatch, verdict: str
 ) -> None:
     monkeypatch.setenv("BOOLEY_CONTAINER", "1")
     fixture, _target, _raw_path, captured = _execution_fixture(tmp_path, monkeypatch)
+    if verdict == "fail":
+        captured["result"] = _row("fail", detail="d")
     data = tmp_path / ".booley"
     (data / "config").mkdir(parents=True, exist_ok=True)
     (data / "config" / "tests.toml").write_text('[sim]\ntests = ["wrap"]\n', encoding="utf-8")
@@ -1701,8 +1705,9 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     )
 
     card = outcome.outcome.report_text
-    assert outcome.exit_code == 0, card
-    assert not any(name in card for name in ("run.log", ".fst", ".vcd"))
+    assert outcome.exit_code == (verdict == "fail"), card
+    assert ("run.log" in card) == (verdict == "fail")
+    assert not any(name in card for name in (".fst", ".vcd"))
     # No merge process runs, and no kept-run sidecar is written.
     assert not any(
         "verilator_coverage" in " ".join(command) for command, _ in captured["timeouts"]
@@ -1712,7 +1717,16 @@ def test_coverage_flow_card_and_results_show_no_test_run_files(
     report = json.loads((invocation / "report.json").read_text(encoding="utf-8"))
     observations = _observations(report)
     assert observations
-    assert {(item["log"], item["trace"]) for item in observations} == {(None, None)}
+    assert all(item["log"] for item in observations)
+    assert all((invocation / "targets/sim" / item["log"]).is_file() for item in observations)
+    assert {item["trace"] for item in observations} == {None}
+    payload = ReportEncoder.structured_report(report)
+    assert payload is not None
+    if verdict == "pass":
+        listed = payload["reports"][0]["detail"]["records"]["sim"]["run_logs"]["listed"]
+        assert [Path(row["log"]).is_file() for row in listed] == [True]
+    else:
+        assert all(item["log"] for item in _observations(payload))
     kinds = {
         entry["kind"]
         for path in (invocation / "targets").rglob("simulation.json")

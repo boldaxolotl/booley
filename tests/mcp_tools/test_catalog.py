@@ -10,6 +10,7 @@ from mcp.types import CallToolResult
 from booley.flows.sim.coverage_point_query_contract import COVERAGE_POINT_QUERY_CONTRACT
 from booley.mcp import _bootstrap, catalog, server
 from booley.mcp.registry import discover_mcp_tools
+from booley.runtime.paths import skills_dir
 
 MODES = (
     {},
@@ -60,6 +61,17 @@ def test_single_catalog_assembly_preserves_modes(monkeypatch):
         assert [(t.name, t.input_schema) for t in tools] == [
             (d["name"], d["schema"]) for d in definitions
         ]
+
+
+def test_link_rule_reaches_every_builtin_endpoint_and_the_guidance_template():
+    endpoints, errors = catalog.discover_builtin_definitions(
+        discover_mcp_tools(), catalog.Exposure.from_mapping(MODES[0])
+    )
+    assert not errors
+    assert {"sim", "lint", "synth", "fpga", "mutation"} <= {tool["name"] for tool in endpoints}
+    template = (skills_dir() / "booley-setup" / "AGENTS_TEMPLATE.md").read_text("utf-8")
+    for text in (*(tool["description"] for tool in endpoints), " ".join(template.split())):
+        assert catalog.LINK_LOGS_RULE in text
 
 
 def test_server_uses_catalog_owner():

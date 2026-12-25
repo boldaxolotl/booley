@@ -20,6 +20,13 @@ CANCEL_MCP_TOOL_NAME = "booley_cancel"
 TARGETS_MCP_TOOL_NAME = "booley_targets"
 BWAVE_MCP_TOOL_NAME = "bwave"
 
+# Ends every built-in endpoint's description; AGENTS_TEMPLATE.md repeats it for new Projects.
+LINK_LOGS_RULE = (
+    "When you point a person at a run's output, link its readable log or Markdown report. "
+    "JSON reports and manifests are for your own use. When a run has no readable log, "
+    "summarize the result and link nothing."
+)
+
 
 def find_mcp_tool_class_in_module(
     mod: object, source_label: str
@@ -81,6 +88,8 @@ def mcp_tool_def_from_endpoint(
     if model is not None and issubclass(cls, BuiltinFlow):
         result["request_type"] = cls.request_type
     result.update(extra)
+    if not result.get("is_custom"):
+        result["description"] = f"{result['description'].rstrip('.')}. {LINK_LOGS_RULE}"
     return result
 
 

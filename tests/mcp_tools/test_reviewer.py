@@ -36,6 +36,7 @@ from tests.mcp_tools.reviewer_support import (
     install_agent,
     issue,
     run_review,
+    write_transcript,
 )
 from tests.sandbox_venue_fake import place
 
@@ -1271,6 +1272,7 @@ def test_agent_failure_is_a_reviewer_error_with_persisted_traceback(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     agent.answer(RuntimeError("boom"))
+    agent.on_call = write_transcript
     caplog.set_level(logging.DEBUG)
 
     outcome, _ = run_review(
@@ -1293,6 +1295,7 @@ def test_agent_failure_is_a_reviewer_error_with_persisted_traceback(
     assert len(diagnostics) == 1
     assert "RuntimeError: boom" in diagnostics[0].read_text(encoding="utf-8")
     assert str(diagnostics[0]) in outcome.report_text
+    assert Path(outcome.detail["artifacts"]["transcript"]).is_file()
     assert any(record.exc_info for record in caplog.records if record.levelname == "DEBUG")
     assert not any(record.exc_info for record in caplog.records if record.levelno >= 20)
 
