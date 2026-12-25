@@ -1825,12 +1825,15 @@ def _measure_doc(
                 "booley_commit": None,
                 "subject": f"Add ALU{s}",
                 "body": "",
+                "head": {"ahead": 0, "behind": 0},
             },
             "base": {
                 "commit": "c" * 40,
                 "choice": "merge-base",
                 "requested": None,
                 "no_base": None,
+                "subject": "Release 1.0",
+                "head": {"ahead": 0, "behind": 3},
             },
             "rules_base": None,
             "base_run": {
@@ -2015,6 +2018,8 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     older["view"]["commit"].update(booley_tree="d" * 40, booley_commit="e" * 40)
     older["view"]["rules_base"] = {"commit": "f" * 40, "choice": "merge-base", "no_base": None}
     older["view"]["protected_edits"]["booley_directory"] = ["metrics.toml"]
+    del older["view"]["commit"]["head"], older["view"]["base"]["head"]
+    del older["view"]["base"]["subject"]
     _write_root_job(world, "meas-older", "measure", older)
 
     pages = _fetch_reports(world, monkeypatch)
@@ -2022,7 +2027,9 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     for tok in (
         "report-banner-fail",
         "NOT ACCEPTED",
-        "Red: not accepted",
+        "Failed metrics: not accepted",
+        'Commit <code class="mono">aaaaaaa</code> Add ALU (HEAD)',
+        'Base <code class="mono">ccccccc</code> Release 1.0 (merge-base; 3 commits behind HEAD)',
         "1 unmet, 1 error of 2 enforced",
         "<h2>Run</h2>",
         "<h2>Failing</h2>",
@@ -2038,20 +2045,23 @@ def test_report_page_renders_measurement_reports(world, monkeypatch):
     ):
         assert tok in red_html, tok
     assert "<h2>Additional fields</h2>" not in red_html
+    order = ("Run", "Changed files", "Failing", "Metrics", "Wall time")
+    positions = [red_html.index(f"<h2>{title}</h2>") for title in order]
+    assert positions == sorted(positions)
     assert (
         "report-banner-warn" in pages["meas-amber"].text
-        and "Amber: needs review (metrics.toml changed)" in pages["meas-amber"].text
+        and "No failed metrics, needs review (metrics.toml changed)" in pages["meas-amber"].text
         and ">PASSED<" not in pages["meas-amber"].text
     )
     assert (
         "report-banner-warn" in pages["meas-target"].text
-        and "Amber: needs review (not stored)" in pages["meas-target"].text
+        and "No failed metrics, needs review (not stored)" in pages["meas-target"].text
         and ">PASSED<" not in pages["meas-target"].text
     )
     assert (
         "report-banner-pass" in pages["meas-green"].text
         and "ACCEPTED" in pages["meas-green"].text
-        and "Green: accepted" in pages["meas-green"].text
+        and "Accepted" in pages["meas-green"].text
         and "pill-success" in pages["meas-green"].text
     )
     assert (

@@ -300,7 +300,7 @@ Try:
   only) and `../../shared/coverage/closure/metrics.toml` under `config/` in the
   resolved Booley Directory, configure `[coverage.waivers]` with a waiver
   directory, and commit. `booley measure`: unmet, exit 1, sim passes,
-  `cover_property` below 100, failing rows first.
+  `cover_property` below 100, failing rows above the metric table.
 - Start a child per the [Developer Agent child
   rules](../../shared/DEVELOPER-CHILD.md) with
   `../../shared/coverage/closure/close-test-gap.md`: it asks the Analyst about
