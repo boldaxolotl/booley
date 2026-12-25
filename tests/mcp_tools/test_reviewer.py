@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from booley.core.models import AgentResult
+from booley.core.models import AgentCallParams, AgentResult
 from booley.runtime.runtime_context import RuntimeLocation
 from booley.specialists.reviewer import (
     REVIEW_GUIDES,
@@ -1263,6 +1263,35 @@ def test_current_minor_findings_remain_corrective(agent: ScriptedAgent) -> None:
 
     assert outcome.exit_code == 0
     assert outcome.detail["gate_passed"] is True
+
+
+@pytest.mark.parametrize("retried", [False, True], ids=["older-run", "earlier-attempt"])
+def test_failed_call_names_only_a_transcript_of_this_run(
+    tmp_path: Path, agent: ScriptedAgent, retried: bool
+) -> None:
+    """A failed call names the transcript an attempt of this run wrote, never an older one."""
+    args = [*_argv("rtl", "code_style"), "--work-dir", str(tmp_path)]
+    args += ["--transcript-dir", str(tmp_path / "transcripts")]
+    agent.on_call = write_transcript
+    older, _ = run_review(args)
+    path = Path(older.detail["artifacts"]["transcript"])
+
+    def attempts(params: AgentCallParams) -> None:
+        assert params.artifact_paths is not None
+        assert params.transcript_path is not None
+        if retried:
+            write_transcript(params)
+        else:
+            params.artifact_paths(params.transcript_path)
+        params.artifact_paths(params.transcript_path.with_name("reviewer-retry2.jsonl"))
+
+    agent.on_call = attempts
+    agent.answer(RuntimeError("boom"))
+    outcome, _ = run_review(args)
+
+    assert outcome.detail.get("artifacts", {}).get("transcript") == (
+        str(path) if retried else None
+    )
 
 
 def test_agent_failure_is_a_reviewer_error_with_persisted_traceback(

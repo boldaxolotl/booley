@@ -45,7 +45,7 @@ from booley.flows.sim.build import PreparedSimulationBuild, SimulationBuildPrepa
 from booley.flows.target_test_suite import NoRunnableTestsError
 from booley.flows.tool_runs import ToolRun
 from booley.fusesoc import core_discovery, target_sources
-from booley.runtime import resource_history
+from booley.runtime import job_slots, resource_history
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -2190,6 +2190,18 @@ def test_error_result_line_says_no_detail_for_a_blank_reason(tmp_path: Path, mon
     _, result, _ = _campaign(tmp_path, monkeypatch, count=1)
 
     assert result.report_text.splitlines()[-1] == "RESULT: ERROR (generation: no detail)"
+
+
+def test_cancelled_sweep_names_the_baseline_log(tmp_path: Path, monkeypatch) -> None:
+    def cancel_mutants(index: int | None) -> subprocess.CompletedProcess:
+        if index is not None:
+            raise job_slots.ClaimAbortedError("Job cancelled")
+        return _fake_proc()
+
+    _, result, _ = _campaign(tmp_path, monkeypatch, count=1, run=cancel_mutants)
+
+    assert "cancelled while" in result.report_text
+    assert (tmp_path / result.detail["artifacts"]["baseline_log"]).is_file()
 
 
 def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) -> None:

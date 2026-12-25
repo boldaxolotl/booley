@@ -159,7 +159,8 @@ class Specialist(McpTool):
         self._last_session_id: str | None = None
         # The model the latest agent call ran on (and any [models] list fallback).
         self._model_run: ModelRun | None = None
-        self._transcript_markdown: Path | None = None
+        # Markdown transcript paths the agent calls resolved, latest attempt last.
+        self._transcripts: list[Path] = []
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -464,18 +465,22 @@ class Specialist(McpTool):
 
         def record(source: Path | None) -> AgentArtifactPaths:
             paths = resolve(source)
-            self._transcript_markdown = paths.transcript_markdown
-            if paths.transcript_markdown is not None:
-                # A provider that fails early writes none: an older run's must not pass for it.
-                paths.transcript_markdown.unlink(missing_ok=True)
+            markdown = paths.transcript_markdown
+            if markdown is not None:
+                if markdown in self._transcripts:
+                    self._transcripts.remove(markdown)
+                else:
+                    # A provider that fails early writes none: an older run's must not pass for it.
+                    markdown.unlink(missing_ok=True)
+                self._transcripts.append(markdown)
             return paths
 
         return dataclasses.replace(configured, artifact_paths=record)
 
     def _stamp_transcript(self, detail: dict[str, Any]) -> None:
-        """Name the readable transcript of the last model call in *detail*, if it wrote one."""
-        path = self._transcript_markdown
-        if path is None or not path.is_file():
+        """Name in *detail* the readable transcript of the latest attempt that wrote one."""
+        path = next((item for item in reversed(self._transcripts) if item.is_file()), None)
+        if path is None:
             return
         artifacts = detail.setdefault("artifacts", {})
         if isinstance(artifacts, dict):  # a Project's Specialist shapes its own detail
