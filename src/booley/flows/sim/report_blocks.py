@@ -223,6 +223,7 @@ def _percent(value: float | None) -> str:
 def _coverage_tone(result: Mapping[str, Any]) -> Tone:
     if (
         result["collection"] != "complete"
+        or result["simulation"] == "fail"
         or result["evaluation"] in {"fail", "blocked"}
         or result.get("error")
         or any(metric["met"] is False for metric in result.get("coverage_metrics", {}).values())
@@ -284,6 +285,7 @@ def _coverage_highlights(
         for target, tone in tones.items()
         if tone == "fail"
     ]
+    # simulation[0] is the Tests highlight, which _record_blocks puts first
     failures = [item for item in (*simulation[1:], *metrics) if item[2] == "fail"] or failing[:1]
     failures = failures[:_HIGHLIGHTED_FAILURES]
     shown: list[_Highlight] = list(metrics)

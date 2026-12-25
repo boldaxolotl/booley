@@ -30,6 +30,28 @@ def test_a_run_without_results_has_no_blocks() -> None:
     assert simulation_report_blocks({"records": {}, "targets": []}) is None
 
 
+def test_coverage_without_targets_or_records_has_no_blocks() -> None:
+    assert simulation_report_blocks({"coverage": True, "targets": {}, "records": {}}) is None
+
+
+def test_a_failed_simulation_marks_an_ungated_coverage_target_failing() -> None:
+    detail = {
+        "coverage": True,
+        "targets": {
+            "ok": coverage_target("pass", {"line": (100.0, 90.0)}),
+            "broken": coverage_target("not_requested", simulation="fail"),
+        },
+        "records": {},
+    }
+
+    blocks = simulation_report_blocks(detail)
+
+    assert blocks is not None
+    table = blocks.sections[0][1][0]
+    assert isinstance(table, Rows) and [row[0] for row in table.rows] == ["broken", "ok"]
+    assert table.tones == ("fail", "met")
+
+
 def test_coverage_blocks_mark_unmet_and_untrusted_targets_first() -> None:
     detail = {
         "coverage": True,
