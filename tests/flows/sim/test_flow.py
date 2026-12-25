@@ -24,7 +24,10 @@ from booley.flows.sim.flow import SimulateFlow as ProductionSimulateFlow
 from booley.flows.sim.mode import SimulationMode
 from booley.flows.sim.request import SimRequest
 from booley.flows.sim.watchdog_sizing import resolve_simulation_record_work_units
+from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation.report_blocks import Rows, Text, parse_report_blocks
+from booley.presentation.report_results import ResultLine, present_report
 from booley.runtime import runtime_context
 from booley.runtime.endpoint_execution import ExecutionResult
 from tests.adapter_call_support import adapter_call
@@ -330,6 +333,54 @@ def test_simulation_record_verdict_sets_exit_code(
     assert report.is_file()
     if grades == {"lite": "inconclusive"}:
         assert "INCONCLUSIVE" in outcome.report_text
+    stored = json.loads(report.read_text(encoding="utf-8"))
+    blocks = parse_report_blocks(stored["report_blocks"])
+    assert blocks is not None
+    title, (table, *_) = blocks.sections[0]
+    assert title == "Simulation Targets" and isinstance(table, Rows)
+    failing_first = sorted(grades.items(), key=lambda item: item[1] == "pass")
+    assert [(row[0], row[-1]) for row in table.rows] == failing_first
+    assert table.tones == tuple("met" if g == "pass" else "fail" for _, g in failing_first)
+    # The page and the card need the blocks alone.
+    assert "Test Runs" in render_sections(blocks.sections)
+    assert "smoke" in render_sections(blocks.sections)
+    card = present_report({**stored, "detail": {}})
+    assert card.headline == blocks.headline
+    assert card.metrics[0].label == "Tests"
+    assert [row.label for row in card.result_rows][: len(grades)] == [n for n, _ in failing_first]
+
+
+def test_truncated_preview_never_understates_the_failures(tmp_path: Path, monkeypatch):
+    """32 of 36 Test Runs are shown; two failing ones are hidden."""
+    dirty = SubprocessResult(
+        returncode=0,
+        stdout='[10] $error: a_req\n[SIM_CYCLES] 9\n[SIM_SUMMARY] {"passed":true}\n',
+        duration_s=1.0,
+    )
+    failing = {"t05": dirty, "t33": dirty, "t34": FAIL_PROCESS}
+    run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"lite": [f"t{i:02d}" for i in range(36)]},
+        lambda launch: failing.get(launch.tests[0], PASS_PROCESS),
+        target="lite",
+    )
+    stored = json.loads((tmp_path / "reports/sim/1/report.json").read_text(encoding="utf-8"))
+    recorded = stored["detail"]["records"]["lite"]["observation_counts"]
+    assert (recorded["functional"]["fail"], recorded["assertions"]["dirty"]) == (3, 2)
+    card = present_report(stored)
+    # The axes overlap by an amount the preview hides, so the counts are bounds.
+    assert card.headline == "≤33/36 tests passed · grade fail"
+    assert card.metrics[0] == ResultLine("Tests", "≤33/36 passed", "fail")
+    blocks = parse_report_blocks(stored["report_blocks"])
+    assert blocks is not None
+    (_, (targets,)), (_, (runs, note)) = blocks.sections
+    assert isinstance(targets, Rows) and isinstance(runs, Rows)
+    assert targets.rows == (("lite", "≤33", "≥3", "36", "0", "fail"),)
+    assert runs.rows[0][0] == "t05" and len(runs.rows) == 32
+    assert note == Text("Showing 32 of 36 Test Runs; at least 2 of the 4 others failed.", "fail")
+    page = render_sections(blocks.sections)
+    assert "≥3" in page and note.text in page
 
 
 CRASH_PROCESS = SubprocessResult(returncode=-11, stdout="[SIM_CYCLES] 12\n", duration_s=1.0)
