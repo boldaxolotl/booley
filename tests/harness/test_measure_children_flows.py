@@ -54,7 +54,7 @@ def declare_stub_metrics(monkeypatch: pytest.MonkeyPatch, tier: CostTier = CostT
         marker = int(str(detail["marker"]))
         return {"top": FlowMetricValues(plain={"marker": marker}, per_clock={})}
 
-    declaration = MetricDeclaration("marker", "x", Better.LOWER, tier, MetricKind.PLAIN)
+    declaration = MetricDeclaration("marker", "cells", Better.LOWER, tier, MetricKind.PLAIN)
     # No public API declares metrics for a project-local Flow such as the stub: these registries are
     # the only way in.
     monkeypatch.setitem(flow_metrics._DECLARATIONS_BY_FLOW, FLOW, (declaration,))

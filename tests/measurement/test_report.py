@@ -12,6 +12,7 @@ import pytest
 from booley.flows.metric_declarations import Better, FlowMetricValues
 from booley.flows.sim.custom_metrics import CustomSimMetric
 from booley.measurement import run_store
+from booley.measurement.flow_metrics import flows_with_metric_declarations, metric_declarations
 from booley.measurement.report import (
     agent_summary,
     markdown_report,
@@ -118,7 +119,7 @@ def test_unmet_and_error_rows_lead_with_excerpt_and_rerun_commands(
     assert markdown.index("## Failing") < markdown.index("## Metrics")
     failing = section(markdown, "Failing")
     assert "core synth area_um2_max: 9 vs ≤ 5, unmet" in failing
-    assert "core synth area_kge_max: — vs ≤ 5, error" in failing
+    assert "core synth area_kge_max: — vs ≤ 5.0, error" in failing
     assert "too big" in failing
     assert "boom" in failing
     assert "booley measure --target core\nbooley measure\n" in failing
@@ -193,7 +194,7 @@ def test_agent_summary_is_bounded_and_keeps_verdict_and_paths(tmp_path: Path) ->
     assert short[1].startswith("Run ") and short[1].endswith(": failing")
     assert short[2:4] == [
         "core synth area_um2_max: 9 vs ≤ 5, unmet",
-        "core synth area_kge_max: — vs ≤ 5, error",
+        "core synth area_kge_max: — vs ≤ 5.0, error",
     ]
     assert short[4:] == [f"Markdown: {paths['markdown']}", f"JSON: {paths['json']}"]
 
@@ -806,3 +807,138 @@ def test_a_target_run_is_never_reported_as_measured(
     assert "**1 of 1 enforced met**" in markdown
     assert colors.green("Run scoped: not stored") not in terminal
     assert colors.amber("Run scoped: not stored") in terminal
+
+
+# 1234.56789 as the report shows it in each unit a built-in Booley Flow declares.
+SHOWN_BY_UNIT = {
+    "ns": "1234.568",
+    **dict.fromkeys(("%", "MHz", "kGE", "BRAM tiles"), "1234.6"),
+    **dict.fromkeys(("ps", "μm²", "cells", "LUTs", "FFs", "DSPs"), "1235"),
+    **dict.fromkeys(("cycles", "tests", "Mutants", "errors", "warnings"), "1235"),
+}
+
+
+@pytest.mark.parametrize("flow", flows_with_metric_declarations())
+def test_every_declared_metric_shows_in_the_precision_of_its_unit(
+    tmp_path: Path, flow: str
+) -> None:
+    """Fails when a built-in Booley Flow declares a unit that has no precision rule."""
+    repo, _, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    declared = metric_declarations(flow)
+    table = Table(flow, tuple(Entry(item.name, item.name, 1234.56789) for item in declared))
+    stored = store.write(build_run(key_of(repo, head), "r1", (table,)), [])
+
+    markdown = markdown_report(view_of(repo, store, stored, head))
+
+    shown = {item.name: metric_row(markdown, item.name)[4] for item in declared}
+    assert shown == {item.name: SHOWN_BY_UNIT[item.unit] for item in declared}
+
+
+@pytest.mark.parametrize(
+    ("key", "value", "bound", "met", "base", "shown", "move"),
+    [
+        pytest.param(
+            "area_kge_max",
+            17.1022178874,
+            17.25,
+            True,
+            17.0982178874,
+            ("17.1", "≤ 17.25", "+0.004"),
+            "17.098 → 17.102",
+            id="written-bound-and-small-delta",
+        ),
+        pytest.param(
+            "wns_ns_min",
+            -0.0004,
+            0,
+            False,
+            -0.0004,
+            ("-0.0004", "≥ 0.000", "+0.000"),
+            None,
+            id="unmet-would-look-met",
+        ),
+        pytest.param(
+            "area_kge_min",
+            17.25,
+            17.25,
+            True,
+            17.0,
+            ("17.25", "≥ 17.25", "+0.2"),
+            "17.0 → 17.2",
+            id="met-would-look-unmet",
+        ),
+        pytest.param(
+            "ipc_min",
+            0.12345649,
+            0.1234567,
+            False,
+            0.12345678,
+            ("0.123456", "≥ 0.1234567", "-2.9e-07"),
+            "0.123457 → 0.123456",
+            id="custom",
+        ),
+        pytest.param(
+            "ipc_max",
+            1.0000000000000001e18,
+            1000000000000000110,
+            False,
+            1.0000000000000001e18,
+            ("1000000000000000128", "≤ 1000000000000000110", "+0"),
+            None,
+            id="custom-whole",
+        ),
+        pytest.param(
+            "ipc_min",
+            0.5,
+            2**-24,  # "g" formatting never produces its shortest digits
+            True,
+            0.5,
+            ("0.5", "≥ 5.960464477539063e-08", "+0"),
+            None,
+            id="custom-shortest-digits",
+        ),
+    ],
+)
+def test_rounding_never_hides_a_reported_fact(
+    tmp_path: Path,
+    key: str,
+    value: float,
+    bound: float,
+    met: bool,
+    base: float,
+    shown: tuple[str, str, str],
+    move: str | None,
+) -> None:
+    repo, _, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    metric = key.rpartition("_")[0]
+
+    def table(number: float) -> Table:
+        entry = Entry(key, metric, number, bound, verdict=Verdict.MET if met else Verdict.UNMET)
+        if metric == "ipc":
+            entry = replace(entry, prefix="smoke", test_run="smoke@1")
+            custom = (CustomSimMetric("ipc", Better.HIGHER, ""),)
+            measured = values(per_test={"ipc": {"smoke@1": number}})
+            return Table("sim", (entry,), measured, custom=custom)
+        if metric == "wns_ns":
+            return Table("synth", (entry,), values(per_clock={metric: {"clk": number}}))
+        return Table("synth", (entry,), values(plain={metric: number}))
+
+    store.write(build_run(key_of(repo, git(repo, "rev-parse", "main")), "b", (table(base),)), [])
+    stored = store.write(build_run(key_of(repo, head), "h", (table(value),)), [])
+    view = view_of(repo, store, stored, head)
+    before = json.dumps(view)
+
+    markdown = markdown_report(view)
+
+    assert tuple(metric_row(markdown, metric)[4:7]) == shown
+    terminal = terminal_report(view, width=200)
+    assert all(text in terminal for text in shown)
+    flow = "sim" if metric == "ipc" else "synth"
+    warned = "worse than base" if move is None else f"worse than base: core {flow} {key} {move}"
+    assert (warned in markdown) == (warned in terminal) == (move is not None)
+    failing = f"{key}: {shown[0]} vs {shown[1]}, unmet"
+    assert (failing in markdown) == (failing in agent_summary(view)) == (not met)
+    assert view["tables"][0]["results"][0]["value"] == value
+    assert json.dumps(view) == before  # the JSON keeps full precision
