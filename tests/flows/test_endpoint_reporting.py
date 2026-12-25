@@ -11,7 +11,9 @@ from types import SimpleNamespace
 import pytest
 
 from booley.flows import endpoint_reporting
+from booley.presentation import colors
 from booley.runtime.endpoint_execution import EndpointOutcome
+from tests.conftest import VERDICTS, attach_color_terminal
 from tests.mcp_tools.test_base import ConcreteMcpTool
 
 try:
@@ -139,3 +141,19 @@ def test_report_tool_shape_tracks_selected_targets(tmp_path, targets, known, exp
     path = endpoint.write_report(EndpointOutcome())
     report = json.loads(path.read_text())
     assert {key: report[key] for key in ("eda_tool", "eda_tools") if key in report} == expected
+
+
+def test_console_verdict_keeps_its_color_when_the_line_quotes_styled_tool_output(monkeypatch):
+    terminal = attach_color_terminal(monkeypatch)
+    line = "RESULT: FAIL \u2014 \x1b[1m%Error\x1b[0m: rtl/x.v:1:1"
+    endpoint = ConcreteMcpTool()
+    endpoint._console_publication_requested = True  # private: only the CLI entry sets it
+
+    endpoint_reporting.publish_console_report(
+        endpoint,
+        EndpointOutcome(
+            exit_code=1, report_text=line, console_report_text=colors.result_line(line)
+        ),
+    )
+
+    assert terminal.getvalue() == line.replace("FAIL", VERDICTS["FAIL"]) + "\n"

@@ -564,6 +564,8 @@ def test_standalone_simulation_record_final_report_is_run_local(tmp_path, monkey
         tmp_path, monkeypatch, {"lite": ["smoke"]}, process, target="lite"
     )
     flow = run.flow
+    assert run.result.outcome.report_text.splitlines()[0] == f"lite: {'PASS' if met else 'FAIL'}"
+    assert run.result.outcome.detail["records"]["lite"]["simulation_record_id"]
     with flow.publication_resources:
         final_report_omits_headline(flow, run.result.outcome)
 

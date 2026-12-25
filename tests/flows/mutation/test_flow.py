@@ -57,7 +57,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import IncompatibleTargetError
 from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
-from tests.conftest import require_symlinks, symlink_or_skip
+from tests.conftest import VERDICTS, attach_color_terminal, require_symlinks, symlink_or_skip
 from tests.flows.sim.launched_work import launched_environment, launched_work
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child
@@ -1137,7 +1137,16 @@ def test_hand_run_mutation_records_no_criterion(
     """A hand run records no Criterion and writes no state file; the exit status is unchanged."""
     fakes, expected_exit = _MUTATION_RUNS[outcome]
     state_path = tmp_path / "state.json"
-    _, result, _ = _campaign(tmp_path, monkeypatch, count=2, state_file=with_state_file, **fakes)
+    terminal = attach_color_terminal(monkeypatch)
+    endpoint, result, _ = _campaign(
+        tmp_path, monkeypatch, count=2, state_file=with_state_file, **fakes
+    )
+    # The campaign helper runs below the CLI entry, which is what prints the verdict.
+    endpoint._console_publication_requested = True
+    endpoint._publish_console_report(result)
+    verdict = {EXIT_SUCCESS: "PASS", EXIT_FAILURE: "FAIL", EXIT_ERROR: "ERROR"}[expected_exit]
+    assert f"RESULT: {VERDICTS[verdict]} (" in terminal.getvalue()
+    assert "\x1b" not in result.report_text
     before = b'{"opaque": true}\n'
 
     assert result.exit_code == expected_exit, result.report_text
