@@ -458,14 +458,15 @@ def test_only_a_job_that_runs_reports_its_memory_warning(
 ):
     write_targets(project, name)
     if name in ("synth", "fpga"):
-        # Empty history: the Job's first run carries the missing-measurement note.
+        # Empty history: the first run's missing-measurement note is not printed.
         pin_budget(monkeypatch, 1000)
     else:
         fail_budget(monkeypatch)
     if not enabled:
         (project / ".booley/config/booley.toml").write_text(f"[flows.{name}]\nenabled = false\n")
     code, text = invoke("cli", name, project)
-    assert (code, "this Job ran alone" in text) == ((0, True) if enabled else (2, False)), text
+    warned = enabled and name in ("sim", "lint")
+    assert (code, "this Job ran alone" in text) == (0 if enabled else 2, warned), text
 
 
 @pytest.mark.parametrize("failed", (False, True))

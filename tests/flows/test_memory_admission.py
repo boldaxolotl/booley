@@ -176,20 +176,13 @@ _NOTE = (
         (_synth("a"), _history(("a", 0)), BUDGET_MIB, None, None, None),
         (_UNESTIMATED, [_record("t", "sim_build", 100)], BUDGET_MIB, None, None, None),
         (_synth("a"), _history(("a", 400)), None, "no MemTotal", _NO_BUDGET, None),
-        (
-            _synth("chip"),
-            _history(("block", 400)),
-            BUDGET_MIB,
-            None,
-            _NOTE.format("synth on Target chip"),
-            "synth on Target chip",
-        ),
+        (_synth("chip"), _history(("block", 400)), BUDGET_MIB, None, None, "synth on Target chip"),
         (
             (JobRequest("fpga", "chip"),),
             [_record("block", "fpga_impl", 400)],
             BUDGET_MIB,
             None,
-            _NOTE.format("fpga_impl on Target chip"),
+            None,
             "fpga_impl on Target chip",
         ),
         (
@@ -197,7 +190,7 @@ _NOTE = (
             _history(("big", 2000)),
             1000.0,
             None,
-            f"{_OVER}\n{_NOTE.format('synth on Target chip')}",
+            _OVER,
             "synth on Target chip",
         ),
     ],
@@ -223,6 +216,7 @@ def test_job_without_a_fitting_estimate_runs_alone(
 
     assert plan.claim.run_alone
     assert plan.warning == warning
+    assert plan.note == (_NOTE.format(unmeasured) if unmeasured else None)
     assert plan.claim.unmeasured == unmeasured
 
 
@@ -273,18 +267,17 @@ def test_doctor_run_unmeasured_notice_omits_future_sizing(
     assert unmeasured.claim.run_alone
     assert unmeasured.claim.unmeasured == "synth on Target chip"
     doctor_note = "No memory measurement yet for synth on Target chip; this Job ran alone."
-    assert unmeasured.warning == doctor_note
-    assert _measure(booley_dir, _synth("big", "chip")).warning == f"{_OVER}\n{doctor_note}"
+    assert unmeasured.note == doctor_note
     sizing = admission.MemorySizing(booley_dir)
     sizing.plan_work_item(JobRequest("synth", "chip"), build=True)
-    assert sizing.warnings == [doctor_note]
+    assert (sizing.warnings, sizing.notes) == ([], [doctor_note])
 
     for value in (None, ""):
         if value is None:
             monkeypatch.delenv(resource_history.DOCTOR_RUN_ENV, raising=False)
         else:
             monkeypatch.setenv(resource_history.DOCTOR_RUN_ENV, value)
-        assert _measure(booley_dir, _synth("chip")).warning == _NOTE.format("synth on Target chip")
+        assert _measure(booley_dir, _synth("chip")).note == _NOTE.format("synth on Target chip")
 
 
 @pytest.mark.parametrize(
@@ -688,7 +681,7 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
     assert db_path.is_file()
 
     item = sizing.plan_work_item(request, build=True)
-    assert item.claim.run_alone and "No memory measurement yet" in sizing.warnings[0]
+    assert item.claim.run_alone and "No memory measurement yet" in sizing.notes[0]
 
     # The same committed revision: nothing is read again.
     assert item.replan(item.claim) is item.claim
@@ -709,7 +702,7 @@ def test_an_unsized_item_is_planned_again_only_when_the_history_file_changed(
         )
         assert wal_path.stat().st_size > before_wal
         assert item.replan(item.claim).reservation_mb == 500.0
-        assert sizing.warnings == []
+        assert sizing.notes == []
     # A sized claim is final.
     append("a", 800)
     assert item.replan(item.claim).reservation_mb == 500.0
@@ -728,7 +721,7 @@ def test_an_unsized_item_over_the_budget_warns_once_the_history_says_so(
 
     assert item.replan(item.claim).run_alone
     assert len(sizing.warnings) == 1
-    assert "No memory measurement yet" not in sizing.warnings[0]
+    assert sizing.notes == []
 
 
 def test_read_sandbox_limit_and_next_reservation_cover_fallback_and_held_keys(
