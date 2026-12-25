@@ -18,11 +18,12 @@ from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.coverage_transaction import CoverageTargetOutcome
 from booley.flows.sim.coverage_waivers import WAIVER_DIRECTORY_ABSENT_CODE, WAIVER_ENTRY_STALE_CODE
 from booley.flows.sim.record.test_run_files import TestRunFiles, simulation_record_test_run_files
-from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.sim.record.test_run_report import (
+    PATH_ROW_LIMIT,
     simulation_record_test_run_lines,
     simulation_record_test_run_rows,
 )
+from booley.flows.sim.record.test_run_report import ROW_LIMIT as TEST_RUN_ROW_LIMIT
 from booley.flows.test_runs import DEFAULT_SEED
 from booley.runtime.endpoint_execution import (
     EXIT_CANCELLED,
@@ -450,6 +451,9 @@ def _simulation_record_report_detail(
         external_origin_target=outcome.target_root,
         owner=owner,
     )
+    files = simulation_record_test_run_files(
+        outcome.target_root, outcome.observations, outcome.consumed_results
+    )
     local = report_invocation is not None and outcome.target_root.is_relative_to(report_invocation)
     detail: dict[str, object] = {
         "simulation_record_id": owner,
@@ -462,13 +466,8 @@ def _simulation_record_report_detail(
         "complete": outcome.complete,
         "observation_counts": _simulation_record_observation_counts(outcome.observations),
         **_report_metrics_fields(outcome, custom_metrics),
-        **_simulation_record_observation_preview(
-            outcome.observations,
-            simulation_record_test_run_files(
-                outcome.target_root, outcome.observations, outcome.consumed_results
-            ),
-            outcome.target_root,
-        ),
+        **_simulation_record_observation_preview(outcome.observations, files, outcome.target_root),
+        **_passing_run_logs(outcome, files),
         **_simulation_record_test_run_detail(outcome),
     }
     if outcome.diagnostics:
@@ -478,6 +477,29 @@ def _simulation_record_report_detail(
             name: str(path) for name, (path, _kind, _maximum, _raw) in paths.items()
         }
     return detail
+
+
+def _passing_run_logs(
+    outcome: SimulationRecordOutcome, files: Sequence[TestRunFiles]
+) -> dict[str, object]:
+    """The absolute run-log paths the MCP result of a passing record names.
+
+    A failing record needs none: its card and its observation rows name the logs.
+    """
+    if outcome.aggregate_grade != "pass":
+        return {}
+    logs = [
+        {
+            "test_run": item.document.get("test_run") or item.document["test"],
+            "log": str(found.log.resolve()),
+        }
+        for item, found in zip(outcome.observations, files, strict=True)
+        if found.log is not None
+    ]
+    if not logs:
+        return {}
+    listed = logs[:PATH_ROW_LIMIT]
+    return {"run_logs": {"listed": listed, "omitted": len(logs) - len(listed)}}
 
 
 def _simulation_record_test_runs(outcome: SimulationRecordOutcome) -> list[dict[str, object]]:

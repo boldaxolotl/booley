@@ -171,6 +171,7 @@ _PASSING_RECORD_KEYS = (
     "simulation_record_id",
     "observation_counts",
     "artifacts",
+    "run_logs",
     "warnings",
 )
 
@@ -207,6 +208,21 @@ def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
         }
     report["detail"] = detail
     return report
+
+
+def _drop_run_logs(report: dict[str, Any], payload: dict[str, Any], budget: int) -> int:
+    """Drop run-log paths, last Target first, until *payload* fits; return how many are left out."""
+    detail = report.get("detail")
+    records = detail.get("records") if isinstance(detail, dict) else None
+    if report.get("flow") != "sim" or not isinstance(records, dict):
+        return 0
+    stubs = [item for item in records.values() if isinstance(item, dict) and "run_logs" in item]
+    for stub in reversed(stubs):
+        if _payload_size(payload) <= budget:
+            break
+        logs = stub["run_logs"]
+        stub["run_logs"] = {"listed": [], "omitted": logs["omitted"] + len(logs["listed"])}
+    return sum(stub["run_logs"]["omitted"] for stub in stubs)
 
 
 def _live_checkpoint_summary(
@@ -271,9 +287,12 @@ def _structured_from_report(
         payload: dict[str, Any] = {"reports": [report]}
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
+        omitted_run_logs = _drop_run_logs(report, payload, budget)
         if _payload_size(payload) > budget:
             # Oversized: keep the cheap scalar verdict, drop the heavy body.
             payload = {"reports": [], "truncated": True}
+            if omitted_run_logs:
+                payload["omitted_run_logs"] = omitted_run_logs
             live = _live_checkpoint_summary(report, budget)
             if live is not None:
                 payload.update(live)

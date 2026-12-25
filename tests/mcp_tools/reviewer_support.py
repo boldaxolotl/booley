@@ -69,6 +69,15 @@ class GuideScriptedAgent(ScriptedAgent):
         super().answer(by_guide if isinstance(guides, dict) and "issues" not in guides else script)
 
 
+def write_transcript(params: AgentCallParams) -> None:
+    """Leave the Markdown transcript a real Agent CLI backend writes for this call."""
+    assert params.artifact_paths is not None
+    path = params.artifact_paths(params.transcript_path).transcript_markdown
+    assert path is not None
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("# Review\n", encoding="utf-8")
+
+
 def install_agent(monkeypatch: pytest.MonkeyPatch, *, snapshot: bool = False) -> ScriptedAgent:
     """Replace the model with a ScriptedAgent; skip the workspace snapshot unless asked."""
     agent = install_scripted(monkeypatch, {"issues": []}, GuideScriptedAgent)

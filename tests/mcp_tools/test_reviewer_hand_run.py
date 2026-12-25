@@ -22,6 +22,7 @@ from tests.mcp_tools.reviewer_support import (
     issue,
     open_findings,
     run_review,
+    write_transcript,
 )
 
 BASE_ARGS = ["--scope", "rtl/dut.sv", "--category", "rtl", "--focus", "bugs"]
@@ -291,6 +292,7 @@ def test_review_makes_one_call_and_one_transcript(
     extra = ["--spec-text", "Reset drives q low."] if category == "spec" else []
     transcripts = project / "transcripts"
     agent.answer({"issues": [issue(file=args[1], category=category)]})
+    agent.on_call = write_transcript
     result = review(project, [*args, *extra, "--transcript-dir", str(transcripts)])
     assert result.exit_code == 0, result.report_text
     assert len(agent.calls) == 1
@@ -299,6 +301,10 @@ def test_review_makes_one_call_and_one_transcript(
     assert call.transcript_path == transcripts / "reviewer.jsonl"
     assert "guide_calls" not in result.detail
     assert len(result.detail["issue_list"]) == 1
+    transcript = result.detail["artifacts"]["transcript"]
+    assert Path(transcript).read_text(encoding="utf-8") == "# Review\n"
+    evidence = json.loads(Path(result.detail["audit_evidence"]).read_text(encoding="utf-8"))
+    assert evidence["detail"]["artifacts"]["transcript"] == transcript
 
 
 # --- TB quality: language checklists and one hunt call (issue #4021) ---
