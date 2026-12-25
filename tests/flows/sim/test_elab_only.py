@@ -35,8 +35,11 @@ from booley.flows.sim.request import SimRequest
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import current_progress
 from booley.fusesoc.target_setup import ResolvedFile
+from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.mcp.flow_adapter import flow_schema
+from booley.presentation.report_blocks import Rows, parse_report_blocks
+from booley.presentation.report_results import ResultLine, present_report
 from booley.targets.catalog import TargetCatalog
 from tests.adapter_call_support import adapter_call
 from tests.memory_budget_support import fail_budget
@@ -480,6 +483,22 @@ def test_simulation_record_runs_every_target_and_reports_the_worst_class(
         "design",
         "infrastructure",
     ]
+    stored = json.loads(_report(tmp_path).read_text(encoding="utf-8"))
+    blocks = parse_report_blocks(stored["report_blocks"])
+    assert blocks is not None
+    ((title, (table,)),) = blocks.sections
+    assert title == "Elaboration Check" and isinstance(table, Rows)
+    assert table.tones == ("fail", "fail", "met")
+    assert [(row[0], row[2], row[-1]) for row in table.rows] == [
+        ("broken", "design", "fail"),
+        ("infra", "infrastructure", "fail"),
+        ("clean", "—", "pass"),
+    ]
+    assert "compiler or elaborator rejected the design" in render_sections(blocks.sections)
+    card = present_report({**stored, "detail": {}})
+    assert card.headline == "1/3 Targets elaborated"
+    assert card.metrics[0] == ResultLine("Elaborated", "1/3 Targets", "fail")
+    assert card.metrics[1].label == "broken"
     progress = (tmp_path / "reports/sim/1/progress.json").read_text(encoding="utf-8")
     assert '"mode": "elab_only"' in progress
     assert '"complete": true' in progress

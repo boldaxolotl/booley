@@ -219,6 +219,19 @@ async def test_notice_line_facts():
         ended_at="2026-01-01T00:01:00Z",
         argv=["python", "-m", "booley.flows.sim.flow", "--target", "tb_old"],
     )
+    _report(
+        "fail-job",
+        {
+            "flow": "sim",
+            "detail": {},
+            "report_blocks": {
+                "headline": "3/4 tests passed · grade fail",
+                "highlights": [{"label": "Tests", "value": "3/4 passed", "tone": "fail"}],
+                "sections": [{"title": "Test Runs", "blocks": [{"text": "none", "tone": None}]}],
+            },
+        },
+        3,
+    )
     _write(
         "cancel-job",
         status=jobrec.STATUS_CANCELLED,
@@ -321,9 +334,9 @@ async def test_notice_line_facts():
     lines = _notice_lines(await _call(_application(), "booley_targets"))
 
     assert lines == [
-        f"{NOTICE} pass-job · sim · Target tb_top · PASSED · 1/1 Targets passed"
+        f"{NOTICE} pass-job · sim · Target tb_top · PASSED"
         " · call 'booley_poll' with run_id=pass-job for the full result.",
-        f"{NOTICE} fail-job · sim · Target tb_old · FAILED"
+        f"{NOTICE} fail-job · sim · Target tb_old · FAILED · 3/4 tests passed · grade fail"
         " · call 'booley_poll' with run_id=fail-job for the full result.",
         f"{NOTICE} cancel-job · sim · Target default · CANCELLED"
         " · call 'booley_poll' with run_id=cancel-job for the full result.",

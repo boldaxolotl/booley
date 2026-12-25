@@ -125,6 +125,7 @@ from .record_presentation import (
     simulation_record_report,
 )
 from .record_scaffold import SimulationRecordRun, SimulationRecordSteps, group_disclosures
+from .report_blocks import simulation_report_blocks
 from .standalone import StandaloneMixin
 from .test_run_invocation import TestRunInvocation
 from .test_selection import SimulationTestSelectionMixin, get_test_names, get_test_skips
@@ -428,13 +429,15 @@ class SimulateFlow(
             self.cycle_report_json = '{"cycle_counts_error":"unavailable"}'
 
     def refresh_report_detail(self, result: EndpointOutcome) -> None:
-        """Bind the records' artifact references to this invocation's directory."""
+        """Bind the records' artifact references to this invocation, then build the blocks."""
         outcomes = self._simulation_record_outcomes
         invocation = self._reserved_invocation_dir
         if outcomes and invocation is not None:
             result.detail["records"] = simulation_record_detail(
                 outcomes, invocation, custom_metrics=self._custom_sim_metrics
             )
+        if not self.args.coverage and (blocks := simulation_report_blocks(result.detail)):
+            result.report_blocks = blocks.as_json()
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
         """Prepare a Simulation Record; elaboration-only modes keep the Target-selection invocation."""
