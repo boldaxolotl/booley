@@ -836,12 +836,13 @@ def test_every_declared_metric_shows_in_the_precision_of_its_unit(
 
 
 @pytest.mark.parametrize(
-    ("key", "value", "bound", "base", "shown", "move"),
+    ("key", "value", "bound", "met", "base", "shown", "move"),
     [
         pytest.param(
             "area_kge_max",
             17.1022178874,
             17.25,
+            True,
             17.0982178874,
             ("17.1", "≤ 17.25", "+0.004"),
             "17.098 → 17.102",
@@ -851,6 +852,7 @@ def test_every_declared_metric_shows_in_the_precision_of_its_unit(
             "wns_ns_min",
             -0.0004,
             0,
+            False,
             -0.0004,
             ("-0.0004", "≥ 0.000", "+0.000"),
             None,
@@ -860,15 +862,17 @@ def test_every_declared_metric_shows_in_the_precision_of_its_unit(
             "area_kge_min",
             17.25,
             17.25,
+            True,
             17.0,
             ("17.25", "≥ 17.25", "+0.2"),
-            None,
+            "17.0 → 17.2",
             id="met-would-look-unmet",
         ),
         pytest.param(
             "ipc_min",
             0.12345649,
             0.1234567,
+            False,
             0.12345678,
             ("0.123456", "≥ 0.1234567", "-2.9e-07"),
             "0.123457 → 0.123456",
@@ -878,10 +882,21 @@ def test_every_declared_metric_shows_in_the_precision_of_its_unit(
             "ipc_max",
             1.0000000000000001e18,
             1000000000000000110,
+            False,
             1.0000000000000001e18,
             ("1000000000000000128", "≤ 1000000000000000110", "+0"),
             None,
             id="custom-whole",
+        ),
+        pytest.param(
+            "ipc_min",
+            0.5,
+            2**-24,  # "g" formatting never produces its shortest digits
+            True,
+            0.5,
+            ("0.5", "≥ 5.960464477539063e-08", "+0"),
+            None,
+            id="custom-shortest-digits",
         ),
     ],
 )
@@ -890,6 +905,7 @@ def test_rounding_never_hides_a_reported_fact(
     key: str,
     value: float,
     bound: float,
+    met: bool,
     base: float,
     shown: tuple[str, str, str],
     move: str | None,
@@ -897,7 +913,6 @@ def test_rounding_never_hides_a_reported_fact(
     repo, _, head = feature_repo(tmp_path)
     store = MeasurementStore(repo / ".booley")
     metric = key.rpartition("_")[0]
-    met = value <= bound if key.endswith("_max") else value >= bound
 
     def table(number: float) -> Table:
         entry = Entry(key, metric, number, bound, verdict=Verdict.MET if met else Verdict.UNMET)
@@ -920,7 +935,8 @@ def test_rounding_never_hides_a_reported_fact(
     assert tuple(metric_row(markdown, metric)[4:7]) == shown
     terminal = terminal_report(view, width=200)
     assert all(text in terminal for text in shown)
-    warned = f"worse than base: core {'sim' if metric == 'ipc' else 'synth'} {key} {move}"
+    flow = "sim" if metric == "ipc" else "synth"
+    warned = "worse than base" if move is None else f"worse than base: core {flow} {key} {move}"
     assert (warned in markdown) == (warned in terminal) == (move is not None)
     failing = f"{key}: {shown[0]} vs {shown[1]}, unmet"
     assert (failing in markdown) == (failing in agent_summary(view)) == (not met)

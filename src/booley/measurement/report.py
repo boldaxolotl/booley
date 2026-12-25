@@ -13,7 +13,8 @@ on the rules entry's metric); the 20-line cap counts file and submodule lines to
 while protected and constraint edits get their own uncapped lines; red and amber are
 words in Markdown, never colour (the report opens with the state in words: Red, Amber
 with the header's reasons, Green; a rules change names its class, "loosened" and so on,
-in its text); a number is rounded to suit its unit, with more digits where rounding would
+in its text); a number is rounded to suit its unit (a custom metric: to 6
+significant digits), with more digits where rounding would
 hide an unmet or met bound, a Δ or a worse value (the JSON keeps full precision); in
 Markdown, specials in user text are backslash-escaped. An unmet
 lint or mutation bound lists the first findings or survived Mutants behind it after the failing tests.
@@ -72,6 +73,8 @@ def _number(value: float, unit: str | None, extra: int = 0, *, signed: bool = Fa
         return format(exact, f"{sign}z.{_DECIMALS[unit] + extra}f")
     if exact == exact.to_integral_value():
         return format(exact, f"{sign}z.0f")
+    if len(exact.as_tuple().digits) <= _CUSTOM_DIGITS + extra:
+        return format(value, sign)  # the shortest digits, which ``g`` cannot always produce
     return format(value, f"{sign}.{_CUSTOM_DIGITS + extra}g")
 
 
