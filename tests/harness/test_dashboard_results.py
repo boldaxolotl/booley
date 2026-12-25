@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pytest
 
+from booley.core.exit_codes import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
 from booley.presentation.report_results import (
     ResultLine,
     literal,
@@ -11,6 +12,7 @@ from booley.presentation.report_results import (
     present_report,
 )
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.mutation.report_blocks_support import mutant, mutation_report
 from tests.flows.sim.report_blocks_support import (
     coverage_report,
     coverage_target,
@@ -42,32 +44,6 @@ def implementation(grade="pass"):
 def report_of(endpoint, detail, exit_code=0):
     key = "flow" if endpoint in {"sim", "lint", "synth", "fpga", "mutation"} else "mcp_tool"
     return {key: endpoint, "exit_code": exit_code, "detail": detail}
-
-
-HEADLINES = [
-    (
-        "mutation",
-        {
-            "detected": 3,
-            "not_detected": 1,
-            "total_valid": 4,
-            "min_detected": 3,
-            "classified": [
-                {"status": "not_detected", "category": "logic", "file": "unit.sv", "line": 12}
-            ],
-        },
-        "Mutation: 3/4 detected",
-    )
-]
-
-
-def test_each_flow_report_headline():
-    for endpoint, detail, headline in HEADLINES:
-        result = present_report(report_of(endpoint, detail))
-        assert headline in result.flow_result.value, "each Flow needs its own compact headline"
-        assert headline in result.headline, "each Flow needs its own compact headline"
-        assert "{'" not in result.flow_result.value and '{"' not in result.flow_result.value
-        assert "{'" not in result.headline and '{"' not in result.headline
 
 
 def test_exit_taxonomy_and_soft_warnings():
@@ -120,13 +96,15 @@ def test_unrecognized_detail_adds_no_headline(endpoint, detail):
     assert result.headline == ""
 
 
-def test_lint_preparation_failure_adds_no_headline():
+@pytest.mark.parametrize("endpoint", ["lint", "custom_flow"])
+def test_preparation_failure_adds_no_headline(endpoint):
+    """The rows come from the detail's shape (a plan and an unavailable metrics entry), not a name."""
     long_reason = "lint setup failed: " + "x" * 150
     detail = {
         "plan": {},
         "metrics": {"t0": {"unavailable": long_reason}, "t1": {"unavailable": "second boom"}},
     }
-    result = present_report(report_of("lint", detail, 2))
+    result = present_report(report_of(endpoint, detail, 2))
     assert result.flow_result.value == "ERROR"
     assert result.headline == ""
     assert result.result_rows == (
@@ -362,6 +340,18 @@ def test_card_shows_the_open_finding_before_fixed_ones_past_the_row_limit():
             id="coverage-run",
         ),
         pytest.param(
+            "mutation",
+            {
+                "detected": 3,
+                "not_detected": 1,
+                "total_valid": 4,
+                "min_detected": 3,
+                "classified": [mutant(1, "not_detected")],
+            },
+            "PASSED",
+            id="mutation",
+        ),
+        pytest.param(
             "reviewer", {"mode": "done", "review_outcome": "advisory"}, "advisory", id="reviewer"
         ),
         pytest.param(
@@ -398,25 +388,6 @@ def test_synth_report_without_blocks_shows_report_text():
     assert result.sections == ()
     assert result.flow_word.value == "PASSED with warnings"
     assert result.result_rows == (ResultLine("Report", "RESULT: FAIL - 2 warnings", ""),)
-
-
-@pytest.mark.parametrize(
-    "endpoint,detail,headline",
-    [
-        ("mutation", {"total_valid": 4}, "Mutation: unavailable/4 detected"),
-        ("mutation", {"not_detected": 1}, "Mutation: unavailable/unavailable detected"),
-        ("mutation", {"min_detected": 3}, "Mutation: unavailable/unavailable detected (min 3)"),
-        ("mutation", {"survivors": ["m1"]}, "Mutation: unavailable/unavailable detected"),
-        (
-            "mutation",
-            {"classified": [{"status": "not_detected"}]},
-            "Mutation: unavailable/unavailable detected",
-        ),
-    ],
-)
-def test_partial_report_keeps_a_headline(endpoint, detail, headline):
-    result = present_report(report_of(endpoint, detail, 2))
-    assert result.flow_result.value == f"ERROR · {headline}"
 
 
 def test_only_the_mcp_input_value_is_read_as_call_input():
@@ -526,58 +497,67 @@ def test_every_failing_row_shows_past_the_row_limit():
     ]
 
 
+def _mutation_card(detail, exit_code):
+    return present_report({"flow": "mutation", "exit_code": exit_code, **mutation_report(detail)})
+
+
 def test_mutation_result_rows():
-    mc = present_report(
-        report_of(
-            "mutation",
-            {
-                "detected": 3,
-                "not_detected": 6,
-                "total_valid": 9,
-                "min_detected": 5,
-                "invalid": 2,
-                "classified": [
-                    {"status": "detected", "category": "arith", "file": "a.sv", "line": 1},
-                    *[
-                        {"status": "not_detected", "category": "logic", "file": "u.sv", "line": i}
-                        for i in range(6)
-                    ],
-                ],
-            },
-            1,
-        )
-    )
-    assert mc.headline == "Mutation: 3/9 detected (min 5)"
-    assert all("invalid" not in r.label.lower() for r in mc.result_rows)
-    assert mc.result_rows == (
-        ResultLine("Not detected", "6", ""),
-        ResultLine("Minimum detected", "5", ""),
-        *[ResultLine("Survivor", f"logic · u.sv:{i}", "") for i in range(5)],
-        ResultLine("Survivors", "1 more in report", ""),
-    )
-
-    ms = present_report(
-        report_of(
-            "mutation",
-            {"detected": 1, "total_valid": 7, "survivors": [f"m{i}" for i in range(6)]},
-            1,
-        )
-    )
-    assert ms.result_rows == (
-        *[ResultLine("Survivor", f"m{i}", "") for i in range(5)],
-        ResultLine("Survivors", "1 more in report", ""),
-    )
-
-    mb_detail = {
+    colored = "\x1b[31mall checks passed\x00\x1b[0m"
+    scored = {
+        "detected": 3,
+        "not_detected": 6,
+        "total_valid": 9,
+        "total_requested": 11,
+        "min_detected": 5,
         "classified": [
-            {"status": "not_detected", "category": "c", "file": "f.sv", "line": i}
-            for i in range(3)
+            *[mutant(i, "detected", first_killing_test="test_add") for i in range(1, 4)],
+            mutant(4, "not_detected", sim_output_snippet=colored),
+            *[mutant(i, "not_detected") for i in range(5, 10)],
         ],
-        "survivors": [f"s{i}" for i in range(4)],
     }
-    assert present_report(report_of("mutation", mb_detail, 1)).result_rows[-1] == ResultLine(
-        "Survivors", "2 more in report", ""
+    card = _mutation_card(scored, EXIT_FAILURE)
+
+    assert card.headline == "Mutation: 3/9 detected (min 5)"
+    assert card.result_rows[:4] == (
+        ResultLine("Mutation Summary", "Detected: 3/9", "fail"),
+        ResultLine("Mutation Summary", "Minimum detected: 5", ""),
+        ResultLine("Mutation Summary", "Not detected: 6", ""),
+        ResultLine("Mutation Summary", "Requested: 11", ""),
     )
+    survivors = card.result_rows[4:-1]
+    assert [row.label for row in survivors] == [f"M{i:03d}" for i in range(4, 10)]
+    assert {row.semantic for row in survivors} == {"fail"}
+    # The colour code and the control character are gone, so the row stays readable.
+    assert survivors[0].value == (
+        "Category: arith · Location: rtl/alu.sv:14 · Detail: all checks passed"
+        " · Status: not_detected"
+    )
+    assert card.result_rows[-1] == ResultLine("Mutants", "3 more rows in report", "")
+    assert card.metrics == (
+        ResultLine("Detected", "3/9 (min 5)", "fail"),
+        ResultLine("Not detected", "6", ""),
+    )
+
+    passing = {**scored, "detected": 8, "not_detected": 1, "total_valid": 9}
+    assert _mutation_card(passing, EXIT_SUCCESS).metrics == (
+        ResultLine("Detected", "8/9 (min 5)", "pass"),
+        ResultLine("Not detected", "1", "warn"),
+    )
+
+    stopped = _mutation_card(
+        {"failed": True, "phase": "baseline_elaboration", "reason": "pristine source"}, EXIT_ERROR
+    )
+    assert stopped.headline == "Mutation: stopped in phase baseline_elaboration"
+    assert stopped.result_rows == (
+        ResultLine("Mutation Summary", "Failure phase: baseline_elaboration", "fail"),
+        ResultLine("Mutation Summary", "Failure reason: pristine source", "fail"),
+    )
+    assert stopped.metrics == (ResultLine("Failure reason", "pristine source", "fail"),)
+
+    # An exception without a message leaves the reason out; the blocks stay valid.
+    blank = _mutation_card({"failed": True, "phase": "parse", "reason": " \x1b[0m"}, EXIT_ERROR)
+    assert blank.headline == "Mutation: stopped in phase parse"
+    assert blank.metrics == ()
 
 
 def _blocks_card(flow, runs, exit_code):
@@ -629,14 +609,6 @@ def test_report_presentation_metrics_highlights():
         ResultLine("FFs", "200", ""),
         ResultLine("Clock clk", "WNS: -1.0 ns · Fmax: 90.0 MHz", ""),
         ResultLine("Failure reason", "timing missed", "fail"),
-    )
-    assert present_report(
-        report_of(
-            "mutation", {"detected": 3, "not_detected": 1, "total_valid": 4, "min_detected": 3}, 0
-        )
-    ).metrics == (
-        ResultLine("Detected", "3/4 (min 3)", "pass"),
-        ResultLine("Not detected", "1", "warn"),
     )
     assert present_report(
         {"flow": "sim", "exit_code": 2, "failure_reason": "docker lost"}

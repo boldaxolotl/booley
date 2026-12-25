@@ -27,6 +27,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.endpoint_reporting import write_report
 from booley.flows.metric_declarations import MetricsUnavailable
 from booley.flows.mutation.flow import (
     MutationFlow,
@@ -274,6 +275,7 @@ def test_auto_dry_run_explains_source_size_count(
     )
     result, unit = _run_count_preview(endpoint, monkeypatch)
     _assert_plan(tmp_path, result, count)
+    assert _stored_blocks(endpoint, result) is None  # a plan is not a report of tested Mutants
     budget = unit["recipe"]["source_size_budget"]
     assert budget["files"] == [
         {"path": f"rtl/{name}", "source_lines": lines, "source_bytes": 10 * lines}
@@ -1637,17 +1639,35 @@ def _reported_values(result: EndpointOutcome) -> Any:
     return report_metric_values("mutation", json.loads(json.dumps(result.detail)))
 
 
+def _stored_blocks(endpoint: MutationFlow, result: EndpointOutcome) -> dict[str, Any] | None:
+    """The ``report_blocks`` that ``report.json`` holds for *result* (``None`` when it has none)."""
+    path = write_report(endpoint, result)
+    assert path is not None
+    return json.loads(path.read_text(encoding="utf-8")).get("report_blocks")
+
+
+def _survivor_of(result: EndpointOutcome) -> dict[str, Any]:
+    (survivor,) = [row for row in result.detail["classified"] if row["status"] == "not_detected"]
+    return survivor
+
+
 def test_campaign_report_gives_the_typed_mutation_metrics(tmp_path: Path, monkeypatch) -> None:
     """AC1: the score counts valid Mutants only; a candidate that did not build is on neither side."""
 
     def detects_the_first_three(index: int | None) -> subprocess.CompletedProcess:
         return _fake_proc(rc=0 if index is None or index > 3 else 1, stdout="[sim] run")
 
-    _, result, _ = _campaign(
+    endpoint, result, _ = _campaign(
         tmp_path, monkeypatch, count=4, run=detects_the_first_three, build=_failing_builds(2)
     )
 
     values = _reported_values(result)
+    stored = _stored_blocks(endpoint, result)
+    assert stored is not None
+    assert stored["headline"] == "Mutation: 3/4 detected (min 4)"
+    (mutants,) = [s["blocks"][0] for s in stored["sections"] if s["title"] == "Mutants"]
+    assert mutants["rows"][0][0] == _survivor_of(result)["id"]
+    assert mutants["tones"][0] == "fail"
     assert result.exit_code == EXIT_FAILURE, result.report_text  # 3 of 4: below the default 4
     assert set(values) == {"lite"}
     assert values["lite"].plain == {
@@ -1655,7 +1675,7 @@ def test_campaign_report_gives_the_typed_mutation_metrics(tmp_path: Path, monkey
         "mutants_detected": 3,
         "mutants_survived": 1,
     }
-    (survivor,) = [row for row in result.detail["classified"] if row["status"] == "not_detected"]
+    survivor = _survivor_of(result)
     (mutant,) = [m for m in _candidates(tmp_path) if m.id == survivor["id"]]
     original = " ".join(mutant.original_code.split())
     mutated = " ".join(mutant.mutated_code.split())
@@ -1924,9 +1944,15 @@ def test_error_phases_end_with_a_result_error_line(tmp_path: Path, monkeypatch) 
     for phase, source, fakes, last_line, builds in cases:
         (tmp_path / _SCOPE).write_text(source, encoding="utf-8")
 
-        _, result, fake = _campaign(tmp_path, monkeypatch, count=3, **fakes)
+        endpoint, result, fake = _campaign(tmp_path, monkeypatch, count=3, **fakes)
 
         assert result.exit_code == EXIT_ERROR, phase
+        stored = _stored_blocks(endpoint, result)
+        if phase == "baseline":  # no detail, so nothing to build blocks from
+            assert stored is None
+        else:
+            assert stored is not None
+            assert result.detail["phase"] in stored["headline"], phase
         assert result.report_text.splitlines()[-1] == last_line, phase
         if not builds:  # generation fails before any build
             assert result.detail["phase"] == "mutant_generation", phase

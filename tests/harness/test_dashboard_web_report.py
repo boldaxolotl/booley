@@ -17,6 +17,7 @@ import pytest
 
 from booley.runtime import job_records
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.mutation.report_blocks_support import mutant, mutation_report
 from tests.flows.sim.report_blocks_support import (
     coverage_report,
     coverage_target,
@@ -290,7 +291,15 @@ def test_report_page_renders_custom_flow_body_and_report_text_fallback(world, mo
         custom_html = client.get(rows["run-custom"]["report_url"]).text
         text_html = client.get(rows["run-text"]["report_url"]).text
 
-    for token in ("custom ok", "<table", "<th", "cycles", "top-level extra", "and 5 more"):
+    for token in (
+        "<h2>Details</h2>",
+        "custom ok",
+        "<table",
+        "<th",
+        "cycles",
+        "top-level extra",
+        "and 5 more",
+    ):
         assert token in custom_html, token
     assert "Plain text summary" in text_html
     assert "<pre" in text_html
@@ -388,6 +397,18 @@ def _write_flow(
         payload["report_blocks"] = blocks
     _write_raw_job(
         world_obj, run_id, json.dumps(payload).encode(), endpoint=endpoint, exit_code=exit_code
+    )
+
+
+def _write_mutation(world_obj: Any, run_id: str, detail: dict[str, Any]) -> None:
+    report = mutation_report(detail)
+    _write_flow(
+        world_obj,
+        run_id,
+        "mutation",
+        report["detail"],
+        exit_code=1,
+        blocks=report["report_blocks"],
     )
 
 
@@ -577,34 +598,27 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         exit_code=1,
     )
     mut = {
+        **mutant(1, "not_detected"),
         "id": f"M-{xss}",
         "category": xss,
         "file": f"rtl/{xss}.sv",
-        "line": 4,
-        "status": "not_detected",
         "first_killing_test": xss,
         "sim_output_snippet": xss,
     }
-    _write_flow(
+    _write_mutation(
         world,
         "run-mut-xss",
-        "mutation",
         {
             "detected": 0,
+            "not_detected": 1,
+            "min_detected": 1,
             "total_valid": 1,
+            "total_requested": 1,
             "failed": True,
             "phase": xss,
             "reason": xss,
             "classified": [mut],
         },
-        exit_code=1,
-    )
-    _write_flow(
-        world,
-        "run-mut-surv-xss",
-        "mutation",
-        {"detected": 0, "total_valid": 1, "survivors": [xss]},
-        exit_code=1,
     )
     rev_issue = {
         "finding_id": f"F-{xss}",
@@ -693,7 +707,6 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         "run-synth-xss": ("<h2>ASIC Synthesis Targets</h2>", "<h2>Per-Clock Timing</h2>"),
         "run-fpga-xss": ("<h2>FPGA Targets</h2>",),
         "run-mut-xss": ("<h2>Mutation Summary</h2>", "<h2>Mutants</h2>"),
-        "run-mut-surv-xss": ("<h2>Mutation Summary</h2>", "<h2>Surviving Mutants</h2>"),
         "run-rev-xss": (
             "<h2>Review Summary</h2>",
             "<h2>Findings</h2>",
@@ -1029,29 +1042,13 @@ def test_report_page_renders_synth_and_fpga_flows(world, monkeypatch):
 
 
 def test_report_page_renders_mutation_flow(world, monkeypatch):
-    m1 = {
-        "index": 1,
-        "id": "M001",
-        "category": "arith",
-        "file": "rtl/alu.sv",
-        "line": 10,
-        "status": "detected",
-        "timed_out": True,
-        "first_killing_test": "test_add",
-    }
-    m2 = {
-        "index": 2,
-        "id": "M002",
-        "category": "branch",
-        "file": "rtl/alu.sv",
-        "line": 22,
-        "status": "not_detected",
-        "sim_output_snippet": "all checks passed",
-    }
-    _write_flow(
+    killed = mutant(
+        1, "detected", file="rtl/alu.sv", first_killing_test="test_add", timed_out=True
+    )
+    survivor = mutant(2, "not_detected", sim_output_snippet="all checks passed")
+    _write_mutation(
         world,
         "mut-cls",
-        "mutation",
         {
             "detected": 1,
             "not_detected": 1,
@@ -1062,38 +1059,32 @@ def test_report_page_renders_mutation_flow(world, monkeypatch):
             "failed": True,
             "phase": "score",
             "reason": "below minimum",
-            "classified": [m1, m2],
+            "classified": [killed, survivor],
         },
-        exit_code=1,
-    )
-    _write_flow(
-        world,
-        "mut-surv",
-        "mutation",
-        {"detected": 3, "total_valid": 4, "survivors": ["branch · rtl/ctrl.sv:18"]},
-        exit_code=1,
     )
 
-    pages = _fetch_reports(world, monkeypatch)
-    cls_html = pages["mut-cls"].text
+    html_text = _fetch_reports(world, monkeypatch)["mut-cls"].text
+
     for tok in (
         "<h2>Mutation Summary</h2>",
         "<h2>Mutants</h2>",
-        "1 / 2",
-        "below minimum",
-        "M002",
-        "rtl/alu.sv:22",
+        "Detected: 1/2",
+        "Minimum detected: 2",
+        "Not detected: 1",
+        "Requested: 3",
+        "Failure phase: score",
+        "Failure reason: below minimum",
+        '<tr class="row-fail"><td>M002</td>',
+        "rtl/alu.sv:12",
         "all checks passed",
         "Killed by test_add",
         "timed out",
-        "row-fail",
     ):
-        assert tok in cls_html, tok
-    assert "<h2>Details</h2>" not in cls_html and cls_html.index("M002") < cls_html.index("M001")
-
-    surv_html = pages["mut-surv"].text
-    assert "<h2>Mutation Summary</h2>" in surv_html and "<h2>Surviving Mutants</h2>" in surv_html
-    assert '<li class="row-fail">branch · rtl/ctrl.sv:18</li>' in surv_html
+        assert tok in html_text, tok
+    # Survivors come first, marked as failing; the killed Mutant is not.
+    assert html_text.index("M002") < html_text.index("M001")
+    assert '<tr class="row-fail"><td>M001</td>' not in html_text
+    assert "<h2>Details</h2>" not in html_text
 
 
 def _rev_issue(
@@ -1370,44 +1361,35 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
     }
     part_mut = {"detected": True, "total_valid": 2, "classified": ["bad", {"id": "M1"}]}
     cases = [
-        ("part-sim", "sim", part_sim, "<h2>Details</h2>", False),
-        ("part-lint", "lint", part_lint, "<h2>Details</h2>", False),
-        ("part-synth", "synth", part_synth, "<h2>Details</h2>", False),
-        ("part-mut", "mutation", part_mut, "<h2>Mutants</h2>", True),
-        ("unrec-sim", "sim", {"error": "prep failed"}, "<h2>Details</h2>", False),
-        (
-            "unrec-lint",
-            "lint",
-            {"plan": {"ok": False}, "total_warnings": 0},
-            "<h2>Details</h2>",
-            False,
-        ),
+        ("part-sim", "sim", part_sim, "<h2>Details</h2>"),
+        ("part-lint", "lint", part_lint, "<h2>Details</h2>"),
+        ("part-synth", "synth", part_synth, "<h2>Details</h2>"),
+        ("part-mut", "mutation", part_mut, "<h2>Details</h2>"),
+        ("unrec-sim", "sim", {"error": "prep failed"}, "<h2>Details</h2>"),
+        ("unrec-lint", "lint", {"plan": {"ok": False}, "total_warnings": 0}, "<h2>Details</h2>"),
         (
             "unrec-synth-miss",
             "synth",
             {"plan": {}, "t": {"infra_error": "boom"}},
             "<h2>Details</h2>",
-            False,
         ),
-        ("unrec-synth-null", "synth", {"implementation": None}, "<h2>Details</h2>", False),
-        ("unrec-synth-bad", "synth", {"implementation": "bad"}, "<h2>Details</h2>", False),
-        ("unrec-mut", "mutation", {"note": "skipped"}, "<h2>Details</h2>", False),
+        ("unrec-synth-null", "synth", {"implementation": None}, "<h2>Details</h2>"),
+        ("unrec-synth-bad", "synth", {"implementation": "bad"}, "<h2>Details</h2>"),
+        ("unrec-mut", "mutation", {"note": "skipped"}, "<h2>Details</h2>"),
         (
             "unrec-mut-dry",
             "mutation",
             {"mode": "dry_run", "target": "alu", "min_detected": 8, "count": 10, "seed": 42},
             "<h2>Details</h2>",
-            False,
         ),
         (
             "unrec-mut-nonfail",
             "mutation",
             {"failed": False, "phase": "plan", "reason": "ok"},
             "<h2>Details</h2>",
-            False,
         ),
     ]
-    for run_id, endpoint, detail, _, _ in cases:
+    for run_id, endpoint, detail, _ in cases:
         _write_flow(world, run_id, endpoint, detail)
     _write_flow(world, "bad-blocks-lint", "lint", part_lint, blocks=malformed_blocks)
 
@@ -1428,11 +1410,11 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         "waiver_candidates": [None],
     }
     # Specialist reports carry their blocks; without them the page shows the generic details.
-    spec_cases: list[tuple[str, str, dict[str, Any], str, bool]] = [
-        ("part-rev", "reviewer", part_rev, "<h2>Details</h2>", False),
-        ("part-cov", "coverage_analyst", part_cov, "<h2>Details</h2>", False),
+    spec_cases: list[tuple[str, str, dict[str, Any], str]] = [
+        ("part-rev", "reviewer", part_rev, "<h2>Details</h2>"),
+        ("part-cov", "coverage_analyst", part_cov, "<h2>Details</h2>"),
     ]
-    for run_id, endpoint, detail, _, _ in spec_cases:
+    for run_id, endpoint, detail, _ in spec_cases:
         _write_specialist(world, run_id, endpoint, detail)
 
     root_cases = _root_degrade_cases()
@@ -1440,12 +1422,10 @@ def test_report_page_degrades_partial_and_unrecognized_flow_detail(world, monkey
         _write_root_job(world, run_id, endpoint, doc)
 
     pages = _fetch_reports(world, monkeypatch)
-    for run_id, _, _, expected, is_structured in [*cases, *spec_cases]:
+    for run_id, _, _, expected in [*cases, *spec_cases]:
         resp = pages[run_id]
         assert resp.status_code == 200, run_id
         assert expected in resp.text, (run_id, expected)
-        if is_structured:
-            assert "<h2>Details</h2>" not in resp.text, run_id
     _assert_root_degrade(pages, root_cases)
     # Malformed blocks are ignored: the page opens with the generic details section.
     bad_blocks = pages["bad-blocks-lint"].text
