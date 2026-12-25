@@ -72,7 +72,12 @@ def _read_frame_fd(fd: int, deadline: float | None = None) -> dict[str, Any]:
     return json.loads(_read_exact_fd(fd, length, deadline).decode("utf-8"))
 
 
-def _is_standard_pythonpath(value: str | None) -> bool:
+def _matches_env_for_pool(env: Mapping[str, str] | None) -> bool:
+    if env is None:
+        return True
+    if "PYTHONHOME" in env or "PYTHONSTARTUP" in env:
+        return False
+    value = env.get("PYTHONPATH")
     if not value:
         return True
     allowed = {
@@ -81,14 +86,6 @@ def _is_standard_pythonpath(value: str | None) -> bool:
         *(p for p in (os.environ.get("PYTHONPATH") or "").split(os.pathsep) if p),
     }
     return all(part in allowed for part in value.split(os.pathsep) if part)
-
-
-def _matches_env_for_pool(env: Mapping[str, str] | None) -> bool:
-    if env is None:
-        return True
-    if "PYTHONHOME" in env or "PYTHONSTARTUP" in env:
-        return False
-    return _is_standard_pythonpath(env.get("PYTHONPATH"))
 
 
 class _LauncherServer:
@@ -108,10 +105,6 @@ class _LauncherServer:
             start_new_session=True,
         )
         self._next_id = 0
-
-    @property
-    def alive(self) -> bool:
-        return self._proc.poll() is None
 
     def run(
         self,
@@ -136,9 +129,10 @@ class _LauncherServer:
 
     def close(self, *, force: bool = False) -> None:
         proc = self._proc
-        with contextlib.suppress(OSError):
-            if proc.stdin is not None:
-                proc.stdin.close()
+        for stream in (proc.stdin,):
+            if stream is not None:
+                with contextlib.suppress(OSError):
+                    stream.close()
         if not force:
             with contextlib.suppress(subprocess.TimeoutExpired):
                 proc.wait(timeout=0.5)
@@ -147,8 +141,8 @@ class _LauncherServer:
                 os.killpg(proc.pid, signal.SIGKILL)
         with contextlib.suppress(subprocess.TimeoutExpired):
             proc.wait(timeout=5)
-        with contextlib.suppress(OSError):
-            if proc.stdout is not None:
+        if proc.stdout is not None:
+            with contextlib.suppress(OSError):
                 proc.stdout.close()
 
 
@@ -215,7 +209,7 @@ def _dispatch(
     cwd = os.fsdecode(cwd_arg) if cwd_arg is not None else str(Path.cwd())
     env = dict(os.environ) if env_arg is None else {str(k): str(v) for k, v in env_arg.items()}
     with _SERVER_LOCK:
-        if _SERVER is None or not _SERVER.alive:
+        if _SERVER is None or _SERVER._proc.poll() is not None:
             _discard_server(force=True)
             if _INSTALLED_REAL_POPEN is None:
                 return None
