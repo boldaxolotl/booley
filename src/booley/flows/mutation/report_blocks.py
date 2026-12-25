@@ -55,8 +55,7 @@ def _mutants_section(classified: list[dict[str, Any]]) -> Section:
     )
     tones: tuple[Tone, ...] = tuple(_STATUS_TONE[mutant["status"]] for mutant in ordered)
     table = Rows(("Mutant", "Category", "Location", "Detail", "Status"), rows, tones)
-    blocks: list[Block] = [table]
-    return "Mutants", blocks
+    return "Mutants", [table]
 
 
 def mutation_report_blocks(detail: Mapping[str, Any]) -> ReportBlocks | None:
