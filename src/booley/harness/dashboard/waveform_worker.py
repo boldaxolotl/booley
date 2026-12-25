@@ -82,26 +82,14 @@ class ServeWorker:
             return
         try:
             fd = self.process.stderr.fileno()
+            while select.select([fd], [], [], 0.0)[0]:
+                chunk = os.read(fd, _READ_CHUNK_BYTES)
+                if not chunk:
+                    self._stderr_eof = True
+                    return
+                self._append_stderr(chunk)
         except (OSError, ValueError):
             self._stderr_eof = True
-            return
-        while True:
-            try:
-                readable, _, _ = select.select([fd], [], [], 0.0)
-            except (OSError, ValueError):
-                self._stderr_eof = True
-                return
-            if not readable:
-                return
-            try:
-                chunk = os.read(fd, _READ_CHUNK_BYTES)
-            except OSError:
-                self._stderr_eof = True
-                return
-            if not chunk:
-                self._stderr_eof = True
-                return
-            self._append_stderr(chunk)
 
     def _append_stderr(self, chunk: bytes) -> None:
         self._stderr_tail.extend(chunk)

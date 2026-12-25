@@ -21,7 +21,7 @@ from tests.bwave.native_binary import require_native_binary
 from tests.harness import test_dashboard_web_waveform as route_tests
 from tests.harness.test_dashboard_web import _web
 
-pytestmark = [route_tests.pytestmark, pytest.mark.native_bwave]
+pytestmark = route_tests.pytestmark
 world = route_tests.world
 
 _VCD_1 = """\
@@ -76,6 +76,7 @@ def _write_fake_serve_binary(tmp_path: Path, name: str, script_body: str) -> str
     return str(launcher)
 
 
+@pytest.mark.native_bwave
 def test_persistent_engine_matches_cold_routes_and_reloads_modified_trace(
     world, tmp_path, monkeypatch
 ):
@@ -226,7 +227,69 @@ for raw in sys.stdin:
         sys.stderr.write(req["crash_stderr"] + "\\n")
         sys.stderr.flush()
         os._exit(1)
-    payload = json.dumps({"pid": os.getpid(), "tag": req.get("tag")}).encode("utf-8")
+    if req.get("err_code") is not None:
+        sys.stdout.buffer.write(
+            f"ERR {req['err_code']} {req.get('err_msg', 'failed')}\\n".encode("utf-8")
+        )
+        sys.stdout.buffer.flush()
+        continue
+    if req.get("raw_line") is not None:
+        sys.stdout.buffer.write((req["raw_line"] + "\\n").encode("utf-8"))
+        sys.stdout.buffer.flush()
+        if req.get("hang_after"):
+            time.sleep(req["hang_after"])
+        continue
+    if req.get("raw_bytes") is not None:
+        sys.stdout.buffer.write(req["raw_bytes"].encode("utf-8"))
+        sys.stdout.buffer.flush()
+        continue
+    if req.get("op") == "info":
+        if Path(req["store"]).read_bytes() == b"bad":
+            sys.stdout.buffer.write(b"ERR 3 malformed\\n")
+            sys.stdout.buffer.flush()
+            continue
+        payload = json.dumps(
+            {
+                "time_unit": "1ns",
+                "end_tick": 20,
+                "rows": [{"name": r, "width": 1} for r in req["rows"]],
+            }
+        ).encode("utf-8")
+    elif req.get("op") == "window":
+        if any("nope" in s for s in req["signals"]):
+            sys.stdout.buffer.write(b"ERR 2 no such signal\\n")
+            sys.stdout.buffer.flush()
+            continue
+        payload = json.dumps(
+            {
+                "start": 0,
+                "end": 20,
+                "columns": req["columns"],
+                "rows": [
+                    {
+                        "name": "tb.clk",
+                        "width": 1,
+                        "initial": {"bits": "0", "value": "0"},
+                        "changes": [],
+                    }
+                ],
+            }
+        ).encode("utf-8")
+    elif req.get("op") == "seek":
+        payload = json.dumps(
+            {
+                "name": "tb.clk",
+                "width": 1,
+                "from": 0,
+                "direction": req["direction"],
+                "match": req["match"],
+                "change": None,
+            }
+        ).encode("utf-8")
+    elif req.get("op") == "scope":
+        payload = json.dumps({"scope": req["scope"], "scopes": [], "signals": []}).encode("utf-8")
+    else:
+        payload = json.dumps({"pid": os.getpid(), "tag": req.get("tag")}).encode("utf-8")
     sys.stdout.buffer.write(f"OK {len(payload)}\\n".encode("utf-8") + payload + b"\\n")
     sys.stdout.buffer.flush()
 """
@@ -460,3 +523,134 @@ def test_persistent_worker_idle_ttl_reaps_without_further_requests(tmp_path, mon
         assert queries._idle_workers == []
     finally:
         queries.close()
+
+
+def test_persistent_routes_and_error_mapping_with_fake_serve(world, tmp_path, monkeypatch):
+    binary = _write_fake_serve_binary(tmp_path, "fake-serve", _FAKE_SERVE_BODY)
+    monkeypatch.setenv("BOOLEY_BWAVE_BIN", binary)
+    trace = world.wt / "sim" / "trace.fst"
+    trace.parent.mkdir(parents=True, exist_ok=True)
+    trace.write_bytes(b"ok")
+    sessions.register_trace(trace, "a", store=sessions.session_store(world.wt))
+    app = _web().create_app(
+        world.main, world.booley, proc_root=world.proc, cgroup=world.cgroup, persistent_engine=True
+    )
+    with TestClient(app, base_url="http://127.0.0.1:8090") as client:
+        info = client.get(
+            "/api/waveform/info",
+            params=[("worktree", str(world.wt)), ("trace", str(trace)), ("row", "tb.clk")],
+        )
+        assert info.status_code == 200 and info.json()["end_tick"] == 20
+        win = client.get(
+            "/api/waveform/window",
+            params=[
+                ("worktree", str(world.wt)),
+                ("trace", str(trace)),
+                ("view", "v1"),
+                ("row", "tb.clk%b"),
+                ("ticks", "0:20"),
+                ("columns", "10"),
+            ],
+        )
+        assert win.status_code == 200
+        pt = client.get(
+            "/api/waveform/point",
+            params=[
+                ("worktree", str(world.wt)),
+                ("trace", str(trace)),
+                ("view", "v1"),
+                ("row", "tb.clk%b"),
+                ("tick", "0"),
+            ],
+        )
+        assert pt.status_code == 200
+        jmp = client.get(
+            "/api/waveform/jump",
+            params=[
+                ("worktree", str(world.wt)),
+                ("trace", str(trace)),
+                ("view", "v1"),
+                ("row", "tb.clk%b"),
+                ("tick", "0"),
+                ("direction", "next"),
+            ],
+        )
+        assert jmp.status_code == 200
+        scp = client.get(
+            "/api/waveform/scope", params=[("worktree", str(world.wt)), ("trace", str(trace))]
+        )
+        assert scp.status_code == 200
+        bad = client.get(
+            "/api/waveform/window",
+            params=[
+                ("worktree", str(world.wt)),
+                ("trace", str(trace)),
+                ("view", "v1"),
+                ("row", "tb.nope%b"),
+                ("ticks", "0:20"),
+                ("columns", "10"),
+            ],
+        )
+        assert bad.status_code == 400 and "ERROR: no such signal" in bad.json()["error"]
+        trace.write_bytes(b"bad")
+        unusable = client.get(
+            "/api/waveform/info",
+            params=[("worktree", str(world.wt)), ("trace", str(trace)), ("row", "tb.clk")],
+        )
+        assert unusable.status_code == 409
+        trace.write_bytes(b"ok")
+        monkeypatch.setattr(  # boundary: output size limit
+            web_waveform, "MAX_WINDOW_OUTPUT_BYTES", 8
+        )
+        too_big = client.get(
+            "/api/waveform/window",
+            params=[
+                ("worktree", str(world.wt)),
+                ("trace", str(trace)),
+                ("view", "v1"),
+                ("row", "tb.clk%b"),
+                ("ticks", "0:20"),
+                ("columns", "10"),
+            ],
+        )
+        assert too_big.status_code == 413
+
+
+def test_serve_worker_framing_errors_stderr_tail_and_payload_timeout(tmp_path):
+    from booley.harness.dashboard.waveform_worker import ServeWorker, WorkerClosedError
+
+    binary = _write_fake_serve_binary(tmp_path, "fake-serve", _FAKE_SERVE_BODY)
+
+    # Malformed header raises WorkerClosedError.
+    w1 = ServeWorker(binary)
+    try:
+        with pytest.raises(WorkerClosedError, match="malformed worker header"):
+            w1.request({"raw_line": "BOGUS"}, timeout_s=2.0)
+    finally:
+        w1.close()
+
+    # Missing trailing newline raises WorkerClosedError.
+    w2 = ServeWorker(binary)
+    try:
+        with pytest.raises(WorkerClosedError, match="missing trailing newline"):
+            w2.request({"raw_bytes": "OK 2\nab!"}, timeout_s=2.0)
+    finally:
+        w2.close()
+
+    # Header arrives, payload hangs past deadline -> timed_out=True.
+    w3 = ServeWorker(binary)
+    try:
+        reply = w3.request({"raw_line": "OK 10", "hang_after": 5.0}, timeout_s=0.1)
+        assert reply.timed_out
+    finally:
+        w3.close()
+
+    # Over-4 KiB stderr is truncated to the tail in WorkerClosedError.
+    w4 = ServeWorker(binary)
+    try:
+        with pytest.raises(WorkerClosedError) as exc_info:
+            w4.request({"crash_stderr": ("x" * 5000) + "END_MARKER"}, timeout_s=2.0)
+        assert "END_MARKER" in str(exc_info.value)
+        assert len(exc_info.value.stderr) <= 4096
+    finally:
+        w4.close()
