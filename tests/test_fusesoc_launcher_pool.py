@@ -22,41 +22,27 @@ pytestmark = pytest.mark.skipif(
 def test_fusesoc_launcher_pool_serves_calls_and_recovers_after_timeout(tmp_path: Path) -> None:
     assert fusesoc_launcher_pool.is_installed()
     before = fusesoc_launcher_pool.served_count()
-
+    cmd = [sys.executable, "-P", str(LAUNCHER)]
     first = subprocess.run(
-        [sys.executable, "-P", str(LAUNCHER), "--version"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
+        [*cmd, "--version"], capture_output=True, text=True, timeout=15, check=False
     )
-    assert first.returncode == 0, first.stderr
-    assert first.stdout.strip()
+    assert first.returncode == 0 and first.stdout.strip()
     assert fusesoc_launcher_pool.served_count() > before
 
-    # Opening a FIFO with no writer blocks inside the forked child; caller's
-    # timeout must trigger promptly, kill the worker's process group, and never
-    # leave a stale reply in the pipe for the following call.
     fifo = tmp_path / "blocked.fifo"
     os.mkfifo(fifo)
     started = time.monotonic()
     with pytest.raises(subprocess.TimeoutExpired):
         subprocess.run(
-            [sys.executable, "-P", str(LAUNCHER), f"--ignored-dirs-file={fifo}", "core", "list"],
+            [*cmd, f"--ignored-dirs-file={fifo}", "core", "list"],
             capture_output=True,
             text=True,
             timeout=1.0,
             check=False,
         )
-    elapsed = time.monotonic() - started
-    assert elapsed < 4.0, f"timeout took {elapsed:.2f}s"
+    assert time.monotonic() - started < 4.0
 
     after = subprocess.run(
-        [sys.executable, "-P", str(LAUNCHER), "--version"],
-        capture_output=True,
-        text=True,
-        timeout=15,
-        check=False,
+        [*cmd, "--version"], capture_output=True, text=True, timeout=15, check=False
     )
-    assert after.returncode == 0, after.stderr
-    assert after.stdout == first.stdout
+    assert after.returncode == 0 and after.stdout == first.stdout
