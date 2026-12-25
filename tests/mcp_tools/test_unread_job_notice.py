@@ -25,6 +25,11 @@ from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.sim.report_blocks_support import (
+    coverage_report,
+    coverage_target,
+    simulation_record,
+)
 
 SERVER = "mcp-stdio:developer:pid:test:1:1"
 NESTED_SERVER = "mcp-stdio:nested:pid:test:2:2"
@@ -223,12 +228,10 @@ async def test_notice_line_facts():
         "fail-job",
         {
             "flow": "sim",
-            "detail": {},
-            "report_blocks": {
-                "headline": "3/4 tests passed · grade fail",
-                "highlights": [{"label": "Tests", "value": "3/4 passed", "tone": "fail"}],
-                "sections": [{"title": "Test Runs", "blocks": [{"text": "none", "tone": None}]}],
-            },
+            **coverage_report(
+                {"tb_old": coverage_target("fail", {"line": (40.0, 80.0)})},
+                {"tb_old": simulation_record("fail", failed=True)},
+            ),
         },
         3,
     )
@@ -336,7 +339,7 @@ async def test_notice_line_facts():
     assert lines == [
         f"{NOTICE} pass-job · sim · Target tb_top · PASSED"
         " · call 'booley_poll' with run_id=pass-job for the full result.",
-        f"{NOTICE} fail-job · sim · Target tb_old · FAILED · 3/4 tests passed · grade fail"
+        f"{NOTICE} fail-job · sim · Target tb_old · FAILED · Coverage: 0/1 Targets met"
         " · call 'booley_poll' with run_id=fail-job for the full result.",
         f"{NOTICE} cancel-job · sim · Target default · CANCELLED"
         " · call 'booley_poll' with run_id=cancel-job for the full result.",

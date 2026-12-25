@@ -123,7 +123,16 @@ def test_coverage_reports_name_the_coverage_record(
         _coverage_reference_artifact(run.public, run.reports / "sim/1", owner, reference)
         == row["coverage_record"]
     )
-    assert "report_blocks" not in persisted
+    # The page, card and notice need the blocks alone.
+    card = present_report({**persisted, "detail": {}})
+    assert [title for title, _ in card.sections] == [
+        "Coverage",
+        "Coverage Metrics",
+        "Simulation Targets",
+        "Test Runs",
+    ]
+    assert card.headline == "Coverage: 0/1 Targets met"
+    assert [row.label for row in card.metrics] == ["Coverage line", "Tests"]
 
 
 def test_coverage_analyst_takes_the_record_argument_parameter_and_environment(

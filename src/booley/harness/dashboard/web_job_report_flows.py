@@ -3,39 +3,14 @@
 from __future__ import annotations
 
 import html
-import json
 from collections.abc import Mapping, Sequence
-from decimal import Decimal
 from typing import Any
 
-from booley.core.boundary import as_dict, as_float, as_int, as_str, as_str_list
+from booley.core.boundary import as_int, as_str
 
 _MAX_ROWS, _MAX_CELL = 100, 500
 _DASH = '<span class="muted">—</span>'
 _TONES = frozenset({"success", "warning", "destructive", "neutral"})
-_BAD_FUNC = frozenset({"fail", "inconclusive", "not_observed"})
-_BAD_EXEC = frozenset(
-    {
-        "error",
-        "timeout",
-        "cancelled",
-        "crash",
-        "aborted",
-        "setup_error",
-        "blocked_by_build",
-        "not_run",
-    }
-)
-_BAD_ASRT = frozenset({"fail", "dirty"})
-_BAD_COL = frozenset({"collector_error", "incomplete", "incompatible"})
-_GRADE_TONE = {
-    "pass": "success",
-    "warn": "warning",
-    "fail": "destructive",
-    "error": "destructive",
-    "inconclusive": "destructive",
-    "blocked": "destructive",
-}
 _MUT_ORDER = {"not_detected": 0, "inconclusive": 1, "untested": 2, "detected": 3}
 _MUT_TONE = {"not_detected": "destructive", "detected": "success", "inconclusive": "warning"}
 
@@ -56,10 +31,6 @@ def _s(m: Mapping[str, Any], k: str) -> str:
     return (as_str(m.get(k), "") or "").strip()
 
 
-def _strs(v: object) -> list[str]:
-    return [s.strip() for s in as_str_list(v) if s.strip()]
-
-
 def _dicts(v: object) -> list[dict[str, Any]]:
     return [dict(r) for r in v if isinstance(r, Mapping)] if isinstance(v, list) else []
 
@@ -67,25 +38,6 @@ def _dicts(v: object) -> list[dict[str, Any]]:
 def _nint(v: object) -> int | None:
     n = as_int(v)
     return n if n is not None and n >= 0 else None
-
-
-def _fmt(v: object, unit: str = "") -> str | None:
-    if isinstance(v, bool):
-        return None
-    if isinstance(v, int):
-        t = str(v)
-    else:
-        num = as_float(v)
-        if num is None:
-            return None
-        t = (
-            "0"
-            if num == 0
-            else (
-                format(Decimal(str(num)).normalize(), "f") if 1e-6 <= abs(num) < 1e9 else str(num)
-            )
-        )
-    return f"{t}{unit}" if unit else t
 
 
 def _pill(label: str, tone: str = "neutral") -> str:
@@ -116,29 +68,6 @@ def _loc(fv: object, lv: object) -> str:
     return _mono(f"{path}:{ln}" if ln is not None else path)
 
 
-def _detail_cell(v: object) -> str:
-    if isinstance(v, str):
-        return _esc(_clip(t)) if (t := v.strip()) else _DASH
-    if isinstance(v, (dict, list)) and v:
-        return f'<code class="mono">{_esc(_clip(json.dumps(v, ensure_ascii=False)))}</code>'
-    return _DASH
-
-
-def _named_targets(v: object) -> list[tuple[str, dict[str, Any]]]:
-    out: list[tuple[str, dict[str, Any]]] = []
-    if isinstance(v, Mapping):
-        for k, x in v.items():
-            if isinstance(k, str) and (n := k.strip()) and isinstance(x, Mapping):
-                out.append((n, dict(x)))
-    elif isinstance(v, list):
-        for x in v:
-            if isinstance(x, Mapping) and (n := _s(x, "target") or _s(x, "name")):
-                out.append((n, dict(x)))
-            elif isinstance(x, str) and (n := x.strip()):
-                out.append((n, {}))
-    return out
-
-
 def _trunc(shown: int, total: int, flag: bool, noun: str) -> str:
     if total > shown:
         return f'<p class="muted trunc-note">Showing {shown} of {total} {_esc(noun)}.</p>'
@@ -147,167 +76,6 @@ def _trunc(shown: int, total: int, flag: bool, noun: str) -> str:
         if flag
         else ""
     )
-
-
-def _obs_failed(o: Mapping[str, Any]) -> bool:
-    return (
-        _s(o, "functional") in _BAD_FUNC
-        or _s(o, "execution") in _BAD_EXEC
-        or _s(o, "assertions") in _BAD_ASRT
-    )
-
-
-def _sum_nint(m: Mapping[str, Any], keys: frozenset[str] | None = None) -> int:
-    total = 0
-    for k, v in m.items():
-        if isinstance(k, str) and (keys is None or k in keys):
-            n = _nint(v)
-            if n is not None:
-                total += n
-    return total
-
-
-def _sim_counts(
-    rec: Mapping[str, Any], obs: Sequence[Mapping[str, Any]]
-) -> tuple[str, str, str, int]:
-    cnt = as_dict(rec.get("observation_counts")) or {}
-    fn = as_dict(cnt.get("functional")) or {}
-    ft, fb = _sum_nint(fn), _sum_nint(fn, _BAD_FUNC)
-    eb = _sum_nint(as_dict(cnt.get("execution")) or {}, _BAD_EXEC)
-    ab = _sum_nint(as_dict(cnt.get("assertions")) or {}, _BAD_ASRT)
-    obs_f = sum(1 for r in obs if _obs_failed(r))
-    obs_tot = _nint(rec.get("observation_total")) or 0
-    total = max(ft, fb, eb, ab, obs_tot, len(obs))
-    if (rec.get("observations_truncated") is not True and len(obs) == total and obs) or (
-        ft == 0 and eb == 0 and ab == 0
-    ):
-        return str(max(0, len(obs) - obs_f)), str(obs_f), str(len(obs)), obs_f
-    f_lo, f_hi = min(total, max(fb, eb, ab, obs_f)), min(total, fb + eb + ab)
-    p_raw = _nint(fn.get("pass"))
-    p_hi = min(p_raw, max(0, total - f_lo)) if p_raw is not None else max(0, total - f_lo)
-    if f_lo < f_hi:
-        return f"≤{p_hi}", f"≥{f_lo}", str(total), f_lo
-    return str(p_hi), str(f_lo), str(total), f_lo
-
-
-def _render_coverage(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
-    built: list[tuple[int, str, Sequence[str]]] = []
-    for name, d in targets:
-        ev, col, err, parts, unmet = (
-            _s(d, "evaluation"),
-            _s(d, "collection"),
-            _s(d, "error"),
-            [],
-            False,
-        )
-        for mn, mv in (as_dict(d.get("coverage_metrics")) or {}).items():
-            if not isinstance(mn, str) or not (m := as_dict(mv)):
-                continue
-            pct, thr = _fmt(m.get("percent"), "%") or "n/a", _fmt(m.get("threshold"), "%")
-            met = m.get("met") if isinstance(m.get("met"), bool) else None
-            unmet = unmet or (met is False)
-            ln = f"{_esc(mn)}: {_esc(pct)}" + (f" vs {_esc(thr)}" if thr else "")
-            if met is not None:
-                ln += " " + _pill("met" if met else "unmet", "success" if met else "destructive")
-            parts.append(f"<div>{ln}</div>")
-        if err:
-            parts.append(f'<div class="cell-fail">{_esc(_clip(err))}</div>')
-        cell = f'<div class="cell-stack">{"".join(parts)}</div>' if parts else _DASH
-        bad_col = col in _BAD_COL
-        bad = ev in {"fail", "blocked", "error"} or bad_col or bool(err) or unmet
-        sim_c = _esc(_s(d, "simulation") or "—")
-        col_c = _pill(col, "destructive") if bad_col else _esc(col or "—")
-        ev_p = _pill(ev or "unknown", _GRADE_TONE.get(ev, "neutral"))
-        built.append(
-            (0 if bad else 1, "row-fail" if bad else "", (_mono(name), sim_c, col_c, ev_p, cell))
-        )
-    shown = sorted(built, key=lambda x: x[0])[:_MAX_ROWS]
-    rows = [(cls, cells) for _, cls, cells in shown]
-    return _card(
-        "Coverage",
-        _table(("Target", "Simulation", "Collection", "Evaluation", "Metrics"), rows)
-        + _trunc(len(shown), len(targets), False, "targets"),
-    )
-
-
-def _render_obs_card(
-    title: str, rec: Mapping[str, Any], obs_rows: Sequence[Mapping[str, Any]]
-) -> str:
-    shown = sorted(obs_rows, key=lambda r: 0 if _obs_failed(r) else 1)[:_MAX_ROWS]
-    rows: list[tuple[str, Sequence[str]]] = []
-    for o in shown:
-        fn, ex, a = _s(o, "functional"), _s(o, "execution"), _s(o, "assertions")
-        fn_h = _pill(fn or "unknown", _GRADE_TONE.get(fn, "neutral"))
-        if ex in _BAD_EXEC:
-            fn_h += " " + _pill(ex, "destructive")
-        a_t = "success" if a == "clean" else ("destructive" if a in _BAD_ASRT else "neutral")
-        fails = list(
-            dict.fromkeys(v for k in ("failure_class", "failure_kind") if (v := _s(o, k)))
-        )
-        cyc = _nint(o.get("cycle_count"))
-        c_test, c_asrt = _mono(_s(o, "test") or "—"), _pill(a, a_t) if a else _DASH
-        c_fail = _esc(" · ".join(fails)) if fails else _DASH
-        c_cyc = _mono(str(cyc)) if cyc is not None else _DASH
-        rows.append(
-            (
-                "row-fail" if _obs_failed(o) else "",
-                (c_test, fn_h, c_asrt, c_fail, c_cyc, _detail_cell(o.get("detail"))),
-            )
-        )
-    total = max(_nint(rec.get("observation_total")) or 0, len(obs_rows))
-    note = _trunc(len(shown), total, rec.get("observations_truncated") is True, "observations")
-    return _card(
-        title,
-        _table(("Test", "Functional", "Assertions", "Failure", "Cycles", "Detail"), rows) + note,
-    )
-
-
-def _render_sim_records(targets: Sequence[tuple[str, dict[str, Any]]]) -> str:
-    prepared: list[
-        tuple[int, str, dict[str, Any], list[dict[str, Any]], tuple[str, str, str, int], str]
-    ] = []
-    for name, rec in targets:
-        obs = _dicts(rec.get("observations"))
-        counts = _sim_counts(rec, obs)
-        g = _s(rec, "grade")
-        rank = (
-            0
-            if g in {"fail", "error", "inconclusive"} or counts[3] > 0
-            else (1 if g == "warn" else 2)
-        )
-        prepared.append((rank, name, rec, obs, counts, g))
-    shown = sorted(prepared, key=lambda x: x[0])[:_MAX_ROWS]
-    t_rows: list[tuple[str, Sequence[str]]] = []
-    cards: list[str] = []
-    for rank, name, rec, obs, (p_s, f_s, tot_s, _), g in shown:
-        ws = _strs(rec.get("warnings"))
-        wc = f"{len(ws)}: {_esc(_clip('; '.join(ws[:3])))}" if ws else "0"
-        if rec.get("complete") is False:
-            wc += " " + _pill("incomplete", "warning")
-        cls = "row-fail" if rank == 0 else ("row-warn" if rank == 1 else "")
-        gp = _pill(g or "unknown", _GRADE_TONE.get(g, "neutral"))
-        t_rows.append((cls, (_mono(name), gp, _mono(p_s), _mono(f_s), _mono(tot_s), wc)))
-        if obs:
-            cards.append(
-                _render_obs_card(
-                    f"Test Runs · {name}" if len(targets) > 1 else "Test Runs", rec, obs
-                )
-            )
-    return _card(
-        "Simulation Targets",
-        _table(("Target", "Grade", "Passed", "Failed", "Total", "Warnings"), t_rows)
-        + _trunc(len(shown), len(targets), False, "targets"),
-    ) + "".join(cards)
-
-
-def _render_sim(detail: Mapping[str, Any]) -> str | None:
-    """A coverage run's cards; a report without coverage stores its blocks."""
-    if detail.get("coverage") is not True or "records" not in detail:
-        return None
-    if not (targets := _named_targets(detail.get("targets"))):
-        return None
-    records = _named_targets(detail.get("records"))
-    return _render_coverage(targets) + (_render_sim_records(records) if records else "")
 
 
 def _render_mutants_table(classified: Sequence[Mapping[str, Any]]) -> str:
@@ -409,8 +177,6 @@ def _render_mutation(detail: Mapping[str, Any]) -> str | None:
 
 def render_flow_sections(endpoint: str, detail: Mapping[str, Any]) -> str | None:
     """Render structured HTML cards for a built-in Booley Flow, or ``None`` for generic fallback."""
-    if endpoint == "sim":
-        return _render_sim(detail)
     if endpoint == "mutation":
         return _render_mutation(detail)
     return None
