@@ -250,10 +250,10 @@ const traceBound = (traceEnd) => { const end = BigInt(traceEnd); return end > 1n
 const fitWindow = (traceEnd) => ({ start: 0n, end: traceBound(traceEnd) });
 function zoomWindow(start, end, traceEnd, anchorRatio, factor) {
   const [s, e, maxEnd] = [BigInt(start), BigInt(end), traceBound(traceEnd)];
-  const span = e > s ? e - s : 1n, SCALE = 10000n;
-  const anchorNum = BigInt(Math.round(Math.min(1, Math.max(0, Number(anchorRatio) || 0)) * 10000));
+  const span = e > s ? e - s : 1n, SCALE = 1000000000n;
+  const anchorNum = BigInt(Math.round(Math.min(1, Math.max(0, Number(anchorRatio) || 0)) * Number(SCALE)));
   const anchorTick = s + (span * anchorNum + SCALE / 2n) / SCALE;
-  const factorNum = BigInt(Math.max(1, Math.round((Number(factor) || 1) * 10000)));
+  const factorNum = BigInt(Math.max(1, Math.round((Number(factor) || 1) * Number(SCALE))));
   let nextSpan = (span * factorNum + SCALE / 2n) / SCALE;
   if (factor < 1 && nextSpan >= span && span > 1n) nextSpan = span - 1n;
   if (factor > 1 && nextSpan <= span && span < maxEnd) nextSpan = span + 1n;
@@ -647,10 +647,10 @@ function copyText(text) {
 const SHORTCUTS = [
   { keys: ['ArrowLeft', 'ArrowRight'], does: 'Pan left or right; hold Shift for a larger step', run: (act, e) => act.pan(e.key === 'ArrowLeft' ? -1n : 1n, e.shiftKey) },
   { keys: ['Home', 'End'], does: 'Pan to the start or the end', run: (act, e) => act.panToEnd(e.key === 'End') },
-  { keys: ['+', '='], does: 'Zoom in', run: (act) => act.zoom(0.5) },
-  { keys: ['-', '_'], does: 'Zoom out', run: (act) => act.zoom(2) },
+  { keys: ['+', '='], does: 'Zoom in around the cursor, or around the center when no cursor is in view', run: (act) => act.zoom(0.5) },
+  { keys: ['-', '_'], does: 'Zoom out around the cursor, or around the center when no cursor is in view', run: (act) => act.zoom(2) },
   { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
-  { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
+  { gesture: 'Scroll wheel', does: 'Zoom around the cursor, or around the pointer when no cursor is in view' },
   { gesture: 'Drag the waveform', does: 'Pan' },
   { gesture: 'Drag or click the scroll bar under the waveform', does: 'Pan, or center the view there; marks show the Cursor and the Markers' },
   { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
@@ -1175,10 +1175,16 @@ function boot() {
     jumpLanding = null;
     viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
   };
+  // Zooms around the Cursor while the wanted window holds it, else around `ratio` of the plot's width.
+  const zoomView = (ratio, factor) => {
+    const cursor = shown.cursor && BigInt(shown.cursor.tick), inView = cursor !== null && cursor >= viewStart && cursor <= viewEnd;
+    const anchor = inView ? Number(cursor - viewStart) / Number(viewEnd - viewStart) : ratio;
+    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, anchor, factor));
+  };
   const keyActions = {
     pan: (dir, big) => navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, dir * ((viewEnd - viewStart) / (big ? 2n : 5n) || 1n))),
     panToEnd: (toEnd) => navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, toEnd ? traceBound(latestInfo.end_tick) : -viewStart)),
-    zoom: (factor) => navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, 0.5, factor)),
+    zoom: (factor) => zoomView(0.5, factor),
     fit: () => navigateTo(fitWindow(latestInfo.end_tick)),
     removeRows: () => removePickedRows(),
     jump: (direction) => jumpToChange(direction),
@@ -1427,8 +1433,7 @@ function boot() {
   canvasEl.addEventListener('wheel', (e) => {
     if (!isReady() || !e.deltaY) return;
     e.preventDefault();
-    const w = currentWidth();
-    navigateTo(zoomWindow(viewStart, viewEnd, latestInfo.end_tick, canvasPoint(e).x / w, e.deltaY < 0 ? 0.5 : 2));
+    zoomView(canvasPoint(e).x / currentWidth(), e.deltaY < 0 ? 0.5 : 2);
   }, { passive: false });
   zoomInBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(0.5); });
   zoomOutBtn.addEventListener('click', () => { if (isReady()) keyActions.zoom(2); });
