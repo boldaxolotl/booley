@@ -1,0 +1,2 @@
+# Pinned uv binary for fast parallel wheel installs in CI jobs.
+uv==0.14.0

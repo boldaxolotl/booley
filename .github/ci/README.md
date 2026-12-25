@@ -19,15 +19,18 @@ not every combination. That keeps the required gate to many short parallel jobs
 instead of a full OS-by-Python matrix:
 
 - Python 3.14 on Windows runs the registered [OS-specific](#os-specific-tests)
-  modules in six duration-balanced shards, skipping
+  modules in eight duration-balanced shards, skipping
   [Sandbox-only tests](#sandbox-only-tests).
-- Python 3.14 on Ubuntu runs the complete suite under branch coverage in twelve
-  `coverage-shards` jobs with `worksteal`, using coverage.py's `sysmon` core
-  (PEP 669) so one instrumented run replaces a plain run plus a coverage run.
-- Python 3.11 on Ubuntu runs the complete suite in eight duration-balanced
-  shards with `worksteal`.
+- Python 3.14 on Ubuntu runs the complete suite under branch coverage in
+  eighteen `coverage-shards` jobs with `worksteal`, using coverage.py's
+  `sysmon` core (PEP 669) so one instrumented run replaces a plain run plus a
+  coverage run.
+- Python 3.11 on Ubuntu runs a focused compatibility suite on pull requests
+  (`linux_shard_count=0`, matching Windows 3.11/3.13); nightly scheduled runs
+  on `main` run the complete Python 3.11 suite in eight duration-balanced
+  shards with `worksteal` and refresh `pytest-durations`.
 - Python 3.11 and 3.13 on Windows run a fixed list of registered OS-specific
-  modules (the `Run focused Windows compatibility suite` step).
+  modules (the `Run focused compatibility suite` step).
 
 The Windows legs of `Tests` run only OS-specific modules because Windows jobs
 fail from flakes more often than Linux ones, and a test whose result cannot
@@ -180,10 +183,11 @@ Manual `Tests` runs accept dispatch inputs (declared in
 `.github/workflows/test.yml`) that change the shard layout, so a candidate
 layout can be measured without a code change; `ci_changes.py` rejects the
 Linux shard/scheduler overrides and benchmark flags outside
-`workflow_dispatch`. The defaults (six Windows shards, eight Ubuntu 3.11
-shards with `worksteal`, and twelve coverage shards with `worksteal`) keep
-each job inside the five-minute CI target; the CLI options and their allowed
-values are in `ci_changes.py`.
+`workflow_dispatch`. The defaults (eight Windows shards, focused Ubuntu 3.11
+compatibility on pull requests with eight nightly shards under `worksteal`,
+and eighteen coverage shards with `worksteal`) keep each job inside the
+three-minute CI target; the CLI options and their allowed values are in
+`ci_changes.py`.
 
 ## Rerun of failed tests
 
@@ -207,11 +211,10 @@ rerun. The job passes when every failed test passes again, or when only
 - A deterministic break fails its rerun as well, whatever the number of failed
   tests. A collection error is never rerun.
 - A crashed worker's test is rerun in a replacement worker only under the
-  `load` and `worksteal` schedulers (the default for Linux test shards and
+  `load` and `worksteal` schedulers (the default for sharded test legs and
   coverage shards). Under `loadscope` (the `docs-check` job and the focused
-  Windows compatibility suite) xdist cannot reschedule a test, so a crash
-  fails the test without a rerun, and a quarantined test that crashes is not
-  held.
+  compatibility legs) xdist cannot reschedule a test, so a crash fails the test
+  without a rerun, and a quarantined test that crashes is not held.
 - A coverage shard fails after any crashed worker, even when its test passes
   on the rerun, because that worker's coverage data is lost.
 - The rerun's lines count in the worker's own coverage data, so lines only the

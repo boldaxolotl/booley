@@ -35,8 +35,8 @@ def _test_workflow() -> dict:
     return _workflow("test.yml")
 
 
-# Twelve coverage shards keep each shard plus the combine step under the 5-minute CI target.
-COVERAGE_SHARD_COUNT = 12
+# Eighteen coverage shards keep each shard plus the combine step under the 3-minute CI target.
+COVERAGE_SHARD_COUNT = 18
 
 
 def _named_step(job: dict, name: str) -> dict:
@@ -288,7 +288,7 @@ def test_ci_mark_expressions_never_deselect_sandbox_only_tests() -> None:
     mentions = [path.name for path in workflows if "sandbox_only" in path.read_text("utf-8")]
     assert not mentions, f"workflows must not select on sandbox_only: {mentions}"
     compatibility = _named_step(
-        _test_workflow()["jobs"]["test"], "Run focused Windows compatibility suite"
+        _test_workflow()["jobs"]["test"], "Run focused compatibility suite"
     )
     paths = [word for word in shlex.split(compatibility["run"]) if word.startswith("tests/")]
     assert paths
@@ -558,11 +558,14 @@ def test_test_verify_proves_each_linux_group_when_sharded() -> None:
     names = [step.get("name") for step in steps]
     download = _named_step(verify, "Download Linux shard manifests")
     prove = _named_step(verify, "Prove every Linux sharded test ran exactly once")
-    gate = "${{ !cancelled() && needs.changes.outputs.linux_shard_count != '1' }}"
+    gate = (
+        "${{ !cancelled() && needs.changes.outputs.linux_shard_count != '0' "
+        "&& needs.changes.outputs.linux_shard_count != '1' }}"
+    )
     groups = sorted(
         {
             str(entry["group"])
-            for entry in build_test_matrix(10)["include"]
+            for entry in build_test_matrix(10, linux_shard_count=8)["include"]
             if entry["os"] == "ubuntu-latest"
         }
     )

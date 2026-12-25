@@ -1058,7 +1058,7 @@ _TODAYS_LINUX_FULL_COMMAND = (
 )
 
 
-def test_default_linux_inputs_shard_ubuntu_in_eight_and_keep_linux_command(tmp_path: Path) -> None:
+def test_default_linux_inputs_run_ubuntu_compatibility_and_nightly_shards(tmp_path: Path) -> None:
     repo, base, head = _merged_source_change(tmp_path)
     workflow = yaml.safe_load((_ROOT / ".github/workflows/test.yml").read_text(encoding="utf-8"))
     full_step = next(
@@ -1068,20 +1068,13 @@ def test_default_linux_inputs_shard_ubuntu_in_eight_and_keep_linux_command(tmp_p
     )
     todays_matrix = {
         "include": [
-            *(
-                {
-                    "name": f"ubuntu-{python}-shard-{index + 1}-of-8",
-                    "os": "ubuntu-latest",
-                    "python": python,
-                    "mode": "shard",
-                    "group": f"linux-{python}",
-                    "shard_index": index + 1,
-                    "shard_count": 8,
-                    "mark_expression": "not native_bwave",
-                }
-                for python in ("3.11",)
-                for index in range(8)
-            ),
+            {
+                "name": "ubuntu-3.11-compatibility",
+                "os": "ubuntu-latest",
+                "python": "3.11",
+                "mode": "compatibility",
+                "mark_expression": "not native_bwave",
+            },
             {
                 "name": "windows-3.11-compatibility",
                 "os": "windows-latest",
@@ -1112,7 +1105,7 @@ def test_default_linux_inputs_shard_ubuntu_in_eight_and_keep_linux_command(tmp_p
         ]
     }
     assert build_test_matrix(10) == todays_matrix
-    default_opts = {"shard-count": "8", "scheduler": "worksteal", "shard-benchmark": "false"}
+    default_opts = {"shard-count": "0", "scheduler": "worksteal", "shard-benchmark": "false"}
 
     for event in ("pull_request", "push", "workflow_call"):
         outputs = _classify(
@@ -1128,8 +1121,14 @@ def test_default_linux_inputs_shard_ubuntu_in_eight_and_keep_linux_command(tmp_p
         rendered = full_step["run"].replace("${LINUX_SCHEDULER}", outputs["linux_scheduler"])
 
         assert json.loads(outputs["test_matrix"]) == todays_matrix
-        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("8", "worksteal")
+        assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("0", "worksteal")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
+
+    nightly = _classify(
+        repo, base, head, event_name="schedule", windows_shard_count=10, linux_options=default_opts
+    )
+    assert nightly["linux_shard_count"] == "8"
+    assert json.loads(nightly["test_matrix"]) == build_test_matrix(10, linux_shard_count=8)
 
 
 @pytest.mark.parametrize("count", [1, 2])

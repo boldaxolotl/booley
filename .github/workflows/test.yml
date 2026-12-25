@@ -21,7 +21,7 @@ on:
         description: Windows Python 3.14 shard count for CI benchmarking
         required: true
         type: choice
-        default: "6"
+        default: "8"
         options:
           - "4"
           - "6"
@@ -33,11 +33,12 @@ on:
         type: boolean
         default: false
       linux_shard_count:
-        description: Ubuntu Python 3.11 shard count (1 = one complete-suite job)
+        description: Ubuntu Python 3.11 shard count (0 = focused compatibility, 1 = one complete-suite job)
         required: true
         type: choice
-        default: "8"
+        default: "0"
         options:
+          - "0"
           - "1"
           - "2"
           - "3"
@@ -176,9 +177,9 @@ jobs:
           python .github/scripts/ci_changes.py
           --repo . --base "${BASE_SHA}" --head "${HEAD_SHA}"
           --event-name "${EVENT_NAME}" --head-ref "${HEAD_REF}" --ref "${REF}"
-          --windows-shard-count "${{ inputs.windows_shard_count || '6' }}"
+          --windows-shard-count "${{ inputs.windows_shard_count || '8' }}"
           --windows-shard-benchmark "${{ inputs.windows_shard_benchmark || false }}"
-          --linux-shard-count "${{ inputs.linux_shard_count || '8' }}"
+          --linux-shard-count "${{ inputs.linux_shard_count || '0' }}"
           --linux-scheduler "${{ inputs.linux_scheduler || 'worksteal' }}"
           --linux-shard-benchmark "${{ inputs.linux_shard_benchmark || false }}"
           --riscv-measurement "${{ inputs.riscv_measurement || 'automatic' }}"
@@ -276,6 +277,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -284,7 +286,17 @@ jobs:
         run: python -m pip cache purge
 
       - name: Install package with test dependencies
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       # README, website and documentation-only pull requests skip the Python
       # test lanes, so this job runs the content tests that read those files.
@@ -458,6 +470,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -467,7 +480,17 @@ jobs:
 
       - name: Install package with test dependencies
         timeout-minutes: 6
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       - name: Run full compatibility suite
         if: matrix.mode == 'full'
@@ -484,7 +507,7 @@ jobs:
           --junitxml "${{ runner.temp }}/junit.xml" --basetemp "${{ runner.temp }}/pytest"
           -p ci_pytest_rerun --reruns=1 --rerun-show-tracebacks
 
-      - name: Run focused Windows compatibility suite
+      - name: Run focused compatibility suite
         if: matrix.mode == 'compatibility'
         timeout-minutes: 12
         env:
@@ -568,6 +591,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -576,7 +600,17 @@ jobs:
         run: python -m pip cache purge
 
       - name: Install package with test dependencies
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       # Native B-Wave tests need the Rust binary and run in bwave-integration;
       # the classifier already drops modules marked native as a whole.
@@ -620,8 +654,8 @@ jobs:
     timeout-minutes: 38
     # These shards are also the Ubuntu Python 3.14 suite: the `test` matrix has
     # no plain Ubuntu 3.14 legs. sys.monitoring (PEP 669) keeps tracing cheap.
-    # Twelve shards with worksteal keep each shard plus the `coverage` combine
-    # step comfortably under 4 minutes. The `coverage` job's verifier must use
+    # Eighteen shards with worksteal keep each shard plus the `coverage`
+    # combine step under 3 minutes. The `coverage` job's verifier must use
     # the same count.
     env:
       COVERAGE_CORE: sysmon
@@ -631,66 +665,96 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - name: ubuntu-3.14-coverage-1-of-12
+          - name: ubuntu-3.14-coverage-1-of-18
             python: "3.14"
             group: coverage
             shard_index: 1
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-2-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-2-of-18
             python: "3.14"
             group: coverage
             shard_index: 2
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-3-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-3-of-18
             python: "3.14"
             group: coverage
             shard_index: 3
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-4-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-4-of-18
             python: "3.14"
             group: coverage
             shard_index: 4
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-5-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-5-of-18
             python: "3.14"
             group: coverage
             shard_index: 5
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-6-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-6-of-18
             python: "3.14"
             group: coverage
             shard_index: 6
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-7-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-7-of-18
             python: "3.14"
             group: coverage
             shard_index: 7
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-8-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-8-of-18
             python: "3.14"
             group: coverage
             shard_index: 8
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-9-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-9-of-18
             python: "3.14"
             group: coverage
             shard_index: 9
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-10-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-10-of-18
             python: "3.14"
             group: coverage
             shard_index: 10
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-11-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-11-of-18
             python: "3.14"
             group: coverage
             shard_index: 11
-            shard_count: 12
-          - name: ubuntu-3.14-coverage-12-of-12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-12-of-18
             python: "3.14"
             group: coverage
             shard_index: 12
-            shard_count: 12
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-13-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 13
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-14-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 14
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-15-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 15
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-16-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 16
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-17-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 17
+            shard_count: 18
+          - name: ubuntu-3.14-coverage-18-of-18
+            python: "3.14"
+            group: coverage
+            shard_index: 18
+            shard_count: 18
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -706,6 +770,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -715,7 +780,17 @@ jobs:
 
       - name: Install package with test dependencies
         timeout-minutes: 6
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       - name: Stage pytest durations
         uses: ./.github/actions/pytest-durations # zizmor: ignore[self-repository] resolves from this run's own commit; actionlint does not accept $/ yet
@@ -778,17 +853,17 @@ jobs:
 
       - name: Prove every sharded test ran exactly once
         env:
-          WINDOWS_SHARD_COUNT: ${{ inputs.windows_shard_count || '6' }}
+          WINDOWS_SHARD_COUNT: ${{ inputs.windows_shard_count || '8' }}
         run: >-
           python .github/scripts/ci_test_shards.py
           --root "${RUNNER_TEMP}/shards"
           --shard-count "${WINDOWS_SHARD_COUNT}"
 
-      # Skipped only when a manual run picks one complete-suite job per Python
-      # version. !cancelled() keeps the Linux result visible when the Windows
-      # proof above failed.
+      # Skipped when Ubuntu 3.11 runs focused compatibility (0) or one
+      # complete-suite job (1). !cancelled() keeps the Linux result visible
+      # when the Windows proof above failed.
       - name: Download Linux shard manifests
-        if: ${{ !cancelled() && needs.changes.outputs.linux_shard_count != '1' }}
+        if: ${{ !cancelled() && needs.changes.outputs.linux_shard_count != '0' && needs.changes.outputs.linux_shard_count != '1' }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: shard-linux-*
@@ -796,7 +871,7 @@ jobs:
 
       # Ubuntu Python 3.14 runs in coverage-shards; `coverage` proves that group.
       - name: Prove every Linux sharded test ran exactly once
-        if: ${{ !cancelled() && needs.changes.outputs.linux_shard_count != '1' }}
+        if: ${{ !cancelled() && needs.changes.outputs.linux_shard_count != '0' && needs.changes.outputs.linux_shard_count != '1' }}
         env:
           LINUX_SHARD_COUNT: ${{ needs.changes.outputs.linux_shard_count }}
         run: >-
@@ -807,14 +882,14 @@ jobs:
       # The durations later runs split with: only main's (the nightly or a manual
       # run) and only after both proofs passed.
       - name: Merge main's pytest durations
-        if: github.ref == 'refs/heads/main' && needs.changes.outputs.linux_shard_count != '1'
+        if: github.ref == 'refs/heads/main' && needs.changes.outputs.linux_shard_count != '0' && needs.changes.outputs.linux_shard_count != '1'
         run: |
           mkdir "${RUNNER_TEMP}/durations"
           jq -s add "${RUNNER_TEMP}"/shards/*/durations.json > "${RUNNER_TEMP}/durations/windows.json"
           jq -s add "${RUNNER_TEMP}"/linux-shards/*/durations.json > "${RUNNER_TEMP}/durations/linux.json"
 
       - name: Upload main's pytest durations
-        if: github.ref == 'refs/heads/main' && needs.changes.outputs.linux_shard_count != '1'
+        if: github.ref == 'refs/heads/main' && needs.changes.outputs.linux_shard_count != '0' && needs.changes.outputs.linux_shard_count != '1'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: pytest-durations
@@ -841,7 +916,7 @@ jobs:
         run: >-
           python .github/scripts/ci_test_shards.py
           --root "${RUNNER_TEMP}/shards"
-          --shard-count 12
+          --shard-count 18
 
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         id: setup-python
@@ -851,6 +926,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -859,7 +935,17 @@ jobs:
         run: python -m pip cache purge
 
       - name: Install coverage gate dependencies
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -1243,6 +1329,7 @@ jobs:
           cache-dependency-path: |
             pyproject.toml
             .github/ci/constraints.txt
+            .github/ci/requirements-uv.txt
 
       # A prefix-restored pip cache never shrinks; see .github/ci/README.md#pip-cache.
       - name: Drop pip cache restored from an older dependency set
@@ -1251,7 +1338,17 @@ jobs:
         run: python -m pip cache purge
 
       - name: Install package with test dependencies
-        run: pip install -e ".[test]" -c .github/ci/constraints.txt
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.setup-python.outputs.cache-hit }}
+        run: |
+          pip install -q -r .github/ci/requirements-uv.txt
+          export UV_CACHE_DIR="$(python -m pip cache dir)/uv"
+          if [ "${CACHE_HIT}" != "true" ]; then
+            rm -rf "${UV_CACHE_DIR}"
+          fi
+          PYTHON_EXE="$(python -c 'import sys; print(sys.executable)')"
+          uv pip install --python "${PYTHON_EXE}" -e ".[test]" -c .github/ci/constraints.txt
 
       # A Renovate-only change no longer runs the Python lane, so the runner
       # and configuration guards, and the pin audit of every workflow file that
