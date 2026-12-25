@@ -11,27 +11,11 @@ from booley.presentation.report_results import (
     present_report,
 )
 from tests.flows.implementation_blocks_support import implementation_report, target_run
-
-
-def simulation_record(passed=2, failed=0):
-    return {
-        "grade": "fail" if failed else "pass",
-        "observation_counts": {
-            "execution": {"completed": passed + failed},
-            "functional": {"pass": passed, "fail": failed},
-            "assertions": {"pass": passed + failed},
-        },
-        "observations": [
-            {
-                "test": "test_bad",
-                "functional": "fail",
-                "failure_kind": "assertion",
-                "cycle_count": 23,
-            }
-        ]
-        if failed
-        else [{"test": "test_ok", "functional": "pass"}],
-    }
+from tests.flows.sim.report_blocks_support import (
+    coverage_report,
+    coverage_target,
+    simulation_record,
+)
 
 
 def implementation(grade="pass"):
@@ -62,22 +46,6 @@ def report_of(endpoint, detail, exit_code=0):
 
 HEADLINES = [
     (
-        "sim",
-        {"coverage": True, "targets": ["alpha", "beta"], "records": {}},
-        "Coverage: evaluation unavailable",
-    ),
-    (
-        "sim",
-        {
-            "coverage": True,
-            "targets": {
-                "top": {"simulation": "pass", "collection": "complete", "evaluation": "fail"}
-            },
-            "records": {"top": simulation_record(1, 1)},
-        },
-        "Coverage: 0/1 Targets met",
-    ),
-    (
         "mutation",
         {
             "detected": 3,
@@ -89,7 +57,7 @@ HEADLINES = [
             ],
         },
         "Mutation: 3/4 detected",
-    ),
+    )
 ]
 
 
@@ -388,6 +356,12 @@ def test_card_shows_the_open_finding_before_fixed_ones_past_the_row_limit():
     [
         pytest.param("lint", {"total_warnings": 2}, "PASSED with warnings", id="lint"),
         pytest.param(
+            "sim",
+            {"coverage": True, "targets": {"top": {"evaluation": "pass"}}, "records": {}},
+            "PASSED",
+            id="coverage-run",
+        ),
+        pytest.param(
             "reviewer", {"mode": "done", "review_outcome": "advisory"}, "advisory", id="reviewer"
         ),
         pytest.param(
@@ -445,172 +419,6 @@ def test_partial_report_keeps_a_headline(endpoint, detail, headline):
     assert result.flow_result.value == f"ERROR · {headline}"
 
 
-def _coverage_detail(records):
-    """A coverage run's detail: the only current report whose card decodes the records."""
-    targets = {name: {"simulation": "pass"} for name in records}
-    return {"coverage": True, "targets": targets, "records": records}
-
-
-def _record_rows(presented):
-    """The rows a coverage card adds for its Simulation Records."""
-    rows = presented.result_rows
-    marker = next(i for i, row in enumerate(rows) if row.label == "Simulation Record")
-    return rows[marker + 1 :]
-
-
-def test_simulation_record_result_rows_and_failure_axes():
-    passing = simulation_record(2, 0)
-    passing["observations"] = [
-        {"test": "t1", "functional": "pass", "cycle_count": 10},
-        {"test": "t2", "functional": "pass", "cycle_count": 20},
-    ]
-    ok = present_report(report_of("sim", _coverage_detail({"top": passing})))
-    assert _record_rows(ok) == (
-        ResultLine("top", "2/2 tests passed · grade pass", ""),
-        ResultLine("  Cycles", "10, 20", ""),
-    )
-
-    axes_record = {
-        "grade": "inconclusive",
-        "observation_counts": {
-            "functional": {"pass": 1, "fail": 5, "inconclusive": 1, "not_observed": 1},
-            "execution": {"completed": 4, "crash": 1, "timeout": 1},
-            "assertions": {"pass": 3, "dirty": 1},
-        },
-        "observations": [
-            {
-                "test": "t_fn",
-                "functional": "fail",
-                "failure_kind": "mismatch",
-                "failure_class": "rtl",
-                "cycle_count": 10,
-            },
-            {
-                "test": "t_inc",
-                "functional": "inconclusive",
-                "failure_kind": "\x1b[31mbad",
-                "failure_class": "tb_err",
-                "cycle_count": 20,
-            },
-            {"test": "t_no", "functional": "not_observed", "cycle_count": True},
-            {"test": "t_ex", "execution": "crash", "failure_class": "segfault", "cycle_count": -5},
-            {"test": "t_as", "assertions": "dirty", "cycle_count": "\x0b99"},
-            {"test": "t_to", "execution": "timeout", "cycle_count": 30},
-            {"test": "t_c4", "functional": "pass", "cycle_count": 40},
-            {"test": "t_c5", "functional": "pass", "cycle_count": 50},
-            {"test": "t_c6", "functional": "pass", "cycle_count": 60},
-            {"test": "t_c7", "functional": "pass", "cycle_count": 70},
-        ],
-        "observations_truncated": True,
-    }
-    res = present_report(report_of("sim", _coverage_detail({"top": axes_record}), 1))
-    assert _record_rows(res) == (
-        ResultLine("top", "1/8 tests passed · grade inconclusive", "fail"),
-        ResultLine("  Failed", "t_fn · mismatch", "fail"),
-        ResultLine("  Failed", "t_inc · tb_err", "fail"),
-        ResultLine("  Failed", "t_no", "fail"),
-        ResultLine("  Failed", "t_ex · segfault", "fail"),
-        ResultLine("  Failed", "t_as", "fail"),
-        ResultLine("  Failures", "at least 2 more failures in report", ""),
-        ResultLine(
-            "  Observations", "truncated preview; full report has remaining observations", ""
-        ),
-        ResultLine("  Cycles", "10, 20, 30, 40, 50 (+2 more)", ""),
-    )
-
-    exact5 = {
-        "grade": "fail",
-        "observation_counts": {"functional": {"pass": 0, "fail": 5}},
-        "observations": [{"test": f"f{i}", "functional": "fail"} for i in range(5)],
-        "observations_truncated": False,
-    }
-    res5 = present_report(report_of("sim", _coverage_detail({"top": exact5}), 1))
-    assert all(row.label not in {"  Failures", "  Observations"} for row in _record_rows(res5))
-
-    exec_dom = {
-        "grade": "error",
-        "observation_counts": {"execution": {"timeout": 3, "crash": 2}},
-        "observations": [{"test": "t0", "execution": "timeout"}],
-        "observations_truncated": False,
-    }
-    exec_rows = present_report(
-        report_of("sim", _coverage_detail({"top": exec_dom}), 1)
-    ).result_rows
-    assert ResultLine("  Failures", "at least 4 more failures in report", "") in exec_rows
-    assert (
-        ResultLine(
-            "  Observations", "truncated preview; full report has remaining observations", ""
-        )
-        in exec_rows
-    )
-    assert_dom = {
-        "grade": "fail",
-        "observation_counts": {"assertions": {"fail": 2, "dirty": 2}},
-        "observations": [{"test": "t0", "assertions": "dirty"}],
-    }
-    assert_rows = present_report(
-        report_of("sim", _coverage_detail({"top": assert_dom}), 1)
-    ).result_rows
-    assert ResultLine("  Failures", "at least 3 more failures in report", "") in assert_rows
-    trunc_only = {
-        "grade": "fail",
-        "observation_counts": {"functional": {"pass": 1, "fail": 1}},
-        "observations": [{"test": "t0", "functional": "fail"}],
-        "observations_truncated": True,
-    }
-    trunc_rows = present_report(
-        report_of("sim", _coverage_detail({"top": trunc_only}), 1)
-    ).result_rows
-    assert all(r.label != "  Failures" for r in trunc_rows)
-    assert (
-        ResultLine(
-            "  Observations", "truncated preview; full report has remaining observations", ""
-        )
-        in trunc_rows
-    )
-
-    multi = present_report(
-        report_of(
-            "sim",
-            _coverage_detail({"a": simulation_record(1, 1), "b": simulation_record(2, 0)}),
-            1,
-        )
-    )
-    assert ResultLine("  a · Failed", "test_bad · assertion", "fail") in _record_rows(multi)
-    assert ResultLine("  a · Cycles", "23", "") in _record_rows(multi)
-
-    old = present_report(report_of("sim", {"campaigns": {"top": {}}}, 2))
-    assert old.result_rows == (ResultLine("Result", "Summary unavailable", "unknown"),)
-    assert old.headline == "" and old.flow_result.value == "ERROR"
-
-    malformed = {
-        "grade": "error",
-        "observations": [
-            {"test": "bad", "functional": [], "execution": {"x": 1}, "assertions": {}}
-        ],
-    }
-    for pres in (
-        present_report(report_of("sim", _coverage_detail({"top": malformed}), 2)),
-        present_job_report(
-            {"detail": _coverage_detail({"top": malformed})},
-            endpoint="sim",
-            exit_code=2,
-            argv=["--target", "top"],
-        ),
-    ):
-        assert _record_rows(pres) == (
-            ResultLine("top", "test counts unavailable · grade error", "fail"),
-        )
-    job = present_job_report(
-        {"detail": _coverage_detail({"top": passing})},
-        endpoint="sim",
-        exit_code=0,
-        argv=["--target", "top"],
-    )
-    assert _record_rows(job) == _record_rows(ok)
-    assert job.args == (ResultLine("Target", "top"),)
-
-
 def test_only_the_mcp_input_value_is_read_as_call_input():
     spec_text = ["--spec-text", '{"target":"x","mode":"elab_only"}']
     presented = present_job_report(
@@ -625,119 +433,6 @@ def test_only_the_mcp_input_value_is_read_as_call_input():
         report_of("sim", {}), endpoint="sim", exit_code=0, argv=["--mcp-input", "{"]
     )
     assert presented.args == ()
-
-
-def test_coverage_result_rows_and_metrics():
-    detail = {
-        "coverage": True,
-        "targets": {
-            "alpha": {
-                "simulation": "pass",
-                "collection": "complete",
-                "evaluation": "fail",
-                "coverage_metrics": {
-                    "line": {"percent": 100.0, "threshold": None, "met": None},
-                    "expression": {"percent": 100.0, "threshold": 90.0, "met": True},
-                    "branch": {"percent": 82.5, "threshold": 85.0, "met": False},
-                    "toggle": {"percent": None, "threshold": 50.0, "met": False},
-                    "fsm": {"percent": 75.0, "threshold": 70.0, "met": None},
-                    "cond": {"percent": 66.67, "threshold": None, "met": True},
-                    "cover_property": {"percent": 40.0, "threshold": 80.0, "met": False},
-                },
-            },
-            "beta": {
-                "simulation": "pass",
-                "collection": "complete",
-                "evaluation": "pass",
-                "error": "\x1b[31mmerge failed",
-            },
-            "gamma": {
-                "simulation": "pass",
-                "collection": "complete",
-                "evaluation": "pass",
-                "error": False,
-            },
-            "delta": {"simulation": "pass", "collection": "complete", "evaluation": "blocked"},
-        },
-        "records": {"alpha": simulation_record(1, 1)},
-    }
-    res = present_report(report_of("sim", detail, 1))
-    assert (
-        ResultLine("alpha", "simulation pass · collection complete · evaluation fail", "fail")
-        in res.result_rows
-    )
-    assert (
-        ResultLine("beta", "simulation pass · collection complete · evaluation pass", "fail")
-        in res.result_rows
-    )
-    assert (
-        ResultLine("gamma", "simulation pass · collection complete · evaluation pass", "pass")
-        in res.result_rows
-    )
-    assert (
-        ResultLine(
-            "delta", "simulation pass · collection complete · evaluation blocked", "unknown"
-        )
-        in res.result_rows
-    )
-    assert ResultLine("  alpha · Coverage line", "100%", "") in res.result_rows
-    assert (
-        ResultLine("  alpha · Coverage expression", "100% (min 90%, met)", "pass")
-        in res.result_rows
-    )
-    assert (
-        ResultLine("  alpha · Coverage branch", "82.5% (min 85%, missed)", "fail")
-        in res.result_rows
-    )
-    assert (
-        ResultLine("  alpha · Coverage toggle", "n/a (min 50%, missed)", "fail") in res.result_rows
-    )
-    assert ResultLine("  alpha · Coverage fsm", "75% (min 70%)", "") in res.result_rows
-    assert (
-        ResultLine("  alpha · Coverage cover_property", "40% (min 80%, missed)", "fail")
-        in res.result_rows
-    )
-    assert (
-        ResultLine("  alpha · Coverage metrics", "1 more metrics in report", "") in res.result_rows
-    )
-    assert ResultLine("Simulation Record", "1/2 tests passed · grade fail", "") in res.result_rows
-    assert ResultLine("  Failed", "test_bad · assertion", "fail") in res.result_rows
-
-    bare = present_report(
-        report_of("sim", {"coverage": True, "targets": ["alpha", "beta"], "records": {}})
-    )
-    assert bare.headline == "Coverage: evaluation unavailable"
-    assert bare.result_rows == (
-        ResultLine("alpha", "evaluation unavailable", "unknown"),
-        ResultLine("beta", "evaluation unavailable", "unknown"),
-    )
-
-    partial = present_report(
-        report_of(
-            "sim",
-            {
-                "coverage": True,
-                "targets": {
-                    "top": {
-                        "simulation": "fail",
-                        "collection": "skipped",
-                        "coverage_metrics": {"line": {"percent": 0.0, "met": True}},
-                    }
-                },
-                "records": {"top": simulation_record(0, 1)},
-            },
-            1,
-        )
-    )
-    assert partial.headline == "Coverage: evaluation unavailable"
-    assert (
-        ResultLine(
-            "top", "simulation fail · collection skipped · evaluation unavailable", "unknown"
-        )
-        in partial.result_rows
-    )
-    assert ResultLine("  Coverage line", "0% (met)", "pass") in partial.result_rows
-    assert ResultLine("  Failed", "test_bad · assertion", "fail") in partial.result_rows
 
 
 def test_failure_reason_fallback_and_sanitization_rows():
@@ -804,81 +499,7 @@ def test_failure_reason_fallback_and_sanitization_rows():
     assert literal("z" * 20, limit=10) == "z" * 10 + "…"
 
 
-def test_row_cap_and_failed_target_preservation():
-    mixed_cov = {
-        f"t{i}": {
-            "simulation": "pass",
-            "collection": "complete",
-            "evaluation": "pass",
-            "coverage_metrics": {
-                "line": {"percent": 100.0, "threshold": 90.0, "met": True},
-                "branch": {"percent": 95.0, "threshold": 90.0, "met": True},
-                "expression": {"percent": 92.0, "threshold": 90.0, "met": True},
-                "toggle": {"percent": 91.0, "threshold": 90.0, "met": True},
-                "cover_property": {"percent": 40.0, "threshold": 80.0, "met": False},
-            },
-        }
-        for i in range(5)
-    }
-    capped = present_report(
-        {
-            "flow": "sim",
-            "exit_code": 1,
-            "detail": {"coverage": True, "targets": mixed_cov, "records": {}},
-            "failure_reason": "boom",
-        }
-    )
-    assert len(capped.result_rows) == 24
-    assert capped.result_rows[-1] == ResultLine("More", "8 facts in report", "")
-    fail_rows = [r for r in capped.result_rows if r.semantic == "fail"]
-    assert [r.label for r in fail_rows] == [
-        *(f"  t{i} · Coverage cover_property" for i in range(5)),
-        "Failure reason",
-    ]
-
-    def coverage_card(targets):
-        detail = {"coverage": True, "targets": targets, "records": {}}
-        return present_report(report_of("sim", detail, 1))
-
-    all_fail = coverage_card({f"f{i}": {"evaluation": "fail"} for i in range(26)})
-    assert len(all_fail.result_rows) == 26
-    assert all(r.label != "More" for r in all_fail.result_rows)
-
-    over_fail_plus_ok = coverage_card(
-        {
-            "ok0": {"evaluation": "pass"},
-            "ok1": {"evaluation": "pass"},
-            **{f"f{i}": {"evaluation": "fail"} for i in range(25)},
-        }
-    )
-    assert len(over_fail_plus_ok.result_rows) == 26
-    assert over_fail_plus_ok.result_rows[-1] == ResultLine("More", "2 facts in report", "")
-    assert sum(r.semantic == "fail" for r in over_fail_plus_ok.result_rows) == 25
-
-    cov_targets = {
-        f"t{i}": {
-            "simulation": "pass",
-            "collection": "complete",
-            "evaluation": "fail" if i == 6 else "pass",
-            **({"error": "\x1b[31mmerge failed"} if i == 7 else {}),
-        }
-        for i in range(8)
-    }
-    cov_res = coverage_card(cov_targets)
-    assert any(r.label == "t6" and r.semantic == "fail" for r in cov_res.result_rows)
-    assert any(r.label == "t7" and r.semantic == "fail" for r in cov_res.result_rows)
-    assert ResultLine("Targets", "1 more Targets in report", "") in cov_res.result_rows
-
-    all_late_fail = coverage_card(
-        {f"t{i}": {"evaluation": "pass" if i < 5 else "fail"} for i in range(7)}
-    )
-    assert len(all_late_fail.result_rows) == 7
-    assert all(r.label != "Targets" for r in all_late_fail.result_rows)
-
-    _assert_flow_row_caps()
-
-
-def _assert_flow_row_caps():
+def test_every_failing_row_shows_past_the_row_limit():
     """Twelve failing Targets: every failing row shows and each table counts its own cut rows."""
     clock = {"period_ns": 10.0, "wns_ns": -0.5, "whs_ns": 0.1}
     runs = {
@@ -966,24 +587,13 @@ def _blocks_card(flow, runs, exit_code):
 
 
 def test_report_presentation_metrics_highlights():
-    cov_detail = {
-        "coverage": True,
-        "targets": {
-            "top": {
-                "simulation": "pass",
-                "collection": "complete",
-                "evaluation": "fail",
-                "coverage_metrics": {
-                    "line": {"percent": 82.5, "threshold": 90.0, "met": False},
-                    "toggle": {"percent": 95.0, "threshold": 80.0, "met": True},
-                },
-            }
-        },
-        "records": {"top": simulation_record(3, 0)},
-    }
-    assert present_report(report_of("sim", cov_detail, 1)).metrics == (
+    coverage = coverage_report(
+        {"top": coverage_target("fail", {"line": (82.5, 90.0), "toggle": (95.0, 80.0)})},
+        {"top": simulation_record()},
+    )
+    assert present_report({"flow": "sim", "exit_code": 0, **coverage}).metrics == (
         ResultLine("Coverage toggle", "95% (min 80%, met)", "pass"),
-        ResultLine("Tests", "3/3 passed", "pass"),
+        ResultLine("Tests", "1/1 passed", "pass"),
         ResultLine("Coverage line", "82.5% (min 90%, missed)", "fail"),
     )
     synth_run = target_run(
@@ -1034,16 +644,6 @@ def test_report_presentation_metrics_highlights():
     assert present_report({"flow": "sim", "exit_code": 0}).metrics == ()
     assert present_report(report_of("sim", {"campaigns": {"c": {}}}, 2)).metrics == ()
     assert present_report(report_of("sim", {"targets": 2, "targets_passed": 1}, 1)).metrics == ()
-    assert present_report(
-        report_of(
-            "sim", {"coverage": True, "targets": {"top": {"evaluation": "fail"}}, "records": {}}, 1
-        )
-    ).metrics == (
-        ResultLine("Coverage", "0/1 Targets met", "fail"),
-        ResultLine(
-            "top", "simulation unavailable · collection unavailable · evaluation fail", "fail"
-        ),
-    )
     warned = target_run({"area_kge": 3}, warning_reasons=tuple(f"warn_{i}" for i in range(6)))
     assert _blocks_card("synth", {"top": warned}, 0).metrics == (
         ResultLine("Area", "3", ""),

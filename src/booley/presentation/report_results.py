@@ -6,9 +6,8 @@ The web Dashboard's result cards and the MCP Job notice read the same presentati
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
 
 from booley.core.boundary import as_float, as_int
 from booley.core.exit_codes import EXIT_CANCELLED, EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
@@ -26,24 +25,8 @@ _ROW_LIMIT = 24
 _METRIC_LIMIT = 4
 _FAILURE_HIGHLIGHT_LIMIT = 2
 _TEXT_LIMIT = 180
-_FAILED_GRADES = frozenset({"inconclusive", "fail", "error"})
-_BAD_FUNCTIONAL = frozenset({"fail", "inconclusive", "not_observed"})
-_BAD_EXECUTION = frozenset(
-    {
-        "error",
-        "timeout",
-        "cancelled",
-        "crash",
-        "aborted",
-        "setup_error",
-        "blocked_by_build",
-        "not_run",
-    }
-)
-_BAD_ASSERTIONS = frozenset({"fail", "dirty"})
 _JSON_MARKERS = ("{'", '{"', "[{'", '[{"', "json.dumps")
 _JSON_DELIMITERS = frozenset({"{", "}", "[", "]", "},", "],"})
-_Targets = list[tuple[str, Mapping[str, object]]]
 # Endpoints whose reports are Flow reports; any other endpoint is an MCP tool.
 _FLOW_ENDPOINTS = frozenset({"sim", "lint", "synth", "fpga", "mutation"})
 _MEASURE_COUNT_KEYS = (
@@ -111,18 +94,6 @@ def _row(label: str, value: object, semantic: str = "") -> ResultLine:
     return ResultLine(label, _value(value), semantic)
 
 
-def _targets(value: object) -> _Targets:
-    if isinstance(value, Mapping):
-        return [(_value(key), _mapping(row)) for key, row in value.items()]
-    return [
-        (
-            _value(row) if isinstance(row, str) else _value(_mapping(row).get("target")),
-            _mapping(row),
-        )
-        for row in _sequence(value)
-    ]
-
-
 def _fields(data: Mapping[str, object], labels: Mapping[str, str]) -> list[ResultLine]:
     return [
         _row(label, data[key])
@@ -131,255 +102,11 @@ def _fields(data: Mapping[str, object], labels: Mapping[str, str]) -> list[Resul
     ]
 
 
-def _cap(rows: list[ResultLine]) -> tuple[ResultLine, ...]:
-    if len(rows) <= _ROW_LIMIT:
-        return tuple(rows)
-    fail_count = sum(row.semantic == "fail" for row in rows)
-    room = max(_ROW_LIMIT - 1 - fail_count, 0)
-    kept: list[ResultLine] = []
-    for row in rows:
-        if row.semantic == "fail":
-            kept.append(row)
-        elif room > 0:
-            kept.append(row)
-            room -= 1
-    dropped = len(rows) - len(kept)
-    if dropped > 0:
-        return (*kept, _row("More", f"{dropped} facts in report"))
-    return tuple(kept)
-
-
-def _listed(targets: _Targets, failed: Callable[[Mapping[str, object]], bool]) -> _Targets:
-    return [item for index, item in enumerate(targets) if index < _ITEM_LIMIT or failed(item[1])]
-
-
-def _more_targets(targets: _Targets, listed: _Targets) -> list[ResultLine]:
-    hidden = len(targets) - len(listed)
-    return [_row("Targets", f"{hidden} more Targets in report")] if hidden > 0 else []
-
-
 def _non_negative_int(value: object) -> int | None:
     if isinstance(value, str) and not literal(value):
         return None
     parsed = as_int(value)
     return parsed if parsed is not None and parsed >= 0 else None
-
-
-def _functional(row: Mapping[str, object]) -> Mapping[str, object]:
-    return _mapping(_mapping(row.get("observation_counts")).get("functional"))
-
-
-def _counts(counts: Mapping[str, object]) -> tuple[int, int] | None:
-    values = [as_int(value) for value in counts.values()]
-    if not counts or any(value is None or value < 0 for value in values):
-        return None
-    return as_int(counts.get("pass")) or 0, sum(value for value in values if value is not None)
-
-
-def _ratio(counts: tuple[int, int] | None) -> str:
-    return "test counts unavailable" if counts is None else f"{counts[0]}/{counts[1]} tests passed"
-
-
-def _axis_bad_count(counts: Mapping[str, object], keys: frozenset[str]) -> int:
-    total = 0
-    for key in keys:
-        value = as_int(counts.get(key))
-        if value is not None and value > 0:
-            total += value
-    return total
-
-
-def _simulation_record_failure_count(simulation_record: Mapping[str, object], preview: int) -> int:
-    obs_counts = _mapping(simulation_record.get("observation_counts"))
-    return max(
-        preview,
-        _axis_bad_count(_mapping(obs_counts.get("functional")), _BAD_FUNCTIONAL),
-        _axis_bad_count(_mapping(obs_counts.get("execution")), _BAD_EXECUTION),
-        _axis_bad_count(_mapping(obs_counts.get("assertions")), _BAD_ASSERTIONS),
-    )
-
-
-def _is_failed_observation(row: Mapping[str, object]) -> bool:
-    return (
-        literal(row.get("functional")) in _BAD_FUNCTIONAL
-        or literal(row.get("execution")) in _BAD_EXECUTION
-        or literal(row.get("assertions")) in _BAD_ASSERTIONS
-    )
-
-
-def _simulation_record_failures(simulation_record: Mapping[str, object]) -> list[ResultLine]:
-    observations = [_mapping(item) for item in _sequence(simulation_record.get("observations"))]
-    failures = [row for row in observations if _is_failed_observation(row)]
-    rows: list[ResultLine] = []
-    shown = failures[:_ITEM_LIMIT]
-    for row in shown:
-        reason = literal(row.get("failure_kind")) or literal(row.get("failure_class"))
-        detail = _value(row.get("test")) + (f" · {reason}" if reason else "")
-        rows.append(_row("  Failed", detail, "fail"))
-    total = _simulation_record_failure_count(simulation_record, len(failures))
-    if total > len(shown):
-        rows.append(_row("  Failures", f"at least {total - len(shown)} more failures in report"))
-    if simulation_record.get("observations_truncated") is True or total > len(failures):
-        rows.append(
-            _row("  Observations", "truncated preview; full report has remaining observations")
-        )
-    cycles = [
-        str(count)
-        for row in observations
-        if (count := _non_negative_int(row.get("cycle_count"))) is not None
-    ]
-    if cycles:
-        extra = f" (+{len(cycles) - _ITEM_LIMIT} more)" if len(cycles) > _ITEM_LIMIT else ""
-        rows.append(_row("  Cycles", ", ".join(cycles[:_ITEM_LIMIT]) + extra))
-    return rows
-
-
-def _grade_failed(row: Mapping[str, object]) -> bool:
-    return literal(row.get("grade")) in _FAILED_GRADES
-
-
-def _simulation_total(targets: _Targets) -> tuple[int, int] | None:
-    counts = [_counts(_functional(row)) for _, row in targets]
-    known = [count for count in counts if count is not None]
-    if len(known) == len(targets) and targets:
-        return sum(count[0] for count in known), sum(count[1] for count in known)
-    return None
-
-
-def _simulation_records(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    targets = _targets(detail.get("records"))
-    total = _simulation_total(targets)
-    grades = [literal(row.get("grade")) for _, row in targets]
-    severity = {"pass": 0, "warn": 1, "inconclusive": 2, "fail": 3, "error": 4}
-    grade = (
-        max(grades, key=lambda value: severity.get(value, -1))
-        if grades and all(value in severity for value in grades)
-        else "unavailable"
-    )
-    headline = _ratio(total) + f" · grade {grade}"
-    listed = _listed(targets, _grade_failed)
-    rows: list[ResultLine] = [
-        _row(
-            name,
-            f"{_ratio(_counts(_functional(row)))} · grade {_value(row.get('grade'))}",
-            "fail" if _grade_failed(row) else "",
-        )
-        for name, row in listed
-    ]
-    rows.extend(_more_targets(targets, listed))
-    multi = len(targets) > 1
-    for name, row in listed:
-        for fact in _simulation_record_failures(row):
-            label = f"  {name} · {fact.label.strip()}" if multi else fact.label
-            rows.append(ResultLine(label, fact.value, fact.semantic))
-    return headline, rows
-
-
-def _compact_number(value: float) -> str:
-    if value == 0:
-        return "0"
-    if 1e-6 <= abs(value) < 1e9:
-        return format(Decimal(str(value)).normalize(), "f")
-    return str(value)
-
-
-def _coverage_metric_row(metric: object, entry: object) -> ResultLine | None:
-    name = literal(metric)
-    data = _mapping(entry)
-    percent = as_float(data.get("percent"))
-    threshold = as_float(data.get("threshold"))
-    raw_met = data.get("met")
-    met = raw_met if isinstance(raw_met, bool) else None
-    if not name or (percent is None and threshold is None and met is None):
-        return None
-    base = f"{_compact_number(percent)}%" if percent is not None else "n/a"
-    if threshold is not None and met is not None:
-        suffix = f" (min {_compact_number(threshold)}%, {'met' if met else 'missed'})"
-    elif threshold is not None:
-        suffix = f" (min {_compact_number(threshold)}%)"
-    elif met is not None:
-        suffix = f" ({'met' if met else 'missed'})"
-    else:
-        suffix = ""
-    semantic = "fail" if met is False else "pass" if met is True else ""
-    return _row(f"  Coverage {name}", base + suffix, semantic)
-
-
-def _coverage_metric_rows(row: Mapping[str, object]) -> list[ResultLine]:
-    all_rows = [
-        metric_row
-        for metric, entry in _mapping(row.get("coverage_metrics")).items()
-        if (metric_row := _coverage_metric_row(metric, entry)) is not None
-    ]
-    kept = [
-        metric_row
-        for index, metric_row in enumerate(all_rows)
-        if index < _ITEM_LIMIT or metric_row.semantic == "fail"
-    ]
-    hidden = len(all_rows) - len(kept)
-    if hidden > 0:
-        kept.append(_row("  Coverage metrics", f"{hidden} more metrics in report"))
-    return kept
-
-
-def _non_empty_error(value: object) -> bool:
-    return bool(value.strip()) if isinstance(value, str) else bool(value)
-
-
-def _coverage_failed(row: Mapping[str, object]) -> bool:
-    return row.get("evaluation") == "fail" or _non_empty_error(row.get("error"))
-
-
-def _is_coverage_run(detail: Mapping[str, object]) -> bool:
-    return (
-        detail.get("coverage") is True
-        and "records" in detail
-        and bool(_targets(detail.get("targets")))
-    )
-
-
-def _coverage(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    targets = _targets(detail.get("targets"))
-    if any(literal(row.get("evaluation")) for _, row in targets):
-        met = sum(row.get("evaluation") == "pass" for _, row in targets)
-        headline = f"Coverage: {met}/{len(targets)} Targets met"
-    else:
-        headline = "Coverage: evaluation unavailable"
-    listed = _listed(targets, _coverage_failed)
-    rows: list[ResultLine] = []
-    for name, row in listed:
-        if any(literal(row.get(key)) for key in ("simulation", "collection", "evaluation")):
-            summary = (
-                f"simulation {_value(row.get('simulation'))}"
-                f" · collection {_value(row.get('collection'))}"
-                f" · evaluation {_value(row.get('evaluation'))}"
-            )
-        else:
-            summary = "evaluation unavailable"
-        semantic = (
-            "fail"
-            if _coverage_failed(row)
-            else "pass"
-            if row.get("evaluation") == "pass"
-            else "unknown"
-        )
-        rows.append(_row(name, summary, semantic))
-    rows.extend(_more_targets(targets, listed))
-    multi = len(targets) > 1
-    for name, row in listed:
-        for metric_row in _coverage_metric_rows(row):
-            label = f"  {name} · {metric_row.label.strip()}" if multi else metric_row.label
-            rows.append(ResultLine(label, metric_row.value, metric_row.semantic))
-    if _mapping(detail.get("records")):
-        rec_headline, rec_rows = _simulation_records(detail)
-        rows.append(_row("Simulation Record", rec_headline))
-        rows.extend(rec_rows)
-    return headline, rows
-
-
-def _simulation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    """A coverage run's facts; a report without coverage stores its blocks."""
-    return _coverage(detail) if _is_coverage_run(detail) else ("", [])
 
 
 def _preparation_failures(detail: Mapping[str, object]) -> list[ResultLine]:
@@ -752,11 +479,9 @@ def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     detail = _mapping(report.get("detail"))
     if not detail:
         return "", []
-    renderer = {
-        "sim": _simulation,
-        "lint": lambda d: ("", _preparation_failures(d)),
-        "mutation": _mutation,
-    }.get(endpoint)
+    renderer = {"lint": lambda d: ("", _preparation_failures(d)), "mutation": _mutation}.get(
+        endpoint
+    )
     return renderer(detail) if renderer is not None else ("", [])
 
 
@@ -818,11 +543,7 @@ def _failure_priority(row: ResultLine) -> int | None:
         return None
     clean = row.label.strip()
     leaf = _leaf(clean)
-    if leaf in _FAILURE_LEAF_PRIORITY:
-        return _FAILURE_LEAF_PRIORITY[leaf]
-    if leaf.startswith("Coverage ") and leaf != "Coverage metrics":
-        return 4
-    return None
+    return _FAILURE_LEAF_PRIORITY.get(leaf)
 
 
 def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
@@ -848,38 +569,6 @@ def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
         if match := next((row for row in rows if row.semantic == wanted), None):
             return [ResultLine(match.label.strip(), match.value, match.semantic)]
     return []
-
-
-def _coverage_highlights(
-    detail: Mapping[str, object], rows: Sequence[ResultLine]
-) -> list[ResultLine]:
-    targets = _targets(detail.get("targets"))
-    out = [
-        ResultLine(row.label.strip(), row.value, row.semantic)
-        for row in rows
-        if (leaf := _leaf(row.label)).startswith("Coverage ") and leaf != "Coverage metrics"
-    ]
-    if not out and any(literal(row.get("evaluation")) for _, row in targets):
-        met = sum(row.get("evaluation") == "pass" for _, row in targets)
-        out.append(
-            ResultLine(
-                "Coverage",
-                f"{met}/{len(targets)} Targets met",
-                _pass_fail(met == len(targets), True),
-            )
-        )
-    if _mapping(detail.get("records")):
-        rec_targets = _targets(detail["records"])
-        if (total := _simulation_total(rec_targets)) is not None:
-            passed, count = total
-            rec_ok = passed == count and all(
-                literal(row.get("grade")) == "pass" for _, row in rec_targets
-            )
-            rec_bad = passed < count or any(_grade_failed(row) for _, row in rec_targets)
-            out.append(
-                ResultLine("Tests", f"{passed}/{count} passed", _pass_fail(rec_ok, rec_bad))
-            )
-    return out
 
 
 def _mutation_highlights(detail: Mapping[str, object], flow_word: ResultLine) -> list[ResultLine]:
@@ -914,10 +603,7 @@ def _highlights(
     report: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
 ) -> tuple[ResultLine, ...]:
     endpoint = _endpoint(report)
-    detail = _mapping(report.get("detail"))
-    if endpoint == "sim":
-        candidates = _coverage_highlights(detail, rows) if _is_coverage_run(detail) else []
-    elif endpoint == "measure":
+    if endpoint == "measure":
         candidates = [row for row in rows if row.label in {"Verdict", "State"}]
     else:
         candidates = _other_highlights(endpoint, report, flow_word)
@@ -960,15 +646,14 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
         rows.append(_row("Failure reason", report["failure_reason"], "fail"))
     if not headline and not rows:
         rows = _fallback(report)
-    capped = tuple(rows) if blocks else _cap(rows)
     return ReportPresentation(
         flow_result,
         flow_word,
         headline,
         configuration(report.get("argv")),
-        capped,
+        tuple(rows),
         _block_highlights(blocks.highlights, passed=code == EXIT_SUCCESS)
         if blocks
-        else _highlights(report, capped, flow_word),
+        else _highlights(report, rows, flow_word),
         blocks.sections if blocks else (),
     )

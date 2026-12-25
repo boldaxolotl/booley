@@ -436,7 +436,7 @@ class SimulateFlow(
             result.detail["records"] = simulation_record_detail(
                 outcomes, invocation, custom_metrics=self._custom_sim_metrics
             )
-        if not self.args.coverage and (blocks := simulation_report_blocks(result.detail)):
+        if blocks := simulation_report_blocks(result.detail):
             result.report_blocks = blocks.as_json()
 
     def prepare_endpoint_invocation(self) -> PreparedInvocation | EndpointOutcome:
