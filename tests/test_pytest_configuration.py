@@ -35,7 +35,7 @@ def _test_workflow() -> dict:
     return _workflow("test.yml")
 
 
-# Six coverage shards keep a shard plus the combine step off the queue's critical path.
+# Twelve coverage shards keep each shard plus the combine step under the 5-minute CI target.
 COVERAGE_SHARD_COUNT = 12
 
 

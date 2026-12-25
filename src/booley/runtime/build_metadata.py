@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import functools
 import os
 from dataclasses import dataclass
 
@@ -38,10 +37,22 @@ def embedded_payload_fingerprint() -> str | None:
     return PAYLOAD_FINGERPRINT or None
 
 
-@functools.lru_cache(maxsize=16)
+_SOURCE_GIT_CACHE: dict[VersionAttribution, tuple[str, str]] = {}
+
+
 def _cached_source_git_metadata(attribution: VersionAttribution) -> tuple[str, str]:
-    """Cache Git metadata for the source checkout imported by this process."""
-    return attribution.source_git_metadata()
+    """Cache complete Git metadata for the source checkout imported by this process.
+
+    Transient failures (empty revision or commit time on a Git checkout) are not
+    cached so a long-lived process recovers on the next lookup.
+    """
+    cached = _SOURCE_GIT_CACHE.get(attribution)
+    if cached is not None:
+        return cached
+    metadata = attribution.source_git_metadata()
+    if metadata[0] and metadata[1]:
+        _SOURCE_GIT_CACHE[attribution] = metadata
+    return metadata
 
 
 def current_build_metadata() -> BuildMetadata:

@@ -6,25 +6,29 @@ pydantic before parsing a small ``.core`` file in ~10 ms. This module keeps one
 single-threaded helper process per test worker that imports FuseSoC once and
 handles each matching launcher invocation in a clean ``os.fork()`` child with
 the exact requested ``argv``, ``cwd``, and ``env``, preserving full process
-isolation, real FuseSoC execution, and filesystem side effects.
+isolation, real FuseSoC execution, timeout bounds, and filesystem side effects.
+
+Keep top-level imports standard-library only: the worker subprocess runs this
+file directly under ``python -P``.
 """
 
 from __future__ import annotations
 
 import atexit
 import base64
+import contextlib
 import json
 import os
 import selectors
+import signal
 import struct
 import subprocess
 import sys
 import threading
+import time
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
-
-from tests.fake_docker_executable import _InProcessPopenMixin
 
 _SOURCE_ROOT = Path(__file__).resolve().parents[1]
 _LAUNCHER_PATH = (_SOURCE_ROOT / "src" / "booley" / "fusesoc" / "launcher.py").resolve()
@@ -35,17 +39,33 @@ _SERVER_LOCK = threading.Lock()
 _SERVER: _LauncherServer | None = None
 _INSTALLED_REAL_POPEN: type[subprocess.Popen[Any]] | None = None
 _INSTALLED_WRAPPER: type[subprocess.Popen[Any]] | None = None
+_SERVED_COUNT = 0
+_FAKE_IN_PROCESS_PID = 2**31 - 1
 
 
-def _read_exact(stream: Any, size: int) -> bytes:
+def _read_exact_fd(fd: int, size: int, deadline: float | None) -> bytes:
+    """Read *size* bytes from *fd*, raising ``TimeoutError`` if *deadline* passes."""
     chunks: list[bytes] = []
     remaining = size
-    while remaining > 0:
-        chunk = stream.read(remaining)
-        if not chunk:
-            raise EOFError("unexpected EOF from FuseSoC launcher worker")
-        chunks.append(chunk)
-        remaining -= len(chunk)
+    sel = selectors.DefaultSelector()
+    sel.register(fd, selectors.EVENT_READ)
+    try:
+        while remaining > 0:
+            wait_s: float | None = None
+            if deadline is not None:
+                wait_s = deadline - time.monotonic()
+                if wait_s <= 0:
+                    raise TimeoutError("FuseSoC launcher worker timed out")
+            events = sel.select(timeout=wait_s)
+            if not events:
+                raise TimeoutError("FuseSoC launcher worker timed out")
+            chunk = os.read(fd, remaining)
+            if not chunk:
+                raise EOFError("unexpected EOF from FuseSoC launcher worker")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+    finally:
+        sel.close()
     return b"".join(chunks)
 
 
@@ -56,18 +76,47 @@ def _write_frame(stream: Any, payload: Mapping[str, Any]) -> None:
     stream.flush()
 
 
-def _read_frame(stream: Any) -> dict[str, Any]:
+def _read_frame_fd(fd: int, deadline: float | None) -> dict[str, Any]:
+    header = _read_exact_fd(fd, 4, deadline)
+    (length,) = struct.unpack("!I", header)
+    return json.loads(_read_exact_fd(fd, length, deadline).decode("utf-8"))
+
+
+def _read_frame_stream(stream: Any) -> dict[str, Any]:
     header = stream.read(4)
     if not header:
         raise EOFError("FuseSoC launcher worker closed stream")
-    if len(header) < 4:
-        header += _read_exact(stream, 4 - len(header))
+    while len(header) < 4:
+        chunk = stream.read(4 - len(header))
+        if not chunk:
+            raise EOFError("FuseSoC launcher worker closed stream")
+        header += chunk
     (length,) = struct.unpack("!I", header)
-    return json.loads(_read_exact(stream, length).decode("utf-8"))
+    chunks: list[bytes] = []
+    remaining = length
+    while remaining > 0:
+        chunk = stream.read(remaining)
+        if not chunk:
+            raise EOFError("unexpected EOF from FuseSoC launcher worker")
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return json.loads(b"".join(chunks).decode("utf-8"))
+
+
+def _is_standard_pythonpath(value: str | None) -> bool:
+    """True when *value* adds no external path that could shadow FuseSoC or simplesat."""
+    if not value:
+        return True
+    allowed = {
+        str(_SOURCE_ROOT / "src"),
+        str(_SOURCE_ROOT / ".github" / "scripts"),
+        *(p for p in (os.environ.get("PYTHONPATH") or "").split(os.pathsep) if p),
+    }
+    return all(part in allowed for part in value.split(os.pathsep) if part)
 
 
 class _LauncherServer:
-    """Single-threaded pre-warmed worker that forks one child per launcher call."""
+    """Single-threaded pre-warmed worker in its own process group."""
 
     def __init__(self, real_popen: type[subprocess.Popen[Any]]) -> None:
         env = {
@@ -75,14 +124,17 @@ class _LauncherServer:
             for k, v in os.environ.items()
             if not k.startswith("COVERAGE_") and k != "COV_CORE_SOURCE"
         }
-        # Spawn via the unwrapped Popen so we never recurse into our own bridge.
+        # Spawn in its own session/process group via unwrapped Popen so close()
+        # can reap the server and any active forked child together.
         self._proc: subprocess.Popen[bytes] = real_popen(
             [sys.executable, "-P", str(_THIS_FILE), str(_LAUNCHER_PATH)],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             env=env,
+            start_new_session=True,
         )
         self._pythonpath = os.environ.get("PYTHONPATH")
+        self._next_id = 0
 
     @property
     def alive(self) -> bool:
@@ -90,30 +142,50 @@ class _LauncherServer:
 
     def matches_pythonpath(self, env: Mapping[str, str] | None) -> bool:
         if env is None:
-            return os.environ.get("PYTHONPATH") == self._pythonpath
+            return True
         if any(key in env for key in ("PYTHONHOME", "PYTHONSTARTUP")):
             return False
-        return env.get("PYTHONPATH") == self._pythonpath
+        return _is_standard_pythonpath(env.get("PYTHONPATH"))
 
     def run(
-        self, argv: list[str], cwd: str | None, env: Mapping[str, str]
+        self,
+        argv: list[str],
+        cwd: str | None,
+        env: Mapping[str, str],
+        timeout: float | None = None,
     ) -> tuple[int, bytes, bytes]:
         assert self._proc.stdin is not None and self._proc.stdout is not None
-        _write_frame(self._proc.stdin, {"argv": argv, "cwd": cwd, "env": dict(env)})
-        reply = _read_frame(self._proc.stdout)
+        self._next_id += 1
+        req_id = self._next_id
+        deadline = None if timeout is None else time.monotonic() + timeout
+        _write_frame(self._proc.stdin, {"id": req_id, "argv": argv, "cwd": cwd, "env": dict(env)})
+        reply = _read_frame_fd(self._proc.stdout.fileno(), deadline)
+        if reply.get("id") != req_id:
+            raise RuntimeError(
+                f"FuseSoC launcher worker reply id mismatch: expected {req_id}, got {reply.get('id')}"
+            )
         return (
             int(reply["returncode"]),
             base64.b64decode(reply["stdout"]),
             base64.b64decode(reply["stderr"]),
         )
 
-    def close(self) -> None:
+    def close(self, *, force: bool = False) -> None:
         proc = self._proc
         try:
             if proc.stdin is not None:
                 proc.stdin.close()
         except OSError:
             pass
+        if force:
+            self._kill_group()
+        else:
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                self._kill_group()
+        # Always reap and ensure no descendant in the server's process group survives.
+        self._kill_group()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
@@ -124,6 +196,11 @@ class _LauncherServer:
                 proc.stdout.close()
         except OSError:
             pass
+
+    def _kill_group(self) -> None:
+        if hasattr(os, "killpg"):
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(self._proc.pid, signal.SIGKILL)
 
 
 def _extract_launcher_argv(args: Any, kwargs: Mapping[str, Any]) -> list[str] | None:
@@ -181,28 +258,45 @@ def _write_to_fd(stream: Any, data: bytes) -> None:
         written += os.write(fd, view[written:])
 
 
-def _dispatch(argv: list[str], kwargs: Mapping[str, Any]) -> tuple[int, bytes, bytes] | None:
+def _discard_server(*, force: bool = True) -> None:
     global _SERVER
+    if _SERVER is not None:
+        _SERVER.close(force=force)
+        _SERVER = None
+
+
+def _dispatch(
+    argv: list[str], kwargs: Mapping[str, Any], timeout: float | None = None
+) -> tuple[int, bytes, bytes] | None:
+    """Run *argv* on the pre-warmed worker; return ``None`` only when ineligible."""
+    global _SERVER, _SERVED_COUNT
     env_arg = kwargs.get("env")
     cwd_arg = kwargs.get("cwd")
     cwd = os.fsdecode(cwd_arg) if cwd_arg is not None else str(Path.cwd())
     env = dict(os.environ) if env_arg is None else {str(k): str(v) for k, v in env_arg.items()}
     with _SERVER_LOCK:
         if _SERVER is None or not _SERVER.alive:
-            if _SERVER is not None:
-                _SERVER.close()
-                _SERVER = None
+            _discard_server(force=True)
             if _INSTALLED_REAL_POPEN is None:
                 return None
             _SERVER = _LauncherServer(_INSTALLED_REAL_POPEN)
         if not _SERVER.matches_pythonpath(env_arg):
             return None
         try:
-            return _SERVER.run(argv, cwd, env)
-        except (EOFError, OSError):
-            _SERVER.close()
-            _SERVER = None
+            result = _SERVER.run(argv, cwd, env, timeout=timeout)
+        except TimeoutError:
+            _discard_server(force=True)
+            raise
+        except (EOFError, OSError, RuntimeError):
+            _discard_server(force=True)
             return None
+        except BaseException:
+            # Any interrupt (e.g. pytest-timeout or KeyboardInterrupt) may leave
+            # an unread reply in the pipe; discard the server so later calls stay synced.
+            _discard_server(force=True)
+            raise
+        _SERVED_COUNT += 1
+        return result
 
 
 def _apply_file_outputs(
@@ -227,11 +321,124 @@ def _apply_file_outputs(
     return adjusted, out_bytes, err_bytes
 
 
+def served_count() -> int:
+    """Return how many FuseSoC launcher invocations this worker served via the pool."""
+    return _SERVED_COUNT
+
+
+def is_installed() -> bool:
+    """Return whether the FuseSoC launcher pool bridge is active on ``subprocess.Popen``."""
+    return _INSTALLED_WRAPPER is not None
+
+
+def _matches_env_for_pool(env_arg: Mapping[str, str] | None) -> bool:
+    if env_arg is None:
+        return True
+    if any(key in env_arg for key in ("PYTHONHOME", "PYTHONSTARTUP")):
+        return False
+    return _is_standard_pythonpath(env_arg.get("PYTHONPATH"))
+
+
+def _run_fallback_popen(
+    args: Any, kwargs: Mapping[str, Any], timeout: float | None
+) -> tuple[int, bytes, bytes]:
+    assert _INSTALLED_REAL_POPEN is not None
+    with _INSTALLED_REAL_POPEN(args, **kwargs) as fallback:
+        out, err = fallback.communicate(timeout=timeout)
+        out_b = out.encode("utf-8", "replace") if isinstance(out, str) else (out or b"")
+        err_b = err.encode("utf-8", "replace") if isinstance(err, str) else (err or b"")
+        return fallback.returncode or 0, out_b, err_b
+
+
+def _complete_pool_request(
+    proc: Any, pending: tuple[Any, list[str], dict[str, Any]], timeout: float | None
+) -> None:
+    args, argv, kwargs = pending
+    try:
+        served = _dispatch(argv, kwargs, timeout=timeout)
+    except TimeoutError as exc:
+        proc._init_in_process(args, -signal.SIGKILL, b"", b"", kwargs)
+        raise subprocess.TimeoutExpired(args, timeout or 0) from exc
+    if served is None:
+        code, out_b, err_b = _run_fallback_popen(args, kwargs, timeout)
+        proc._init_in_process(args, code, out_b, err_b, kwargs)
+        return
+    code, out_bytes, err_bytes = served
+    adjusted, out_bytes, err_bytes = _apply_file_outputs(kwargs, out_bytes, err_bytes)
+    proc._init_in_process(args, code, out_bytes, err_bytes, adjusted)
+
+
+def _cancel_pool_request(proc: Any, signum: int) -> bool:
+    pending = proc._pool_pending
+    if pending is None:
+        return False
+    args, _, kwargs = pending
+    proc._pool_pending = None
+    proc._init_in_process(args, -signum, b"", b"", kwargs)
+    return True
+
+
+def _make_pool_popen_class(base: type[Any]) -> type[subprocess.Popen[Any]]:
+    class _FuseSocPoolPopen(base):  # type: ignore[valid-type, misc]
+        _pool_pending: tuple[Any, list[str], dict[str, Any]] | None = None
+
+        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+            argv = None if rest else _extract_launcher_argv(args, kwargs)
+            if (
+                argv is not None
+                and _can_serve(kwargs)
+                and _matches_env_for_pool(kwargs.get("env"))
+            ):
+                self._in_process = True
+                self._child_created = False
+                self.args = args
+                self.pid = _FAKE_IN_PROCESS_PID
+                self.returncode = None
+                self.stdin = self.stdout = self.stderr = None
+                self._pool_pending = (args, argv, dict(kwargs))
+                return
+            super().__init__(args, *rest, **kwargs)
+
+        def _ensure_completed(self, timeout: float | None = None) -> None:
+            pending = self._pool_pending
+            if pending is not None:
+                self._pool_pending = None
+                _complete_pool_request(self, pending, timeout)
+
+        def poll(self) -> int | None:
+            return None if self._pool_pending is not None else super().poll()
+
+        def wait(self, timeout: float | None = None) -> int:
+            self._ensure_completed(timeout=timeout)
+            return super().wait(timeout=timeout)
+
+        def communicate(
+            self,
+            input: Any = None,  # noqa: A002 — mirrors subprocess.Popen.communicate
+            timeout: float | None = None,
+        ) -> tuple[Any, Any]:
+            self._ensure_completed(timeout=timeout)
+            return super().communicate(input=input, timeout=timeout)
+
+        def terminate(self) -> None:
+            if not _cancel_pool_request(self, signal.SIGTERM):
+                super().terminate()
+
+        def kill(self) -> None:
+            if not _cancel_pool_request(self, signal.SIGKILL):
+                super().kill()
+
+    return _FuseSocPoolPopen
+
+
 def install() -> None:
     """Install the POSIX FuseSoC launcher fork-server bridge on ``subprocess.Popen``."""
     global _INSTALLED_REAL_POPEN, _INSTALLED_WRAPPER
     if os.name != "posix" or not hasattr(os, "fork") or _INSTALLED_WRAPPER is not None:
         return
+    # Imported here so running this file as __main__ under `python -P` needs stdlib only.
+    from tests.fake_docker_executable import _InProcessPopenMixin
+
     real = subprocess.Popen
     _INSTALLED_REAL_POPEN = real
     base = (
@@ -239,34 +446,17 @@ def install() -> None:
         if issubclass(real, _InProcessPopenMixin)
         else type("PopenBase", (_InProcessPopenMixin, real), {})
     )
-
-    class _FuseSocPoolPopen(base):  # type: ignore[valid-type, misc]
-        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
-            if not rest:
-                argv = _extract_launcher_argv(args, kwargs)
-                if argv is not None and _can_serve(kwargs):
-                    served = _dispatch(argv, kwargs)
-                    if served is not None:
-                        code, out_bytes, err_bytes = served
-                        adjusted, out_bytes, err_bytes = _apply_file_outputs(
-                            kwargs, out_bytes, err_bytes
-                        )
-                        self._init_in_process(args, code, out_bytes, err_bytes, adjusted)
-                        return
-            super().__init__(args, *rest, **kwargs)
-
-    _INSTALLED_WRAPPER = _FuseSocPoolPopen
-    subprocess.Popen = _FuseSocPoolPopen  # type: ignore[misc]
+    wrapper = _make_pool_popen_class(base)
+    _INSTALLED_WRAPPER = wrapper
+    subprocess.Popen = wrapper  # type: ignore[misc]
     atexit.register(shutdown)
 
 
 def shutdown() -> None:
     """Stop the fork-server and restore ``subprocess.Popen``."""
-    global _SERVER, _INSTALLED_REAL_POPEN, _INSTALLED_WRAPPER
+    global _INSTALLED_REAL_POPEN, _INSTALLED_WRAPPER
     with _SERVER_LOCK:
-        if _SERVER is not None:
-            _SERVER.close()
-            _SERVER = None
+        _discard_server(force=False)
     if _INSTALLED_WRAPPER is not None and subprocess.Popen is _INSTALLED_WRAPPER:
         assert _INSTALLED_REAL_POPEN is not None
         subprocess.Popen = _INSTALLED_REAL_POPEN  # type: ignore[misc]
@@ -364,7 +554,7 @@ def _run_worker_main(launcher_file: Path) -> int:
     stdout_buf = sys.stdout.buffer
     while True:
         try:
-            request = _read_frame(stdin_buf)
+            request = _read_frame_stream(stdin_buf)
         except EOFError:
             return 0
         out_r, out_w = os.pipe()
@@ -382,6 +572,7 @@ def _run_worker_main(launcher_file: Path) -> int:
         _write_frame(
             stdout_buf,
             {
+                "id": request["id"],
                 "returncode": returncode,
                 "stdout": base64.b64encode(out_bytes).decode("ascii"),
                 "stderr": base64.b64encode(err_bytes).decode("ascii"),

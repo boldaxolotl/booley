@@ -310,17 +310,28 @@ def _run_test_method(name: str) -> tuple[str, unittest.TestResult]:
     return name, result
 
 
+def _format_result_failures(name: str, result: unittest.TestResult) -> list[str]:
+    entries = [f"{test}:\n{tb}" for test, tb in (*result.failures, *result.errors)]
+    if not entries and not result.wasSuccessful():
+        entries.append(
+            f"{name}: unsuccessful test result (unexpected successes={result.unexpectedSuccesses})"
+        )
+    return entries
+
+
 def _run_parallel_acceptance() -> int:
     loader = unittest.TestLoader()
     names = sorted(loader.getTestCaseNames(Acceptance))
+    if not names:
+        print("No Verilator acceptance tests discovered", file=sys.stderr)
+        return 1
     # Run identity check first, then execute remaining independent tests concurrently.
     ordered = [name for name in names if name != "test_00_identity"]
     failures: list[str] = []
     for name in [n for n in names if n == "test_00_identity"]:
         _, result = _run_test_method(name)
         if not result.wasSuccessful():
-            for test, tb in (*result.failures, *result.errors):
-                failures.append(f"{test}:\n{tb}")
+            failures.extend(_format_result_failures(name, result))
             print("\n".join(failures), file=sys.stderr)
             return 1
         print(f"{name} ... ok", flush=True)
@@ -333,8 +344,7 @@ def _run_parallel_acceptance() -> int:
                 print(f"{name} ... ok", flush=True)
             else:
                 print(f"{name} ... FAIL", file=sys.stderr, flush=True)
-                for test, tb in (*result.failures, *result.errors):
-                    failures.append(f"{test}:\n{tb}")
+                failures.extend(_format_result_failures(name, result))
     if failures:
         print("\n".join(failures), file=sys.stderr)
         return 1

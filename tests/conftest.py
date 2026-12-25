@@ -432,6 +432,10 @@ def pytest_configure(config: pytest.Config) -> None:
 
     _isolate_xdist_worker_temp()
     _configure_time_budgets(config, timeout_plugin_loaded(config))
+    if not config.option.help:
+        from tests import fusesoc_launcher_pool
+
+        fusesoc_launcher_pool.install()
 
 
 def _configure_time_budgets(config: pytest.Config, timeout_loaded: bool) -> None:
@@ -483,10 +487,6 @@ def prune_orphan_basetemps(config: pytest.Config) -> None:
     except BasetempLockError as exc:
         raise pytest.UsageError(str(exc)) from exc
     config.add_cleanup(stack.close)
-
-    from tests import fusesoc_launcher_pool
-
-    fusesoc_launcher_pool.install()
 
 
 # (report, fingerprint) of a controller run that writes Cobertura XML; see

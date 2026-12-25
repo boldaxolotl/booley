@@ -118,3 +118,30 @@ def test_free_runner_disk_skips_removal_when_space_meets_threshold(tmp_path: Pat
     assert result.returncode == 0, result.stderr
     assert not sudo_log.exists()
     assert "Skipping runner disk cleanup: 90 GiB free" in result.stdout
+
+
+def test_free_runner_disk_falls_back_to_removal_when_df_fails(tmp_path: Path) -> None:
+    steps = yaml.safe_load(_ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    fake_df_fail = '#!/usr/bin/env bash\nif [ "$1" = "-kP" ]; then\n  exit 1\nfi\necho "DF $*"\n'
+    for name, body in (("sudo", _FAKE_SUDO), ("docker", _FAKE_DOCKER), ("df", fake_df_fail)):
+        fake = bin_dir / name
+        fake.write_text(body, encoding="utf-8")
+        fake.chmod(0o755)
+    docker_root = tmp_path / "docker-root"
+    docker_root.mkdir()
+    sudo_log = tmp_path / "sudo.log"
+    result = run_bounded_child(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", steps[0]["run"]],
+        env={
+            **{key: value for key, value in os.environ.items() if key != "BASH_ENV"},
+            "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}",
+            "DOCKER_ROOT": str(docker_root),
+            "SUDO_LOG": str(sudo_log),
+        },
+        check=False,
+    )
+
+    assert result.returncode == 0, result.stderr
+    assert sudo_log.read_text(encoding="utf-8").splitlines() == ["rm", "-rf", *_REMOVED]

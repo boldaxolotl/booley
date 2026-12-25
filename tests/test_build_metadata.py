@@ -93,3 +93,37 @@ def test_source_without_git_does_not_borrow_wheel_or_image_revision(tmp_path, mo
     assert metadata.version == "9.9.9"
     assert metadata.revision == ""
     assert metadata.source_updated_at == ""
+
+
+def test_transient_git_metadata_failure_is_not_cached(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = tmp_path / "checkout"
+    (repo / ".git").mkdir(parents=True)
+    attribution = VersionAttribution(
+        version="9.9.9", origin=VersionOrigin.SOURCE, source_root=repo
+    )
+    monkeypatch.setattr(booley, "version_attribution", attribution)
+    monkeypatch.setattr(booley, "__version__", "9.9.9")
+
+    # Empty .git dir simulates a failed Git lookup: must not be cached.
+    first = build_metadata.current_build_metadata()
+    assert (first.revision, first.source_updated_at) == ("", "")
+
+    # Initialize a real Git commit in the same root; the next call must recover.
+    (repo / ".git").rmdir()
+    identity = ("-c", "user.name=t", "-c", "user.email=t@example.invalid")
+    subprocess.run(["git", "-C", str(repo), "init", "--quiet"], check=True)
+    (repo / "f.txt").write_text("hi\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", "f.txt"], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), *identity, "commit", "--quiet", "--no-gpg-sign", "-m", "init"],
+        check=True,
+    )
+
+    second = build_metadata.current_build_metadata()
+    third = build_metadata.current_build_metadata()
+
+    assert second.revision != ""
+    assert second.source_updated_at != ""
+    assert third == second
