@@ -1,0 +1,85 @@
+$timescale 1ns $end
+$scope module tb $end
+$var wire 1 ! clk $end
+$scope module dut $end
+$var wire 1 " mem_valid $end
+$var wire 1 # mem_ready $end
+$var wire 32 $ mem_addr [31:0] $end
+$var wire 32 % mem_rdata [31:0] $end
+$upscope $end
+$scope module mon $end
+$var wire 1 " mem_valid $end
+$upscope $end
+$upscope $end
+$enddefinitions $end
+#0
+1!
+0"
+0#
+b0 $
+b0 %
+#5
+0!
+#10
+1!
+#15
+0!
+#20
+1!
+#25
+0!
+#30
+1!
+1"
+b100 $
+#35
+0!
+#40
+1!
+1#
+b1010 %
+#45
+0!
+#50
+1!
+0"
+0#
+#55
+0!
+#60
+1!
+#65
+0!
+#70
+1!
+#75
+0!
+#80
+1!
+1"
+1#
+b1000 $
+#85
+0!
+#90
+1!
+#95
+0!
+#100
+1!
+0"
+0#
+#105
+0!
+#110
+1!
+#115
+0!
+#120
+1!
+#125
+0!
+#130
+1!
+#135
+0!

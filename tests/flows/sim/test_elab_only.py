@@ -258,6 +258,8 @@ def test_mcp_schema_exposes_only_canonical_property_and_description() -> None:
     }
     assert "mode=elab_only" in flow.description
     assert "mode=elab_only_standalone" in flow.description
+    assert "Do NOT use --trace for ordinary pass/fail checks" in flow.description
+    assert "asks to see a waveform, trace the first run" in flow.description
 
 
 @pytest.mark.parametrize("mode", ["elab-only", "elab-only-standalone"])
