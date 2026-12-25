@@ -133,14 +133,13 @@ class SourceTreeAnalysis:
 
 
 @functools.lru_cache(maxsize=2048)
-def _parse_file_cached(path_str: str, _mtime_ns: int, _size: int) -> ast.Module:
-    return ast.parse(Path(path_str).read_text(encoding="utf-8"), filename=path_str)
+def _parse_text_cached(path_str: str, text: str) -> ast.Module:
+    return ast.parse(text, filename=path_str)
 
 
 def parse_source_file(path: Path) -> ast.Module:
-    """Parse *path*, reusing the AST across scans while the file is unchanged."""
-    st = path.stat()
-    return _parse_file_cached(str(path), st.st_mtime_ns, st.st_size)
+    """Parse *path*, reusing the AST while its read text is unchanged."""
+    return _parse_text_cached(str(path), path.read_text(encoding="utf-8"))
 
 
 def child_stmt_blocks(node: ast.stmt) -> tuple[list[ast.stmt], ...]:

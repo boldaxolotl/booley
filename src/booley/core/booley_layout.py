@@ -266,16 +266,6 @@ def _cached_waiver_dir_from_toml(
     return directory if directory is not None and _is_safe_relative_posix(directory) else None
 
 
-def _read_waiver_dir_cached(path: Path) -> str | None:
-    try:
-        st = path.stat()
-    except OSError:
-        return None
-    if not stat.S_ISREG(st.st_mode):
-        return None
-    return _cached_waiver_dir_from_toml(str(path), st.st_mtime_ns, st.st_size, st.st_ino)
-
-
 def configured_project_data_waiver_dirs(
     booley_dir: Path, *, _top_entries: Mapping[str, os.DirEntry[str]] | None = None
 ) -> tuple[str, ...]:
@@ -301,7 +291,10 @@ def configured_project_data_waiver_dirs(
         chosen = next((path for path in candidates if path.is_file()), None)
         if chosen is None:
             continue
-        directory = _read_waiver_dir_cached(chosen)
+        st = chosen.stat()
+        directory = _cached_waiver_dir_from_toml(
+            str(chosen), st.st_mtime_ns, st.st_size, st.st_ino
+        )
         if directory is not None and directory not in found:
             found.append(directory)
     return tuple(found)
