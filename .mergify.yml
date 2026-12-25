@@ -5,7 +5,6 @@
 # up-to-date branch checks while retaining required checks and
 # Mergify-exclusive merges.
 merge_queue:
-  mode: serial
   # Keep queue progress in Mergify's dashboard and checks instead of posting
   # status comments that notify every participant on each pull request.
   status_comments: none
