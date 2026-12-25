@@ -1162,7 +1162,7 @@ b00000100 !
         } else {
             (hc, hb, "tb.b%h", 1)
         };
-        assert!(engine.sessions[0].streams.entries.get(&dropped_h).is_none());
+        assert!(!engine.sessions[0].streams.entries.contains_key(&dropped_h));
 
         // Querying the dropped signal alone caches it and evicts the kept one.
         let second = engine
