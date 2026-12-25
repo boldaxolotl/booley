@@ -289,14 +289,49 @@ function dragDeltaTicks(dx, start, end, width) {
   return (-BigInt(Math.round((Number(dx) || 0) * 1024)) * (e - s)) / BigInt(Math.max(1, Math.round((Number(width) || 1) * 1024)));
 }
 
+const LONG_INT_RE = /:\s*\d{16}/;
+const NON_NEG_INT_STR_RE = /^\d+$/;
+const toBigIntIfU64 = (v) => (
+  typeof v === 'number' ? (Number.isInteger(v) && v >= 0 ? BigInt(v) : v)
+    : (typeof v === 'string' && NON_NEG_INT_STR_RE.test(v) ? BigInt(v) : v)
+);
+function convertU64Fields(obj) {
+  if (!obj || typeof obj !== 'object') return obj;
+  if (Array.isArray(obj)) {
+    for (let i = 0; i < obj.length; i += 1) convertU64Fields(obj[i]);
+    return obj;
+  }
+  // Fast path for /api/waveform/window payloads: skip Object.keys allocation across tens of thousands of changes.
+  if (obj.rows !== undefined && obj.start !== undefined && obj.end !== undefined && obj.columns !== undefined) {
+    obj.start = toBigIntIfU64(obj.start);
+    obj.end = toBigIntIfU64(obj.end);
+    const rows = obj.rows;
+    if (Array.isArray(rows)) {
+      for (let i = 0; i < rows.length; i += 1) {
+        const changes = rows[i]?.changes;
+        if (!Array.isArray(changes)) continue;
+        for (let j = 0; j < changes.length; j += 1) {
+          const ch = changes[j];
+          if (ch) { ch.tick = toBigIntIfU64(ch.tick); ch.count = toBigIntIfU64(ch.count); }
+        }
+      }
+    }
+    return obj;
+  }
+  for (const key of Object.keys(obj)) {
+    const val = obj[key];
+    if (U64_KEYS.has(key)) obj[key] = toBigIntIfU64(val);
+    else if (val && typeof val === 'object') convertU64Fields(val);
+  }
+  return obj;
+}
 function parseWindowJson(text) {
-  const quoted = text.replace(/"(?:\\.|[^"\\])*"(?:\s*:\s*(\d+)(?![.eE]))?/g, (m, digits) => (
+  if (!LONG_INT_RE.test(text)) return convertU64Fields(JSON.parse(text));
+  const quoted = text.replace(/"(?:\\.|[^"\\])*"(?:\s*:\s*(\d{16,})(?![.eE]))?/g, (m, digits) => (
     digits !== undefined && U64_KEYS.has(m.slice(1, m.indexOf('"', 1)))
       ? `${m.slice(0, m.indexOf(':') + 1)}"${digits}"` : m
   ));
-  return JSON.parse(quoted, (key, val) => (
-    U64_KEYS.has(key) && typeof val === 'string' && /^\d+$/.test(val) ? BigInt(val) : val
-  ));
+  return convertU64Fields(JSON.parse(quoted));
 }
 
 function tickToX(tick, start, end, width) {
@@ -442,9 +477,23 @@ const nextMarkerName = (markers) => {
   return `M${n}`;
 };
 
-function buildDrawing(info, windowData, width, selection = null, cursorWindow = null, measure) {
+// Project cached base segments from [dataStart, dataEnd] into a moved viewport [start, end].
+function projectSegments(baseSegs, width, d0, scale) {
+  const out = [];
+  for (let i = 0; i < baseSegs.length; i += 1) {
+    const s = baseSegs[i];
+    const x0 = d0 + s.x0 * scale, x1 = d0 + s.x1 * scale;
+    if (x1 <= 0 || x0 >= width) continue;
+    out.push({ ...s, x0: x0 < 0 ? 0 : x0, x1: x1 > width ? width : x1 });
+  }
+  return out;
+}
+
+function buildDrawing(info, windowData, width, selection = null, cursorWindow = null, measure, viewport = null, rowCache = null) {
   if (selection !== null && typeof selection !== 'object') selection = { cursor: String(selection) };
-  const [start, end] = [BigInt(windowData.start), BigInt(windowData.end)];
+  const [dataStart, dataEnd] = [BigInt(windowData.start), BigInt(windowData.end)];
+  if (!(dataEnd > dataStart)) throw new Error('window: end tick must exceed start tick');
+  const [start, end] = viewport ? [BigInt(viewport.start), BigInt(viewport.end)] : [dataStart, dataEnd];
   if (!(end > start)) throw new Error('window: end tick must exceed start tick');
   const [columns, w] = [Math.max(1, Number(windowData.columns)), Math.max(1, Math.floor(width))];
   const endTick = info?.end_tick != null ? BigInt(info.end_tick) : null;
@@ -466,14 +515,30 @@ function buildDrawing(info, windowData, width, selection = null, cursorWindow = 
   }
   for (const r of selection?.rows || []) { meta.push({ y, color: r.color || null, group: null }); y += ROW_HEIGHT; }
   for (const g of selection?.groups || []) { groups.push({ name: g.name, y, height: GROUP_HEIGHT, rowCount: g.rows.length }); y += GROUP_HEIGHT; for (const r of g.rows) { meta.push({ y, color: r.color || null, group: g.name }); y += ROW_HEIGHT; } }
-  const rows = (windowData.rows || []).map((r, idx) => {
+  const rawRows = windowData.rows || [];
+  let baseRows;
+  if (rowCache && rowCache.window === windowData && rowCache.width === w) {
+    baseRows = rowCache.rows;
+  } else {
+    baseRows = rawRows.map((r) => buildRowDrawing(r, dataStart, dataEnd, columns, w));
+    if (rowCache) { rowCache.window = windowData; rowCache.width = w; rowCache.rows = baseRows; }
+  }
+  const projected = start !== dataStart || end !== dataEnd;
+  const d0 = projected ? tickToX(dataStart, start, end, w) : 0;
+  const xScale = projected ? (tickToX(dataEnd, start, end, w) - d0) / w : 1;
+  const cursorTickBig = cursor?.visible ? BigInt(cursor.tick) : null;
+  const cursorInData = cursorTickBig !== null && cursorTickBig >= dataStart && cursorTickBig <= dataEnd;
+  const rows = rawRows.map((r, idx) => {
     const m = meta[idx] || { y: headerHeight + idx * ROW_HEIGHT, color: null, group: null };
-    const cv = cursor?.visible ? valueAtTick(r, BigInt(cursor.tick), start, end, columns, cursorWindow, idx) : null;
+    const cv = cursorInData ? valueAtTick(r, cursorTickBig, dataStart, dataEnd, columns, cursorWindow, idx) : null;
     if (cv && !cv.exact) cursor.needsExact = true;
-    return { ...buildRowDrawing(r, start, end, columns, w), ...m, height: ROW_HEIGHT, cursorValue: cv?.exact ? cv.value : null, cursorState: cv?.exact ? cv.state : null };
+    const base = baseRows[idx];
+    const segments = projected ? projectSegments(base.segments, w, d0, xScale) : base.segments;
+    return { name: base.name, width: base.width, segments, ...m, height: ROW_HEIGHT, cursorValue: cv?.exact ? cv.value : null, cursorState: cv?.exact ? cv.state : null };
   });
   return {
     width: w, height: headerHeight + groups.length * GROUP_HEIGHT + rows.length * ROW_HEIGHT,
+    start, end,
     axisHeight: AXIS_HEIGHT, markerHeight, headerHeight, groupHeight: GROUP_HEIGHT, rowHeight: ROW_HEIGHT,
     range: `${readout(start)} – ${readout(end)}`, axis: buildTimeAxis(start, end, scale, w, measure), markers, flags: buildFlags(markers, w, measure), markerTimes, bracket, cursor, groups, rows, notices,
   };
@@ -526,15 +591,22 @@ function drawBusSegment(ctx, seg, yTop, yBot, width, p) {
 
 const HATCH_GAP = 5;
 // The diagonals sit on a grid anchored to the canvas, not to each segment, so a
-// run of one-pixel dense columns reads as one hatched stretch.
+// run of one-pixel dense columns reads as one hatched stretch. Adjacent spans are
+// merged so a full-width dense row emits one clip rect instead of thousands.
 function drawDenseHatch(ctx, segs, yTop, yBot, p) {
   if (!segs.length) return;
   const h = yBot - yTop;
   ctx.save(); ctx.beginPath();
-  for (const s of segs) ctx.rect(s.x0, yTop, Math.max(1, s.x1 - s.x0), h);
+  let rx0 = segs[0].x0, rx1 = Math.max(segs[0].x1, rx0 + 1);
+  for (let i = 1; i < segs.length; i += 1) {
+    const sx0 = segs[i].x0, sx1 = Math.max(segs[i].x1, sx0 + 1);
+    if (sx0 <= rx1 + 0.5) { if (sx1 > rx1) rx1 = sx1; }
+    else { ctx.rect(rx0, yTop, rx1 - rx0, h); rx0 = sx0; rx1 = sx1; }
+  }
+  ctx.rect(rx0, yTop, rx1 - rx0, h);
   ctx.clip();
   ctx.strokeStyle = p.known; ctx.lineWidth = 1; ctx.beginPath();
-  for (let x = Math.floor((segs[0].x0 - h) / HATCH_GAP) * HATCH_GAP; x < segs[segs.length - 1].x1; x += HATCH_GAP) {
+  for (let x = Math.floor((segs[0].x0 - h) / HATCH_GAP) * HATCH_GAP; x < rx1; x += HATCH_GAP) {
     ctx.moveTo(x, yBot); ctx.lineTo(x + h, yTop);
   }
   ctx.stroke(); ctx.restore();
@@ -542,8 +614,16 @@ function drawDenseHatch(ctx, segs, yTop, yBot, p) {
 
 function denseTipAt(drawing, x, y) {
   const row = drawing.rows.find((r) => y >= r.y && y < r.y + r.height);
-  const seg = row?.segments.find((s) => s.kind === 'transition' && x >= s.x0 && x < Math.max(s.x1, s.x0 + 1));
-  return seg ? `${seg.count} changes here; zoom in to see them` : null;
+  const segs = row?.segments;
+  if (!segs?.length) return null;
+  let lo = 0, hi = segs.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1, s = segs[mid];
+    if (x < s.x0) hi = mid - 1;
+    else if (x >= Math.max(s.x1, s.x0 + 1)) lo = mid + 1;
+    else return s.kind === 'transition' ? `${s.count} changes here; zoom in to see them` : null;
+  }
+  return null;
 }
 
 const strokeX = (x, width) => Math.max(0.5, Math.min(width - 0.5, Math.round(x) + 0.5));
@@ -552,38 +632,64 @@ function renderWaveform(ctx, drawing, p, picked = new Set()) {
   const mh = drawing.markerHeight || 0, hh = drawing.headerHeight || axisHeight;
   ctx.fillStyle = p.bg; ctx.fillRect(0, 0, width, height);
   ctx.fillStyle = p.selectedBg;
-  rows.forEach((row, i) => { if (picked.has(i)) ctx.fillRect(0, row.y, width, row.height); });
+  for (let i = 0; i < rows.length; i += 1) if (picked.has(i)) ctx.fillRect(0, rows[i].y, width, rows[i].height);
   if (drawing.bracket?.visible) {
     const b = drawing.bracket;
     ctx.fillStyle = p.bracketFill; ctx.fillRect(b.x0, hh, Math.max(1, b.x1 - b.x0), height - hh);
     ctx.strokeStyle = p.bracketEdge; ctx.lineWidth = 1;
     for (const [edge, ex] of [[b.leftEdge, b.x0], [b.rightEdge, b.x1]]) if (edge) { const lx = strokeX(ex, width); ctx.beginPath(); ctx.moveTo(lx, hh); ctx.lineTo(lx, height); ctx.stroke(); }
   }
-  for (const g of drawing.groups || []) { ctx.fillStyle = p.groupBg; ctx.fillRect(0, g.y, width, g.height); ctx.strokeStyle = p.grid; ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(0, g.y + g.height - 0.5); ctx.lineTo(width, g.y + g.height - 0.5); ctx.stroke(); }
-  ctx.strokeStyle = p.grid; ctx.lineWidth = 1;
-  ctx.beginPath(); ctx.moveTo(0, hh - 0.5); ctx.lineTo(width, hh - 0.5); ctx.stroke();
-  ctx.font = MONO_FONT; ctx.textBaseline = 'middle';
-  for (const tick of axis) {
-    const x = Math.round(tick.x) + 0.5;
-    ctx.strokeStyle = p.grid; ctx.beginPath(); ctx.moveTo(x, hh); ctx.lineTo(x, height); ctx.stroke();
-    ctx.strokeStyle = p.axis; ctx.beginPath(); ctx.moveTo(x, hh - 5); ctx.lineTo(x, hh); ctx.stroke();
-    if (tick.labelX !== null) {
-      ctx.fillStyle = p.axis;
-      ctx.textAlign = 'left';
-      ctx.fillText(tick.label, tick.labelX, mh + axisHeight / 2 - 1);
-    }
+  const groups = drawing.groups || [];
+  if (groups.length) {
+    ctx.fillStyle = p.groupBg;
+    for (let i = 0; i < groups.length; i += 1) ctx.fillRect(0, groups[i].y, width, groups[i].height);
   }
-  rows.forEach((row, idx) => {
-    const rowTop = row.y ?? hh + idx * rowHeight, rowBot = rowTop + (row.height || rowHeight);
-    ctx.strokeStyle = p.grid; ctx.lineWidth = 1;
-    ctx.beginPath(); ctx.moveTo(0, rowBot - 0.5); ctx.lineTo(width, rowBot - 0.5); ctx.stroke();
+  // Batch all horizontal & vertical grid lines into a single stroke.
+  ctx.strokeStyle = p.grid; ctx.lineWidth = 1; ctx.beginPath();
+  ctx.moveTo(0, hh - 0.5); ctx.lineTo(width, hh - 0.5);
+  for (let i = 0; i < groups.length; i += 1) { const gy = groups[i].y + groups[i].height - 0.5; ctx.moveTo(0, gy); ctx.lineTo(width, gy); }
+  for (let i = 0; i < axis.length; i += 1) { const x = Math.round(axis[i].x) + 0.5; ctx.moveTo(x, hh); ctx.lineTo(x, height); }
+  for (let i = 0; i < rows.length; i += 1) { const rowBot = (rows[i].y ?? hh + i * rowHeight) + (rows[i].height || rowHeight); ctx.moveTo(0, rowBot - 0.5); ctx.lineTo(width, rowBot - 0.5); }
+  ctx.stroke();
+  ctx.strokeStyle = p.axis; ctx.beginPath();
+  for (let i = 0; i < axis.length; i += 1) { const x = Math.round(axis[i].x) + 0.5; ctx.moveTo(x, hh - 5); ctx.lineTo(x, hh); }
+  ctx.stroke();
+  ctx.font = MONO_FONT; ctx.textBaseline = 'middle'; ctx.fillStyle = p.axis; ctx.textAlign = 'left';
+  for (let i = 0; i < axis.length; i += 1) {
+    const tick = axis[i];
+    if (tick.labelX !== null) ctx.fillText(tick.label, tick.labelX, mh + axisHeight / 2 - 1);
+  }
+  for (let idx = 0; idx < rows.length; idx += 1) {
+    const row = rows[idx], rowTop = row.y ?? hh + idx * rowHeight, rowBot = rowTop + (row.height || rowHeight);
     const [yTop, yBot] = [rowTop + PAD_Y, rowBot - PAD_Y], rc = p.colors?.[row.color], rp = rc?.stroke ? { ...p, known: rc.stroke, knownFill: rc.fill } : p;
-    row.segments.forEach((seg, i) => {
-      if (seg.kind === 'bit') drawBitSegment(ctx, seg, row.segments[i - 1], yTop, yBot, rp);
-      else if (seg.kind === 'bus') drawBusSegment(ctx, seg, yTop, yBot, width, rp);
-    });
-    drawDenseHatch(ctx, row.segments.filter((seg) => seg.kind === 'transition'), yTop, yBot, rp);
-  });
+    const segs = row.segments, transitions = [];
+    let knownOpen = false;
+    const flushKnown = () => { if (knownOpen) { ctx.stroke(); knownOpen = false; } };
+    for (let i = 0; i < segs.length; i += 1) {
+      const seg = segs[i];
+      if (seg.kind === 'bit') {
+        if (seg.level === '0' || seg.level === '1') {
+          if (!knownOpen) { ctx.strokeStyle = rp.known; ctx.lineWidth = 1.5; ctx.beginPath(); knownOpen = true; }
+          const y = seg.level === '1' ? yTop : yBot, prev = segs[i - 1];
+          if (prev && prev.kind === 'bit' && (prev.level === '0' || prev.level === '1') && prev.level !== seg.level) {
+            ctx.moveTo(seg.x0, prev.level === '1' ? yTop : yBot); ctx.lineTo(seg.x0, y);
+          } else { ctx.moveTo(seg.x0, y); }
+          ctx.lineTo(seg.x1, y);
+        } else {
+          flushKnown();
+          drawBitSegment(ctx, seg, segs[i - 1], yTop, yBot, rp);
+        }
+      } else if (seg.kind === 'bus') {
+        flushKnown();
+        drawBusSegment(ctx, seg, yTop, yBot, width, rp);
+      } else if (seg.kind === 'transition') {
+        flushKnown();
+        transitions.push(seg);
+      }
+    }
+    flushKnown();
+    if (transitions.length) drawDenseHatch(ctx, transitions, yTop, yBot, rp);
+  }
   for (const f of drawing.flags || []) {
     const lx = strokeX(f.x, width);
     ctx.save(); ctx.strokeStyle = p.marker; ctx.lineWidth = 1; ctx.setLineDash([4, 3]); ctx.beginPath(); ctx.moveTo(lx, mh); ctx.lineTo(lx, height); ctx.stroke(); ctx.restore();
@@ -844,6 +950,10 @@ function boot() {
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
   let rowPick = { seq: 0, rows: new Set(), anchor: null }, rowNotice = '', markers = [];
   let jumpController = null, jumpSeq = 0, jumpLanding = null, findRow = null;
+  let cachedPalette = null, lastNamesKey = '', lastValuesKey = '', lastNoticesKey = '', lastMarkerTimesKey = '', lastScrollKey = '', lastTipText = null, lastTipDims = null;
+  let valueCells = [], rafId = null;
+  const rowCache = { window: null, width: 0, rows: null };
+  const getPalette = () => (cachedPalette || (cachedPalette = readPalette()));
   const viewId = `w-${Math.random().toString(36).slice(2, 10)}`;
   const isReady = () => !fatal && latestInfo !== null && latestWindow !== null;
   const queryTarget = () => (
@@ -851,7 +961,13 @@ function boot() {
       ? { sel: committed.sel, seq: committed.seq, recordId: committed.recordId }
       : { sel: selection, seq: selSeq, recordId: activeRecordId }
   );
-  const showNotices = (ms) => { noticeEl.hidden = !ms.length; noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m }))); };
+  const showNotices = (ms) => {
+    const key = ms.join('\0');
+    if (key === lastNoticesKey) return;
+    lastNoticesKey = key;
+    noticeEl.hidden = !ms.length;
+    noticeEl.replaceChildren(...ms.map((m) => Object.assign(document.createElement('p'), { textContent: m })));
+  };
   const clearTransientError = () => { errorEl.textContent = ''; errorEl.hidden = true; };
   const showTransientError = (err) => { errorEl.textContent = errorMessage(err); errorEl.hidden = false; };
   const controlsEl = document.querySelector?.('.wave-controls') || null;
@@ -876,10 +992,13 @@ function boot() {
     const picked = pickedRows();
     for (const el of [...namesEl.children, ...valuesEl.children]) {
       if (el.dataset.row === undefined) continue;
-      el.dataset.selected = String(picked.has(Number(el.dataset.row)));
-      el.setAttribute('aria-selected', el.dataset.selected);
+      const sel = String(picked.has(Number(el.dataset.row)));
+      if (el.dataset.selected !== sel) {
+        el.dataset.selected = sel;
+        el.setAttribute('aria-selected', sel);
+      }
     }
-    if (shown) renderWaveform(canvasEl.getContext('2d'), shown, readPalette(), picked);
+    if (shown) renderWaveform(canvasEl.getContext('2d'), shown, getPalette(), picked);
   };
   const menuEl = Object.assign(document.createElement('div'), { id: 'wave-row-menu', className: 'wave-row-menu', hidden: true });
   menuEl.setAttribute('role', 'menu');
@@ -1019,22 +1138,53 @@ function boot() {
   function refreshLinkWhenIdle() { if (linkTimer === null) { linkDue = true; flushLinkRefresh(); } }
   // While it is dragged, the Cursor is drawn under the pointer; the placed tick changes only on release.
   const draggingCursor = () => drag?.mode === 'cursor' && drag.moved;
+  const selectionStructureKey = (sel, drawnRows) => {
+    if (!sel) return '';
+    let i = 0;
+    const parts = [];
+    for (const r of sel.rows || []) { parts.push(`r:${drawnRows?.[i]?.name ?? r.name}:${r.color || ''}`); i += 1; }
+    for (const g of sel.groups || []) {
+      parts.push(`g:${g.name}`);
+      for (const r of g.rows) { parts.push(`r:${drawnRows?.[i]?.name ?? r.name}:${r.color || ''}`); i += 1; }
+    }
+    return parts.join('\0');
+  };
+  const syncNames = (sel, drawnRows) => {
+    const key = selectionStructureKey(sel, drawnRows);
+    if (key === lastNamesKey) return;
+    lastNamesKey = key;
+    namesEl.replaceChildren(...labelElements(sel, drawnRows));
+  };
   const populateValues = (drawnRows) => {
     const activeSel = committed ? committed.sel : selection;
     const activeCursor = !draggingCursor() && committed && cursorDataSelSeq === committed.seq ? cursorData : null;
-    const items = [], rowVal = (idx) => {
-      const row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
+    const structKey = selectionStructureKey(activeSel, null);
+    if (structKey !== lastValuesKey) {
+      lastValuesKey = structKey;
+      valueCells = [];
+      const items = [];
+      let i = 0;
+      const makeCell = (idx) => {
+        const el = Object.assign(document.createElement('div'), { className: 'wave-value' });
+        el.dataset.row = String(idx);
+        valueCells.push(el);
+        return el;
+      };
+      for (const _ of activeSel?.rows || []) items.push(makeCell(i++));
+      for (const g of activeSel?.groups || []) {
+        items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: '' }));
+        for (const _ of g.rows) items.push(makeCell(i++));
+      }
+      valuesEl.replaceChildren(...items);
+    }
+    for (let idx = 0; idx < valueCells.length; idx += 1) {
+      const el = valueCells[idx], row = activeCursor?.rows?.[idx], drawn = drawnRows?.[idx];
       const text = cursorPending ? '…' : (row ? row.value : (drawn?.cursorValue != null ? drawn.cursorValue : '—'));
-      const el = Object.assign(document.createElement('div'), { className: 'wave-value', textContent: text, title: text });
-      el.dataset.row = String(idx);
-      if (row) el.dataset.state = valueState(row.bits);
-      else if (drawn?.cursorState) el.dataset.state = drawn.cursorState;
-      return el;
-    };
-    let i = 0;
-    for (const _ of activeSel?.rows || []) items.push(rowVal(i++));
-    for (const g of activeSel?.groups || []) { items.push(Object.assign(document.createElement('div'), { className: 'wave-group', textContent: '' })); for (const _ of g.rows) items.push(rowVal(i++)); }
-    valuesEl.replaceChildren(...items);
+      const state = row ? valueState(row.bits) : (drawn?.cursorState || '');
+      if (el.textContent !== text) { el.textContent = text; el.title = text; }
+      if (state) { if (el.dataset.state !== state) el.dataset.state = state; }
+      else if (el.dataset.state !== undefined) delete el.dataset.state;
+    }
   };
   const onFail = (err) => showError(errorMessage(err));
   const currentWidth = () => Math.max(1, Math.floor(plotEl.clientWidth));
@@ -1058,7 +1208,7 @@ function boot() {
   const thumbEl = Object.assign(document.createElement('div'), { className: 'wave-scroll-thumb' });
   plotEl.appendChild(scrollEl);
   let shown = null;
-  const hideTip = () => { tipEl.hidden = true; };
+  const hideTip = () => { if (!tipEl.hidden) tipEl.hidden = true; };
   function fetchCursor(tick) {
     const target = committed || { sel: selection, seq: selSeq, recordId: activeRecordId };
     const cSeq = ++cursorSeq;
@@ -1071,31 +1221,46 @@ function boot() {
   function drawScroll() {
     if (!shown) return;
     const w = currentWidth(), total = traceBound(latestInfo.end_tick), thumb = scrollThumb(viewStart, viewEnd, latestInfo.end_tick, w);
-    Object.assign(thumbEl.style, { left: `${thumb.left}px`, width: `${thumb.width}px` });
+    thumbEl.style.left = `${thumb.left}px`; thumbEl.style.width = `${thumb.width}px`;
+    const inside = markers.filter((m) => BigInt(m.tick) <= BigInt(latestInfo.end_tick));
+    const scrollKey = `${w}|${total}|${shown.cursor ? shown.cursor.tick : ''}|${inside.map((m) => m.tick).join(',')}`;
+    if (scrollKey === lastScrollKey) return;
+    lastScrollKey = scrollKey;
     const tickEl = (kind, tick) => {
       const el = Object.assign(document.createElement('div'), { className: 'wave-scroll-tick' });
       el.dataset.kind = kind;
       el.style.left = `${Math.max(0, Math.min(w - SCROLL_TICK_WIDTH, tickToX(BigInt(tick), 0n, total, w) - SCROLL_TICK_WIDTH / 2))}px`;
       return el;
     };
-    const inside = markers.filter((m) => BigInt(m.tick) <= BigInt(latestInfo.end_tick));
     scrollEl.replaceChildren(thumbEl, ...inside.map((m) => tickEl('marker', m.tick)), ...(shown.cursor ? [tickEl('cursor', shown.cursor.tick)] : []));
   }
+  const cancelScheduledRedraw = () => {
+    if (rafId !== null && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(rafId);
+    rafId = null;
+  };
+  const scheduleRedraw = () => {
+    if (!isReady()) return;
+    if (typeof requestAnimationFrame !== 'function') { redraw(); return; }
+    if (rafId !== null) return;
+    rafId = requestAnimationFrame(() => { rafId = null; redraw(); });
+  };
   function redraw() {
+    cancelScheduledRedraw();
     if (!isReady()) return;
     const activeSel = committed ? committed.sel : selection;
     const placed = draggingCursor() ? tickAt(drag.at) : cursorTick;
     const effSel = { ...activeSel, markers, ...(placed !== null ? { cursor: placed.toString() } : {}) };
     const validCursorWindow = committed && cursorWindowSelSeq === committed.seq ? cursorWindow : null;
     const cWin = placed !== null ? null : validCursorWindow;
+    const viewport = { start: viewStart, end: viewEnd };
     const ctx = canvasEl.getContext('2d');
     ctx.font = MONO_FONT;
     const measure = (text) => ctx.measureText(text).width;
     let width = currentWidth();
-    let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure);
+    let drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure, viewport, rowCache);
     cornerEl.textContent = latestInfo.time_unit || 'ticks'; cornerEl.style.height = `${drawing.headerHeight}px`;
     if (valuesHeadEl) valuesHeadEl.style.height = `${drawing.headerHeight}px`;
-    namesEl.replaceChildren(...labelElements(effSel, drawing.rows));
+    syncNames(effSel, drawing.rows);
     populateValues(drawing.rows);
     traceEl.textContent = latestInfo.trace_name || activeSel.trace.split(/[\\/]/).pop();
     traceEl.title = activeSel.trace;
@@ -1103,17 +1268,24 @@ function boot() {
     rangeEl.textContent = drawing.range;
     cursorEl.textContent = drawing.cursor ? `Cursor: ${drawing.cursor.label}` : '';
     cursorEl.title = drawing.cursor ? `Tick ${drawing.cursor.tick} (${drawing.cursor.exact})` : '';
-    markerTimesEl.replaceChildren(...drawing.markerTimes.map((t) => Object.assign(document.createElement('span'), { className: 'wave-marker-time', textContent: t.text, title: t.title })));
+    const mtKey = drawing.markerTimes.map((t) => `${t.text}\t${t.title}`).join('\0');
+    if (mtKey !== lastMarkerTimesKey) {
+      lastMarkerTimesKey = mtKey;
+      markerTimesEl.replaceChildren(...drawing.markerTimes.map((t) => Object.assign(document.createElement('span'), { className: 'wave-marker-time', textContent: t.text, title: t.title })));
+    }
     zoomInBtn.disabled = false; zoomOutBtn.disabled = false; fitBtn.disabled = false; findBtn.disabled = false;
     showNotices([...parseNotices, ...drawing.notices, ...(cursorErr ? [cursorErr] : []), ...(rowNotice ? [rowNotice] : [])]);
     headerEl.hidden = false; statusEl.hidden = true; viewEl.dataset.state = 'ready';
     const postWidth = currentWidth();
     // The page changed the plot's width itself (wider names, a released splitter): ask for that width once.
     if (postWidth !== requestedWidth && !windowBusy && !colDrag) fetchWindow(postWidth);
-    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure); }
+    if (postWidth !== width) { width = postWidth; drawing = buildDrawing(latestInfo, latestWindow, width, effSel, cWin, measure, viewport, rowCache); }
     const dpr = Math.max(1, window.devicePixelRatio || 1);
-    canvasEl.width = Math.round(drawing.width * dpr); canvasEl.height = Math.round(drawing.height * dpr);
-    canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
+    const pw = Math.round(drawing.width * dpr), ph = Math.round(drawing.height * dpr);
+    if (canvasEl.width !== pw || canvasEl.height !== ph) {
+      canvasEl.width = pw; canvasEl.height = ph;
+      canvasEl.style.width = `${drawing.width}px`; canvasEl.style.height = `${drawing.height}px`;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     shown = drawing;
     markRows();
@@ -1163,8 +1335,9 @@ function boot() {
         if (outdated()) { fetchWindow(currentWidth()); return; }
         jumpLanding = null;
         if (isReady()) {
-          viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end); drawScroll();
+          viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
+          else redraw();
           showTransientError(err); flushLinkRefresh();
         } else onFail(err);
       })
@@ -1173,7 +1346,7 @@ function boot() {
   const navigateTo = (next) => {
     if (!isReady() || (next.start === viewStart && next.end === viewEnd)) return;
     jumpLanding = null;
-    viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); viewChanged();
+    viewStart = next.start; viewEnd = next.end; fetchWindow(currentWidth()); scheduleRedraw(); viewChanged();
   };
   const keyActions = {
     pan: (dir, big) => navigateTo(panWindow(viewStart, viewEnd, latestInfo.end_tick, dir * ((viewEnd - viewStart) / (big ? 2n : 5n) || 1n))),
@@ -1360,7 +1533,7 @@ function boot() {
   };
   // Draws the dragged interval (held in ticks) against the window drawn now, in the ruler's display unit.
   function showZoom() {
-    const [ws, we, w] = [BigInt(latestWindow.start), BigInt(latestWindow.end), shown.width];
+    const [ws, we, w] = [BigInt(shown ? shown.start : latestWindow.start), BigInt(shown ? shown.end : latestWindow.end), shown.width];
     const { start, end } = drag.interval, edge = (t) => tickToX(t < ws ? ws : (t > we ? we : t), ws, we, w);
     const [x0, x1] = [edge(start), edge(end)], bandW = Math.max(1, x1 - x0);
     const scale = timeScale(latestInfo.time_unit, we - ws), f = (t) => scale.format(t, scale.readout);
@@ -1378,12 +1551,17 @@ function boot() {
   function showTip(e) {
     const { x, y } = canvasPoint(e);
     const grab = drag ? drag.mode : (shown && grabAt(shown, x, y));
-    canvasEl.dataset.grab = String(grab === 'marker' || grab === 'cursor');
+    const grabVal = String(grab === 'marker' || grab === 'cursor');
+    if (canvasEl.dataset.grab !== grabVal) canvasEl.dataset.grab = grabVal;
     const text = !drag && shown ? denseTipAt(shown, x, y) : null;
     if (text === null) { hideTip(); return; }
-    // Measured at the left edge so its width is not squeezed by the right one.
-    tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
-    const [tw, th] = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
+    if (text !== lastTipText || tipEl.hidden) {
+      // Measured at the left edge so its width is not squeezed by the right one.
+      tipEl.textContent = text; tipEl.style.left = '0px'; tipEl.hidden = false;
+      lastTipText = text;
+      lastTipDims = [Number(tipEl.offsetWidth) || 0, Number(tipEl.offsetHeight) || 0];
+    }
+    const [tw, th] = lastTipDims;
     tipEl.style.left = `${Math.max(0, Math.min(x + 12, shown.width - tw))}px`;
     // Below the pointer only when it fits both the canvas and the visible window.
     const fits = y + 12 + th <= shown.height && e.clientY + 12 + th <= window.innerHeight;
@@ -1396,7 +1574,7 @@ function boot() {
     selection = sel; parseNotices = notices; selSeq += 1; activeRecordId = recordId; committed = null; pendingRecordForSeq = null;
     viewStart = BigInt(selection.start); viewEnd = BigInt(selection.end);
     markers = (selection.markers || []).map((m) => ({ name: m.name, tick: String(m.tick) }));
-    showNotices(parseNotices); namesEl.replaceChildren(...labelElements(selection, null));
+    showNotices(parseNotices); syncNames(selection, null);
     populateValues(null);
     picker.start(selection);
     applyColumns();
@@ -1437,7 +1615,8 @@ function boot() {
   canvasEl.addEventListener('pointermove', showTip);
   canvasEl.addEventListener('pointerleave', hideTip);
   const clampTick = (raw) => { const max = BigInt(latestInfo.end_tick); return raw < 0n ? 0n : (raw > max ? max : raw); };
-  const tickAt = (e) => clampTick(xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth()));
+  const drawnBounds = () => (shown ? [shown.start, shown.end] : [latestWindow.start, latestWindow.end]);
+  const tickAt = (e) => { const [s, en] = drawnBounds(); return clampTick(xToTick(canvasPoint(e).x, s, en, currentWidth())); };
   // A click or a Cursor drag is the newer placement: a jump still answering or waiting for its pan must not overwrite it.
   const dropJump = () => { if (jumpController) jumpController.abort(); jumpSeq += 1; jumpLanding = null; };
   canvasEl.addEventListener('pointerdown', (e) => {
@@ -1445,11 +1624,12 @@ function boot() {
     markerMenuEl.hidden = true;
     const { x, y } = canvasPoint(e), top = flagsAt(shown, x, y).at(-1), onRuler = y >= shown.markerHeight && y < shown.headerHeight;
     const grab = e.shiftKey ? null : grabAt(shown, x, y), zoom = !grab && (onRuler || e.shiftKey), w = currentWidth();
+    const [ds, de] = drawnBounds();
     drag = {
       pointerId: e.pointerId, startX: e.clientX, startRange: { start: viewStart, end: viewEnd }, width: w, moved: false,
       mode: grab || (zoom ? 'zoom' : 'pan'), index: top ? top.part.index : -1, onFlag: Boolean(top),
       shift: Boolean(e.shiftKey), interval: null,
-      startTick: zoom ? xToTick(x, latestWindow.start, latestWindow.end, w) : null,
+      startTick: zoom ? xToTick(x, ds, de, w) : null,
     };
     if (canvasEl.setPointerCapture) canvasEl.setPointerCapture(e.pointerId);
   });
@@ -1460,10 +1640,11 @@ function boot() {
     if (drag.mode === 'cursor' && !drag.moved) dropJump();
     drag.moved = true; canvasEl.dataset.dragging = drag.mode === 'zoom' ? 'zoom' : 'true';
     hideTip();
-    if (drag.mode === 'marker') { const at = tickAt(e).toString(); markers = markers.map((m, i) => (i === drag.index ? { ...m, tick: at } : m)); redraw(); return; }
-    if (drag.mode === 'cursor') { drag.at = e; redraw(); return; }
+    if (drag.mode === 'marker') { const at = tickAt(e).toString(); markers = markers.map((m, i) => (i === drag.index ? { ...m, tick: at } : m)); scheduleRedraw(); return; }
+    if (drag.mode === 'cursor') { drag.at = e; scheduleRedraw(); return; }
     if (drag.mode === 'zoom') {
-      const tick = xToTick(canvasPoint(e).x, latestWindow.start, latestWindow.end, currentWidth());
+      const [ds, de] = drawnBounds();
+      const tick = xToTick(canvasPoint(e).x, ds, de, currentWidth());
       drag.interval = intervalWindow(drag.startTick, tick, latestInfo.end_tick);
       showZoom();
       return;
@@ -1531,7 +1712,7 @@ function boot() {
     const { col, other } = colDrag;
     colDrag.width = fitColumns({ [col]: colDrag.startWidth + e.clientX - colDrag.startX, [other]: colDrag.otherWidth }, viewEl.clientWidth, other)[col];
     setColumn(col, colDrag.width);
-    hideTip(); redraw();
+    hideTip(); scheduleRedraw();
   });
   window.addEventListener('pointerup', (e) => finishColumnDrag(e.pointerId));
   window.addEventListener('pointercancel', (e) => finishColumnDrag(e.pointerId));
@@ -1586,12 +1767,13 @@ function boot() {
     entry.run(keyActions, e);
   });
 
-  window.addEventListener('booley-theme-change', () => redraw());
+  window.addEventListener('booley-theme-change', () => { cachedPalette = null; redraw(); });
   window.addEventListener('resize', () => {
     if (fatal || !selection) return;
     applyColumns();
     const nextWidth = currentWidth();
     if (nextWidth !== requestedWidth) fetchWindow(nextWidth);
+    scheduleRedraw();
   });
 }
 
