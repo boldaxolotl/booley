@@ -1664,6 +1664,41 @@ def test_each_view_change_offers_a_link_to_the_view_on_screen(
     assert out["linkHref"].endswith("&x=A") and out["linkCopyDisabled"] is False
 
 
+_ZOOM_IN, _WHEEL_IN = {"key": "+"}, {"wheel": {"x": 300, "deltaY": -9}}
+
+
+@pytest.mark.parametrize(
+    ("opened", "steps", "asked"),
+    [
+        (
+            "200000:400000&cursor=250000",
+            [_WHEEL_IN, {"key": "-"}, {"clickButton": "wave-zoom-in"}, _ZOOM_IN],
+            "225000:325000 200000:400000 225000:325000 237500:287500",
+        ),
+        (
+            "200000:400000",
+            [{"clickCanvas": {"x": 100}}, _ZOOM_IN, {"key": "Home"}, _WHEEL_IN, _ZOOM_IN],
+            "225000:325000 0:100000 37500:87500 50000:75000",
+        ),
+        ("200000:400000&cursor=266667", [_ZOOM_IN], "233333:333333"),
+        # Whole-tick windows: the cursor lands at most half a tick away.
+        ("200000:200100&cursor=200025", [_ZOOM_IN] * 2, "200012:200062 200018:200043"),
+        ("0:200000&cursor=0", [_ZOOM_IN], "0:100000"),
+        ("800000:1000000&cursor=1000000", [_ZOOM_IN], "900000:1000000"),
+    ],
+    ids=["linked", "placed-then-out-of-view", "exact-ratio", "whole-ticks", "start", "end"],
+)
+def test_zoom_centers_on_the_cursor_only_while_it_is_in_view(
+    world, tmp_path, opened, steps, asked
+):
+    scenario = _link_view(world, [("A", {})], steps)
+    scenario["url"] = scenario["url"].replace("200:400", opened)
+    scenario["routes"]["/api/waveform/info"][0]["body"]["end_tick"] = 1000000
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "page")
+    assert _window_ticks(out)[1:] == asked.split()
+
+
 @pytest.mark.parametrize(
     ("events", "asked"),
     [
@@ -2155,6 +2190,8 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         assert gestures["Shift-click the waveform"] == "Place a marker"
         assert gestures["Drag a marker flag"] == "Move the marker"
         assert "Move the cursor" in gestures.values()
+        zoom_in = next(e["does"] for e in shortcuts if "+" in e.get("keys", []))
+        assert "cursor" in zoom_in and "cursor" in gestures["Scroll wheel"]
         assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
         assert "Drag or click the scroll bar under the waveform" in gestures
 
