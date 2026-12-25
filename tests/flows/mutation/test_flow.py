@@ -57,8 +57,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import IncompatibleTargetError
 from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
-from tests.color_terminal import VERDICTS, attach_color_terminal
-from tests.conftest import require_symlinks, symlink_or_skip
+from tests.conftest import VERDICTS, attach_color_terminal, require_symlinks, symlink_or_skip
 from tests.flows.sim.launched_work import launched_environment, launched_work
 from tests.sandbox_venue_fake import place
 from tests.subprocess_budget import run_bounded_child

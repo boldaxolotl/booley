@@ -52,8 +52,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetResolutionError
 from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
-from tests.color_terminal import TtyOut
-from tests.conftest import symlink_or_skip
+from tests.conftest import TtyOut, symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import repository

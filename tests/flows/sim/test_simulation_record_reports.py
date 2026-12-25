@@ -10,15 +10,15 @@ from typing import Any
 import pytest
 
 from booley.core.file_lock import LockContentionError
-
-# Private seam: the card text and the MCP detail are built only by these functions, and the
-# public path (a full run) would need one run per hand-built observation set.
 from booley.flows.endpoint_reporting import publish_console_report
 from booley.flows.sim import record_reports
 from booley.flows.sim.coverage_record import CoverageRollup
 from booley.flows.sim.coverage_reference import CoverageRecordReference
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.sim.record import collect_pre_sim_firings
+
+# Private seam: the card text and the MCP detail are built only by these functions, and the
+# public path (a full run) would need one run per hand-built observation set.
 from booley.flows.sim.record_presentation import (
     _simulation_record_report_lines,
     simulation_record_report,
@@ -30,8 +30,7 @@ from booley.flows.test_runs import build_test_run
 # Private seam: the MCP reader of report.json is the consumer these regressions pin; it has no
 # public alias.
 from booley.mcp.job_results import _read_report_json
-from tests.color_terminal import VERDICTS, attach_color_terminal
-from tests.conftest import symlink_or_skip
+from tests.conftest import VERDICTS, attach_color_terminal, symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
     _forge_firing_identity,
@@ -1396,6 +1395,7 @@ def test_result_line_colors_only_the_verdicts_on_a_terminal(
 
     result = simulation_record_report((outcome,))
     flow = SimulateFlow()
+    # Private: only the CLI entry sets it, and it would need a full run for each hand-built case.
     flow._console_publication_requested = True
     publish_console_report(flow, result)
 

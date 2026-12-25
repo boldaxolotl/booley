@@ -51,7 +51,7 @@ from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionEr
 from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
-from tests.color_terminal import TtyOut
+from tests.conftest import TtyOut
 from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
 from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased

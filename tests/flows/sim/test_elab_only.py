@@ -42,7 +42,7 @@ from booley.presentation.report_blocks import Rows, parse_report_blocks
 from booley.presentation.report_results import ResultLine, present_report
 from booley.targets.catalog import TargetCatalog
 from tests.adapter_call_support import adapter_call
-from tests.color_terminal import VERDICTS, attach_color_terminal
+from tests.conftest import VERDICTS, attach_color_terminal
 from tests.memory_budget_support import fail_budget
 from tests.subprocess_budget import run_bounded_child
 

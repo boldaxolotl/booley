@@ -361,7 +361,7 @@ def _console_verdict_text(result: EndpointOutcome, *, stream: Any) -> str:
     if not getattr(stream, "isatty", lambda: False)():
         return result.report_text
     styled = {strip_ansi(line): line for line in result.console_report_text.split("\n")}
-    return "\n".join(styled.get(line, line) for line in result.report_text.split("\n"))
+    return "\n".join(styled.get(strip_ansi(line), line) for line in result.report_text.split("\n"))
 
 
 def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:
