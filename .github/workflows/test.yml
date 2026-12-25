@@ -2049,8 +2049,8 @@ jobs:
           booley-test bash -c "pip install --break-system-packages
           -r /work/.github/ci/requirements-runners-release.txt &&
           python -m pytest
-          /work/tests/smoke/test_verilator_release_matrix.py
           /work/tests/smoke/test_verilator_coverage_collector_smoke.py
+          /work/tests/smoke/test_verilator_release_matrix.py
           /work/tests/smoke/test_verilator_compiler_cache_smoke.py
           /work/tests/smoke/test_mutation_equivalence_smoke.py
           -n 4 --dist=worksteal
@@ -2218,6 +2218,16 @@ jobs:
             sleep 1
           done
           echo "::warning::RISC-V tooling prefetch still running after ${PREFETCH_WAIT_SECONDS} s; the build pulls the rest."
+
+      - name: Restore cached bwave binary for RISC-V wheel overlay
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: src/booley/data/docker/Dockerfile.wheel
+          target: bwave-artifact
+          load: true
+          tags: booley-bwave-builder:ci
+          cache-from: type=gha,scope=sandbox-bwave-builder
 
       - name: Log free disk before the RISC-V lane
         shell: bash

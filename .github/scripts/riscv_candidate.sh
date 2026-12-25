@@ -121,6 +121,10 @@ build_candidate() {
   overlay_input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract \
     --repo . --layer wheel-overlay --flavor riscv --parent-id "${riscv_id}" \
     --wheel-source-fingerprint "${wheel_source}")"
+  local -a wheel_ctx_args=(--build-context booley-substrate=docker-image://booley-riscv-substrate:ci)
+  if docker image inspect booley-bwave-builder:ci >/dev/null 2>&1; then
+    wheel_ctx_args+=(--build-context bwave-builder=docker-image://booley-bwave-builder:ci)
+  fi
   docker buildx build --builder default --load \
     --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
     --build-arg BOOLEY_IMAGE_SCHEMA=1 \
@@ -128,7 +132,7 @@ build_candidate() {
     --build-arg "BOOLEY_IMAGE_PARENT_ID=${riscv_id}" \
     --file src/booley/data/docker/Dockerfile.wheel \
     --tag booley-riscv-test \
-    --build-context booley-substrate=docker-image://booley-riscv-substrate:ci .
+    "${wheel_ctx_args[@]}" .
 }
 
 case "${1:-}" in
