@@ -138,6 +138,19 @@ bold_amber = bold_fg256(PALETTE_ORANGE)
 lilac = fg256(PALETTE_LAVENDER)
 
 
+_VERDICTS = {"PASS": green, "FAIL": red, "ERROR": red, "WARN": amber, "INCONCLUSIVE": amber}
+
+
+def verdict(word: str) -> str:
+    """Color a final verdict word; any other word (``NOT_REQUESTED``) stays plain."""
+    return _VERDICTS.get(word, str)(word)
+
+
+def result_line(line: str) -> str:
+    """*line*, which starts ``RESULT: <VERDICT>``, with that verdict word colored."""
+    return re.sub(r"(?<=^RESULT: )[A-Z]+", lambda match: verdict(match[0]), line)
+
+
 # Matches CSI color/style codes plus OSC 8 hyperlink open/close markers
 # (both ST ``ESC \\`` and BEL terminated) so padding math stays honest.
 _ANSI_RE = re.compile(r"\033\[[0-9;]*m|\033\]8;;[^\033\007]*(?:\033\\|\007)")

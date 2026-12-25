@@ -842,6 +842,34 @@ def use_terminal_stdin(monkeypatch: pytest.MonkeyPatch, *answers: str) -> None:
     monkeypatch.setattr(sys, "stdin", _TerminalStdin(lines))
 
 
+#: Final verdict words as a color terminal shows them (ECMA-48 codes; amber is palette 208).
+VERDICTS = {
+    "PASS": "\x1b[32mPASS\x1b[0m",
+    "FAIL": "\x1b[31mFAIL\x1b[0m",
+    "ERROR": "\x1b[31mERROR\x1b[0m",
+    "WARN": "\x1b[38;5;208mWARN\x1b[0m",
+    "INCONCLUSIVE": "\x1b[38;5;208mINCONCLUSIVE\x1b[0m",
+}
+
+
+class TtyOut(io.StringIO):
+    """In-memory output stream that claims to be a terminal (never read from the host)."""
+
+    def isatty(self) -> bool:
+        return True
+
+
+def attach_color_terminal(monkeypatch: pytest.MonkeyPatch) -> TtyOut:
+    """Make stdout and stderr one color terminal. Call it in the test: capture resets a fixture's."""
+    from booley.presentation import colors
+
+    terminal = TtyOut()
+    monkeypatch.setattr(sys, "stdout", terminal)
+    monkeypatch.setattr(sys, "stderr", terminal)
+    monkeypatch.setattr(colors, "COLORS_ENABLED", True)  # boundary: the host terminal
+    return terminal
+
+
 @pytest.fixture(autouse=True)
 def _isolate_agent_session_markers(monkeypatch: pytest.MonkeyPatch) -> None:
     """The suite may run from a Claude or Codex shell; start every test outside one.

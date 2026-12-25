@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
-import io
 import itertools
 import json
 import logging
@@ -53,7 +52,7 @@ from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import TargetHandle, TargetResolutionError
 from tests.adapter_call_support import adapter_call
 from tests.canned_process_support import canned_command
-from tests.conftest import symlink_or_skip
+from tests.conftest import TtyOut, symlink_or_skip
 from tests.flows.synth.captured_yosys import load_capture
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import repository
@@ -5165,13 +5164,6 @@ _RED = "\x1b[31m"
 _AMBER = "\x1b[38;5;208m"
 
 
-class _TtyOut(io.StringIO):
-    """In-memory stdout that claims to be a terminal (never read from the host)."""
-
-    def isatty(self) -> bool:
-        return True
-
-
 _LONG_NAME = "a_very_long_target_name_" * 3
 _VIOLATED = _violated()
 _ADVISORY_FILES = _stat_files(6400.0, 100, "ABC: Warning: The network has multiple outputs.\n")
@@ -5273,7 +5265,7 @@ class TestSummaryTable:
         from booley.presentation.colors import strip_ansi
 
         self._force_color(monkeypatch)
-        out = _TtyOut()
+        out = TtyOut()
         monkeypatch.setattr("sys.stdout", out)
         _by_target(synth_cli, {"lite": _PASS_OUTPUT})
 
@@ -5282,7 +5274,7 @@ class TestSummaryTable:
         printed = out.getvalue()
         assert capsys.readouterr().err == ""
         assert outcome.exit_code == 0
-        assert printed.count("RESULT: PASS") == 1
+        assert printed.count(f"RESULT: {_GREEN}PASS\x1b[0m") == 1
         assert f"{_GREEN}PASS\x1b[0m" in printed
         assert "\x1b" not in outcome.report_text
         assert strip_ansi(printed).rstrip() == outcome.report_text.rstrip()
@@ -5296,7 +5288,7 @@ class TestSummaryTable:
         from booley.presentation.colors import strip_ansi
 
         self._force_color(monkeypatch)
-        err = _TtyOut()
+        err = TtyOut()
         monkeypatch.setattr("sys.stderr", err)
         _by_target(
             synth_cli,
@@ -5326,6 +5318,7 @@ class TestSummaryTable:
         assert "—" in rows[3]
         assert "RESULT:" not in stdout
         assert printed.count("RESULT:") == 1
+        assert f"RESULT: {_RED}ERROR\x1b[0m — " in printed
         assert f"{_GREEN}PASS\x1b[0m" in printed
         assert f"{_AMBER}WARN (timing)\x1b[0m" in printed
         assert f"{_RED}ERROR\x1b[0m" in printed

@@ -27,10 +27,12 @@ from booley.flows.lint.flow import (
 )
 from booley.fusesoc import target_setup
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
+from booley.presentation import colors
 from booley.presentation.report_results import present_report
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import MissingTargetToplevelError, TargetHandle, TargetResolutionError
 from tests.canned_process_support import canned_command
+from tests.conftest import VERDICTS, attach_color_terminal
 from tests.flows.lint import linter_run_fake
 from tests.flows.lint.linter_run_fake import (
     LintRun,
@@ -983,10 +985,15 @@ def test_linter_outcome_grades_the_run(
         (tmp_path / ".booley" / "config").mkdir(parents=True, exist_ok=True)
         (tmp_path / ".booley/config/booley.toml").write_text(_NON_BLOCKING_KNOB, encoding="utf-8")
 
+    terminal = attach_color_terminal(monkeypatch)
+
     result, _ = run_lint(process)
 
     assert result.exit_code == exit_code
     assert report_fragment in result.outcome.report_text
+    assert "\x1b" not in result.outcome.report_text
+    verdict = report_fragment.split()[1]
+    assert f"RESULT: {VERDICTS[verdict]}" in terminal.getvalue()
     run_log = (tmp_path / ".booley/build/edalize/lint/lite/run.log").read_text(encoding="utf-8")
     assert process.stdout in run_log
     assert process.stderr in run_log
@@ -1312,6 +1319,7 @@ def test_unmatched_scope_is_an_error(
     run_lint: LintRun,
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     scope: str,
     process: SubprocessResult,
     files: tuple[str, ...],
@@ -1320,6 +1328,7 @@ def test_unmatched_scope_is_an_error(
 ) -> None:
     """A --scope entry that matches no linted file is an ERROR, not a PASS (#2801)."""
     build_root = tmp_path / ".booley/build/edalize/lint/lite"
+    monkeypatch.setattr(colors, "COLORS_ENABLED", True)  # boundary: the host terminal
 
     result, _ = run_lint(
         process,
@@ -1331,6 +1340,7 @@ def test_unmatched_scope_is_an_error(
     assert result.exit_code == EXIT_ERROR
     assert "RESULT:" not in captured.out
     assert captured.err.count("RESULT: ERROR") == 1
+    assert result.outcome.console_report_text.startswith(f"RESULT: {VERDICTS['ERROR']}")
     assert all(text in captured.err for text in present)
     assert not any(text in captured.err for text in absent)
     blocks = _invocation_report(tmp_path)["report_blocks"]

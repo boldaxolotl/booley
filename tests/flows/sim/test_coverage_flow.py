@@ -240,10 +240,8 @@ def _assert_card_names_run_files(report_text: str, tmp_path: Path) -> None:
 
 
 def _assert_ungated_report(result, tmp_path: Path) -> None:
-    simulation_record_id = result.outcome.detail["records"]["sim_0"]["simulation_record_id"]
     expected_headline = (
-        "sim_0: simulation PASS · coverage collection COMPLETE · "
-        f"evaluation NOT_REQUESTED (Simulation Record {simulation_record_id})"
+        "sim_0: simulation PASS · coverage collection COMPLETE · evaluation NOT_REQUESTED"
     )
     assert _target_headline(result.outcome.report_text, "sim_0") == expected_headline
     persisted = json.loads((tmp_path / "reports/sim/1/report.json").read_text())
@@ -761,7 +759,6 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
     assert list(result.outcome.detail["targets"]) == ["sim_2", "sim_0", "sim_1"]
     assert list(result.outcome.detail["records"]) == ["sim_2", "sim_0", "sim_1"]
     assert result.outcome.detail["targets"]["sim_2"]["collection"] == "complete"
-    simulation_record_id = result.outcome.detail["records"]["sim_1"]["simulation_record_id"]
     coverage_record_path = next(
         (tmp_path / "reports/sim/1/targets/sim_1").rglob("coverage-record/coverage.json")
     )
@@ -777,11 +774,7 @@ def test_multi_target_collector_error_preserves_completed_and_later_targets(tmp_
     headline = _target_headline(result.outcome.report_text, "sim_1")
     assert headline == (
         "sim_1: simulation PASS · coverage collection COLLECTOR_ERROR "
-        "(COV_RAW_FILE_MISSING) · evaluation NOT_REQUESTED "
-        f"(Simulation Record {simulation_record_id})"
-    )
-    assert (
-        f"sim_1: PASS (Simulation Record {simulation_record_id})" not in result.outcome.report_text
+        "(COV_RAW_FILE_MISSING) · evaluation NOT_REQUESTED"
     )
 
 
@@ -1003,10 +996,8 @@ def test_plain_coverage_headline_reports_evaluation_not_requested(
     result = _coverage(tmp_path, execution(), target="sim_custom", **options)
 
     assert result.exit_code == 0
-    simulation_record_id = result.outcome.detail["records"]["sim_custom"]["simulation_record_id"]
     assert _target_headline(result.outcome.report_text, "sim_custom") == (
-        "sim_custom: simulation PASS · coverage collection COMPLETE · evaluation NOT_REQUESTED "
-        f"(Simulation Record {simulation_record_id})"
+        "sim_custom: simulation PASS · coverage collection COMPLETE · evaluation NOT_REQUESTED"
     )
 
 
