@@ -215,12 +215,26 @@ if (scenario.layout) {
 }
 if (scenario.shrinkPlotOnValues !== undefined) {
   const valuesNode = byId('wave-values');
+  const checkShrink = () => {
+    if (valuesNode.children.some((k) => k && k.textContent && k.textContent.length > 1)) {
+      plot.clientWidth = scenario.shrinkPlotOnValues;
+    }
+  };
   const origReplace = valuesNode.replaceChildren;
   valuesNode.replaceChildren = (...kids) => {
     origReplace(...kids);
-    if (kids.some((k) => k && k.textContent && k.textContent.length > 1)) {
-      plot.clientWidth = scenario.shrinkPlotOnValues;
+    for (const k of kids) {
+      if (!k || k._shrinkObserved) continue;
+      k._shrinkObserved = true;
+      let val = k.textContent;
+      Object.defineProperty(k, 'textContent', {
+        get: () => val,
+        set: (v) => { val = String(v); checkShrink(); },
+        configurable: true,
+        enumerable: true,
+      });
     }
+    checkShrink();
   };
 }
 const canvas = byId('wave-canvas');
