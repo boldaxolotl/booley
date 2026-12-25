@@ -226,6 +226,54 @@ def test_commit_subject_is_the_first_paragraph(tmp_path: Path) -> None:
     assert (commit["subject"], commit["body"]) == ("wrapped subject line", "the body")
 
 
+_LATER = ("commit", "-q", "--allow-empty", "-m", "later")
+_TO_MAIN = ("checkout", "-q", "main")
+
+
+def _head(ahead: int, behind: int) -> dict[str, int]:
+    return {"ahead": ahead, "behind": behind}
+
+
+@pytest.mark.parametrize(
+    ("moves", "commit_head", "base_head", "relation"),
+    [
+        pytest.param((), _head(0, 0), _head(0, 1), " (HEAD)", id="head"),
+        pytest.param((_LATER,), _head(0, 1), _head(0, 2), " (1 commit behind HEAD)", id="behind"),
+        pytest.param(
+            (_TO_MAIN,), _head(1, 0), _head(0, 0), " (1 commit ahead of HEAD)", id="ahead"
+        ),
+        pytest.param(
+            (_TO_MAIN, _LATER),
+            _head(1, 1),
+            _head(0, 1),
+            " (1 commit ahead of HEAD, 1 commit behind HEAD)",
+            id="diverged",
+        ),
+        pytest.param((("checkout", "-q", "--orphan", "unborn"),), None, None, "", id="unreadable"),
+    ],
+)
+def test_commit_and_base_say_how_they_relate_to_head(
+    tmp_path: Path,
+    moves: tuple[tuple[str, ...], ...],
+    commit_head: dict[str, int] | None,
+    base_head: dict[str, int] | None,
+    relation: str,
+) -> None:
+    repo, _, head = feature_repo(tmp_path)
+    store = MeasurementStore(repo / ".booley")
+    stored = store.write(make_run(key_of(repo, head), "r1", flow="synth"), [])
+    for move in moves:
+        git(repo, *move)
+
+    view = view_of(repo, store, stored, head)
+
+    assert (view["view"]["commit"]["head"], view["view"]["base"]["head"]) == (
+        commit_head,
+        base_head,
+    )
+    assert f"- Commit `{head[:7]}` feature work{relation}\n" in markdown_report(view)
+
+
 def synth_entries() -> tuple[Entry, ...]:
     return (
         Entry("cell_count_max", "cell_count", 90, bound=100),

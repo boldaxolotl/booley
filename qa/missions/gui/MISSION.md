@@ -377,8 +377,9 @@ Depends on: area 3's measurement; if none finished, ask the child's thread to
 measure its commit.
 Try:
 - Open the report from the `measure` Job's report link. Check the verdict line,
-  the header, failing rows first, the metric table, the Δ column when a base
-  run exists, red and amber as words, and that every link resolves.
+  the header, the changed files, failing rows above the metric table, the Δ
+  column when a base run exists, the state in words, and that every link
+  resolves.
 - Compare it with the stored run document (runbook step 8).
 Look for: broken links, raw Markdown where a table should be, a report that
 disagrees with the stored run.

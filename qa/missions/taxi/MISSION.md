@@ -379,8 +379,8 @@ Try:
   disposable copy and commit: upstream PFC still passes, new test fails with
   class 0 seen as class 1 and fresh FST shows the rotation. Save the failure
   before repair. `booley measure` on the seed: the observability table's
-  `tests_failed` is unmet, exit 1, red header, failing rows first; the upstream
-  table stays met. Without that split, restore and skip.
+  `tests_failed` is unmet, exit 1, red header, failing rows above
+  the metric table; the upstream table stays met. Without that split, restore and skip.
 - Base run: the integrated observability commit is the Base and is already
   Measured, so its stored run is the base run. `--base` naming a commit with no
   stored run prints `booley measure --all <base>`; the verdict never depends on
