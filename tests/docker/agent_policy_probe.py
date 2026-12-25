@@ -6,6 +6,7 @@ A local server fakes the model provider API the agent CLIs call.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import json
 import os
 import stat
@@ -275,7 +276,11 @@ def _assert_claude_policy(root: Path) -> dict[str, list[str]]:
         "bypass": ["--dangerously-skip-permissions"],
         "web_prompt": [],
     }
-    return {case: _run_claude_case(case, root, args) for case, args in cases.items()}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            case: pool.submit(_run_claude_case, case, root, args) for case, args in cases.items()
+        }
+        return {case: fut.result() for case, fut in futures.items()}
 
 
 def _codex_warning(report: dict[str, Any]) -> str:
@@ -336,7 +341,25 @@ def _assert_codex_policy(root: Path) -> dict[str, str]:
         # this case asks for live search to keep the requirement under test.
         "danger_full_access": ["--dangerously-bypass-approvals-and-sandbox", "--search"],
     }
-    return {case: _run_codex_case(case, root, args) for case, args in cases.items()}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            case: pool.submit(_run_codex_case, case, root, args) for case, args in cases.items()
+        }
+        return {case: fut.result() for case, fut in futures.items()}
+
+
+def _run_codex_hooks_case(
+    case: str, project: Path, root: Path, config: str, args: list[str]
+) -> str:
+    codex_home = root / f"codex-hooks-{case}" / ".codex"
+    codex_home.mkdir(parents=True)
+    (codex_home / "config.toml").write_text(config, encoding="utf-8")
+    env = {**os.environ, "HOME": str(codex_home.parent), "CODEX_HOME": str(codex_home)}
+    listed = _run(["codex", *args, "features", "list"], cwd=project, env=env).stdout
+    rows = {line.split()[0]: line.split()[-1] for line in listed.splitlines() if line}
+    found = (rows["hooks"], rows["fast_mode"])
+    assert found == ("true", "false"), f"Codex {case} hooks and fast_mode: {listed}"
+    return rows["hooks"]
 
 
 def _assert_codex_hooks_pinned(root: Path) -> dict[str, str]:
@@ -355,18 +378,12 @@ def _assert_codex_hooks_pinned(root: Path) -> dict[str, str]:
         "cli_config": ("", ["-c", "features.hooks=false", "-c", "features.fast_mode=false"]),
         "cli_disable": ("", ["--disable", "hooks", "--disable", "fast_mode"]),
     }
-    states: dict[str, str] = {}
-    for case, (config, args) in cases.items():
-        codex_home = root / f"codex-hooks-{case}" / ".codex"
-        codex_home.mkdir(parents=True)
-        (codex_home / "config.toml").write_text(config, encoding="utf-8")
-        env = {**os.environ, "HOME": str(codex_home.parent), "CODEX_HOME": str(codex_home)}
-        listed = _run(["codex", *args, "features", "list"], cwd=project, env=env).stdout
-        rows = {line.split()[0]: line.split()[-1] for line in listed.splitlines() if line}
-        found = (rows["hooks"], rows["fast_mode"])
-        assert found == ("true", "false"), f"Codex {case} hooks and fast_mode: {listed}"
-        states[case] = rows["hooks"]
-    return states
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = {
+            case: pool.submit(_run_codex_hooks_case, case, project, root, config, args)
+            for case, (config, args) in cases.items()
+        }
+        return {case: fut.result() for case, fut in futures.items()}
 
 
 def _parse_args() -> argparse.Namespace:
@@ -380,17 +397,28 @@ def main() -> None:
     assert os.geteuid() != 0, "probe must run as the image's unprivileged agent user"
     with tempfile.TemporaryDirectory(prefix="booley-agent-policy-") as temporary:
         root = Path(temporary)
-        evidence = {
-            "versions": _assert_versions(*_recipe_versions()),
-            "t3code_policy": _assert_t3code_policy_is_read_only(),
-            "installed_packages": _assert_npm_tree(),
-            "sdk_cli": _assert_sdk_uses_system_claude(),
-            "booley_configuration": _assert_booley_configuration(root),
-            "codex_policy": _assert_codex_policy(root),
-            "codex_hooks": _assert_codex_hooks_pinned(root),
-            "claude_tools": _assert_claude_policy(root),
-        }
+        # Checks that share the process's real HOME stay sequential so CLIs
+        # never contend on ~/.claude or ~/.codex state; isolated temp-dir
+        # suites run concurrently inside their own bounded 4-worker pools.
+        versions = _assert_versions(*_recipe_versions())
+        t3code_policy = _assert_t3code_policy_is_read_only()
+        installed_packages = _assert_npm_tree()
+        sdk_cli = _assert_sdk_uses_system_claude()
+        booley_configuration = _assert_booley_configuration(root)
+        codex_policy = _assert_codex_policy(root)
+        codex_hooks = _assert_codex_hooks_pinned(root)
+        claude_tools = _assert_claude_policy(root)
         _assert_diagnostics()
+        evidence = {
+            "versions": versions,
+            "t3code_policy": t3code_policy,
+            "installed_packages": installed_packages,
+            "sdk_cli": sdk_cli,
+            "booley_configuration": booley_configuration,
+            "codex_policy": codex_policy,
+            "codex_hooks": codex_hooks,
+            "claude_tools": claude_tools,
+        }
     rendered = json.dumps(evidence, indent=2, sort_keys=True)
     if args.evidence is not None:
         args.evidence.parent.mkdir(parents=True, exist_ok=True)

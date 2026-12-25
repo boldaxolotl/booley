@@ -19,15 +19,19 @@ not every combination. That keeps the required gate to many short parallel jobs
 instead of a full OS-by-Python matrix:
 
 - Python 3.14 on Windows runs the registered [OS-specific](#os-specific-tests)
-  modules in six duration-balanced shards, skipping
+  modules in ten duration-balanced shards, skipping
   [Sandbox-only tests](#sandbox-only-tests).
-- Python 3.14 on Ubuntu runs the complete suite under branch coverage in twelve
-  `coverage-shards` jobs with `worksteal`, using coverage.py's `sysmon` core
-  (PEP 669) so one instrumented run replaces a plain run plus a coverage run.
-- Python 3.11 on Ubuntu runs the complete suite in eight duration-balanced
-  shards with `worksteal`.
+- Python 3.14 on Ubuntu runs the complete suite under branch coverage in
+  twenty `coverage-shards` jobs with `worksteal`, using coverage.py's
+  `sysmon` core (PEP 669) so one instrumented run replaces a plain run plus a
+  coverage run.
+- Python 3.11 on Ubuntu runs a focused compatibility suite on pull requests
+  (`linux_shard_count=0`, matching Windows 3.11/3.13); nightly scheduled runs
+  on `main`, `workflow_call` runs on release tags, and release validation
+  dispatches run the complete Python 3.11 suite in eight duration-balanced
+  shards with `worksteal` (and nightly `main` runs refresh `pytest-durations`).
 - Python 3.11 and 3.13 on Windows run a fixed list of registered OS-specific
-  modules (the `Run focused Windows compatibility suite` step).
+  modules (the `Run focused compatibility suite` step).
 
 The Windows legs of `Tests` run only OS-specific modules because Windows jobs
 fail from flakes more often than Linux ones, and a test whose result cannot
@@ -58,8 +62,9 @@ expression.
 ## Main pushes and the nightly run
 
 A push to `main` runs only the jobs in `MAIN_PUSH_JOBS` (`ci_changes.py`, which
-says why). The suite is not repeated there because the queue candidate already
-passed on the same tree; the nightly run covers `main`'s tip.
+says why). The PR suite is not repeated there because the queue candidate
+already passed on the same tree; the nightly run covers `main`'s tip, including
+the full Python 3.11 shards.
 
 The nightly run (01:47 UTC on `main`) selects every job except `riscv-image`,
 which stays path-gated on every event. It catches what the queue cannot: a
@@ -164,9 +169,10 @@ or selected twice, a shard is missing, the shards collected different sets, or
 they split with different durations.
 
 Durations come from CI runs, not from the repository. `test-verify` in a `main`
-run (the nightly or a manual run) merges the Windows and Ubuntu 3.11 shards'
-measured times into the `pytest-durations` artifact, unless that run picked one
-complete-suite Ubuntu job. Coverage shards record none: tracing would inflate
+run that runs sharded Ubuntu 3.11 legs (the nightly run, or a manual run
+dispatched with `linux_shard_count` >= 2) merges the Windows and Ubuntu 3.11
+shards' measured times into the `pytest-durations` artifact. Coverage shards
+record none: tracing would inflate
 them. Each run takes the newest such artifact of this repository's `main` once
 (`ci_durations.py`) and stages it for all its shards; `flake-stress` estimates
 a changed module's run time from the same files. With no artifact, or for a
@@ -180,10 +186,11 @@ Manual `Tests` runs accept dispatch inputs (declared in
 `.github/workflows/test.yml`) that change the shard layout, so a candidate
 layout can be measured without a code change; `ci_changes.py` rejects the
 Linux shard/scheduler overrides and benchmark flags outside
-`workflow_dispatch`. The defaults (six Windows shards, eight Ubuntu 3.11
-shards with `worksteal`, and twelve coverage shards with `worksteal`) keep
-each job inside the five-minute CI target; the CLI options and their allowed
-values are in `ci_changes.py`.
+`workflow_dispatch`. The defaults (ten Windows shards, focused Ubuntu 3.11
+compatibility on pull requests with eight shards on nightly and release runs
+under `worksteal`, and twenty coverage shards with `worksteal`) target keeping
+ordinary pull-request jobs inside three minutes; the CLI options and their
+allowed values are in `ci_changes.py`.
 
 ## Rerun of failed tests
 
@@ -207,11 +214,10 @@ rerun. The job passes when every failed test passes again, or when only
 - A deterministic break fails its rerun as well, whatever the number of failed
   tests. A collection error is never rerun.
 - A crashed worker's test is rerun in a replacement worker only under the
-  `load` and `worksteal` schedulers (the default for Linux test shards and
+  `load` and `worksteal` schedulers (the default for sharded test legs and
   coverage shards). Under `loadscope` (the `docs-check` job and the focused
-  Windows compatibility suite) xdist cannot reschedule a test, so a crash
-  fails the test without a rerun, and a quarantined test that crashes is not
-  held.
+  compatibility legs) xdist cannot reschedule a test, so a crash fails the test
+  without a rerun, and a quarantined test that crashes is not held.
 - A coverage shard fails after any crashed worker, even when its test passes
   on the rerun, because that worker's coverage data is lost.
 - The rerun's lines count in the worker's own coverage data, so lines only the
@@ -332,7 +338,7 @@ shard step, which shares the limit, took 9.9 minutes (595 s). The limit equals
 the coverage shards' limit. The 12-minute limit of the focused compatibility
 step stays: it is not a shard, and its slowest run among the 47 latest `Tests`
 runs of 2026-11-15 to 2026-11-16 took 1.15 minutes. To re-derive, take recent
-`Tests` runs, read each job's step times from
+nightly or dispatched sharded `Tests` runs, read each job's step times from
 `gh api 'repos/{owner}/{repo}/actions/runs/<id>/jobs?per_page=100'`, and take
 1.3 times the largest Ubuntu `completed_at - started_at` of
 `Run duration-balanced shard`, rounded up to a whole minute. The Windows shard
@@ -486,7 +492,9 @@ Use `crates/bwave/fuzz/Cargo.toml` for the fuzz lockfile.
 `.github/ci/constraints.txt` pins every package the project and its extras can
 install; regenerate it with the command in its header, and see
 `.github/scripts/ci_constraints.py` for what the check catches. These installs
-stay unconstrained on purpose: pip, uv, built-wheel installs (`publish.yml`,
+stay outside `constraints.txt` on purpose: pip, `uv` itself (pinned in
+`.github/ci/requirements-uv.txt`; project installs run through `uv` still pass
+`-c .github/ci/constraints.txt`), built-wheel installs (`publish.yml`,
 `docker-publish.yml`, `isolated_host_install_smoke.py`), and image Dockerfile
 installs. They verify what users get.
 
@@ -514,7 +522,10 @@ entry would carry every older wheel forward. Windows Python 3.11 is frozen at
 3.11.9, so its prefix never resets: unpurged, its entries reached 2 GB each
 against about 180 MB fresh and pushed other caches out of the repository's 50 GB
 limit. `test_pip_caches_start_empty_after_a_prefix_restore` in
-`tests/ci/test_ci_requirements.py` requires the step.
+`tests/ci/test_ci_requirements.py` requires the step. Jobs that install with
+`uv` place `UV_CACHE_DIR` in a `uv/` subfolder inside pip's cache directory so
+`actions/setup-python` caches both together, and remove `UV_CACHE_DIR` on a
+cache miss alongside the pip purge.
 
 ## Release jobs restore no cache
 

@@ -468,14 +468,17 @@ def test_session_replaced_while_it_is_inspected_is_kept(
     real_scandir = os.scandir
     listings = 0
 
-    def scandir(path: int) -> object:  # another process takes the name while the files are listed
+    def scandir(
+        path: object,
+    ) -> object:  # another process takes the name while the files are listed
         nonlocal listings
-        listings += 1
-        if listings == 2:  # the first listing is the sessions themselves
-            old.rename(logs / "elsewhere")
-            (logs / "old-session").mkdir()
-            (logs / "old-session" / "live.log").write_bytes(b"x\n")
-        return real_scandir(path)
+        if isinstance(path, int):
+            listings += 1
+            if listings == 2:  # the first descriptor listing is the sessions themselves
+                old.rename(logs / "elsewhere")
+                (logs / "old-session").mkdir()
+                (logs / "old-session" / "live.log").write_bytes(b"x\n")
+        return real_scandir(path)  # type: ignore[arg-type]
 
     monkeypatch.setattr(os, "scandir", scandir)  # boundary: the swap races the listing
     _clean(tmp_path, booley_dir, now)

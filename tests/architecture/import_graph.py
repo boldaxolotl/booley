@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ast
+import functools
 from collections import defaultdict
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass
@@ -131,6 +132,54 @@ class SourceTreeAnalysis:
         return dict(self.scan_findings)[scan]
 
 
+@functools.lru_cache(maxsize=2048)
+def _parse_text_cached(path_str: str, text: str) -> ast.Module:
+    return ast.parse(text, filename=path_str)
+
+
+def parse_source_file(path: Path) -> ast.Module:
+    """Parse *path*, reusing the AST while its read text is unchanged."""
+    return _parse_text_cached(str(path), path.read_text(encoding="utf-8"))
+
+
+def child_stmt_blocks(node: ast.stmt) -> tuple[list[ast.stmt], ...]:
+    """Return every nested statement list directly owned by *node*."""
+    if isinstance(
+        node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith)
+    ):
+        return (node.body,)
+    if isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+        return (node.body, node.orelse) if node.orelse else (node.body,)
+    if isinstance(node, (ast.Try, ast.TryStar)):
+        blocks: list[list[ast.stmt]] = [node.body, *(h.body for h in node.handlers)]
+        if node.orelse:
+            blocks.append(node.orelse)
+        if node.finalbody:
+            blocks.append(node.finalbody)
+        return tuple(blocks)
+    if isinstance(node, ast.Match):
+        return tuple(case.body for case in node.cases)
+    return ()
+
+
+def iter_statement_nodes(tree: ast.AST) -> Iterator[ast.stmt]:
+    """Yield every statement in *tree* without descending into expressions."""
+    stack: list[list[ast.stmt]] = [list(getattr(tree, "body", ()))]
+    while stack:
+        for node in stack.pop():
+            yield node
+            blocks = child_stmt_blocks(node)
+            if blocks:
+                stack.extend(reversed(blocks))
+
+
+def iter_import_nodes(tree: ast.AST) -> Iterator[ast.Import | ast.ImportFrom]:
+    """Yield every import statement in *tree* without walking expression subtrees."""
+    for node in iter_statement_nodes(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            yield node
+
+
 def analyze_source_tree(
     source_root: Path, scans: Mapping[str, SourceScan] = MappingProxyType({})
 ) -> SourceTreeAnalysis:
@@ -140,8 +189,8 @@ def analyze_source_tree(
     dependencies: set[Dependency] = set()
     findings: dict[str, list[str]] = {name: [] for name in scans}
     for source in modules.values():
-        tree = ast.parse(source.path.read_text(encoding="utf-8"), filename=str(source.path))
-        for node in ast.walk(tree):
+        tree = parse_source_file(source.path)
+        for node in iter_import_nodes(tree):
             targets = _node_targets(node, source, known_modules)
             dependencies.update(
                 Dependency(source.name, target, source.path, node.lineno, node.col_offset, names)

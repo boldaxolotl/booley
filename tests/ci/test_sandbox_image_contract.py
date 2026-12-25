@@ -134,7 +134,7 @@ def test_release_build_parents_are_pinned_by_digest() -> None:
         target = step["with"].get("target")
         stop = next((ref.stage for ref in refs if ref.alias == target), len(refs))
         parents = {ref.image for ref in refs if ref.stage <= stop and "@sha256:" not in ref.image}
-        parents -= {ref.alias for ref in refs}
+        parents -= {ref.alias for ref in refs} | {"scratch"}
         for parent in parents:
             assert any(line.startswith(f"{parent}=") for line in contexts), f"{name}: {parent}"
         for line in contexts:

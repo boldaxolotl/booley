@@ -18,7 +18,14 @@ from dataclasses import dataclass
 from functools import cache
 from pathlib import Path
 
-from tests.architecture.import_graph import SourceModule, SourceTreeAnalysis, analyze_source_tree
+from tests.architecture.import_graph import (
+    SourceModule,
+    SourceTreeAnalysis,
+    analyze_source_tree,
+    child_stmt_blocks,
+    iter_import_nodes,
+    parse_source_file,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 SOURCE_ROOT = REPOSITORY_ROOT / "src" / "booley"
@@ -65,20 +72,20 @@ def _import_sites_scan(source: SourceModule, tree: ast.Module) -> list[str]:
     """Return ``module|line|column|function|type_checking`` for every import statement."""
     sites: list[str] = []
 
-    def visit(nodes: Iterable[ast.AST], function: str, type_checking: bool) -> None:
+    def visit(nodes: Iterable[ast.stmt], function: str, type_checking: bool) -> None:
         for node in nodes:
-            if isinstance(node, ast.Import | ast.ImportFrom):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
                 sites.append(
                     f"{source.name}|{node.lineno}|{node.col_offset}|{function}|{int(type_checking)}"
                 )
             elif isinstance(node, ast.If) and _is_type_checking(node.test):
                 visit(node.body, function, True)
-                visit(node.orelse, function, type_checking)
+                if node.orelse:
+                    visit(node.orelse, function, type_checking)
             else:
                 inner = function or (node.name if isinstance(node, _FUNCTIONS) else "")
-                for _, value in ast.iter_fields(node):
-                    children = value if isinstance(value, list) else [value]
-                    visit((c for c in children if isinstance(c, ast.AST)), inner, type_checking)
+                for block in child_stmt_blocks(node):
+                    visit(block, inner, type_checking)
 
     visit(tree.body, "", False)
     return sites
@@ -320,6 +327,33 @@ def _is_test_module(relative: str) -> bool:
     return name.startswith("test_") and name.endswith(".py")
 
 
+def _scan_test_file_coverage(path: Path, known: frozenset[str]) -> tuple[set[str], set[str]]:
+    text = path.read_text(encoding="utf-8")
+    sources: set[str] = set()
+    imported: set[str] = set()
+    if "booley" not in text and "tests" not in text:
+        return sources, imported
+    tree = parse_source_file(path)
+    if '"booley' not in text and "'booley" not in text:
+        for node in iter_import_nodes(tree):
+            sources |= _booley_targets(node, known)
+            imported |= _helper_imports(node, path)
+        return sources, imported
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Import, ast.ImportFrom)):
+            sources |= _booley_targets(node, known)
+            imported |= _helper_imports(node, path)
+        elif (
+            isinstance(node, ast.Constant)
+            and isinstance(node.value, str)
+            and node.value.startswith("booley")
+        ):
+            named = _named_module(node.value, known)
+            if named is not None:
+                sources.add(named)
+    return sources, imported
+
+
 @cache
 def module_test_coverage(known: frozenset[str]) -> dict[str, frozenset[str]]:
     """Map each source module to the test modules that cover it.
@@ -334,20 +368,7 @@ def module_test_coverage(known: frozenset[str]) -> dict[str, frozenset[str]]:
         relative = path.relative_to(REPOSITORY_ROOT).as_posix()
         if path.name == "conftest.py" or relative.startswith(NON_COVERING_TEST_DIRECTORIES):
             continue
-        sources: set[str] = set()
-        imported: set[str] = set()
-        for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            if isinstance(node, (ast.Import, ast.ImportFrom)):
-                sources |= _booley_targets(node, known)
-                imported |= _helper_imports(node, path)
-            elif (
-                isinstance(node, ast.Constant)
-                and isinstance(node.value, str)
-                and node.value.startswith("booley")
-            ):
-                named = _named_module(node.value, known)
-                if named is not None:
-                    sources.add(named)
+        sources, imported = _scan_test_file_coverage(path, known)
         direct[relative] = sources
         helpers[relative] = {name for name in imported if not _is_test_module(name)}
     covering: dict[str, set[str]] = {}
