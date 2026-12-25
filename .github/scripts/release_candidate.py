@@ -33,7 +33,7 @@ VALIDATION_WORKFLOWS = (
 TESTS_DISPATCH_INPUTS = {
     "windows_shard_count": str(ci_changes.DEFAULT_WINDOWS_SHARD_COUNT),
     "windows_shard_benchmark": "false",
-    "linux_shard_count": str(ci_changes.DEFAULT_LINUX_SHARD_COUNT),
+    "linux_shard_count": str(ci_changes.NIGHTLY_LINUX_SHARD_COUNT),
     "linux_scheduler": ci_changes.DEFAULT_LINUX_SCHEDULER,
     "linux_shard_benchmark": "false",
     "riscv_measurement": "automatic",

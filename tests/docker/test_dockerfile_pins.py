@@ -64,6 +64,8 @@ _SYMBOLIC_PARENTS = frozenset(
         "booley-project-parent",
     }
 )
+# Docker's reserved empty pseudo-image; it never pulls from a registry.
+_BUILTIN_EMPTY_IMAGES = frozenset({"scratch"})
 
 _DIGESTED_IMAGE = re.compile(r"[^@\s]+@sha256:[0-9a-f]{64}")
 _RENOVATE_LINE = re.compile(r"#\s*renovate:")
@@ -145,7 +147,11 @@ def pin_problems(name: str, contents: str) -> list[str]:
         if problem is not None:
             problems.append(f"{name}:{argument.line}: ARG {argument.name} {problem}")
     for reference in dockerfile_syntax.from_references(contents):
-        if reference.image in _SYMBOLIC_PARENTS or _DIGESTED_IMAGE.fullmatch(reference.image):
+        if (
+            reference.image in _SYMBOLIC_PARENTS
+            or reference.image in _BUILTIN_EMPTY_IMAGES
+            or _DIGESTED_IMAGE.fullmatch(reference.image)
+        ):
             continue
         problems.append(
             f"{name}:{reference.line}: registry FROM {reference.image} is not digest-pinned"

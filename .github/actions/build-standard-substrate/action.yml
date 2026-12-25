@@ -99,10 +99,17 @@ runs:
         echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
     # Load into the local docker store (not push) so callers can `docker run` it.
-    # Every validation context may restore the trusted main-branch cache, but
-    # only a push to main may replace that shared scope.
+    # Only the main-branch cache writer uses the container buildx driver to keep
+    # the shared GHA cache scope warm for rollback/debugging (enforced by
+    # test_sandbox_image_contract.py); every other caller builds the thin
+    # substrate directly on the host daemon (`--builder default`), skipping the
+    # ~50s OCI tarball export/load round-trip.
     - name: Build candidate from published stable base
-      if: steps.runtime-base.outputs.build != 'true'
+      if: >-
+        steps.runtime-base.outputs.build != 'true' &&
+        inputs.write-cache == 'true' &&
+        github.event_name == 'push' &&
+        github.ref == 'refs/heads/main'
       uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
       with:
         context: .
@@ -119,3 +126,22 @@ runs:
         cache-to: >-
           ${{ inputs.write-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
           'type=gha,scope=sandbox-substrate,mode=max,ignore-error=true' || '' }}
+
+    - name: Build candidate from published stable base on host daemon
+      if: >-
+        steps.runtime-base.outputs.build != 'true' &&
+        !(inputs.write-cache == 'true' &&
+          github.event_name == 'push' &&
+          github.ref == 'refs/heads/main')
+      shell: bash
+      env:
+        RUNTIME_BASE_IMAGE: ${{ steps.runtime-base.outputs.image }}
+        INPUT_HASH: ${{ steps.substrate-contract.outputs.input_hash }}
+      run: |
+        docker buildx build --builder default --load \
+          --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+          --build-arg "BOOLEY_IMAGE_INPUT_HASH=${INPUT_HASH}" \
+          --build-arg "BOOLEY_IMAGE_PARENT_ID=${RUNTIME_BASE_IMAGE}" \
+          --file src/booley/data/docker/Dockerfile.substrate \
+          --tag booley-standard-substrate:ci \
+          --build-context "booley-runtime-base=docker-image://${RUNTIME_BASE_IMAGE}" .

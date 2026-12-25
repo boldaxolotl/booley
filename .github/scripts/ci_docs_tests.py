@@ -111,8 +111,39 @@ class _ModuleFacts:
     imports: tuple[ast.Import | ast.ImportFrom, ...]
 
 
-def _scan_module(tree: ast.Module) -> _ModuleFacts:
-    """Collect path candidates, the `__file__` anchor and imports in one walk."""
+def _iter_import_nodes(tree: ast.Module) -> list[ast.Import | ast.ImportFrom]:
+    """Return every import statement without walking expression subtrees."""
+    imports: list[ast.Import | ast.ImportFrom] = []
+    stack: list[list[ast.stmt]] = [list(tree.body)]
+    while stack:
+        for node in stack.pop():
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                imports.append(node)
+            elif isinstance(
+                node,
+                (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.With, ast.AsyncWith),
+            ):
+                stack.append(node.body)
+            elif isinstance(node, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                if node.orelse:
+                    stack.append(node.orelse)
+                stack.append(node.body)
+            elif isinstance(node, (ast.Try, ast.TryStar)):
+                if node.finalbody:
+                    stack.append(node.finalbody)
+                if node.orelse:
+                    stack.append(node.orelse)
+                stack.extend(handler.body for handler in reversed(node.handlers))
+                stack.append(node.body)
+            elif isinstance(node, ast.Match):
+                stack.extend(case.body for case in reversed(node.cases))
+    return imports
+
+
+def _scan_module(tree: ast.Module, *, scan_paths: bool = True) -> _ModuleFacts:
+    """Collect path candidates, the ``__file__`` anchor and imports in one walk."""
+    if not scan_paths:
+        return _ModuleFacts(frozenset(), False, tuple(_iter_import_nodes(tree)))
     bindings: dict[str, ast.expr] = {}
     for statement in tree.body:
         if isinstance(statement, ast.Assign) and isinstance(
@@ -193,7 +224,9 @@ def _is_test_module(path: str) -> bool:
     )
 
 
-def _parse_python(repo: Path, files: Iterable[str]) -> dict[str, _ModuleFacts]:
+def _parse_python(
+    repo: Path, files: Iterable[str], doc_leaves: frozenset[str] = frozenset()
+) -> dict[str, _ModuleFacts]:
     """Parse and scan the repository's Python files; report each unparsable one."""
     modules: dict[str, _ModuleFacts] = {}
     for path in files:
@@ -202,12 +235,17 @@ def _parse_python(repo: Path, files: Iterable[str]) -> dict[str, _ModuleFacts]:
         ):
             continue
         try:
-            tree = ast.parse((repo / path).read_text(encoding="utf-8"), filename=path)
+            text = (repo / path).read_text(encoding="utf-8")
+            tree = ast.parse(text, filename=path)
         except (OSError, SyntaxError, UnicodeDecodeError, ValueError) as error:
             # Skipped, but visibly: a file that cannot be parsed cannot be derived.
             print(f"warning: not parsed, skipped: {path}: {error}", file=sys.stderr)
             continue
-        modules[path] = _scan_module(tree)
+        if path.startswith(_SOURCE_PREFIX) and "__file__" not in text:
+            modules[path] = _ModuleFacts(frozenset(), False, ())
+            continue
+        scan_paths = not doc_leaves or any(leaf in text for leaf in doc_leaves)
+        modules[path] = _scan_module(tree, scan_paths=scan_paths)
     return modules
 
 
@@ -260,10 +298,11 @@ def _propagate_through_tests(
 def derive(repo: Path) -> list[str]:
     """Return the sorted test modules a documentation-only change must run."""
     files = _tracked_files(repo)
-    modules = _parse_python(repo, files)
-    readers = _propagate_through_tests(
-        modules, _direct_readers(modules, narrow_names(files), documentation_files(files))
-    )
+    names = narrow_names(files)
+    documents = documentation_files(files)
+    doc_leaves = frozenset(name.rsplit("/", 1)[-1] for name in names | documents)
+    modules = _parse_python(repo, files, doc_leaves)
+    readers = _propagate_through_tests(modules, _direct_readers(modules, names, documents))
     reader_conftests = {
         str(PurePosixPath(path).parent)
         for path in readers

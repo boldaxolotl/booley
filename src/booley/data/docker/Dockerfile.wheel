@@ -14,6 +14,11 @@ RUN cpus="$(nproc)" \
     && CARGO_NET_RETRY=20 CARGO_TARGET_DIR=/build/target cargo build --release --locked \
         --manifest-path /build/bwave/Cargo.toml --jobs "$jobs"
 
+# Minimal stage carrying only the compiled bwave binary (~5 MB vs ~1.5 GB Rust
+# builder) so CI cache-restores load into the host daemon in <1 s.
+FROM scratch AS bwave-artifact
+COPY --from=bwave-builder /build/target/release/bwave /build/target/release/bwave
+
 FROM booley-substrate
 USER root
 

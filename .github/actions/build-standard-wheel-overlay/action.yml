@@ -20,7 +20,7 @@ runs:
       with:
         context: .
         file: src/booley/data/docker/Dockerfile.wheel
-        target: bwave-builder
+        target: bwave-artifact
         load: true
         tags: booley-bwave-builder:ci
         cache-from: type=gha,scope=sandbox-bwave-builder
