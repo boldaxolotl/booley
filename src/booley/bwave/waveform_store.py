@@ -84,8 +84,8 @@ class BWaveListMetadata:
         )
 
 
-def decode_list_metadata(text: str) -> BWaveListMetadata:
-    """Decode and validate one B-Wave JSON ``list`` response."""
+def decode_list_data(text: str) -> tuple[dict[str, object], BWaveListMetadata]:
+    """Decode one B-Wave JSON ``list`` response once into its ``data`` mapping and metadata."""
     payload = require_dict(json.loads(text), field="B-Wave list response")
     data = require_dict(payload.get("data"), field="B-Wave list response.data")
     scope_prefix = as_str(data.get("scope_prefix"))
@@ -94,12 +94,18 @@ def decode_list_metadata(text: str) -> BWaveListMetadata:
     raw_roots = data.get("root_scopes")
     if not is_str_list(raw_roots):
         raise BoundaryError("B-Wave list response.data.root_scopes must be a string list")
-    return BWaveListMetadata(
+    metadata = BWaveListMetadata(
         scope_prefix=scope_prefix.strip(),
         root_scopes=tuple(scope.strip() for scope in as_str_list(raw_roots) if scope.strip()),
         signal_count=_require_non_negative_int(data, "signal_count"),
         total_ticks=_require_non_negative_int(data, "total_ticks"),
     )
+    return data, metadata
+
+
+def decode_list_metadata(text: str) -> BWaveListMetadata:
+    """Decode and validate one B-Wave JSON ``list`` response."""
+    return decode_list_data(text)[1]
 
 
 def _require_non_negative_int(data: dict, key: str) -> int:
@@ -233,30 +239,34 @@ class BWaveTraceInfo:
     widths: dict[str, int]
 
 
-def decode_trace_info(text: str) -> BWaveTraceInfo:
-    """Decode a complete ``list`` response; refuse one cut by ``--limit``."""
-    payload = require_dict(json.loads(text), field="B-Wave list response")
-    data = require_dict(payload.get("data"), field="B-Wave list response.data")
-    metadata = decode_list_metadata(text)
+def decode_trace_info_from_data(
+    data: dict[str, object], metadata: BWaveListMetadata
+) -> BWaveTraceInfo:
+    """Decode a complete ``list`` ``data`` mapping; refuse one cut by ``--limit``."""
     if "time_unit" not in data:
         raise BoundaryError("B-Wave list response.data.time_unit is missing: update the engine")
     time_unit = data["time_unit"]
     if time_unit is not None:
         time_unit = require_str_value(time_unit, field="B-Wave list response.data.time_unit")
     signals = require_list(data.get("signals"), field="B-Wave list response.data.signals")
+    prefix = f"{metadata.scope_prefix}." if metadata.scope_prefix else ""
     widths: dict[str, int] = {}
     for entry in signals:
         signal = require_dict(entry, field="B-Wave list response.data.signals[]")
         name = require_str_value(
             signal.get("name"), field="B-Wave list response.data.signals[].name"
         )
-        full = f"{metadata.scope_prefix}.{name}" if metadata.scope_prefix else name
-        widths[full] = require_int(
-            signal.get("width"), field="B-Wave list response.data.signals[].width"
-        )
+        width = require_int(signal.get("width"), field="B-Wave list response.data.signals[].width")
+        widths[f"{prefix}{name}" if prefix else name] = width
     if metadata.signal_count > len(signals):
         raise BoundaryError(f"the listing holds {len(signals)} of {metadata.signal_count} signals")
     return BWaveTraceInfo(time_unit, metadata.total_ticks, widths)
+
+
+def decode_trace_info(text: str) -> BWaveTraceInfo:
+    """Decode a complete ``list`` response; refuse one cut by ``--limit``."""
+    data, metadata = decode_list_data(text)
+    return decode_trace_info_from_data(data, metadata)
 
 
 def window_options(

@@ -1401,7 +1401,7 @@ fn run_window(args: WindowArgs) {
         .iter()
         .map(|s| parse_radix_or_exit(s))
         .collect();
-    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_without_probe);
+    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_for_window);
     if cache.signals.is_empty() {
         eprintln!("ERROR: {}", bwave::cache::no_signals_in_store_message());
         process::exit(2);
@@ -1410,14 +1410,13 @@ fn run_window(args: WindowArgs) {
         eprintln!("ERROR: {error}");
         process::exit(2);
     };
-    let rows: Vec<_> = radixes
+    let names: Vec<&str> = radixes.iter().map(|(name, _)| name.as_str()).collect();
+    let indices = cache
+        .exact_signals(&names, "window")
+        .unwrap_or_else(|error| fail(error));
+    let rows: Vec<_> = indices
         .into_iter()
-        .map(|(name, radix)| {
-            let index = cache
-                .exact_signal(&name, "window")
-                .unwrap_or_else(|error| fail(error));
-            (index, radix)
-        })
+        .zip(radixes.into_iter().map(|(_, radix)| radix))
         .collect();
     let (start, end) =
         bwave::window::resolve_window(&args.time, &cache).unwrap_or_else(|error| fail(error));
@@ -1427,10 +1426,11 @@ fn run_window(args: WindowArgs) {
 
 /// Print `value` as one JSON line; a closed pipe is not an error.
 fn write_json_line(value: &impl serde::Serialize, what: &str) {
-    let mut out = io::stdout().lock();
+    let mut out = io::BufWriter::with_capacity(64 * 1024, io::stdout().lock());
     let written = serde_json::to_writer(&mut out, value)
         .map_err(io::Error::from)
-        .and_then(|()| writeln!(out));
+        .and_then(|()| writeln!(out))
+        .and_then(|()| out.flush());
     if let Err(error) = written {
         if error.kind() != io::ErrorKind::BrokenPipe {
             eprintln!("ERROR: cannot write the {what}: {error}");
@@ -1446,15 +1446,8 @@ fn run_seek(args: SeekArgs) {
         process::exit(2);
     };
     let (name, radix) = parse_radix_or_exit(&args.signal);
-    let target = match TriggerMode::classify(&args.matching) {
-        TriggerMode::Change => bwave::seek::Target::Change,
-        TriggerMode::Literal => bwave::seek::Target::Value(normalize_value(&args.matching).0),
-        TriggerMode::Rising | TriggerMode::Falling => fail(format!(
-            "--match takes change or a Verilog literal, not '{}'",
-            args.matching
-        )),
-    };
-    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_without_probe);
+    let target = bwave::seek::Target::parse(&args.matching).unwrap_or_else(|error| fail(error));
+    let cache = load_store_with_or_exit(&args.bwave, ColumnCache::load_for_window);
     if cache.signals.is_empty() {
         fail(bwave::cache::no_signals_in_store_message().to_string());
     }

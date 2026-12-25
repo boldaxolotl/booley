@@ -209,6 +209,27 @@ struct PrefixMemo {
     by_handle: FxHashMap<usize, Vec<(u64, String)>>,
 }
 
+/// Borrowed FST value straight from `fst-reader`'s callback, before any heap
+/// allocation or hex formatting.
+#[derive(Clone, Copy, Debug)]
+pub enum RawFstValue<'a> {
+    Bits(&'a [u8]),
+    Real(f64),
+}
+
+impl RawFstValue<'_> {
+    /// Convert to bwave's canonical stored-string form (same result as `canon_value`).
+    pub fn to_canonical(self) -> Option<String> {
+        match self {
+            RawFstValue::Bits(bytes) => {
+                let s = std::str::from_utf8(bytes).ok()?;
+                Some(crate::cache::minimal_xz(format_value(s)))
+            }
+            RawFstValue::Real(r) => Some(format!("{r:?}")),
+        }
+    }
+}
+
 impl FstBacking {
     #[inline]
     fn handle_is_real(&self, handle_idx: usize) -> bool {
@@ -354,6 +375,49 @@ impl FstBacking {
         split_window(&all, tick_min, tick_max)
     }
 
+    /// Stream every raw change of `handles` in `(start, end]`, plus the values
+    /// in effect at `start`, with zero per-event heap allocation.
+    pub(crate) fn read_window_raw(
+        &self,
+        handles: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, RawFstValue<'_>) -> ControlFlow<()>,
+    ) {
+        let filter: Vec<FstSignalHandle> = handles
+            .iter()
+            .map(|&h| FstSignalHandle::from_index(h))
+            .collect();
+        let from = if self.windows_from_tick_zero {
+            0
+        } else {
+            start
+        };
+        let mut reader = self.reader.lock().unwrap();
+        let _ = reader.read_signals(
+            &FstFilter::new(from, end, filter),
+            |time, h, value| -> Result<(), ()> {
+                if time > end {
+                    return Ok(());
+                }
+                let index = h.get_index();
+                let raw = match value {
+                    FstSignalValue::String(bytes) => RawFstValue::Bits(bytes),
+                    FstSignalValue::Real(r) => {
+                        if self.handle_is_real(index) && r.to_bits() == REAL_FRAME_GARBAGE_BITS {
+                            return Ok(());
+                        }
+                        RawFstValue::Real(r)
+                    }
+                };
+                if sink(index, time, raw).is_break() {
+                    return Err(());
+                }
+                Ok(())
+            },
+        );
+    }
+
     /// Stream every change of `handles` in `(start, end]`, plus the values in
     /// effect at `start`, in one pass that begins at the block holding
     /// `start` (at tick 0 for an unmarked B-Wave store): earlier blocks are
@@ -369,34 +433,10 @@ impl FstBacking {
         end: u64,
         mut sink: impl FnMut(usize, u64, String) -> ControlFlow<()>,
     ) {
-        let filter: Vec<FstSignalHandle> = handles
-            .iter()
-            .map(|&h| FstSignalHandle::from_index(h))
-            .collect();
-        let from = if self.windows_from_tick_zero {
-            0
-        } else {
-            start
-        };
-        let mut reader = self.reader.lock().unwrap();
-        let _ = reader.read_signals(
-            &FstFilter::new(from, end, filter),
-            |time, h, value| -> Result<(), ()> {
-                let index = h.get_index();
-                if time <= end {
-                    // The empty marker is a never-initialized real's frame
-                    // slot, which `strip_real_frame_garbage` drops.
-                    let is_real = self.handle_is_real(index);
-                    let canon = canon_value(&value, is_real);
-                    if let Some(v) = canon.filter(|v| !(is_real && v.is_empty())) {
-                        if sink(index, time, v).is_break() {
-                            return Err(());
-                        }
-                    }
-                }
-                Ok(())
-            },
-        );
+        self.read_window_raw(handles, start, end, |index, time, raw| match raw.to_canonical() {
+            Some(v) => sink(index, time, v),
+            None => ControlFlow::Continue(()),
+        });
     }
 
     /// One batched pass over several signals (used for clock/reset
@@ -498,14 +538,6 @@ pub(crate) fn split_window(
 }
 
 // ---------------------------------------------------------------- loading
-
-struct VarEntry {
-    name: String,
-    width: u32,
-    var_type: String,
-    handle_idx: usize,
-    is_real: bool,
-}
 
 fn var_type_str(tpe: FstVarType) -> &'static str {
     match tpe {
@@ -681,12 +713,16 @@ fn reads_windows_from_tick_zero(version: &str) -> bool {
 /// Load a plain FST file behind the `ColumnCache` interface.
 /// Returns the cause if the file is missing, truncated or not a readable FST.
 pub fn load_fst(path: &Path) -> Result<ColumnCache, StoreLoadError> {
-    load_fst_with(path, true)
+    load_fst_with(path, true, true)
 }
 
-/// `load_fst`, and with `probe` off no signal is read at load: no clock
-/// period, no reset.
-pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, StoreLoadError> {
+/// `load_fst`, and with `probe` off no signal is read at load (no clock
+/// period, no reset); with `build_scopes` off the `ScopeIndex` is left empty.
+pub(crate) fn load_fst_with(
+    path: &Path,
+    probe: bool,
+    build_scopes: bool,
+) -> Result<ColumnCache, StoreLoadError> {
     let mut file = File::open(path).map_err(|error| {
         let cause = error_chain(&error);
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -705,18 +741,33 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
     let header = reader.get_header();
 
     // -- signal directory from the raw FST hierarchy -----------------------
-    let mut vars: Vec<VarEntry> = Vec::new();
-    let mut scope_stack: Vec<String> = Vec::new();
+    let est_vars = header.var_count as usize;
+    let mut signals: Vec<CachedSignal> = Vec::with_capacity(est_vars);
+    let mut handles: Vec<usize> = Vec::with_capacity(est_vars);
+    let mut is_real_vec: Vec<bool> = Vec::with_capacity(est_vars);
+    let mut first_by_handle: Vec<Option<usize>> = Vec::new();
+    let mut scope_prefix = String::new();
+    let mut scope_lens: Vec<usize> = Vec::new();
     let mut scopes = crate::scope_index::ScopeIndex::new();
     reader
         .read_hierarchy(|entry| match entry {
             FstHierarchyEntry::Scope { name, .. } => {
-                scopes.enter(&name);
-                scope_stack.push(name);
+                if build_scopes {
+                    scopes.enter(&name);
+                }
+                scope_lens.push(scope_prefix.len());
+                if !scope_prefix.is_empty() {
+                    scope_prefix.push('.');
+                }
+                scope_prefix.push_str(&name);
             }
             FstHierarchyEntry::UpScope => {
-                scopes.leave();
-                scope_stack.pop();
+                if build_scopes {
+                    scopes.leave();
+                }
+                if let Some(prev_len) = scope_lens.pop() {
+                    scope_prefix.truncate(prev_len);
+                }
             }
             FstHierarchyEntry::Var {
                 tpe,
@@ -727,11 +778,16 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
                 ..
             } => {
                 let name = join_bit_range(name);
-                let full = if scope_stack.is_empty() {
+                let full = if scope_prefix.is_empty() {
                     name
                 } else {
-                    format!("{}.{}", scope_stack.join("."), name)
+                    let mut s = String::with_capacity(scope_prefix.len() + 1 + name.len());
+                    s.push_str(&scope_prefix);
+                    s.push('.');
+                    s.push_str(&name);
+                    s
                 };
+                let handle_idx = handle.get_index();
                 let is_real = matches!(
                     tpe,
                     FstVarType::Real
@@ -740,7 +796,7 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
                         | FstVarType::ShortReal
                 );
                 // reals report their byte length; VCD declares them as 64-bit
-                let width = if is_real {
+                let mut width = if is_real {
                     64
                 } else if length == 0 {
                     1
@@ -748,7 +804,6 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
                     length
                 };
                 let mut var_type = var_type_str(tpe).to_string();
-                let mut width = width;
                 let mut is_real = is_real;
                 // The .bwave builder keys alias groups by VCD id and keeps
                 // only the FIRST declaration's metadata for the whole group;
@@ -756,37 +811,75 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
                 // a different declared type, e.g. `reg` in tb and `wire` in
                 // dut, shows the first type for both entries.)
                 if is_alias {
-                    if let Some(first) = vars.iter().find(|v| v.handle_idx == handle.get_index()) {
+                    if let Some(&Some(first_idx)) = first_by_handle.get(handle_idx) {
+                        let first = &signals[first_idx];
                         var_type = first.var_type.clone();
                         width = first.width;
-                        is_real = first.is_real;
+                        is_real = is_real_vec[first_idx];
                     }
                 }
-                scopes.add_signal(vars.len());
-                vars.push(VarEntry {
+                let sig_idx = signals.len();
+                if handle_idx >= first_by_handle.len() {
+                    first_by_handle.resize(handle_idx + 1, None);
+                }
+                if first_by_handle[handle_idx].is_none() {
+                    first_by_handle[handle_idx] = Some(sig_idx);
+                }
+                if build_scopes {
+                    scopes.add_signal(sig_idx);
+                }
+                signals.push(CachedSignal {
                     name: full,
                     width,
                     var_type,
-                    handle_idx: handle.get_index(),
-                    is_real,
+                    // aliases share the FST handle; queries dedup alias groups by
+                    // group_id, so expose the handle index there.
+                    group_id: handle_idx as u64,
+                    slice: None,
                 });
+                handles.push(handle_idx);
+                is_real_vec.push(is_real);
             }
             _ => {}
         })
         .map_err(|error| StoreLoadError::Unreadable(error_chain(&error)))?;
 
-    let signals: Vec<CachedSignal> = vars
-        .iter()
-        .map(|v| CachedSignal {
-            name: v.name.clone(),
-            width: v.width,
-            var_type: v.var_type.clone(),
-            // aliases share the FST handle; queries dedup alias groups by
-            // group_id, so expose the handle index there.
-            group_id: v.handle_idx as u64,
-            slice: None,
-        })
-        .collect();
+    let mut is_real_by_handle = vec![false; first_by_handle.len()];
+    for (&h, &real) in handles.iter().zip(is_real_vec.iter()) {
+        if real {
+            is_real_by_handle[h] = true;
+        }
+    }
+
+    let sim_end_tick = header.end_time;
+    let ticks_to_ns = 10f64.powi(header.timescale_exponent as i32 + 9);
+    let timescale_str = timescale_str_from_exponent(header.timescale_exponent);
+    let windows_from_tick_zero = reads_windows_from_tick_zero(&header.version);
+
+    if !probe {
+        let backing = FstBacking {
+            reader: Mutex::new(reader),
+            handles,
+            is_real: is_real_vec,
+            is_real_by_handle,
+            memo: Mutex::new(FxHashMap::default()),
+            prefix: Mutex::new(None),
+            windows_from_tick_zero,
+        };
+        return Ok(ColumnCache::new_fst_backed(
+            signals,
+            sim_end_tick,
+            ticks_to_ns,
+            Some(header.timescale_exponent),
+            0,
+            0,
+            timescale_str,
+            String::new(),
+            Vec::new(),
+            backing,
+            scopes,
+        ));
+    }
 
     // -- clock + reset re-derivation ---------------------------------------
     // Mirrors the VCD streaming path's detection (extract.rs detect_clock):
@@ -794,38 +887,34 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
     // "clk", sorted by (scope depth, name). The reset comes from the one
     // reset rule in `crate::reset`.
     let mut clock_candidates: Vec<usize> = Vec::new();
-    for (i, v) in vars.iter().enumerate() {
-        if probe && v.width == 1 && !v.is_real {
-            let stripped = v.name.split('[').next().unwrap_or(&v.name).to_lowercase();
+    for (i, s) in signals.iter().enumerate() {
+        if s.width == 1 && !is_real_vec[i] {
+            let stripped = s.name.split('[').next().unwrap_or(&s.name).to_lowercase();
             if stripped.contains("clk") {
                 clock_candidates.push(i);
             }
         }
     }
     let by_depth_then_name = |a: &usize, b: &usize| {
-        let da = vars[*a].name.matches('.').count();
-        let db = vars[*b].name.matches('.').count();
-        da.cmp(&db).then(vars[*a].name.cmp(&vars[*b].name))
+        let da = signals[*a].name.matches('.').count();
+        let db = signals[*b].name.matches('.').count();
+        da.cmp(&db).then(signals[*a].name.cmp(&signals[*b].name))
     };
     clock_candidates.sort_by(by_depth_then_name);
-    let reset_index = if probe {
-        crate::reset::candidate(&signals, None)
-    } else {
-        None
-    };
+    let reset_index = crate::reset::candidate(&signals, None);
 
     // one batched read for every candidate signal
     let mut probe_handles: Vec<usize> = Vec::new();
     for &i in clock_candidates.iter().chain(reset_index.iter()) {
-        probe_handles.push(vars[i].handle_idx);
+        probe_handles.push(handles[i]);
     }
     probe_handles.sort_unstable();
     probe_handles.dedup();
-    let probe_data =
-        FstBacking::read_many(&mut reader, &probe_handles).map_err(StoreLoadError::Unreadable)?;
+    let probe_data = FstBacking::read_many(&mut reader, &probe_handles)
+        .map_err(StoreLoadError::Unreadable)?;
     let empty: Vec<(u64, String)> = Vec::new();
     let trans_of = |var_idx: usize| -> &Vec<(u64, String)> {
-        probe_data.get(&vars[var_idx].handle_idx).unwrap_or(&empty)
+        probe_data.get(&handles[var_idx]).unwrap_or(&empty)
     };
 
     // first two rising edges per clock candidate -> (period, first_rise)
@@ -842,7 +931,7 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
         if primary_clock.is_none() {
             if let (Some(f), Some(s)) = (first, second) {
                 if s > f {
-                    primary_clock = Some((s - f, f, vars[ci].name.clone()));
+                    primary_clock = Some((s - f, f, signals[ci].name.clone()));
                 }
             }
         }
@@ -857,18 +946,12 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
                     clock_table.push(ClockEntry {
                         period,
                         first_rise: f,
-                        id: vars[ci].name.clone(),
+                        id: signals[ci].name.clone(),
                     });
                 }
             }
         }
     }
-    // Note: primary clock = first candidate *with a valid period*. The
-    // builder instead locks onto the first candidate by sort order even if
-    // it never toggles; for a never-toggling first candidate it stores no
-    // clock meta at all, which matches primary_clock = None here unless a
-    // later candidate toggles. The differential harness arbitrates.
-
     let (clock_period_ticks, first_rise_tick, clock_id) = match primary_clock {
         Some((p, f, name)) => (p, f, name),
         None => (
@@ -876,21 +959,9 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
             0,
             clock_candidates
                 .first()
-                .map_or(String::new(), |&i| vars[i].name.clone()),
+                .map_or(String::new(), |&i| signals[i].name.clone()),
         ),
     };
-
-    let sim_end_tick = header.end_time;
-    let ticks_to_ns = 10f64.powi(header.timescale_exponent as i32 + 9);
-    let timescale_str = timescale_str_from_exponent(header.timescale_exponent);
-
-    let mut is_real_by_handle =
-        vec![false; vars.iter().map(|v| v.handle_idx + 1).max().unwrap_or(0)];
-    for v in &vars {
-        if v.is_real {
-            is_real_by_handle[v.handle_idx] = true;
-        }
-    }
     // Seed the decode memo with the clock/reset probe results — sync-mode
     // queries re-read those signals immediately (reset rebasing) and must
     // not pay a second file pass for them.
@@ -898,14 +969,15 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
     for (h, list) in probe_data {
         memo.insert(h, std::sync::Arc::new(list));
     }
+
     let backing = FstBacking {
         reader: Mutex::new(reader),
-        handles: vars.iter().map(|v| v.handle_idx).collect(),
-        is_real: vars.iter().map(|v| v.is_real).collect(),
+        handles,
+        is_real: is_real_vec,
         is_real_by_handle,
         memo: Mutex::new(memo),
         prefix: Mutex::new(None),
-        windows_from_tick_zero: reads_windows_from_tick_zero(&header.version),
+        windows_from_tick_zero,
     };
 
     let mut cache = ColumnCache::new_fst_backed(
@@ -921,7 +993,9 @@ pub(crate) fn load_fst_with(path: &Path, probe: bool) -> Result<ColumnCache, Sto
         backing,
         scopes,
     );
-    cache.set_reset(reset_index, false);
+    if reset_index.is_some() {
+        cache.set_reset(reset_index, false);
+    }
     Ok(cache)
 }
 

@@ -122,6 +122,8 @@ pub struct ColumnCache {
     pub(super) stored: usize,
     fst: crate::fst::FstBacking,
     clock_analysis: std::sync::OnceLock<crate::clock::ClockAnalysis>,
+    /// Store-wide common scope (`TOP.tb.`), computed without building `PatternScope`.
+    common_scope_prefix: std::sync::OnceLock<String>,
     /// Store-wide common scope (`TOP.tb.`) and full names, computed once for
     /// `-s` matching.
     pattern_scope: std::sync::OnceLock<crate::signal::PatternScope>,
@@ -145,17 +147,79 @@ impl ColumnCache {
     pub fn load_without_probe(
         store_path: &Path,
     ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
-        crate::fst::load_fst_with(store_path, false)
+        crate::fst::load_fst_with(store_path, false, true)
     }
 
-    /// The first stored signal named exactly `name`, as stored or without the
-    /// store-wide scope (the form `list` prints). Unlike `-s` patterns, a
-    /// bare name does not match the end of a longer one. A miss names why: a
-    /// bit slice and a glob are refused, anything else is unknown.
+    /// Like `load_without_probe`, and also skips `ScopeIndex` construction for
+    /// queries (`window`, `seek`) that never list scopes.
+    pub fn load_for_window(
+        store_path: &Path,
+    ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
+        crate::fst::load_fst_with(store_path, false, false)
+    }
+
+    /// Resolve a batch of exact signal names in a single pass over stored
+    /// signals, preferring an exact full-name match over a stripped-prefix
+    /// match and returning the same error as `exact_signal` on the first miss.
+    pub fn exact_signals(&self, names: &[&str], option: &str) -> Result<Vec<usize>, String> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let prefix = self.scope_prefix();
+        // Track (exact_full_match, stripped_prefix_match) so an exact full name
+        // always wins over a stripped-prefix match (e.g. `tb.tb.x` before `tb.x`).
+        let mut wanted: rustc_hash::FxHashMap<&str, (Option<usize>, Option<usize>)> =
+            rustc_hash::FxHashMap::with_capacity_and_hasher(names.len(), Default::default());
+        for &name in names {
+            wanted.entry(name).or_insert((None, None));
+        }
+        let mut remaining_exact = wanted.len();
+        for (idx, signal) in self.signals[..self.stored].iter().enumerate() {
+            if let Some(slot) = wanted.get_mut(signal.name.as_str()) {
+                if slot.0.is_none() {
+                    slot.0 = Some(idx);
+                    remaining_exact -= 1;
+                    if remaining_exact == 0 {
+                        break;
+                    }
+                }
+            }
+            if !prefix.is_empty() {
+                if let Some(rest) = signal.name.strip_prefix(prefix) {
+                    if let Some(slot) = wanted.get_mut(rest) {
+                        if slot.1.is_none() {
+                            slot.1 = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(names.len());
+        for &name in names {
+            match wanted.get(name).and_then(|&(full, stripped)| full.or(stripped)) {
+                Some(idx) => out.push(idx),
+                None => return Err(self.exact_signal(name, option).unwrap_err()),
+            }
+        }
+        Ok(out)
+    }
+
+    /// The first stored signal named exactly `name`, preferring an exact full
+    /// name and falling back to the form without the store-wide scope (as
+    /// `list` prints). Unlike `-s` patterns, a bare name does not match the
+    /// end of a longer one. A miss names why: a bit slice and a glob are
+    /// refused, anything else is unknown.
     pub fn exact_signal(&self, name: &str, option: &str) -> Result<usize, String> {
         let prefix = self.scope_prefix();
-        let found = self.signals[..self.stored].iter().position(|s| {
-            s.name == name || s.name.strip_prefix(prefix).is_some_and(|rest| rest == name)
+        let stored = &self.signals[..self.stored];
+        let found = stored.iter().position(|s| s.name == name).or_else(|| {
+            if prefix.is_empty() {
+                None
+            } else {
+                stored
+                    .iter()
+                    .position(|s| s.name.strip_prefix(prefix).is_some_and(|rest| rest == name))
+            }
         });
         if let Some(index) = found {
             return Ok(index);
@@ -273,6 +337,7 @@ impl ColumnCache {
             scopes,
             fst: backing,
             clock_analysis: std::sync::OnceLock::new(),
+            common_scope_prefix: std::sync::OnceLock::new(),
             pattern_scope: std::sync::OnceLock::new(),
         }
     }
@@ -280,7 +345,10 @@ impl ColumnCache {
     /// The deepest scope shared by every signal (trailing `.`, or empty).
     /// `-s` globs also match relative to it: these are the names `list` prints.
     pub fn scope_prefix(&self) -> &str {
-        self.pattern_scope().prefix()
+        self.common_scope_prefix.get_or_init(|| {
+            let names: Vec<&str> = self.signals.iter().map(|s| s.name.as_str()).collect();
+            crate::signal::common_scope_prefix(&names)
+        })
     }
 
     /// The scope and full names `-s` patterns compile against.
@@ -444,6 +512,34 @@ impl ColumnCache {
         self.fst.prefetch_to(&sources, tick_max);
     }
 
+    /// Stream raw borrowed writes of window rows to `sink(row, tick, value)`
+    /// with zero per-event heap allocation.
+    pub fn read_window_raw(
+        &self,
+        indices: &[usize],
+        start: u64,
+        end: u64,
+        mut sink: impl FnMut(usize, u64, crate::fst::RawFstValue<'_>) -> ControlFlow<()>,
+    ) {
+        let mut rows_of: rustc_hash::FxHashMap<usize, Vec<usize>> =
+            rustc_hash::FxHashMap::default();
+        for (row, &index) in indices.iter().enumerate() {
+            rows_of
+                .entry(self.fst.handle_of(index))
+                .or_default()
+                .push(row);
+        }
+        let handles: Vec<usize> = rows_of.keys().copied().collect();
+        let seek = start.min(self.sim_end_tick);
+        self.fst
+            .read_window_raw(&handles, seek, end, |handle, tick, value| {
+                for &row in &rows_of[&handle] {
+                    sink(row, tick, value)?;
+                }
+                ControlFlow::Continue(())
+            });
+    }
+
     /// Stream the writes of window rows to `sink(row, tick, value)`, where
     /// `row` indexes `indices` (stored signals only): one pass from the block
     /// holding `start` (from tick 0 for an unmarked B-Wave store), with
@@ -592,5 +688,38 @@ impl ColumnCache {
             stored: results,
             extra: extra_results,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_signal_prefers_full_name_over_stripped_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let fst = dir.path().join("dup.fst");
+        let vcd = "$timescale 1ns $end\n\
+             $scope module tb $end\n\
+             $scope module tb $end\n\
+             $var wire 1 ! x $end\n\
+             $upscope $end\n\
+             $var wire 1 \" x $end\n\
+             $upscope $end\n\
+             $enddefinitions $end\n\
+             #0\n0!\n1\"\n#10\n1!\n0\"\n";
+        let mut reader = std::io::BufReader::new(vcd.as_bytes());
+        let header = crate::parser::parse_header(&mut reader);
+        let mut handler = crate::fst::FstBuildHandler::new(&header, None, &fst).unwrap();
+        handler.parse_bytes(&mut reader, None).unwrap();
+        handler.finalize_and_write().unwrap();
+        let cache = ColumnCache::load_for_window(&fst).unwrap();
+        // `tb.tb.x` is declared before `tb.x`; both strip to `tb.x` / `x` respectively.
+        assert_eq!(cache.signals[0].name, "tb.tb.x");
+        assert_eq!(cache.signals[1].name, "tb.x");
+        assert_eq!(cache.exact_signal("tb.x", "window").unwrap(), 1);
+        assert_eq!(cache.exact_signals(&["tb.x"], "window").unwrap(), vec![1]);
+        assert_eq!(cache.exact_signal("x", "window").unwrap(), 1);
+        assert_eq!(cache.exact_signals(&["x"], "window").unwrap(), vec![1]);
     }
 }
