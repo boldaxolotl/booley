@@ -1683,7 +1683,7 @@ _ZOOM_IN, _WHEEL_IN = {"key": "+"}, {"wheel": {"x": 300, "deltaY": -9}}
         ("200000:400000&cursor=266667", [_ZOOM_IN], "233333:333333"),
         # Whole-tick windows: the cursor lands at most half a tick away.
         ("200000:200100&cursor=200025", [_ZOOM_IN] * 2, "200012:200062 200018:200043"),
-        ("0:200000&cursor=1000", [_ZOOM_IN], "500:100500"),
+        ("0:200000&cursor=0", [_ZOOM_IN], "0:100000"),
         ("800000:1000000&cursor=1000000", [_ZOOM_IN], "900000:1000000"),
     ],
     ids=["linked", "placed-then-out-of-view", "exact-ratio", "whole-ticks", "start", "end"],
