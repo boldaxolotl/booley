@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -86,7 +88,23 @@ def _encoded(files: dict[str, str]) -> dict[str, bytes]:
 
 
 def _release(*args: str) -> subprocess.CompletedProcess[str]:
-    return run_bounded_child([sys.executable, str(_SCRIPT), *args])
+    argv = [sys.executable, str(_SCRIPT), *args]
+    out_buf, err_buf = io.BytesIO(), io.BytesIO()
+    stdout = io.TextIOWrapper(out_buf, encoding="utf-8", errors="replace", newline="\n")
+    stderr = io.TextIOWrapper(err_buf, encoding="utf-8", errors="replace", newline="\n")
+    with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+        try:
+            code = release.main(list(args))
+        except SystemExit as exc:
+            code = exc.code if isinstance(exc.code, int) else 1
+    stdout.flush()
+    stderr.flush()
+    return subprocess.CompletedProcess(
+        argv,
+        code,
+        out_buf.getvalue().decode("utf-8", errors="replace"),
+        err_buf.getvalue().decode("utf-8", errors="replace"),
+    )
 
 
 def _run(repo: Path, command: str, target: str, *extra: str) -> subprocess.CompletedProcess[str]:

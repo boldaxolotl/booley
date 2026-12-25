@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import concurrent.futures
 import functools
 import json
 import os
@@ -124,8 +125,13 @@ def test_windows_shard_group_runs_exactly_the_registered_modules(tmp_path: Path)
     include = build_test_matrix(DEFAULT_WINDOWS_SHARD_COUNT)["include"]
     entries = [e for e in include if e["os"] == "windows-latest" and e["mode"] == "shard"]
     paths = [tmp_path / str(index) / "shard-manifest.json" for index in range(len(entries))]
-    for entry, path in zip(entries, paths, strict=True):
-        _collect_windows_shard(entry, path, tmp_path / "no-durations.json")
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+        futures = [
+            pool.submit(_collect_windows_shard, entry, path, tmp_path / "no-durations.json")
+            for entry, path in zip(entries, paths, strict=True)
+        ]
+        for fut in futures:
+            fut.result()
     verify = functools.partial(verify_manifests, paths, shard_count=DEFAULT_WINDOWS_SHARD_COUNT)
     selected = [json.loads(path.read_text(encoding="utf-8"))["selected"] for path in paths]
     nodeids = [nodeid for shard in selected for nodeid in shard]
