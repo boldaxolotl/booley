@@ -260,6 +260,11 @@ coverage table with failing tests lists them, and an unmet lint or mutation
 bound lists the lint findings or survived Mutants behind it, each with the path
 of the Flow's report holding the full results.
 
+Values are rounded to suit their unit, for example `17.1` for an area in kGE.
+A number gets more decimals when rounding would hide an unmet bound or a change
+from the base run. The JSON report, whose path is at the end, holds the full
+values.
+
 A `sim` table measured from its Target's coverage run says so in the Wall time
 section. When the coverage collection fails but the run still records every
 test's result, only the `coverage` table's rows are errors. When any test has
