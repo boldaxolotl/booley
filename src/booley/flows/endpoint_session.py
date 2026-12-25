@@ -299,16 +299,20 @@ def _clean_flow_start_state(endpoint: SessionEndpoint, prepared: PreparedExecuti
 
 
 def _attach_memory_warning(result: EndpointOutcome, admission: object | None) -> None:
-    """Put the Job's memory warning, then its work items' distinct ones, in the result."""
+    """Put the distinct memory warnings of the Job, then its work items, in the result.
+
+    The notes that a phase has no measurement yet go only into the details.
+    """
     if result.refused or not isinstance(admission, AdmissionContext):
         return
-    item_warnings = [] if admission.memory_sizing is None else admission.memory_sizing.warnings
+    sizing = admission.memory_sizing
+    item_warnings, item_notes = ([], []) if sizing is None else (sizing.warnings, sizing.notes)
     warnings = list(dict.fromkeys(filter(None, (admission.memory_warning, *item_warnings))))
-    if not warnings:
-        return
-    text = "\n".join(warnings)
-    result.detail["memory_admission_warning"] = text
-    result.report_text = "\n".join(filter(None, (result.report_text, text)))
+    notes = dict.fromkeys(filter(None, (admission.memory_note, *item_notes)))
+    if warnings or notes:
+        result.detail["memory_admission_warning"] = "\n".join((*warnings, *notes))
+    if warnings:
+        result.report_text = "\n".join(filter(None, (result.report_text, *warnings)))
 
 
 def finish_execution(

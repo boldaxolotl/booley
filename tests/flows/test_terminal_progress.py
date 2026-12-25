@@ -1019,6 +1019,25 @@ def test_coalesced_tail_keeps_stage_markers_inside_short_line_flood(tmp_path):
     assert list(sink.tail) == ["tail"] * 6
 
 
+@pytest.mark.parametrize(
+    ("tty", "tool_output"),
+    [(True, False), (False, False), (False, True)],
+    ids=["terminal", "redirected", "tool-output"],
+)
+def test_constraint_check_block_stays_off_the_console(tmp_path, tty, tool_output):
+    block = b"".join(b"STA_CONSTRAINT_CHECK:   port%d\n" % index for index in range(20))
+    sink = observer(tmp_path, tty=tty, clock=lambda: 0.0, tool_output=tool_output)
+    with frozen_worker(sink) as pump:
+        sink.begin_command()
+        sink.observe("stdout", b"useful line\n" + block)
+        pump()
+        sink.end_command("exit 1")
+    console = sink.stream.getvalue()
+    assert "STA_CONSTRAINT_CHECK" not in console
+    assert "useful line" in console, "the block must not push tool output out"
+    assert block in sink.log_path.read_bytes()
+
+
 @pytest.mark.parametrize("separator", ["/", "\\"])
 @pytest.mark.parametrize(
     "directory,stage", [("synth_1", "synthesis"), ("impl_1", "implementation")]

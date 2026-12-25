@@ -639,8 +639,29 @@ def test_memory_admission_survives_a_budget_it_cannot_compute(
         assert context.memory_warning.startswith("Memory Budget unavailable (")
 
 
-def test_over_budget_job_result_carries_the_memory_warning(
-    harness: _Harness, memory_runtime: Path, monkeypatch: pytest.MonkeyPatch
+_OVER = "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."
+_NOTE = (
+    "No memory measurement yet for synth on Target b; this Job ran alone, "
+    "and later runs are sized from its measurement."
+)
+
+
+@pytest.mark.parametrize(
+    ("targets", "printed", "detail"),
+    [
+        pytest.param("a", [_OVER], _OVER, id="over-budget"),
+        pytest.param("b", [], _NOTE, id="unmeasured"),
+        pytest.param("ab", [_OVER], f"{_OVER}\n{_NOTE}", id="over-budget-and-unmeasured"),
+    ],
+)
+def test_job_result_prints_the_memory_warning_and_details_the_note(
+    harness: _Harness,
+    memory_runtime: Path,
+    runtime: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    targets: str,
+    printed: list[str],
+    detail: str,
 ) -> None:
     from booley.flows.base import TargetSelectionInvocation
     from booley.flows.job_estimates import JobRequest
@@ -648,8 +669,7 @@ def test_over_budget_job_result_carries_the_memory_warning(
 
     # A 2,000 MiB peak is a 2,500 MiB estimate against the 1,000 MiB budget.
     _seed_history(memory_runtime, ("a", 2000))
-    request = (JobRequest("synth", "a"),)
-    warning = "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone."
+    request = tuple(JobRequest("synth", target) for target in targets)
     monkeypatch.setattr(TargetSelectionInvocation, "job_requests", lambda _self: request)
     monkeypatch.setattr(SimulationRecordInvocation, "job_requests", lambda _self: request)
     harness.behavior = lambda: EndpointOutcome(report_text="RESULT: PASS")
@@ -657,10 +677,9 @@ def test_over_budget_job_result_carries_the_memory_warning(
     result = harness.execute()
 
     assert result.exit_code == 0
-    assert result.outcome.detail["memory_admission_warning"] == warning
-    assert result.outcome.report_text.splitlines()[:2] == ["RESULT: PASS", warning]
-    (borrowed,) = harness.admissions
-    assert borrowed is not None and borrowed.memory_warning == warning
+    assert result.outcome.report_text.splitlines() == ["RESULT: PASS", *printed]
+    report = json.loads((runtime / "reports" / f"{harness.flow.name}.json").read_text("utf-8"))
+    assert report["detail"]["memory_admission_warning"] == detail
 
 
 def test_unwarned_job_result_is_unchanged(harness: _Harness, memory_runtime: Path) -> None:
@@ -1284,14 +1303,7 @@ def _append_peaks(booley_dir: Path, *peaks: tuple[str, float]) -> None:
             "Memory estimate 2500 MiB exceeds the Memory Budget of 1000 MiB; this Job ran alone.",
             id="over-budget",
         ),
-        pytest.param(
-            (),
-            (("b", 400.0),),
-            None,
-            "No memory measurement yet for synth on Target a; this Job ran alone, "
-            "and later runs are sized from its measurement.",
-            id="still-unknown",
-        ),
+        pytest.param((), (("b", 400.0),), None, None, id="still-unknown"),
         pytest.param((("a", 400.0),), (("a", 600.0),), 500.0, None, id="already-sized"),
     ),
 )

@@ -72,8 +72,9 @@ class AdmissionContext:
     A Simulation Record sizes lanes from the container's cores and admits
     each work item by its own claim, once ``memory_sizing`` is set.
     ``memory_warning`` is the warning that Job's result carries (it ran alone
-    because its estimate exceeded the Memory Budget, the budget was
-    unavailable, or its Target had no measurement of a size-dependent phase).
+    because its estimate exceeded the Memory Budget or the budget was
+    unavailable). ``memory_note`` says its Target had no measurement of a
+    size-dependent phase; only the result's details carry it.
     ``memory_sizing`` lets a Job give each Simulation Record work item its own
     claim, and is set for every managed admission (a Job's work items, such as
     a mutation campaign's builds and simulations, take claims too).
@@ -88,6 +89,7 @@ class AdmissionContext:
     cancellation: Callable[[], bool]
     cancellation_cause: Callable[[], str | None] = no_cancellation_cause
     memory_warning: str | None = None
+    memory_note: str | None = None
     memory_sizing: MemorySizing | None = None
     parent_execution_id: ExecutionId = field(init=False)
 
@@ -204,6 +206,7 @@ class AdmissionGate:
                     cancellation=lambda: cause() is not None,
                     cancellation_cause=cause,
                     memory_warning=None if memory_plan is None else memory_plan.warning,
+                    memory_note=None if memory_plan is None else memory_plan.note,
                     memory_sizing=claim.sizing,
                 )
         finally:
