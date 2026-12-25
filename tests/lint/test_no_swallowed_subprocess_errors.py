@@ -63,8 +63,11 @@ def _enclosing_func(tree: ast.Module, target: ast.ExceptHandler) -> str:
 def _find_violations() -> list[str]:
     violations: list[str] = []
     for path in sorted(_SRC_ROOT.rglob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        if "CalledProcessError" not in text:
+            continue
         rel = path.relative_to(_SRC_ROOT).as_posix()
-        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        tree = ast.parse(text, filename=str(path))
         for node in ast.walk(tree):
             if not isinstance(node, ast.ExceptHandler):
                 continue

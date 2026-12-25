@@ -8,13 +8,16 @@ production coverage adapter or a scoring implementation.
 from __future__ import annotations
 
 import argparse
+import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
 import unittest
 import xml.etree.ElementTree as ET
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 
 # Standalone script run as /work/tests/docker/verilator_acceptance.py: put the
@@ -54,13 +57,35 @@ def expected_cocotb_version() -> str:
     return match.group(1)
 
 
+def _ccache_env() -> dict[str, str]:
+    """Return environment enabling shared ccache when available in the image."""
+    env = dict(os.environ)
+    if shutil.which("ccache") is None:
+        return env
+    cache_dir = (
+        env.get("CCACHE_DIR") or env.get("BOOLEY_COMPILER_CACHE_ROOT") or str(WORK / "_ccache")
+    )
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    env.setdefault("CCACHE_DIR", cache_dir)
+    env.setdefault("BOOLEY_COMPILER_CACHE_ROOT", cache_dir)
+    env.setdefault("OBJCACHE", "ccache")
+    env.setdefault("CCACHE_COMPILERCHECK", "content")
+    return env
+
+
 def run(
     args: list[str], cwd: Path, *, timeout: float = _BUILD_S, success: bool = True
 ) -> subprocess.CompletedProcess[str]:
     """Run a bounded command, retaining output even when it fails."""
     # Unbounded child: standalone acceptance script run in the image, outside pytest
     result = subprocess.run(
-        args, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False
+        args,
+        cwd=cwd,
+        env=_ccache_env(),
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+        check=False,
     )
     with (cwd / "commands.log").open("a") as log:
         log.write(f"{args!r}\n{result.stdout}\n{result.stderr}\n")
@@ -119,7 +144,8 @@ class Acceptance(unittest.TestCase):
     def build(
         self, *sources: str, top: str = "top", main: str | None = None, coverage: bool = False
     ) -> str:
-        args = ["verilator", "--top-module", top, "--Mdir", "obj", "-Wno-fatal"]
+        jobs = str(min(4, os.cpu_count() or 2))
+        args = ["verilator", "--top-module", top, "--Mdir", "obj", "-Wno-fatal", "-j", jobs]
         args += ["--cc", "--exe", "--build"] if main else ["--binary", "--timing"]
         if coverage:
             args += FLAGS
@@ -277,9 +303,53 @@ class Acceptance(unittest.TestCase):
         )
 
 
+def _run_test_method(name: str) -> tuple[str, unittest.TestResult]:
+    suite = unittest.TestSuite([Acceptance(name)])
+    result = unittest.TestResult()
+    suite.run(result)
+    return name, result
+
+
+def _format_result_failures(name: str, result: unittest.TestResult) -> list[str]:
+    entries = [f"{test}:\n{tb}" for test, tb in (*result.failures, *result.errors)]
+    if not entries and not result.wasSuccessful():
+        entries.append(
+            f"{name}: unsuccessful test result (unexpected successes={result.unexpectedSuccesses})"
+        )
+    return entries
+
+
+def _run_parallel_acceptance() -> int:
+    names = sorted(unittest.TestLoader().getTestCaseNames(Acceptance))
+    if not names:
+        print("No Verilator acceptance tests discovered", file=sys.stderr)
+        return 1
+    failures: list[str] = []
+    ordered = [name for name in names if name != "test_00_identity"]
+    for name in (n for n in names if n == "test_00_identity"):
+        _, result = _run_test_method(name)
+        if not result.wasSuccessful():
+            print("\n".join(_format_result_failures(name, result)), file=sys.stderr)
+            return 1
+        print(f"{name} ... ok", flush=True)
+    with ThreadPoolExecutor(max_workers=max(1, min(4, len(ordered), os.cpu_count() or 2))) as pool:
+        for future in as_completed({pool.submit(_run_test_method, n) for n in ordered}):
+            name, result = future.result()
+            if result.wasSuccessful():
+                print(f"{name} ... ok", flush=True)
+            else:
+                print(f"{name} ... FAIL", file=sys.stderr, flush=True)
+                failures.extend(_format_result_failures(name, result))
+    if failures:
+        print("\n".join(failures), file=sys.stderr)
+        return 1
+    print(f"Ran {len(names)} tests OK", flush=True)
+    return 0
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
     args = parser.parse_args()
     WORK = args.work_dir.resolve()
-    unittest.main(argv=[sys.argv[0]], verbosity=2)
+    raise SystemExit(_run_parallel_acceptance())

@@ -59,6 +59,11 @@ _REMOVED_4303 = (
     "tests.criterion_endpoint_support",
 )
 _REMOVED_TEXT = re.compile(r"\bbooley\.(criteria|result_cache)\b")
+_REMOVED_STEM_RE = re.compile(
+    "|".join(
+        re.escape(module.rsplit(".", 1)[-1]) for module in (*_REMOVED_MODULES, *_REMOVED_4303)
+    )
+)
 
 
 def _package_of(path: Path) -> list[str]:
@@ -70,11 +75,11 @@ def _package_of(path: Path) -> list[str]:
     return []  # pragma: no cover - every scanned file is under REPO_ROOT
 
 
-def _imported_names(path: Path) -> list[str]:
+def _imported_names(path: Path, tree: ast.Module) -> list[str]:
     """Every dotted name *path* imports, relative imports resolved, lazy ones included."""
     package = _package_of(path)
     names: list[str] = []
-    for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
+    for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             names += [alias.name for alias in node.names]
         elif isinstance(node, ast.ImportFrom):
@@ -89,8 +94,7 @@ def _is_removed(name: str, modules: tuple[str, ...] = _REMOVED_MODULES + _REMOVE
     return any(name == gone or name.startswith(f"{gone}.") for gone in modules)
 
 
-def _string_constants(path: Path) -> list[str]:
-    tree = ast.parse(path.read_text(encoding="utf-8"))
+def _string_constants(tree: ast.Module) -> list[str]:
     return [
         node.value
         for node in ast.walk(tree)
@@ -107,8 +111,12 @@ def _offenders(repo_root: Path, skip: Path | None = None) -> dict[str, list[str]
                 continue
             hits: list[str] = []
             if path.suffix == ".py":
-                hits = [n for n in _imported_names(path) if _is_removed(n)]
-                hits += [s for s in _string_constants(path) if _is_removed(s, _REMOVED_4303)]
+                text = path.read_text(encoding="utf-8")
+                if not _REMOVED_STEM_RE.search(text):
+                    continue
+                tree = ast.parse(text)
+                hits = [n for n in _imported_names(path, tree) if _is_removed(n)]
+                hits += [s for s in _string_constants(tree) if _is_removed(s, _REMOVED_4303)]
             elif root == ".github":
                 try:
                     text = path.read_text(encoding="utf-8")

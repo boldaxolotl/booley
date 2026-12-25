@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import json
+import os
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import partial
 from pathlib import Path
 
@@ -132,20 +135,52 @@ def _assert_verdicts(evidence: dict) -> None:
         assert evidence["collection"] == "complete", evidence
 
 
+def _configure_shared_ccache(work_dir: Path) -> None:
+    """Enable Booley's shared Verilator ccache across all 15 acceptance projects."""
+    if shutil.which("ccache") is None:
+        return
+    cache_dir = (
+        os.environ.get("BOOLEY_COMPILER_CACHE_ROOT")
+        or os.environ.get("CCACHE_DIR")
+        or str(work_dir / "_ccache")
+    )
+    Path(cache_dir).mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("BOOLEY_COMPILER_CACHE_ROOT", cache_dir)
+    os.environ.setdefault("CCACHE_DIR", cache_dir)
+    os.environ.setdefault("OBJCACHE", "ccache")
+    os.environ.setdefault("CCACHE_COMPILERCHECK", "content")
+
+
+def _run_one_case(work_dir: Path, harness: str, outcome: str) -> tuple[str, str, dict | str]:
+    try:
+        evidence = check_case(work_dir / f"{harness}-{outcome}", harness, outcome)
+    except (AssertionError, subprocess.TimeoutExpired) as exc:
+        return harness, outcome, f"{harness}/{outcome}: {exc}"
+    return harness, outcome, evidence
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work-dir", type=Path, required=True)
-    args = parser.parse_args()
-    failures = []
-    for harness in ("generated", "custom", "cocotb"):
-        for outcome in _EXPECTED:
-            try:
-                evidence = check_case(
-                    args.work_dir.resolve() / f"{harness}-{outcome}", harness, outcome
-                )
-                print(json.dumps(evidence), flush=True)
-            except (AssertionError, subprocess.TimeoutExpired) as exc:
-                failures.append(f"{harness}/{outcome}: {exc}")
+    work_dir = parser.parse_args().work_dir.resolve()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    _configure_shared_ccache(work_dir)
+    cases = [(h, o) for h in ("generated", "custom", "cocotb") for o in _EXPECTED]
+    failures: list[str] = []
+
+    def record(outcome_result: dict | str) -> None:
+        if isinstance(outcome_result, str):
+            failures.append(outcome_result)
+        else:
+            print(json.dumps(outcome_result), flush=True)
+
+    # Warm Verilator runtime objects in ccache on the first case, then parallelize the rest.
+    record(_run_one_case(work_dir, *cases[0])[2])
+    with ThreadPoolExecutor(max_workers=max(1, min(4, os.cpu_count() or 2))) as pool:
+        for future in as_completed(
+            pool.submit(_run_one_case, work_dir, h, o) for h, o in cases[1:]
+        ):
+            record(future.result()[2])
     assert not failures, "\n".join(failures)
     print("15 real ordinary/coverage verdict pairs passed", flush=True)
 

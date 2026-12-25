@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import functools
 import sys
 from pathlib import Path
 
@@ -16,11 +17,18 @@ sys.path.insert(0, str(_ROOT / ".github/scripts"))
 BOOL_TRAP_CEILING = 12
 
 
+@functools.cache
+def _package_traps() -> tuple[str, ...]:
+    from bool_trap_scan import package_bool_traps
+
+    return tuple(package_bool_traps(_ROOT / "src/booley"))
+
+
 def test_package_bool_traps_equal_the_ceiling() -> None:
     """A new trap anywhere in the package, or a stale ceiling, fails."""
-    from bool_trap_scan import package_bool_traps, ratchet_violations
+    from bool_trap_scan import ratchet_violations
 
-    sites = package_bool_traps(_ROOT / "src/booley")
+    sites = list(_package_traps())
 
     assert ratchet_violations(sites, BOOL_TRAP_CEILING) == []
 
@@ -44,10 +52,10 @@ def test_package_bool_traps_equal_the_ceiling() -> None:
     ],
 )
 def test_new_bool_trap_fails_the_ratchet(trap: str, count: int) -> None:
-    from bool_trap_scan import bool_traps, package_bool_traps, ratchet_violations
+    from bool_trap_scan import bool_traps, ratchet_violations
 
     added = bool_traps(f"ok = {trap}\n", "new.py")
-    sites = package_bool_traps(_ROOT / "src/booley") + added
+    sites = [*_package_traps(), *added]
     violations = ratchet_violations(sites, BOOL_TRAP_CEILING)
 
     assert added == ["new.py:1"] * count

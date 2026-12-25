@@ -1,5 +1,6 @@
-# Test runners for the in-container coverage release step of test.yml bwave-smoke.
+# Test runners for the in-container coverage release step of test.yml bwave-smoke-coverage.
 # Separate from requirements-runners.txt: pytest-timeout enables the default per-test timeout.
 -r requirements-runners.txt
 pytest-timeout==2.4.0
+pytest-xdist==3.9.0
 hypothesis==6.177.1

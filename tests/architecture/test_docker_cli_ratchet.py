@@ -8,6 +8,7 @@ and typed copies of the label names the shared module owns.
 from __future__ import annotations
 
 import ast
+import functools
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -72,6 +73,12 @@ def _is_label(node: ast.AST) -> bool:
 
 def _sites(source: str) -> Iterator[tuple[str, int]]:
     """Yield ``(pattern, line)`` for each counted site in one module."""
+    if (
+        "inspect" not in source
+        and "stderr" not in source
+        and not any(label in source for label in _LABELS)
+    ):
+        return
     tree = ast.parse(source)
     runs_docker = _runs_docker(tree)
     for node in ast.walk(tree):
@@ -84,14 +91,20 @@ def _sites(source: str) -> Iterator[tuple[str, int]]:
             yield "label", getattr(node, "lineno", 0)
 
 
-@pytest.mark.parametrize("pattern", list(CEILINGS))
-def test_docker_cli_plumbing_stays_at_its_ceiling(pattern: str) -> None:
-    sites: list[str] = []
+@functools.cache
+def _all_repo_sites() -> tuple[tuple[str, str], ...]:
+    found: list[tuple[str, str]] = []
     for path in sorted(_SOURCE_ROOT.rglob("*.py")):
         relative = path.relative_to(_SOURCE_ROOT).as_posix()
         if relative not in _OWNERS:
-            found = _sites(path.read_text(encoding="utf-8"))
-            sites.extend(f"{relative}:{line}" for kind, line in found if kind == pattern)
+            for kind, line in _sites(path.read_text(encoding="utf-8")):
+                found.append((kind, f"{relative}:{line}"))
+    return tuple(found)
+
+
+@pytest.mark.parametrize("pattern", list(CEILINGS))
+def test_docker_cli_plumbing_stays_at_its_ceiling(pattern: str) -> None:
+    sites = [site for kind, site in _all_repo_sites() if kind == pattern]
 
     ceiling = CEILINGS[pattern]
     assert len(sites) <= ceiling, (

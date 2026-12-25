@@ -696,6 +696,9 @@ def _iter_blob_data(repo: Path, object_ids: list[str]) -> Iterable[tuple[str, by
             yield expected, data
     finally:
         feeder.join(timeout=5)
+        for stream in (process.stdin, process.stdout, process.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
         if process.poll() is None:
             try:
                 process.wait(timeout=5)
@@ -1471,7 +1474,7 @@ def commit_message_hook_main(message_path: Path, repo: Path | str | None = None)
 
 def pre_push_hook_main(
     repo: Path | str | None = None,
-    stdin: TextIO = sys.stdin,
+    stdin: TextIO | None = None,
     remote_name: str | None = None,
     remote_location: str | None = None,
     trusted_base: str | None = None,
@@ -1481,12 +1484,13 @@ def pre_push_hook_main(
     """Scan outgoing commits; with a PR event, outside work is advisory (see module docs)."""
     root = Path(repo or Path.cwd()).resolve()
     scope: PullRequestScope = "maintainer"
+    input_stream = sys.stdin if stdin is None else stdin
     try:
         if (remote_name is None) != (remote_location is None):
             raise GuardError("the pre-push destination is incomplete")
         config = load_config(root)
         provenance = _trusted_provenance(root, trusted_base)
-        updates = [RefUpdate.parse(line) for line in stdin]
+        updates = [RefUpdate.parse(line) for line in input_stream]
         has_non_deletion = any(not _is_zero_sha(update.local_sha) for update in updates)
         destination_tips = (
             _local_destination_tips(root, remote_location)

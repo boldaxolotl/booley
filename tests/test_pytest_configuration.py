@@ -35,8 +35,8 @@ def _test_workflow() -> dict:
     return _workflow("test.yml")
 
 
-# Six coverage shards keep a shard plus the combine step off the queue's critical path.
-COVERAGE_SHARD_COUNT = 6
+# Twelve coverage shards keep each shard plus the combine step under the 5-minute CI target.
+COVERAGE_SHARD_COUNT = 12
 
 
 def _named_step(job: dict, name: str) -> dict:
@@ -355,14 +355,19 @@ def test_actionlint_download_retries_and_still_verifies_its_checksum() -> None:
 def test_image_validations_cannot_pass_without_running() -> None:
     """No validation continues on error; the coverage release suite fails on a skipped test."""
     workflow = _test_workflow()
-    steps = workflow["jobs"]["bwave-smoke"]["steps"]
-    group = next(step for step in steps if "parallel" in step)
-    validations = [
-        step
-        for step in group["parallel"]
-        if step.get("name") != "Run RISC-V candidate image contract"
-    ]
+    validations: list[dict] = []
+    for job_name in ("bwave-smoke", "bwave-smoke-verilator", "bwave-smoke-coverage"):
+        for step in workflow["jobs"][job_name]["steps"]:
+            if "parallel" in step:
+                validations.extend(
+                    item
+                    for item in step["parallel"]
+                    if item.get("name") != "Run RISC-V candidate image contract"
+                )
+            elif str(step.get("name", "")).startswith("Run "):
+                validations.append(step)
 
+    assert validations
     assert all(not step.get("continue-on-error", False) for step in validations)
     coverage = next(step for step in validations if step["name"].startswith("Run Coverage"))
     assert "assert_junit.py" in coverage["run"]

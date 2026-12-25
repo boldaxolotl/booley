@@ -19,7 +19,11 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
+import subprocess
 import sys
+import threading
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -27,6 +31,11 @@ from typing import Any
 import pytest
 
 from tests.docker_cli_guard_plugin import allow_docker_cli
+from tests.fake_docker_executable import _InProcessPopenMixin
+
+_which = shutil.which
+_IN_PROCESS_LOCK = threading.Lock()
+_SAFE_STREAMS = (None, subprocess.DEVNULL, subprocess.PIPE)
 
 _CHILD = """\
 import base64, json, os, sys, time
@@ -105,7 +114,7 @@ class PathToolFake:
         if os.name == "nt":
             script = directory / f"{name}_fake.py"
             script.write_bytes(source.encode("utf-8"))
-            launcher = f'@echo off\r\n"{sys.executable}" "{script}" %*\r\n'
+            launcher = f'@echo off\r\n"{sys.executable}" -I "{script}" %*\r\n'
             self.executable.write_bytes(launcher.encode("utf-8"))
         else:
             self.executable.write_bytes(f"#!{sys.executable}\n{source}".encode())
@@ -119,6 +128,8 @@ class PathToolFake:
         directory.mkdir(parents=True, exist_ok=True)
         fake = cls(directory, name)
         monkeypatch.setenv("PATH", os.pathsep.join((str(directory), os.environ.get("PATH", ""))))
+        if os.name != "nt":
+            _install_in_process_bridge(monkeypatch, name, fake)
         return fake
 
     def save(self) -> None:
@@ -156,3 +167,83 @@ class PathToolFake:
         lines = self.log_file.read_text(encoding="utf-8").split("\n")[:-1]
         entries: list[dict[str, Any]] = [json.loads(line) for line in lines]
         return [Call(entry["args"], entry["input"], entry["env"]) for entry in entries]
+
+
+def _serve_tool_in_process(
+    fake: PathToolFake, args: list[str], environ: Mapping[str, str] | None, cwd: Any
+) -> tuple[int, bytes, bytes] | None:
+    """Serve simple ``PathToolFake`` calls in-process; return ``None`` to use the subprocess."""
+    source_env = os.environ if environ is None else environ
+    with _IN_PROCESS_LOCK:
+        rules: list[dict[str, Any]] = json.loads(fake.rules_file.read_text(encoding="utf-8"))
+        raw = (
+            fake.log_file.read_text(encoding="utf-8").split("\n")[:-1]
+            if fake.log_file.exists()
+            else []
+        )
+        done = [json.loads(line) for line in raw]
+        first = next((rule for rule in rules if all(w in args for w in rule["words"])), None)
+        if first is None:
+            return 127, b"", f"path tool fake: no answer for {' '.join(args)}\n".encode()
+        sequence = [rule for rule in rules if rule["words"] == first["words"]]
+        rule = sequence[min(sum(e["words"] == first["words"] for e in done), len(sequence) - 1)]
+        if rule["hang_s"] is not None or rule["reads_input"] or rule["script"]:
+            return None
+        if rule["output"] is not None:
+            out_path = Path(args[args.index("-o") + 1])
+            if cwd is not None and not out_path.is_absolute():
+                out_path = Path(cwd) / out_path
+            out_path.write_bytes(base64.b64decode(rule["output"]))
+        entry = {"args": args, "words": first["words"], "input": None, "env": sorted(source_env)}
+        with fake.log_file.open("ab", buffering=0) as handle:
+            handle.write((json.dumps(entry) + "\n").encode("utf-8"))
+        return int(rule["returncode"]), str(rule["stdout"]).encode(), str(rule["stderr"]).encode()
+
+
+def _matches_tool_target(
+    args: Any, kwargs: Mapping[str, Any], name: str, executable: Path
+) -> bool:
+    if (
+        kwargs.get("shell")
+        or kwargs.get("executable")
+        or not executable.exists()
+        or not isinstance(args, (list, tuple))
+        or not args
+        or kwargs.get("stdin") not in _SAFE_STREAMS
+        or kwargs.get("stdout") not in _SAFE_STREAMS
+        or kwargs.get("stderr") not in (*_SAFE_STREAMS, subprocess.STDOUT)
+    ):
+        return False
+    found = os.fsdecode(args[0])
+    if found == name:
+        path = (os.environ if kwargs.get("env") is None else kwargs["env"]).get("PATH", "")
+        resolved = _which(name, path=path)
+        if resolved is None:
+            return False
+        found = resolved
+    return os.path.normcase(found) == os.path.normcase(str(executable))
+
+
+def _install_in_process_bridge(
+    monkeypatch: pytest.MonkeyPatch, name: str, fake: PathToolFake
+) -> None:
+    """Serve non-hanging ``PathToolFake`` invocations in-process on POSIX."""
+    real = subprocess.Popen
+    base = (
+        real
+        if issubclass(real, _InProcessPopenMixin)
+        else type("PopenBase", (_InProcessPopenMixin, real), {})
+    )
+
+    class Popen(base):  # type: ignore[valid-type, misc]
+        def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
+            if not rest and _matches_tool_target(args, kwargs, name, fake.executable):
+                served = _serve_tool_in_process(
+                    fake, [os.fsdecode(w) for w in args[1:]], kwargs.get("env"), kwargs.get("cwd")
+                )
+                if served is not None:
+                    self._init_in_process(args, *served, kwargs)
+                    return
+            super().__init__(args, *rest, **kwargs)
+
+    monkeypatch.setattr(subprocess, "Popen", Popen)  # boundary: installed PATH tool fake

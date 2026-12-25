@@ -5,6 +5,11 @@ from __future__ import annotations
 import re
 from collections.abc import Sequence
 from enum import StrEnum
+from typing import Final
+
+# One attempt's budget for every post-run VCD-to-FST conversion (30 minutes).
+DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_MS: Final[int] = 1_800_000
+DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S: Final[int] = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_MS // 1000
 
 
 class TraceMode(StrEnum):

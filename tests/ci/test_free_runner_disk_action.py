@@ -40,14 +40,12 @@ _REMOVED = [
 ]
 
 
-def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> None:
-    assert _ACTION.is_file(), "the shared free-runner-disk composite action is missing"
+def _run_action(tmp_path: Path, fake_df: str):
     steps = yaml.safe_load(_ACTION.read_text(encoding="utf-8"))["runs"]["steps"]
     assert [step["shell"] for step in steps] == ["bash"]
-
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    for name, body in (("sudo", _FAKE_SUDO), ("docker", _FAKE_DOCKER), ("df", _FAKE_DF)):
+    for name, body in (("sudo", _FAKE_SUDO), ("docker", _FAKE_DOCKER), ("df", fake_df)):
         fake = bin_dir / name
         fake.write_text(body, encoding="utf-8")
         fake.chmod(0o755)
@@ -65,6 +63,12 @@ def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> 
         },
         check=False,
     )
+    return result, docker_root, sudo_log
+
+
+def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> None:
+    assert _ACTION.is_file(), "the shared free-runner-disk composite action is missing"
+    result, docker_root, sudo_log = _run_action(tmp_path, _FAKE_DF)
 
     assert result.returncode == 0, result.stderr
     # `df` measures the whole host before and after the removal, and the Docker
@@ -80,5 +84,25 @@ def test_free_runner_disk_logs_docker_storage_around_removal(tmp_path: Path) -> 
     assert reports == [*one_report, "SUDO-REMOVAL-MARKER", *one_report]
     # setup-python resolves Python from the toolcache: only CodeQL may go, never
     # the toolcache itself, its trailing-slash form, or a glob over its entries.
-    removed = sudo_log.read_text(encoding="utf-8").splitlines()
-    assert removed == ["rm", "-rf", *_REMOVED]
+    assert sudo_log.read_text(encoding="utf-8").splitlines() == ["rm", "-rf", *_REMOVED]
+
+
+def test_free_runner_disk_skips_removal_when_space_meets_threshold(tmp_path: Path) -> None:
+    fake_df = (
+        '#!/usr/bin/env bash\nif [ "$1" = "-kP" ]; then\n'
+        '  echo "Filesystem 1024-blocks Used Available Capacity Mounted on"\n'
+        '  echo "/dev/root 150000000 50000000 94371840 35% /"\nelse echo "DF $*"; fi\n'
+    )
+    result, _docker_root, sudo_log = _run_action(tmp_path, fake_df)
+
+    assert result.returncode == 0, result.stderr
+    assert not sudo_log.exists()
+    assert "Skipping runner disk cleanup: 90 GiB free" in result.stdout
+
+
+def test_free_runner_disk_falls_back_to_removal_when_df_fails(tmp_path: Path) -> None:
+    fake_df = '#!/usr/bin/env bash\nif [ "$1" = "-kP" ]; then exit 1; fi\necho "DF $*"\n'
+    result, _docker_root, sudo_log = _run_action(tmp_path, fake_df)
+
+    assert result.returncode == 0, result.stderr
+    assert sudo_log.read_text(encoding="utf-8").splitlines() == ["rm", "-rf", *_REMOVED]

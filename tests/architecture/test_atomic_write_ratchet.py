@@ -7,6 +7,7 @@ function) that also writes a file. The count may only shrink.
 from __future__ import annotations
 
 import ast
+import functools
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -66,30 +67,41 @@ def _scope_calls(scope: ast.AST) -> Iterator[ast.Call]:
         pending.extend(ast.iter_child_nodes(node))
 
 
-def _staged_rename_lines(source: str, *, raw_only: bool = False) -> list[int]:
+def _staged_rename_entries(source: str) -> list[tuple[int, bool]]:
+    if "replace" not in source and "rename" not in source:
+        return []
     tree = ast.parse(source)
     nested = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
     scopes: list[ast.AST] = [tree, *(n for n in ast.walk(tree) if isinstance(n, nested))]
-    lines: list[int] = []
+    entries: list[tuple[int, bool]] = []
     for scope in scopes:
         calls = list(_scope_calls(scope))
         if any(_call_name(call) in _WRITES for call in calls):
-            lines.extend(
-                call.lineno
+            entries.extend(
+                (call.lineno, _call_name(call) != "replace_file")
                 for call in calls
-                if _is_rename(call) and (not raw_only or _call_name(call) != "replace_file")
+                if _is_rename(call)
             )
-    return sorted(lines)
+    return sorted(entries)
 
 
-def _scan_sites(*, raw_only: bool = False) -> list[str]:
-    sites: list[str] = []
+def _staged_rename_lines(source: str, *, raw_only: bool = False) -> list[int]:
+    return [line for line, is_raw in _staged_rename_entries(source) if not raw_only or is_raw]
+
+
+@functools.cache
+def _scan_all_entries() -> tuple[tuple[str, bool], ...]:
+    entries: list[tuple[str, bool]] = []
     for path in sorted(_SOURCE_ROOT.rglob("*.py")):
         relative = path.relative_to(_SOURCE_ROOT).as_posix()
         if relative not in _OWNERS:
-            lines = _staged_rename_lines(path.read_text(encoding="utf-8"), raw_only=raw_only)
-            sites.extend(f"{relative}:{line}" for line in lines)
-    return sites
+            for line, is_raw in _staged_rename_entries(path.read_text(encoding="utf-8")):
+                entries.append((f"{relative}:{line}", is_raw))
+    return tuple(entries)
+
+
+def _scan_sites(*, raw_only: bool = False) -> list[str]:
+    return [site for site, is_raw in _scan_all_entries() if not raw_only or is_raw]
 
 
 def test_staged_write_then_rename_sites_stay_at_the_ceiling() -> None:

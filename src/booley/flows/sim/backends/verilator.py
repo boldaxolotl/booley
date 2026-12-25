@@ -47,9 +47,8 @@ from booley.flows.sim.adapter_transport import (
 from booley.flows.sim.backends.shared import CurrentRunTraces, RunTermination
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
 from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
-from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import format_infra_error
-from booley.flows.sim.trace_recipe import TraceMode
+from booley.flows.sim.trace_recipe import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S, TraceMode
 from booley.flows.sim.trace_session import TraceSession
 
 _publish_adapter_result = publish_native_adapter_result
