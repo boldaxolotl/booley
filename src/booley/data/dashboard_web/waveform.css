@@ -83,7 +83,7 @@
   background: var(--wave-bg);
   overflow: hidden;
 }
-.wave-view[data-state="loading"] canvas { visibility: hidden; }
+.wave-view[data-state="loading"] :is(canvas, .wave-scroll) { visibility: hidden; }
 .wave-labels { position: relative; min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
 .wave-values { position: relative; min-width: 0; border-right: 1px solid var(--border); background: var(--card); }
 .wave-splitter { position: absolute; top: 0; bottom: 0; right: -4px; width: 7px; z-index: 2; cursor: col-resize; touch-action: none; }
@@ -128,6 +128,11 @@
 .wave-tip[hidden] { display: none; }
 #wave-canvas { display: block; width: 100%; cursor: grab; user-select: none; touch-action: none; }
 #wave-canvas[data-dragging="true"] { cursor: grabbing; }
+.wave-scroll { position: relative; height: 14px; overflow: hidden; box-sizing: border-box; border-top: 1px solid var(--border); background: var(--card); cursor: pointer; user-select: none; touch-action: none; }
+.wave-scroll-thumb { position: absolute; top: 2px; bottom: 2px; box-sizing: border-box; border: 1px solid var(--wave-axis); border-radius: 3px; background: color-mix(in srgb, var(--wave-axis) 35%, transparent); cursor: grab; }
+.wave-scroll:active, .wave-scroll:active .wave-scroll-thumb { cursor: grabbing; }
+.wave-scroll-tick { position: absolute; top: 0; bottom: 0; width: 2px; background: var(--wave-marker); pointer-events: none; }
+.wave-scroll-tick[data-kind="cursor"] { background: var(--wave-cursor); }
 #wave-canvas[data-grab="true"] { cursor: ew-resize; }
 .wave-marker-times { display: inline-flex; flex-wrap: wrap; gap: 0.1rem 0.75rem; color: var(--wave-marker); }
 #wave-canvas[data-dragging="zoom"] { cursor: col-resize; }

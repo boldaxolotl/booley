@@ -283,6 +283,9 @@ Inside the Waveform Viewer:
   waveform; `Escape` cancels the drag.
 - **Pan:** drag across the waveform, or press the Left and Right arrow keys
   (hold `Shift` for a larger step), `Home`, and `End`.
+- **See where you are:** the scroll bar under the waveform stands for the
+  whole trace. Its thumb is the part you see, and its marks show the Cursor and
+  the Markers. Drag the thumb to pan, or click the bar to center the view there.
 - **Inspect values:** click on the waveform to place the cursor and read exact
   values at that time. To move it, drag its line, or its triangle in the time
   ruler; `Escape` cancels the drag.
@@ -300,7 +303,7 @@ Inside the Waveform Viewer:
 - **Mark times:** `Shift`-click the waveform to place a marker, named `M1`,
   `M2`, and so on. Drag a marker's flag above the waves to move it, or
   right-click the flag and choose **Remove Marker**. With the cursor placed,
-  the bar under the waves shows each marker's time from the cursor; hover
+  the line under the waves shows each marker's time from the cursor; hover
   one for the exact tick difference.
 - **Resize columns:** drag the borders between the signal names, the Value
   column, and the waveform. The viewer remembers the widths in this browser.
