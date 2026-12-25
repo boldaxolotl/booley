@@ -12,9 +12,10 @@ const MAX_VIEW_ROWS = 256, MAX_INLINE_QUERY_LEN = 2000;
 // Continuous wheel and drag events arrive well under this apart: one link request after they stop.
 const LINK_REFRESH_DELAY_MS = 300;
 const LAST_ROW_REASON = 'At least one signal row must remain in the view.';
-// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css.
+// Column minimums in px; the plot's minimum also bounds the content-sized names column. NAMES_AUTO_MIN, PLOT_MIN and VALUES_DEFAULT must equal the grid fallbacks in waveform.css, and SCROLL_TICK_WIDTH the width of .wave-scroll-tick.
 const NAMES_MIN = 80, VALUES_MIN = 48, PLOT_MIN = 160, NAMES_AUTO_MIN = 160, VALUES_DEFAULT = 128;
 const COLUMNS_KEY = 'booley-waveform-columns';
+const SCROLL_THUMB_MIN = 24, SCROLL_TICK_WIDTH = 2;
 const MONO_FONT = '11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace', AXIS_LABEL_GAP = 8;
 
 function singleParam(pairs, key) {
@@ -300,6 +301,15 @@ function parseWindowJson(text) {
 
 function tickToX(tick, start, end, width) {
   return Number(((tick - start) * BigInt(Math.max(1, Math.round(width * 1024)))) / (end - start)) / 1024;
+}
+// The scroll bar's thumb, in px on a track `width` wide that stands for the whole trace. The window's start maps
+// onto the track the thumb leaves free, so a thumb held at its minimum width still touches both ends.
+function scrollThumb(start, end, traceEnd, width) {
+  const total = traceBound(traceEnd), span = end - start, free = total - span;
+  // A link may ask for a window past the trace's end.
+  if (free <= 0n) return { left: 0, width };
+  const size = Math.max(SCROLL_THUMB_MIN, tickToX(span, 0n, total, width));
+  return { left: Math.min(width - size, tickToX(start, 0n, free, width - size)), width: size };
 }
 function niceStep(span, maxTicks) {
   const rough = (span + BigInt(maxTicks) - 1n) / BigInt(maxTicks);
@@ -642,6 +652,7 @@ const SHORTCUTS = [
   { keys: ['0', 'f', 'F'], does: 'Zoom to fit the whole trace', run: (act) => act.fit() },
   { gesture: 'Scroll wheel', does: 'Zoom around the pointer' },
   { gesture: 'Drag the waveform', does: 'Pan' },
+  { gesture: 'Drag or click the scroll bar under the waveform', does: 'Pan, or center the view there; marks show the Cursor and the Markers' },
   { gesture: 'Drag the time ruler, or Shift-drag the waveform', does: 'Zoom to the dragged interval' },
   { gesture: 'Click the waveform', does: 'Place the cursor' },
   { gesture: 'Drag the cursor line, or its triangle in the time ruler', does: 'Move the cursor' },
@@ -827,7 +838,7 @@ function boot() {
   let fatal = false, latestInfo = null, latestWindow = null, cursorWindow = null, cursorBusy = false, cursorErr = null;
   let requestedWidth = 0, requestedSeq = 0, windowSeq = 0, windowBusy = false, windowController = null, selection = null, parseNotices = [], recordId = null;
   let viewStart = 0n, viewEnd = 1n, pointSeq = 0, pointController = null, cursorTick = null, cursorData = null, cursorPending = false, drag = null;
-  let columnPrefs = readColumns(), colDrag = null;
+  let columnPrefs = readColumns(), colDrag = null, scrollDrag = null;
   let committed = null, selSeq = 0, activeRecordId = null, pendingRecordForSeq = null;
   let linkTimer = null, linkDue = false, refreshOwed = false;
   let offeredLink = null, offeredLinkSelSeq = 0, linkSeq = 0, linkController = null, cursorDataSelSeq = 0, cursorWindowSelSeq = 0, cursorSeq = 0;
@@ -1043,6 +1054,9 @@ function boot() {
   const bandEl = Object.assign(document.createElement('div'), { id: 'wave-zoom-band', className: 'wave-zoom-band', hidden: true });
   const readoutEl = Object.assign(document.createElement('div'), { id: 'wave-zoom-readout', className: 'wave-tip wave-zoom-readout', hidden: true });
   plotEl.appendChild(bandEl); plotEl.appendChild(readoutEl);
+  const scrollEl = Object.assign(document.createElement('div'), { id: 'wave-scroll', className: 'wave-scroll' });
+  const thumbEl = Object.assign(document.createElement('div'), { className: 'wave-scroll-thumb' });
+  plotEl.appendChild(scrollEl);
   let shown = null;
   const hideTip = () => { tipEl.hidden = true; };
   function fetchCursor(tick) {
@@ -1052,6 +1066,20 @@ function boot() {
     fetch(buildCursorRequest(target.sel, tick, `${viewId}-cursor`, target.recordId), { cache: 'no-store' }).then((r) => readResponse(r, parseWindowJson))
       .then((d) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (!fatal) { cursorWindow = d; cursorWindowSelSeq = target.seq; redraw(); } })
       .catch((e) => { if (cSeq !== cursorSeq || (committed && target.seq !== committed.seq)) return; cursorBusy = false; if (fatal) return; if (e?.status !== 409) cursorErr = `Cursor at tick ${tick}: could not read exact values (${e?.message || e}).`; redraw(); });
+  }
+  // Follows the wanted window, not the drawn one, so the thumb keeps up with the pointer.
+  function drawScroll() {
+    if (!shown) return;
+    const w = currentWidth(), total = traceBound(latestInfo.end_tick), thumb = scrollThumb(viewStart, viewEnd, latestInfo.end_tick, w);
+    Object.assign(thumbEl.style, { left: `${thumb.left}px`, width: `${thumb.width}px` });
+    const tickEl = (kind, tick) => {
+      const el = Object.assign(document.createElement('div'), { className: 'wave-scroll-tick' });
+      el.dataset.kind = kind;
+      el.style.left = `${Math.max(0, Math.min(w - SCROLL_TICK_WIDTH, tickToX(BigInt(tick), 0n, total, w) - SCROLL_TICK_WIDTH / 2))}px`;
+      return el;
+    };
+    const inside = markers.filter((m) => BigInt(m.tick) <= BigInt(latestInfo.end_tick));
+    scrollEl.replaceChildren(thumbEl, ...inside.map((m) => tickEl('marker', m.tick)), ...(shown.cursor ? [tickEl('cursor', shown.cursor.tick)] : []));
   }
   function redraw() {
     if (!isReady()) return;
@@ -1089,6 +1117,7 @@ function boot() {
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     shown = drawing;
     markRows();
+    drawScroll();
     hideTip();
     if (drag?.interval) showZoom();
     if (placed === null && drawing.cursor?.needsExact && !validCursorWindow && !cursorBusy && !cursorErr && !windowBusy) fetchCursor(drawing.cursor.tick);
@@ -1100,6 +1129,7 @@ function boot() {
   // Asks for the newest wanted window, viewStart to viewEnd. One request runs per selection: while it does, a
   // pan, zoom or resize only moves what is wanted, and the answer (or the failure) then asks for that.
   function fetchWindow(width) {
+    drawScroll();
     const target = queryTarget();
     if (windowBusy && target.seq === requestedSeq) return;
     if (windowBusy) windowController.abort();
@@ -1133,7 +1163,7 @@ function boot() {
         if (outdated()) { fetchWindow(currentWidth()); return; }
         jumpLanding = null;
         if (isReady()) {
-          viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end);
+          viewStart = BigInt(latestWindow.start); viewEnd = BigInt(latestWindow.end); drawScroll();
           if (committed && target.seq !== committed.seq) rollbackPendingSelection();
           showTransientError(err); flushLinkRefresh();
         } else onFail(err);
@@ -1457,6 +1487,26 @@ function boot() {
   window.addEventListener('pointerup', (e) => finishDrag(e, true));
   window.addEventListener('pointercancel', (e) => finishDrag(e, false));
   canvasEl.addEventListener('lostpointercapture', (e) => finishDrag(e, false));
+  // Ticks are display only: a press is placed by where it lands on the track, not by the element under it.
+  scrollEl.addEventListener('pointerdown', (e) => {
+    if (!isReady() || e.button !== 0) return;
+    const w = currentWidth(), x = canvasPoint(e).x, end = latestInfo.end_tick, thumb = scrollThumb(viewStart, viewEnd, end, w);
+    if (thumb.width === w) return; // the whole trace is in view: nowhere to pan
+    if (x < thumb.left || x >= thumb.left + thumb.width) navigateTo(panWindow(viewStart, viewEnd, end, xToTick(x, 0n, traceBound(end), w) - (viewEnd - viewStart) / 2n - viewStart));
+    scrollDrag = { pointerId: e.pointerId, startX: e.clientX, start: viewStart, end: viewEnd, free: w - thumb.width, moved: false };
+    if (scrollEl.setPointerCapture) scrollEl.setPointerCapture(e.pointerId);
+  });
+  window.addEventListener('pointermove', (e) => {
+    if (!scrollDrag || e.pointerId !== scrollDrag.pointerId) return;
+    const { start, end, free } = scrollDrag, dx = e.clientX - scrollDrag.startX;
+    if (!scrollDrag.moved && Math.abs(dx) < DRAG_THRESHOLD_PX) return;
+    scrollDrag.moved = true;
+    navigateTo(panWindow(start, end, latestInfo.end_tick, dragDeltaTicks(-dx, end - start, traceBound(latestInfo.end_tick), free)));
+  });
+  const finishScroll = (e) => { if (e.pointerId === scrollDrag?.pointerId) scrollDrag = null; };
+  window.addEventListener('pointerup', finishScroll);
+  window.addEventListener('pointercancel', finishScroll);
+  scrollEl.addEventListener('lostpointercapture', finishScroll);
   function finishColumnDrag(pointerId) {
     if (!colDrag || pointerId !== colDrag.pointerId) return;
     const { col, width } = colDrag;
@@ -1494,8 +1544,8 @@ function boot() {
     if (!e.target.closest('.wave-row-menu')) menuEl.hidden = true;
     if (!e.target.closest('.wave-marker-menu')) markerMenuEl.hidden = true;
     if (cell) { if (rowsEditable()) pickRow(Number(cell.dataset.row), e); }
-    // A canvas click places the cursor, so it keeps the selection.
-    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-find, .wave-splitter, button, input, a, canvas')) clearRows();
+    // A canvas click places the cursor and a scroll bar click pans, so both keep the selection.
+    else if (!e.target.closest('.wave-row-menu, .wave-help, .wave-find, .wave-splitter, .wave-scroll, button, input, a, canvas')) clearRows();
   });
   function openMarkerMenu(hits, e) {
     const items = hits.flatMap(({ flag }) => flag.parts).map((part) => {
