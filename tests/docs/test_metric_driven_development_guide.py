@@ -10,6 +10,8 @@ import pytest
 from tests.harness.test_measure_cli import _measure
 from tests.measurement.metrics_project_support import write_metrics_project
 
+from booley.measurement.report import _STATE_WORDS
+
 GUIDE = Path(__file__).parents[2] / "docs/user/METRIC-DRIVEN-DEVELOPMENT.md"
 PROJECT_TARGETS = frozenset({"synth_core", "sim_core", "sim_fifo", "sim_two"})
 REQUIRED_TERMS = {
@@ -19,10 +21,7 @@ REQUIRED_TERMS = {
     "Measure a commit": ("amend",),
     "Give the Developer Agent a relative target": ("Δ",),
     "Read the Measurement Report": (
-        "Failed metrics: not accepted",
-        "No failed metrics, needs review",
-        "Accepted",
-        "changed files come first",
+        *_STATE_WORDS.values(),  # in step with the report
         "metrics.toml changed",
         "tests.toml changed",
     ),

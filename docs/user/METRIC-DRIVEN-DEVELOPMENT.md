@@ -256,9 +256,9 @@ above its verdict line, for example
     "coverage waivers changed"; a `--target` run shows "not stored"; and a
     cancelled run shows its status.
 
-The report shows each commit as a short hash and its subject, and says how the
-measured commit and the Base relate to `HEAD`, for example "2 commits behind
-HEAD". The changed files come first, then the failing rows and the metric
+The report shows the measured commit and the Base as a short hash and subject,
+and says how each relates to `HEAD`, for example "2 commits behind HEAD". The
+changed files come first, then the failing rows and the metric
 table. A simulation or
 coverage table with failing tests lists them, and an unmet lint or mutation
 bound lists the lint findings or survived Mutants behind it, each with the path
