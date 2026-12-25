@@ -2211,9 +2211,14 @@ def test_keys_act_only_from_the_shortcut_list_and_are_in_the_help_or_unlisted(wo
         )
         shortcuts = shown["shortcuts"]
         assert shortcuts is not None, "the page has no SHORTCUTS list"
-        all_keys = {k for e in shortcuts for k in e.get("keys", [])}
-        in_help = {k for r in shown["help"]["rows"] for k in r["keys"]}
-        assert all_keys - in_help == _UNLISTED_KEYS
+        # Compared as (key, needs Alt) pairs: the handler tells Alt+Left from Left.
+        all_keys = {(k, bool(e.get("alt"))) for e in shortcuts for k in e.get("keys", [])}
+        in_help = {
+            (k, label.startswith("Alt+"))
+            for r in shown["help"]["rows"]
+            for k, label in zip(r["keys"], r["text"], strict=True)
+        }
+        assert all_keys - in_help == {(k, False) for k in _UNLISTED_KEYS}
         assert in_help <= all_keys
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
