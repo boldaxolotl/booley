@@ -7,8 +7,8 @@ use std::ops::ControlFlow;
 use serde::Serialize;
 
 use crate::cache::ColumnCache;
-use crate::format::{values_match, Radix};
-use crate::window::{shown, Changes, WindowValue};
+use crate::format::{parse_verilog_literal, values_match, Radix, TriggerMode};
+use crate::window::{shown, RawBuf, RawChanges, WindowValue};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Direction {
@@ -17,10 +17,18 @@ pub enum Direction {
 }
 
 impl Direction {
-    fn name(self) -> &'static str {
+    pub fn name(self) -> &'static str {
         match self {
             Direction::Next => "next",
             Direction::Previous => "previous",
+        }
+    }
+
+    pub fn parse(text: &str) -> Result<Self, String> {
+        match text {
+            "next" => Ok(Direction::Next),
+            "previous" => Ok(Direction::Previous),
+            other => Err(format!("direction must be next or previous, not '{other}'")),
         }
     }
 }
@@ -35,7 +43,17 @@ pub enum Target {
 }
 
 impl Target {
-    fn accepts(&self, stored: &str) -> bool {
+    pub fn parse(matching: &str) -> Result<Self, String> {
+        match TriggerMode::classify(matching) {
+            TriggerMode::Change => Ok(Target::Change),
+            TriggerMode::Literal => Ok(Target::Value(parse_verilog_literal(matching)?.hex)),
+            TriggerMode::Rising | TriggerMode::Falling => Err(format!(
+                "--match takes change or a Verilog literal, not '{matching}'"
+            )),
+        }
+    }
+
+    pub fn accepts(&self, stored: &str) -> bool {
         match self {
             Target::Change => true,
             Target::Value(hex) => values_match(stored, hex),
@@ -86,12 +104,27 @@ pub fn seek(
         Direction::Next => from < u64::MAX,
         Direction::Previous => from > 0,
     };
-    let mut changes = Changes::new(range.0);
-    let mut found: Option<(u64, String)> = None;
+    let mut changes = RawChanges::new(range.0);
+    let mut found: Option<(u64, RawBuf)> = None;
     if reads {
-        cache.read_window(&[index], range.0, range.1, |_, tick, value| {
-            if changes.push(tick, value) && target.accepts(value) {
-                found = Some((tick, value.to_string()));
+        cache.read_window_raw(&[index], range.0, range.1, |_, tick, value| {
+            if !changes.push(tick, value) {
+                return ControlFlow::Continue(());
+            }
+            let matched = match target {
+                Target::Change => true,
+                Target::Value(_) => value
+                    .to_canonical()
+                    .is_some_and(|canon| target.accepts(&canon)),
+            };
+            if matched {
+                match found.as_mut() {
+                    Some((t, buf)) => {
+                        *t = tick;
+                        buf.assign(value);
+                    }
+                    None => found = Some((tick, RawBuf::from_raw(value))),
+                }
                 if direction == Direction::Next {
                     return ControlFlow::Break(());
                 }
@@ -105,9 +138,9 @@ pub fn seek(
         from,
         direction: direction.name(),
         matching: text.to_string(),
-        change: found.map(|(tick, stored)| SeekChange {
+        change: found.map(|(tick, raw)| SeekChange {
             tick,
-            value: shown(signal, &stored, radix),
+            value: shown(signal, &raw.to_canonical(), radix),
         }),
     }
 }

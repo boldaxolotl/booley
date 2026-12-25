@@ -9,6 +9,7 @@ use serde::Serialize;
 use crate::cache::CachedSignal;
 use crate::cache::ColumnCache;
 use crate::format::{format_value_with_radix, value_bits, Radix, TimeToken};
+use crate::fst::RawFstValue;
 
 /// A signal value as stored (`bits`, full width, `None` for a real) and as
 /// `wave` and `value` print it (`value`).
@@ -116,7 +117,7 @@ pub fn window_rows(
         .iter()
         .map(|_| Thinner::new(start, end, columns))
         .collect();
-    cache.read_window(&indices, start, end, |row, tick, value| {
+    cache.read_window_raw(&indices, start, end, |row, tick, value| {
         thinners[row].push(tick, value);
         ControlFlow::Continue(())
     });
@@ -162,31 +163,120 @@ pub(crate) fn shown(signal: &CachedSignal, stored: &str, radix: Radix) -> Window
     }
 }
 
-/// Tells the changes of one row from its writes, in tick order: writes at or
-/// before `start` set the value in effect (the last wins; before any write it
-/// is `x`), and a later write is a change only when it differs from the value
-/// before it.
-pub(crate) struct Changes {
-    start: u64,
-    current: String,
+/// Normalize a raw FST bit-string slice for canonical equality without heap
+/// allocation. Matches `minimal_xz(format_value(a)) == minimal_xz(format_value(b))`
+/// for all bit-vector inputs.
+pub(crate) fn canonical_raw_bits(b: &[u8]) -> &[u8] {
+    if b.len() <= 1 {
+        return b;
+    }
+    let first = b[0].to_ascii_lowercase();
+    if matches!(first, b'x' | b'z') {
+        let c = b[0];
+        let mut run = 0;
+        while run + 1 < b.len() && b[run + 1] == c {
+            run += 1;
+        }
+        return &b[run..];
+    }
+    if first == b'0' {
+        let mut has_xz = false;
+        for &byte in b {
+            match byte {
+                b'0' | b'1' => {}
+                b'x' | b'X' | b'z' | b'Z' => has_xz = true,
+                _ => return b,
+            }
+        }
+        let mut start = 0;
+        while start + 1 < b.len() && b[start] == b'0' {
+            start += 1;
+        }
+        if has_xz && matches!(b[start].to_ascii_lowercase(), b'x' | b'z') && start > 0 {
+            start -= 1;
+        }
+        return &b[start..];
+    }
+    b
 }
 
-impl Changes {
-    pub(crate) fn new(start: u64) -> Self {
-        Changes {
-            start,
-            current: "x".to_string(),
+/// Reusable owned storage for a raw FST value, avoiding per-transition
+/// allocations and deferred formatting until the thinning pass finishes.
+#[derive(Clone)]
+pub(crate) enum RawBuf {
+    Bits(Vec<u8>),
+    Real(f64),
+}
+
+impl RawBuf {
+    pub(crate) fn unknown() -> Self {
+        RawBuf::Bits(vec![b'x'])
+    }
+
+    pub(crate) fn equals(&self, other: RawFstValue<'_>) -> bool {
+        match (self, other) {
+            (RawBuf::Bits(a), RawFstValue::Bits(b)) => {
+                a.as_slice() == b || canonical_raw_bits(a) == canonical_raw_bits(b)
+            }
+            (RawBuf::Real(a), RawFstValue::Real(b)) => {
+                (a.is_nan() && b.is_nan()) || a.to_bits() == b.to_bits()
+            }
+            _ => false,
         }
     }
 
-    /// Take the next write; true when it is a change.
-    pub(crate) fn push(&mut self, tick: u64, value: &str) -> bool {
-        let changed = tick > self.start && value != self.current;
-        if changed || tick <= self.start {
-            self.current.clear();
-            self.current.push_str(value);
+    pub(crate) fn assign(&mut self, value: RawFstValue<'_>) {
+        match (self, value) {
+            (RawBuf::Bits(buf), RawFstValue::Bits(bytes)) => {
+                buf.clear();
+                buf.extend_from_slice(bytes);
+            }
+            (slot, RawFstValue::Bits(bytes)) => *slot = RawBuf::Bits(bytes.to_vec()),
+            (slot, RawFstValue::Real(r)) => *slot = RawBuf::Real(r),
         }
-        changed
+    }
+
+    pub(crate) fn from_raw(value: RawFstValue<'_>) -> Self {
+        match value {
+            RawFstValue::Bits(bytes) => RawBuf::Bits(bytes.to_vec()),
+            RawFstValue::Real(r) => RawBuf::Real(r),
+        }
+    }
+
+    pub(crate) fn to_canonical(&self) -> String {
+        let raw = match self {
+            RawBuf::Bits(bytes) => RawFstValue::Bits(bytes),
+            RawBuf::Real(r) => RawFstValue::Real(*r),
+        };
+        raw.to_canonical().unwrap_or_else(|| "x".to_string())
+    }
+}
+
+/// Zero-allocation change detector over raw borrowed FST values.
+pub(crate) struct RawChanges {
+    start: u64,
+    current: RawBuf,
+}
+
+impl RawChanges {
+    pub(crate) fn new(start: u64) -> Self {
+        RawChanges {
+            start,
+            current: RawBuf::unknown(),
+        }
+    }
+
+    /// Take the next raw write; true when it is a change after `start`.
+    pub(crate) fn push(&mut self, tick: u64, value: RawFstValue<'_>) -> bool {
+        if tick <= self.start {
+            self.current.assign(value);
+            return false;
+        }
+        if self.current.equals(value) {
+            return false;
+        }
+        self.current.assign(value);
+        true
     }
 }
 
@@ -198,10 +288,10 @@ struct Thinner {
     start: u64,
     end: u64,
     columns: u64,
-    initial: String,
-    changes: Changes,
-    /// `(column, last tick, changes, value)`, columns ascending.
-    thinned: Vec<(u64, u64, u64, String)>,
+    initial: RawBuf,
+    changes: RawChanges,
+    /// `(column, last tick, changes, raw value)`, columns ascending.
+    thinned: Vec<(u64, u64, u64, RawBuf)>,
 }
 
 impl Thinner {
@@ -210,17 +300,19 @@ impl Thinner {
             start,
             end,
             columns,
-            initial: "x".to_string(),
-            changes: Changes::new(start),
+            initial: RawBuf::unknown(),
+            changes: RawChanges::new(start),
             thinned: Vec::new(),
         }
     }
 
     /// Take the next write, in tick order; writes at or before `start` set the
     /// value in effect at `start` (the last wins).
-    fn push(&mut self, tick: u64, value: &str) {
+    fn push(&mut self, tick: u64, value: RawFstValue<'_>) {
         if tick <= self.start {
-            self.initial = value.to_string();
+            self.initial.assign(value);
+            self.changes.push(tick, value);
+            return;
         }
         if !self.changes.push(tick, value) {
             return;
@@ -232,18 +324,67 @@ impl Thinner {
             Some(last) if last.0 == column => {
                 last.1 = tick;
                 last.2 += 1;
-                last.3 = value.to_string();
+                last.3.assign(value);
             }
-            _ => self.thinned.push((column, tick, 1, value.to_string())),
+            _ => self
+                .thinned
+                .push((column, tick, 1, RawBuf::from_raw(value))),
         }
     }
 
     fn finish(self) -> (String, Vec<(u64, u64, String)>) {
+        let initial = self.initial.to_canonical();
         let changes = self
             .thinned
             .into_iter()
-            .map(|(_, tick, count, value)| (tick, count, value))
+            .map(|(_, tick, count, raw)| (tick, count, raw.to_canonical()))
             .collect();
-        (self.initial, changes)
+        (initial, changes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cache::minimal_xz;
+    use crate::format::format_value;
+
+    #[test]
+    fn canonical_raw_bits_matches_format_and_minimal_xz() {
+        let samples: &[&[u8]] = &[
+            b"0",
+            b"1",
+            b"x",
+            b"X",
+            b"z",
+            b"Z",
+            b"0000",
+            b"0001",
+            b"1010",
+            b"xxxx",
+            b"zzzz",
+            b"00xx",
+            b"01xz",
+            b"0000000000000000000000000000000000000000000000000000000000000000",
+            b"1111111111111111111111111111111111111111111111111111111111111111",
+            b"0000111100001111000011110000111100001111000011110000111100001111",
+            b"000000000000000000000000000000000000000000000000000000000000xxxx",
+            b"1010101010101010101010101010101010101010101010101010101010101010101010",
+            b"u01-",
+            b"h0l1",
+        ];
+        for &a in samples {
+            let ca = minimal_xz(format_value(std::str::from_utf8(a).unwrap()));
+            for &b in samples {
+                let cb = minimal_xz(format_value(std::str::from_utf8(b).unwrap()));
+                assert_eq!(
+                    canonical_raw_bits(a) == canonical_raw_bits(b),
+                    ca == cb,
+                    "mismatch for {:?} vs {:?} ({ca} vs {cb})",
+                    std::str::from_utf8(a),
+                    std::str::from_utf8(b)
+                );
+            }
+        }
     }
 }
