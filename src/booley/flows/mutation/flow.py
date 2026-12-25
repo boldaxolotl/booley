@@ -74,6 +74,7 @@ from booley.flows.mutation.generator import (
 from booley.flows.mutation.memory_claims import CampaignClaims, MutationInvocation
 from booley.flows.mutation.metrics import mutation_metrics_detail
 from booley.flows.mutation.operators import MutantGeneratorError, SourceParseError
+from booley.flows.mutation.report_blocks import mutation_report_blocks
 from booley.flows.mutation.request import MutationRequest
 from booley.flows.mutation.score import default_min_detected
 from booley.flows.mutation.snippet import detection_snippet, tail, tail_snippet
@@ -1063,6 +1064,11 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
     uses_resource_history: ClassVar[bool] = False
     default_timeout: ClassVar[int] = 1800
     timeout_covers_whole_run: ClassVar[bool] = True
+
+    def refresh_report_detail(self, result: EndpointOutcome) -> None:
+        """Build the blocks of the finished campaign's report."""
+        if blocks := mutation_report_blocks(result.detail):
+            result.report_blocks = blocks.as_json()
 
     def own_build_trees(self) -> frozenset[Path] | None:
         """Every build slot the selected Target can lease; the Flow-start cleanup keeps them."""

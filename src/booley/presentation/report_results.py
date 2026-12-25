@@ -94,14 +94,6 @@ def _row(label: str, value: object, semantic: str = "") -> ResultLine:
     return ResultLine(label, _value(value), semantic)
 
 
-def _fields(data: Mapping[str, object], labels: Mapping[str, str]) -> list[ResultLine]:
-    return [
-        _row(label, data[key])
-        for key, label in labels.items()
-        if key in data and literal(data.get(key))
-    ]
-
-
 def _non_negative_int(value: object) -> int | None:
     if isinstance(value, str) and not literal(value):
         return None
@@ -110,7 +102,11 @@ def _non_negative_int(value: object) -> int | None:
 
 
 def _preparation_failures(detail: Mapping[str, object]) -> list[ResultLine]:
-    """Each Target whose preparation failed (``plan`` and ``metrics``), with its reason."""
+    """Each Target whose preparation failed, with its reason.
+
+    It reads the shape every Flow shares for a Target that could not be prepared: a ``plan``
+    and a ``metrics`` entry of ``{"unavailable": reason}``; any other detail gives no rows.
+    """
     if "plan" not in detail:
         return []
     metrics = _mapping(detail.get("metrics"))
@@ -126,29 +122,6 @@ def _preparation_failures(detail: Mapping[str, object]) -> list[ResultLine]:
         for name, reason in failed
     )
     return rows
-
-
-def _mutation(detail: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
-    rows = _fields(detail, {"not_detected": "Not detected", "min_detected": "Minimum detected"})
-    classified_survivors = [
-        f"{_value(row.get('category'))} · {_value(row.get('file'))}:{_value(row.get('line'))}"
-        for item in _sequence(detail.get("classified"))
-        if (row := _mapping(item)).get("status") == "not_detected"
-    ]
-    plain_survivors = [
-        text for item in _sequence(detail.get("survivors")) if (text := literal(item).strip())
-    ]
-    all_survivors = [*classified_survivors, *plain_survivors]
-    rows.extend(_row("Survivor", entry) for entry in all_survivors[:_ITEM_LIMIT])
-    if len(all_survivors) > _ITEM_LIMIT:
-        rows.append(_row("Survivors", f"{len(all_survivors) - _ITEM_LIMIT} more in report"))
-    if not rows and all(as_int(detail.get(key)) is None for key in ("detected", "total_valid")):
-        return "", []
-    headline = (
-        f"Mutation: {_value(detail.get('detected'))}/{_value(detail.get('total_valid'))} detected"
-    )
-    minimum = literal(detail.get("min_detected"))
-    return headline + (f" (min {minimum})" if minimum else ""), rows
 
 
 def configuration(argv: object) -> tuple[ResultLine, ...]:
@@ -479,10 +452,7 @@ def _report_rows(report: Mapping[str, object]) -> tuple[str, list[ResultLine]]:
     detail = _mapping(report.get("detail"))
     if not detail:
         return "", []
-    renderer = {"lint": lambda d: ("", _preparation_failures(d)), "mutation": _mutation}.get(
-        endpoint
-    )
-    return renderer(detail) if renderer is not None else ("", [])
+    return "", _preparation_failures(detail)
 
 
 def _warning(report: Mapping[str, object]) -> bool:
@@ -534,10 +504,6 @@ def _leaf(label: str) -> str:
     return label.strip().rpartition(" · ")[2]
 
 
-def _pass_fail(ok: bool, bad: bool) -> str:
-    return "pass" if ok else "fail" if bad else ""
-
-
 def _failure_priority(row: ResultLine) -> int | None:
     if row.semantic != "fail":
         return None
@@ -571,42 +537,11 @@ def _primary_failures(rows: Sequence[ResultLine]) -> list[ResultLine]:
     return []
 
 
-def _mutation_highlights(detail: Mapping[str, object], flow_word: ResultLine) -> list[ResultLine]:
-    detected, total = as_int(detail.get("detected")), as_int(detail.get("total_valid"))
-    out: list[ResultLine] = []
-    if detected is not None or total is not None:
-        minimum = literal(detail.get("min_detected"))
-        val = f"{_value(detected)}/{_value(total)}" + (f" (min {minimum})" if minimum else "")
-        sem = _pass_fail(flow_word.semantic == "pass", flow_word.semantic in {"fail", "attention"})
-        out.append(ResultLine("Detected", val, sem))
-    if (not_det := as_int(detail.get("not_detected"))) is not None and not_det > 0:
-        out.append(
-            ResultLine(
-                "Not detected", str(not_det), "warn" if flow_word.semantic == "pass" else ""
-            )
-        )
-    return out
-
-
-def _other_highlights(
-    endpoint: str, report: Mapping[str, object], flow_word: ResultLine
-) -> list[ResultLine]:
-    detail = _mapping(report.get("detail"))
-    if not detail:
-        return []
-    if endpoint == "mutation":
-        return _mutation_highlights(detail, flow_word)
-    return []
-
-
 def _highlights(
-    report: Mapping[str, object], rows: Sequence[ResultLine], flow_word: ResultLine
+    report: Mapping[str, object], rows: Sequence[ResultLine]
 ) -> tuple[ResultLine, ...]:
-    endpoint = _endpoint(report)
-    if endpoint == "measure":
-        candidates = [row for row in rows if row.label in {"Verdict", "State"}]
-    else:
-        candidates = _other_highlights(endpoint, report, flow_word)
+    measure = _endpoint(report) == "measure"
+    candidates = [row for row in rows if row.label in {"Verdict", "State"}] if measure else []
     failures = _primary_failures(rows)
     seen = {(row.label, row.value) for row in failures}
     room = max(_METRIC_LIMIT - len(failures), 0)
@@ -654,6 +589,6 @@ def present_report(report: Mapping[str, object]) -> ReportPresentation:
         tuple(rows),
         _block_highlights(blocks.highlights, passed=code == EXIT_SUCCESS)
         if blocks
-        else _highlights(report, rows, flow_word),
+        else _highlights(report, rows),
         blocks.sections if blocks else (),
     )

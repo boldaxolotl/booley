@@ -27,7 +27,6 @@ from booley.flows.sim.coverage_reference import decode_coverage_record_reference
 # Private seam: the failure detail is only built when projection publication fails mid-run,
 # which a completed public run never does.
 from booley.flows.sim.record_presentation import _coverage_reference_artifact
-from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.mcp.catalog import Exposure
 from booley.mcp.flow_adapter import flow_schema
 from booley.presentation.report_results import present_job_report, present_report
@@ -213,7 +212,7 @@ def test_older_simulation_reports_open_with_the_generic_fallback() -> None:
             report, endpoint="sim", exit_code=report["exit_code"], argv=["sim"]
         )
         assert job.flow_result.value == word, name
-        assert render_flow_sections("sim", report["detail"]) is None, name
+        assert job.sections == (), name
 
 
 @requires_procfs
