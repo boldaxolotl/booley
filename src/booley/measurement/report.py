@@ -10,11 +10,11 @@ Decisions: the Target column and the rerun command use the Target key as written
 ``metrics.toml`` (``vlnv#name`` only for Targets with no metrics); a ``tests_total``
 drop that is also a worse metric is shown once, under "``tests_total`` dropped" (matched
 on the rules entry's metric); the 20-line cap counts file and submodule lines together,
-while protected and constraint edits get their own uncapped lines; red and amber are
-words in Markdown, never colour (the report opens with the state in words: Red, Amber
-with the header's reasons, Green; a rules change names its class, "loosened" and so on,
-in its text); a number is rounded to suit its unit (a custom metric: to 6
-significant digits), with more digits where rounding would
+while protected and constraint edits get their own uncapped lines; the Markdown report
+opens with the state in words ("Failed metrics: not accepted", "No failed metrics, needs
+review" with the header's reasons, "Accepted"), since it has no colour; a rules change
+names its class, "loosened" and so on, in its text; a number is rounded to suit its unit
+(a custom metric: to 6 significant digits), with more digits where rounding would
 hide an unmet or met bound, a Δ or a worse value (the JSON keeps full precision); in
 Markdown, specials in user text are backslash-escaped. An unmet
 lint or mutation bound lists the first findings or survived Mutants behind it after the failing tests.
@@ -48,6 +48,7 @@ from booley.presentation.report_blocks import (
 _LIST_CAP = 20
 _MISSING = "—"
 _Address = tuple[str, str]  # (identity, flow)
+_SHORT = 7  # characters of a commit id the report shows
 
 
 # Decimals shown for each unit the built-in Flows declare.
@@ -167,14 +168,14 @@ def _tone(document: Mapping[str, Any]) -> Tone:
 
 
 _STATE_WORDS: dict[Tone, str] = {
-    "fail": "Red: not accepted",
-    "warn": "Amber: needs review",
-    "met": "Green: accepted",
+    "fail": "Failed metrics: not accepted",
+    "warn": "No failed metrics, needs review",
+    "met": "Accepted",
 }
 
 
 def _state_line(document: Mapping[str, Any]) -> str:
-    """The state the terminal shows as colour, in words; amber adds the header's reasons."""
+    """The state the terminal shows as colour, in words; a review state adds its reasons."""
     tone = _tone(document)
     reasons = f" ({', '.join(_states(document))})" if tone == "warn" else ""
     return _STATE_WORDS[tone] + reasons
@@ -205,6 +206,26 @@ def _verdict_line(document: Mapping[str, Any]) -> Text:
     return Text(text, _tone(document))
 
 
+def _relation(head: Mapping[str, int] | None) -> str | None:
+    """How a commit relates to ``HEAD``; None when the view does not say."""
+    if head is None:
+        return None
+    parts = [
+        f"{_count(head[key], 'commit')} {words} HEAD"
+        for key, words in (("ahead", "ahead of"), ("behind", "behind"))
+        if head[key]
+    ]
+    return ", ".join(parts) or "HEAD"
+
+
+def _commit_text(label: str, sha: str, block: Mapping[str, Any], *notes: str) -> str:
+    """The short id and subject of a commit, then *notes* and its ``HEAD`` relation."""
+    said = [note for note in (*notes, _relation(block.get("head"))) if note]
+    words = [label, f"`{sha[:_SHORT]}`", block.get("subject")]
+    text = " ".join(word for word in words if word)
+    return f"{text} ({'; '.join(said)})" if said else text
+
+
 def _base_lines(view: Mapping[str, Any]) -> list[Block]:
     base, rules_base, base_run = view["base"], view["rules_base"], view["base_run"]
     lines: list[Block]
@@ -212,29 +233,30 @@ def _base_lines(view: Mapping[str, Any]) -> list[Block]:
         lines = [Text(f"no base: {base['no_base']}")]
     else:
         asked = base["requested"]
-        extra = f", requested `{asked}`" if asked not in (None, base["commit"]) else ""
-        lines = [Text(f"Base `{base['commit']}` ({base['choice']}){extra}")]
+        extra = f", requested `{asked[:_SHORT]}`" if asked not in (None, base["commit"]) else ""
+        lines = [Text(_commit_text("Base", base["commit"], base, base["choice"]) + extra)]
     if rules_base is not None and rules_base["commit"] is None:
         lines.append(Text(f"rules: no base: {rules_base['no_base']}"))
     elif rules_base is not None:
-        lines.append(Text(f"rules Base `{rules_base['commit']}` ({rules_base['choice']})"))
+        short = rules_base["commit"][:_SHORT]
+        lines.append(Text(f"rules Base `{short}` ({rules_base['choice']})"))
     if base_run["problem"] is not None:
         lines.append(Text(f"base run unreadable: {base_run['problem']}", "warn"))
     elif base_run["base_run_id"] is not None:
         differs = " (its rules differ)" if base_run["rules_differ"] else ""
         lines.append(Text(f"base run `{base_run['base_run_id']}`{differs}"))
     elif base_run["command"] is not None:
-        lines.append(Text(f"no base run; create it with `{base_run['command']}`"))
+        # Longer than the shown id: the user runs it, so it must name one commit.
+        command = base_run["command"].replace(base["commit"], base["commit"][:12])
+        lines.append(Text(f"no base run; create it with `{command}`"))
     return lines
 
 
 def _run_lines(document: Mapping[str, Any]) -> list[Block]:
     """Toolchain, history and what a stopped or cancelled run left undone."""
     toolchain, history = document["toolchain"], document["view"]["history"]
-    parts = [] if toolchain["image"] is None else [f"image {toolchain['image']}"]
-    parts.append(f"Booley {toolchain['booley']} ({toolchain['booley_kind']})")
+    parts = [f"Booley {toolchain['booley']} ({toolchain['booley_kind']})"]
     parts.extend([toolchain["booley_note"]] if toolchain["booley_note"] else [])
-    parts.extend(f"{tool} {version}" for tool, version in toolchain["tools"].items())
     lines: list[Block] = [Text(f"Toolchain: {'; '.join(parts)}")]
     if history is None:
         target = document["view"]["target"]
@@ -275,16 +297,14 @@ def _header(document: Mapping[str, Any]) -> Section:
     commit, tone = view["commit"], _tone(document)
     blocks: list[Block] = [
         Text(f"Run {document['run_id']}: {', '.join(_states(document))}", tone),
-        Text(f"Commit `{commit['sha']}`, tree `{commit['tree']}`"),
+        Text(_commit_text("Commit", commit["sha"], commit)),
     ]
     if commit["measured_as"] is not None:
-        blocks.append(Text(f"measured as `{commit['measured_as']}`, identical tree"))
-    if commit["booley_tree"] is not None:
-        suffix = f" (commit `{commit['booley_commit']}`)" if commit["booley_commit"] else ""
-        blocks.append(Text(f"Booley Directory tree `{commit['booley_tree']}`{suffix}"))
+        blocks.append(Text(f"measured as `{commit['measured_as'][:_SHORT]}`, identical tree"))
+    if commit["booley_commit"]:  # only a view stored by 0.5.x
+        blocks.append(Text(f"Booley Directory commit `{commit['booley_commit'][:_SHORT]}`"))
     blocks.extend(_base_lines(view))
     blocks.extend(_run_lines(document))
-    blocks.append(Text(f"Commit message: {commit['subject']}"))
     return ("Run", [*blocks, *([Code(commit["body"])] if commit["body"] else [])])
 
 
@@ -521,12 +541,12 @@ def _sections(document: Mapping[str, Any]) -> list[Section]:
     targets = [Text(f"Targets with no metrics: {', '.join(untabled)}")] if untabled else []
     sections = [
         _header(document),
+        _changed(view),
         _failing(document, names),
         _metrics(document, names),
         _times(document, names),
         _warnings(document, names),
         ("Targets", targets),
-        _changed(view),
         _failing_tests(document, names),
         _unmet_items(document, names, "lint", "Lint findings"),
         _unmet_items(document, names, "mutation", "Survived Mutants"),

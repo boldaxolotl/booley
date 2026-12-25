@@ -3,7 +3,8 @@
 Contract for the caller (``booley measure``, #3507; rendering and ``--json`` are #3505):
 call :func:`run_view` with a stored run and the full sha of the commit the user asked
 about. The result is the stored document, unchanged, plus a ``view`` block that holds
-everything derived at read time: the commit, its Base and changed files, the rules diff
+everything derived at read time: the commit and its Base (each with its subject and how
+it relates to the repository's ``HEAD``), the changed files, the rules diff
 and what turns the header amber (including the coverage waiver diff), Δ and base-run
 warnings, the run's place among the runs
 of its key, verdict counts and excerpts, the Targets that no rules table names (from the run's stored Target list), and where
@@ -42,7 +43,7 @@ from booley.measurement.base import (
 from booley.measurement.base_run import base_run_view
 from booley.measurement.run_document import RunStatus, Verdict
 from booley.measurement.run_store import MeasurementStore, StoredRun
-from booley.runtime.pinned_history import raw_git, validate_pin
+from booley.runtime.pinned_history import FileCommitError, raw_git, validate_pin
 
 _REPORTED_VERDICTS = (Verdict.ERROR, Verdict.UNMET)
 
@@ -61,6 +62,32 @@ def _commit_message(repository: Path, commit: str) -> str:
     return raw.partition("\n\n")[2]
 
 
+def _subject_and_body(message: str) -> tuple[str, str]:
+    """Git's subject is the whole first paragraph, its lines joined by a space."""
+    paragraph, _, body = message.partition("\n\n")
+    return " ".join(line.strip() for line in paragraph.splitlines()), body.strip()
+
+
+def _head_relation(repository: Path, commit: str) -> dict[str, int] | None:
+    """The commits only *commit* has and only ``HEAD`` has; None when ``HEAD`` is unreadable."""
+    try:
+        counts = _git_text(
+            repository, "rev-list", "--left-right", "--count", f"{commit}...HEAD", "--"
+        )
+    except FileCommitError:
+        return None
+    ahead, behind = counts.split()
+    return {"ahead": int(ahead), "behind": int(behind)}
+
+
+def _base_block(repository: Path, base: Base) -> dict[str, Any]:
+    block: dict[str, Any] = {**asdict(base), "subject": None, "head": None}
+    if base.commit is not None:
+        block["subject"] = _subject_and_body(_commit_message(repository, base.commit))[0]
+        block["head"] = _head_relation(repository, base.commit)
+    return block
+
+
 def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
     """The tree of *commit*; it must be the run's measured tree."""
     validate_pin(repository, commit)
@@ -74,17 +101,16 @@ def _check_tree(repository: Path, commit: str, run: StoredRun) -> str:
 
 
 def _commit_block(
-    commit: str, tree: str, message: str, document: Mapping[str, Any]
+    repository: Path, commit: str, tree: str, document: Mapping[str, Any]
 ) -> dict[str, Any]:
     stored_sha = document["commit"]["sha"]
-    # Git's subject is the whole first paragraph, its lines joined by a space.
-    paragraph, _, body = message.partition("\n\n")
-    subject = " ".join(line.strip() for line in paragraph.splitlines())
+    subject, body = _subject_and_body(_commit_message(repository, commit))
     return {
         "sha": commit,
         "tree": tree,
         "subject": subject,
-        "body": body.strip(),
+        "body": body,
+        "head": _head_relation(repository, commit),
         "measured_as": stored_sha if stored_sha != commit else None,
         "booley_commit": document["booley_commit"],
         "booley_tree": document["key"]["booley_tree"],
@@ -230,13 +256,12 @@ def _view(
 ) -> dict[str, Any]:
     document = run.document
     tree = _check_tree(repository, commit, run)
-    message = _commit_message(repository, commit)
     resolved = resolve_base(repository, commit, base)
     changed, repo_edits, protected = _repo_edits(repository, commit, resolved)
     tabled = {rules["identity"] for rules in document["rules"]}
     return {
-        "commit": _commit_block(commit, tree, message, document),
-        "base": asdict(resolved),
+        "commit": _commit_block(repository, commit, tree, document),
+        "base": _base_block(repository, resolved),
         # ``rules_base`` and ``booley_directory`` stay empty: stored 0.5.x views fill them.
         "rules_base": None,
         "changed": _changed_block(changed, protected),

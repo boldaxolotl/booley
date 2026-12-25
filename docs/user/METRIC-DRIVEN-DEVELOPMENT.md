@@ -244,18 +244,22 @@ the base first, then give me a Measured Commit.*
 The terminal report starts with a verdict line and a header whose color says
 whether the work is accepted. The Markdown report names the state in words
 above its verdict line, for example
-"Amber: needs review (tests.toml changed)". The states are:
+"No failed metrics, needs review (tests.toml changed)". The states are:
 
-- **Red:** a bound is unmet or a Flow errored.
-- **Green:** the commit is Measured, and nothing is amber.
-- **Amber:** everything else. The header names the reason. An edit to
+- **Failed metrics: not accepted** (red): a bound is unmet or a Flow errored.
+- **Accepted** (green): the commit is Measured, and nothing needs review.
+- **No failed metrics, needs review** (amber): everything else. The header names
+    the reason. An edit to
     `metrics.toml`, `tests.toml`, or
     [coverage waivers](COVERAGE.md#coverage-waivers) shows as
     "metrics.toml changed", "tests.toml changed", or
     "coverage waivers changed"; a `--target` run shows "not stored"; and a
     cancelled run shows its status.
 
-Failing rows come first, and the metric table follows. A simulation or
+The report shows the measured commit and the Base as a short hash and subject,
+and says how each relates to `HEAD`, for example "2 commits behind HEAD". The
+changed files come first, then the failing rows and the metric
+table. A simulation or
 coverage table with failing tests lists them, and an unmet lint or mutation
 bound lists the lint findings or survived Mutants behind it, each with the path
 of the Flow's report holding the full results.
