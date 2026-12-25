@@ -32,6 +32,7 @@ from booley.flows.run_log import RUN_LOG_NAME, write_run_log
 from booley.flows.sim.live_progress import attempt_scope, observe_stage
 from booley.flows.sim.record_reports import target_report_directory
 from booley.flows.source_paths import ProjectSourcePaths
+from booley.presentation import colors
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -391,7 +392,8 @@ class ElabOnlyMixin:
         lines = [self._elab_only_result_line(result) for result in results]
         if standalone is not None:
             lines.extend(standalone.lines)
-        lines += ["", f"RESULT: {verdict} ({passed}/{len(results)})"]
+        verdict_line = f"RESULT: {verdict} ({passed}/{len(results)})"
+        lines += ["", verdict_line]
         report_text = self._with_simulation_record_paths(
             EndpointOutcome(report_text="\n".join(lines))
         ).report_text
@@ -409,6 +411,7 @@ class ElabOnlyMixin:
             display_lines=display_lines,
             detail=detail,
             report_text=report_text,
+            console_report_text=colors.result_line(verdict_line),
         )
 
     def _run_one_elab_only(self, target: str) -> ElabOnlyTargetResult:

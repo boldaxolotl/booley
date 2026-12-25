@@ -222,7 +222,7 @@ not pass names its log.
 Example (Verilator, a `--trace` run):
 
 ```text
-sim_soc: FAIL (Simulation Record 3f2a9c1e-…)
+sim_soc: FAIL
   manifest: /work/.booley/build/flow-reports/sim/12/targets/sim_soc/simulation.json
   report: /work/.booley/build/flow-reports/sim/12/report.json
   <end of the failed test's simulator output>

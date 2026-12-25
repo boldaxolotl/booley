@@ -63,6 +63,7 @@ from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.terminal_progress import ProgressText
 from booley.flows.tool_runs import setup_runner
 from booley.fusesoc import target_setup
+from booley.presentation import colors
 from booley.runtime.endpoint_execution import (
     EXIT_ERROR,
     EXIT_FAILURE,
@@ -1241,6 +1242,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         return EndpointOutcome(
             exit_code=EXIT_ERROR,
             report_text=summary,
+            console_report_text=colors.result_line(summary),
             detail=detail,
             report_blocks=lint_report_blocks(detail).as_json(),
         )
@@ -1355,6 +1357,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         return EndpointOutcome(
             exit_code=exit_code,
             report_text=summary,
+            console_report_text=colors.result_line(summary),
             detail=detail,
             display_lines=display,
             report_blocks=lint_report_blocks(detail).as_json(),

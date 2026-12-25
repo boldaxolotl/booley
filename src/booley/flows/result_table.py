@@ -55,7 +55,7 @@ def compose_result(
         *([""] if notes else []),
         *notes,
         "",
-        result_line,
+        colors.result_line(result_line),
     ]
     console = "\n".join(lines)
     return ResultText(console=console, record=colors.strip_ansi(console))

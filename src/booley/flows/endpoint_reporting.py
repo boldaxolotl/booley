@@ -357,12 +357,11 @@ def publish_console_report(endpoint: ReportingEndpoint, result: EndpointOutcome)
 
 
 def _console_verdict_text(result: EndpointOutcome, *, stream: Any) -> str:
-    """Use ANSI-styled console text on a TTY when it still matches the verdict body."""
-    if result.console_report_text and getattr(stream, "isatty", lambda: False)():
-        plain = strip_ansi(result.console_report_text)
-        if plain and plain in result.report_text:
-            return result.report_text.replace(plain, result.console_report_text, 1)
-    return result.report_text
+    """The report text; on a TTY, each line that has a styled console form uses it."""
+    if not getattr(stream, "isatty", lambda: False)():
+        return result.report_text
+    styled = {strip_ansi(line): line for line in result.console_report_text.split("\n")}
+    return "\n".join(styled.get(line, line) for line in result.report_text.split("\n"))
 
 
 def _publish_console_verdict(endpoint: ReportingEndpoint, result: EndpointOutcome) -> None:

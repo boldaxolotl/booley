@@ -10,14 +10,19 @@ from typing import Any
 import pytest
 
 from booley.core.file_lock import LockContentionError
-from booley.flows.sim import record_reports
-from booley.flows.sim.coverage_record import CoverageRollup
-from booley.flows.sim.flow import SimulateFlow
-from booley.flows.sim.record import collect_pre_sim_firings
 
 # Private seam: the card text and the MCP detail are built only by these functions, and the
 # public path (a full run) would need one run per hand-built observation set.
-from booley.flows.sim.record_presentation import _simulation_record_report_lines
+from booley.flows.endpoint_reporting import publish_console_report
+from booley.flows.sim import record_reports
+from booley.flows.sim.coverage_record import CoverageRollup
+from booley.flows.sim.coverage_reference import CoverageRecordReference
+from booley.flows.sim.flow import SimulateFlow
+from booley.flows.sim.record import collect_pre_sim_firings
+from booley.flows.sim.record_presentation import (
+    _simulation_record_report_lines,
+    simulation_record_report,
+)
 from booley.flows.sim.record_reports import simulation_record_invocation_lock
 from booley.flows.sim.request import SimRequest
 from booley.flows.test_runs import build_test_run
@@ -25,6 +30,7 @@ from booley.flows.test_runs import build_test_run
 # Private seam: the MCP reader of report.json is the consumer these regressions pin; it has no
 # public alias.
 from booley.mcp.job_results import _read_report_json
+from tests.color_terminal import VERDICTS, attach_color_terminal
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
@@ -1065,6 +1071,7 @@ def test_mcp_simulation_record_details_bound_observations_without_collapsing_axe
         coverage_reference=None,
         aggregate_grade="fail",
         complete=True,
+        pre_sim_firings=(),
         observations=observations,
     )
 
@@ -1092,7 +1099,7 @@ def test_simulation_record_report_preserves_the_failed_simulator_reason(tmp_path
     )
 
     assert _simulation_record_report_lines((outcome,), report_path=tmp_path / "sim.json")[0] == (
-        "sim_fail: FAIL (Simulation Record f47ac10b-58cc-4372-a567-0e02b2c3d479)\n"
+        "sim_fail: FAIL\n"
         f"  manifest: {(tmp_path / 'simulation.json').resolve()}\n"
         f"  report: {(tmp_path / 'sim.json').resolve()}\n"
         "  intentional simulator failure"
@@ -1334,24 +1341,68 @@ def test_coverage_card_omits_metrics_unless_collection_complete(tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
-    ("collection", "evaluation", "expected"),
+    ("grade", "collection", "evaluation", "expected"),
     [
-        (
+        pytest.param("pass", None, None, "{PASS}", id="pass"),
+        pytest.param("fail", None, None, "{FAIL}", id="fail"),
+        pytest.param("error", None, None, "{ERROR}", id="error"),
+        pytest.param("inconclusive", None, None, "{INCONCLUSIVE}", id="inconclusive"),
+        pytest.param(
+            "pass",
             "collector_error",
             "not_requested",
-            "coverage collection COLLECTOR_ERROR · evaluation NOT_REQUESTED",
+            "simulation {PASS} · coverage collection COLLECTOR_ERROR · evaluation NOT_REQUESTED",
+            id="coverage-not-requested",
         ),
-        ("complete", "fail", "coverage collection COMPLETE · evaluation FAIL"),
+        pytest.param(
+            "pass",
+            "complete",
+            "fail",
+            "simulation {PASS} · coverage collection COMPLETE · evaluation {FAIL}",
+            id="coverage-fail",
+        ),
+        pytest.param(
+            "fail",
+            "complete",
+            "pass",
+            "simulation {FAIL} · coverage collection COMPLETE · evaluation {PASS}",
+            id="coverage-pass",
+        ),
     ],
 )
-def test_coverage_report_keeps_nonpassing_status_without_optional_detail(
-    tmp_path: Path, collection: str, evaluation: str, expected: str
+def test_result_line_colors_only_the_verdicts_on_a_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    grade: str,
+    collection: str | None,
+    evaluation: str | None,
+    expected: str,
 ) -> None:
-    lines = _coverage_card(
-        tmp_path, _coverage_record([], status=collection, evaluation=evaluation)
+    coverage = {}
+    if collection is not None and evaluation is not None:
+        record = _coverage_record([], status=collection, evaluation=evaluation)
+        coverage = {"coverage_reference": CoverageRecordReference({}), "coverage_metadata": record}
+    outcome = outcome_stub(
+        "sim_soc",
+        target_root=tmp_path,
+        aggregate_grade=grade,
+        observations=(),
+        complete=True,
+        pre_sim_firings=(),
+        **coverage,
     )
 
-    assert lines[0].startswith(f"sim_soc: simulation PASS · {expected} (Simulation Record ")
+    terminal = attach_color_terminal(monkeypatch)
+
+    result = simulation_record_report((outcome,))
+    flow = SimulateFlow()
+    flow._console_publication_requested = True
+    publish_console_report(flow, result)
+
+    plain = expected.format(**{word: word for word in VERDICTS})
+    assert result.report_text.splitlines()[0] == f"sim_soc: {plain}"
+    styled = expected.format(**VERDICTS)
+    assert terminal.getvalue().splitlines()[0] == f"sim_soc: {styled}"
 
 
 def test_new_invocation_number_is_above_every_pruned_marker(
@@ -1379,6 +1430,7 @@ def test_record_detail_references_a_simulation_json_above_sixteen_mib(tmp_path):
         target_root=target_root,
         aggregate_grade="pass",
         complete=True,
+        pre_sim_firings=(),
         observations=[],
     )
 
