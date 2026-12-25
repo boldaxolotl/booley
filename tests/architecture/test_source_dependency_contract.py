@@ -25,6 +25,8 @@ from tests.architecture.import_graph import (
     SourceTreeAnalysis,
     analyze_imports,
     analyze_source_tree,
+    iter_import_nodes,
+    iter_statement_nodes,
     mutual_package_pairs,
 )
 
@@ -267,7 +269,16 @@ def test_simulation_record_storage_types_do_not_escape_their_exact_owners(
 
 
 def _simulation_record_storage_scan(module: SourceModule, tree: ast.Module) -> list[str]:
-    return _simulation_record_storage_violations_for_source(tree, module.name, module.is_package)
+    if module.name in _SIMULATION_RECORD_STORAGE_OWNERS:
+        return []
+    text = module.path.read_text(encoding="utf-8")
+    if (
+        "SimulatorBundleStore" not in text
+        and "SharedBuildRecovery" not in text
+        and "record" not in text
+    ):
+        return []
+    return _simulation_record_storage_type_violations(tree, module.name, module.is_package)
 
 
 def _simulation_record_storage_violations_for_source(
@@ -283,13 +294,13 @@ def _simulation_record_storage_type_violations(
 ) -> list[str]:
     aliases: dict[str, str] = {"booley": "booley"}
     violations: list[str] = []
-    for node in ast.walk(tree):
+    for node in iter_import_nodes(tree):
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if alias.name.startswith(_SIMULATION_RECORD_PREFIX):
                     bound = alias.asname or alias.name.split(".", maxsplit=1)[0]
                     aliases[bound] = alias.name if alias.asname else bound
-        elif isinstance(node, ast.ImportFrom):
+        else:
             imported_from = _resolved_import_from(module, is_package, node)
             if imported_from is None or not imported_from.startswith(_SIMULATION_RECORD_PREFIX):
                 continue
@@ -435,26 +446,28 @@ def _target_mechanics_scan(module: SourceModule, tree: ast.Module) -> list[str]:
 def _target_mechanics_violations(tree: ast.Module, relative: str) -> list[str]:
     module_aliases: set[str] = set()
     violations: list[str] = []
-    for node in ast.walk(tree):
+    for node in iter_import_nodes(tree):
         if isinstance(node, ast.Import):
             module_aliases.update(
                 alias.asname or alias.name
                 for alias in node.names
                 if alias.name in _LOW_LEVEL_MODULES
             )
-        elif isinstance(node, ast.ImportFrom) and node.module in _LOW_LEVEL_MODULES:
+        elif node.module in _LOW_LEVEL_MODULES:
             violations.extend(
                 f"{relative}:{node.lineno}: {alias.name}"
                 for alias in node.names
                 # Strip the underscore so a private alias of a public mechanism is still flagged.
                 if alias.name.lstrip("_") in _LOW_LEVEL_TARGET_MECHANICS
             )
-        elif isinstance(node, ast.ImportFrom) and node.module == "booley.fusesoc":
+        elif node.module == "booley.fusesoc":
             module_aliases.update(
                 alias.asname or alias.name
                 for alias in node.names
                 if f"booley.fusesoc.{alias.name}" in _LOW_LEVEL_MODULES
             )
+    if not module_aliases:
+        return violations
     for node in ast.walk(tree):
         dotted = _dotted_name(node)
         if (
@@ -685,7 +698,7 @@ def test_every_d26_diagnostic_owner_names_an_importable_module() -> None:
 def _simulation_record_package_imports(module: SourceModule, tree: ast.Module) -> list[str]:
     return [
         alias.name
-        for node in ast.walk(tree)
+        for node in iter_import_nodes(tree)
         if isinstance(node, ast.ImportFrom)
         and _resolved_import_from(module.name, module.is_package, node)
         == _SIMULATION_RECORD_PREFIX
@@ -699,7 +712,7 @@ def _simulation_execution_package_imports(module: SourceModule, tree: ast.Module
         return []
     return [
         alias.name
-        for node in ast.walk(tree)
+        for node in iter_import_nodes(tree)
         if isinstance(node, ast.ImportFrom)
         and _resolved_import_from(module.name, module.is_package, node) == _EXECUTION_PACKAGE
         for alias in node.names
@@ -709,7 +722,7 @@ def _simulation_execution_package_imports(module: SourceModule, tree: ast.Module
 def _defined_functions(_module: SourceModule, tree: ast.Module) -> list[str]:
     return [
         node.name
-        for node in ast.walk(tree)
+        for node in iter_statement_nodes(tree)
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
     ]
 
@@ -762,14 +775,14 @@ def _retired_shim_import_scan(module: SourceModule, tree: ast.Module) -> list[st
 def _retired_shim_import_violations(tree: ast.Module, module: str, is_package: bool) -> list[str]:
     """Flag imports targeting a retired shim without requiring the shim file to exist."""
     violations: list[str] = []
-    for node in ast.walk(tree):
+    for node in iter_import_nodes(tree):
         if isinstance(node, ast.Import):
             violations.extend(
                 f"{module}:{node.lineno}: import {alias.name}"
                 for alias in node.names
                 if _is_retired_shim(alias.name)
             )
-        elif isinstance(node, ast.ImportFrom):
+        else:
             imported_from = _resolved_import_from(module, is_package, node)
             if imported_from is None:
                 continue
