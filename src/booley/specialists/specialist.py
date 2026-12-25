@@ -24,7 +24,7 @@ from booley.config.agent import AgentSettings, BackendConfigError
 from booley.core.booley_dir import BooleyPaths
 from booley.core.booley_dir_parts import SPECIALIST_SESSIONS
 from booley.core.directories import make_directories
-from booley.core.models import AgentCallParams
+from booley.core.models import AgentArtifactPaths, AgentCallParams
 from booley.flows import endpoint_cli
 from booley.flows.cli_arguments import HumanParser, add_timeout_args
 from booley.flows.cli_help import SurfaceHelp
@@ -159,6 +159,8 @@ class Specialist(McpTool):
         self._last_session_id: str | None = None
         # The model the latest agent call ran on (and any [models] list fallback).
         self._model_run: ModelRun | None = None
+        # Markdown transcript paths the agent calls resolved, latest attempt last.
+        self._transcripts: list[Path] = []
 
     def _timeout_help_text(self) -> str:
         base = "Specialist model-call timeout in positive milliseconds"
@@ -437,7 +439,9 @@ class Specialist(McpTool):
             if snapshot is not None:
                 self._on_agent_workspace(Path(call_params.cwd))
             with parent_death_watchdog(self.name):
-                result = _call_agent_sync(call_params, on_event=on_event)
+                result = _call_agent_sync(
+                    self._recording_transcript(call_params), on_event=on_event
+                )
             if snapshot is not None:
                 result = restore_result_paths(result, snapshot)
         # A session id is a string or nothing. Backends have handed back other
@@ -452,6 +456,35 @@ class Specialist(McpTool):
         self._total_cost_usd += getattr(result, "cost_usd", 0.0)
         self._last_session_id = session_id if isinstance(session_id, str) else None
         return result
+
+    def _recording_transcript(self, params: AgentCallParams) -> AgentCallParams:
+        """*params* bound to Booley's artifact paths, noting each attempt's Markdown transcript."""
+        configured = configure_agent_call(params)
+        resolve = configured.artifact_paths
+        assert resolve is not None
+
+        def record(source: Path | None) -> AgentArtifactPaths:
+            paths = resolve(source)
+            markdown = paths.transcript_markdown
+            if markdown is not None:
+                if markdown in self._transcripts:
+                    self._transcripts.remove(markdown)
+                else:
+                    # A provider that fails early writes none: an older run's must not pass for it.
+                    markdown.unlink(missing_ok=True)
+                self._transcripts.append(markdown)
+            return paths
+
+        return dataclasses.replace(configured, artifact_paths=record)
+
+    def _stamp_transcript(self, detail: dict[str, Any]) -> None:
+        """Name in *detail* the readable transcript of the latest attempt that wrote one."""
+        path = next((item for item in reversed(self._transcripts) if item.is_file()), None)
+        if path is None:
+            return
+        artifacts = detail.setdefault("artifacts", {})
+        if isinstance(artifacts, dict):  # a Project's Specialist shapes its own detail
+            artifacts["transcript"] = str(path)
 
     # --- Session persistence helpers ---
 
@@ -562,6 +595,7 @@ class Specialist(McpTool):
 
     def _finalize_result(self, result: McpToolResult) -> None:
         """Stamp accumulated agent token/cost data onto the McpToolResult."""
+        self._stamp_transcript(result.detail)
         if self._model_run is not None:
             self._stamp_model_note(result.detail)
             if self._model_run.fell_back:
@@ -678,7 +712,7 @@ def _call_agent_sync(params: AgentCallParams, on_event: Any = None) -> Any:
     from booley.runtime.agents import call_agent
 
     async def _invoke() -> Any:
-        return await call_agent(configure_agent_call(params), on_event=on_event)
+        return await call_agent(params, on_event=on_event)
 
     try:
         loop = asyncio.get_running_loop()

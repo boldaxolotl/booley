@@ -1338,13 +1338,15 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
             with judged_commands():
                 return self._run()
         except (job_slots.ClaimAbortedError, job_slots.ClaimLostError) as exc:
-            return _error_outcome(
+            outcome = _error_outcome(
                 "cancelled",
                 str(exc),
                 report_text=(
                     "mutation campaign cancelled while a build or simulation waited for memory"
                 ),
             )
+            self._name_baseline_log(outcome)
+            return outcome
         finally:
             self._claims = CampaignClaims()
 
@@ -1505,9 +1507,20 @@ class MutationFlow(BuiltinFlow[MutationRequest]):
         """Run the campaign, keeping the staged logs of a run that does not publish."""
         staging = self._campaign_staging(plan)
         try:
-            return self._campaign_outcome(plan)
+            outcome = self._campaign_outcome(plan)
         finally:
             self._keep_unpublished_logs(staging)
+        self._name_baseline_log(outcome)
+        return outcome
+
+    def _name_baseline_log(self, outcome: EndpointOutcome) -> None:
+        """Point *outcome* at the baseline log, which only an unpublished campaign leaves here."""
+        _artifacts.merge_artifacts(
+            outcome.detail,
+            _artifacts.artifacts_block(
+                self.args.work_dir, baseline_log=workspace.baseline_log_path()
+            ),
+        )
 
     def _campaign_staging(self, plan: MutationRunPlan) -> Path | None:
         """The folder a report-directory run publishes its campaign from, else ``None``."""

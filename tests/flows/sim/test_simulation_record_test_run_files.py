@@ -29,6 +29,7 @@ from booley.flows.sim.record.test_run_report import (
 )
 from booley.flows.sim.trace_session import TraceArtifact
 from booley.flows.test_runs import DEFAULT_SEED, build_test_run
+from booley.mcp.report_encoding import ReportEncoder
 from tests.flows.sim.simulation_record_boundary import (
     Launch,
     SimulationRecordSimRun,
@@ -530,6 +531,29 @@ def test_lookup_yields_no_files_for_unreadable_or_missing_records(
     outcome = _simulation_record_stand_in(tmp_path)
 
     assert _files_of(damage(outcome)) == (TestRunFiles(None, None),)
+
+
+def test_mcp_result_of_a_passing_run_lists_its_run_logs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """The result names logs up to the card's path limit; the card itself stays as it was."""
+    tests = [f"t{index}" for index in range(9)]
+    run, simulation = _run(tmp_path, monkeypatch, tests)
+    report = json.loads((tmp_path / "reports/sim/1/report.json").read_text("utf-8"))
+    payload = ReportEncoder.structured_report(report)
+    assert payload is not None
+    run_logs = payload["reports"][0]["detail"]["records"]["lite"]["run_logs"]
+
+    assert [row["test_run"] for row in run_logs["listed"]] == [f"{name}@1" for name in tests[:8]]
+    assert run_logs["omitted"] == 1
+    for row, projected in zip(run_logs["listed"], simulation["tests"], strict=False):
+        log = Path(row["log"])
+        assert log.is_absolute()
+        assert "[SIM_RESULT] PASSED" in log.read_text("utf-8")
+        assert log == (_target_directory(tmp_path) / projected["log"]).resolve()
+    text = run.result.outcome.report_text
+    assert "run.log" not in text
+    assert "Test Runs:" not in text
 
 
 def test_path_lines_are_capped(tmp_path: Path):

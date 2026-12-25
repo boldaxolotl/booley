@@ -499,6 +499,42 @@ def test_sim_projection_halves_a_passing_multi_target_report():
     assert len(json.dumps(payload)) * 2 <= len(before)
 
 
+@pytest.mark.parametrize(
+    ("padding", "listed", "truncated"),
+    [(63_500, [1, 0], False), (64_800, [0, 0], False), (70_000, None, True)],
+    ids=["last-target-dropped", "all-dropped", "report-dropped"],
+)
+def test_run_logs_leave_before_the_verdict_and_artifacts(padding, listed, truncated):
+    artifacts = {"simulation": {"path": "targets/dut/simulation.json"}}
+    record = {
+        "grade": "pass",
+        "artifacts": artifacts,
+        "run_logs": {"listed": [{"test_run": "t", "log": "/work/" + "x" * 1_000}], "omitted": 2},
+    }
+    report = {
+        "flow": "sim",
+        "passed": True,
+        "report_text": "x" * padding,
+        "artifacts": {"report": "report.json"},
+        "detail": {"records": {"a": record, "b": copy.deepcopy(record)}},
+    }
+    before = copy.deepcopy(report)
+
+    payload = ReportEncoder.structured_report(report)
+
+    assert report == before
+    assert payload["passed"] is True
+    assert len(json.dumps(payload).encode()) <= STRUCTURED_LIMIT
+    if truncated:
+        assert payload["omitted_run_logs"] == 6
+        assert payload["artifacts"] == {"report": "report.json"}
+        return
+    records = payload["reports"][0]["detail"]["records"].values()
+    assert [len(item["run_logs"]["listed"]) for item in records] == listed
+    assert [item["run_logs"]["omitted"] for item in records] == [3 - count for count in listed]
+    assert all(item["artifacts"] == artifacts for item in records)
+
+
 @pytest.mark.parametrize("report", [None, {}, {"flow": object()}])
 def test_absent_or_unserializable_report_falls_back_to_text(report):
     encoder = ReportEncoder()

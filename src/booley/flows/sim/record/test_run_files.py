@@ -19,6 +19,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import cast
 
+from booley.flows.run_log import RUN_LOG_NAME
 from booley.flows.sim.record_layout import RECORD_DIRECTORY
 
 from .codec import SimulationRecordIntegrityError, validate_relative_path
@@ -108,7 +109,7 @@ def _work_item_files(target_root: Path, item: Mapping[str, object]) -> TestRunFi
             return _NO_FILES
         warnings = _trace_warnings(diagnostics)
         return TestRunFiles(
-            _evidence_file(attempt, evidence, LOG_KIND),
+            _evidence_file(attempt, evidence, LOG_KIND) or _coverage_run_log(attempt, evidence),
             _evidence_file(attempt, evidence, TRACE_KIND),
             warnings,
         )
@@ -138,3 +139,11 @@ def _evidence_file(attempt: Path, evidence: Sequence[object], kind: str) -> Path
             path = attempt / validate_relative_path(reference["path"])
             return path if path.is_file() else None
     return None
+
+
+def _coverage_run_log(attempt: Path, evidence: Sequence[object]) -> Path | None:
+    """The run log a coverage launch left in *attempt*; its row holds no reference to it."""
+    if not any(cast(Mapping[str, object], row)["kind"] == "coverage_test_run" for row in evidence):
+        return None
+    path = attempt / "execution-evidence" / RUN_LOG_NAME
+    return path if path.is_file() else None
