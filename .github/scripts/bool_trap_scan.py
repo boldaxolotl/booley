@@ -53,6 +53,8 @@ def _operands(node: ast.BoolOp, chained: set[ast.BoolOp]) -> list[ast.expr]:
 
 def bool_traps(source: str, path: str) -> list[str]:
     """Return `"<path>:<line>"` once per value each bool-trap expression in *source* guards."""
+    if "bool" not in source or "isinstance" not in source:
+        return []
     chained: set[ast.BoolOp] = set()
     hits: list[str] = []
     for node in ast.walk(ast.parse(source, filename=path)):  # outer expressions come first

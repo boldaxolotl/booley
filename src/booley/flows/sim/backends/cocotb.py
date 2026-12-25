@@ -101,7 +101,6 @@ from booley.flows.sim.backends.shared import (
 )
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
 from booley.flows.sim.backends.trace_finalization import finalize_trace
-from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.result import (
     count_sva_errors,
     describe_error_message_count,
@@ -110,6 +109,7 @@ from booley.flows.sim.result import (
     write_result_json,
 )
 from booley.flows.sim.run_guard import DEFAULT_SIM_TIME_GRACE_S, find_sim_time_stall
+from booley.flows.sim.trace_recipe import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.trace_session import TraceSession
 from booley.runtime.python_artifacts import python_artifact_root, relocate_python_artifacts
 

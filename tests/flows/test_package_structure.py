@@ -100,7 +100,10 @@ def test_native_coverage_execution_imports_no_private_store_record_names() -> No
 
 
 def _imports_retired_serial_execution(source_file: Path) -> bool:
-    tree = ast.parse(source_file.read_text(encoding="utf-8"), filename=str(source_file))
+    text = source_file.read_text(encoding="utf-8")
+    if "serial_execution" not in text and "OrdinaryHdlSerialExecutor" not in text:
+        return False
+    tree = ast.parse(text, filename=str(source_file))
     if source_file.is_relative_to(REPO_ROOT / "src") and any(
         mod == "booley.flows.sim.record.serial_execution"
         or mod.startswith("booley.flows.sim.record.serial_execution.")

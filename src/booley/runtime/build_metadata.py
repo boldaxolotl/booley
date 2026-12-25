@@ -6,6 +6,7 @@ import os
 from dataclasses import dataclass
 
 from booley.core.timefmt import format_human_datetime
+from booley.runtime.version_attribution import VersionAttribution
 
 
 @dataclass(frozen=True)
@@ -36,6 +37,24 @@ def embedded_payload_fingerprint() -> str | None:
     return PAYLOAD_FINGERPRINT or None
 
 
+_SOURCE_GIT_CACHE: dict[VersionAttribution, tuple[str, str]] = {}
+
+
+def _cached_source_git_metadata(attribution: VersionAttribution) -> tuple[str, str]:
+    """Cache complete Git metadata for the source checkout imported by this process.
+
+    Transient failures (empty revision or commit time on a Git checkout) are not
+    cached so a long-lived process recovers on the next lookup.
+    """
+    cached = _SOURCE_GIT_CACHE.get(attribution)
+    if cached is not None:
+        return cached
+    metadata = attribution.source_git_metadata()
+    if metadata[0] and metadata[1]:
+        _SOURCE_GIT_CACHE[attribution] = metadata
+    return metadata
+
+
 def current_build_metadata() -> BuildMetadata:
     """Return provenance for the code actually imported by this process.
 
@@ -45,7 +64,7 @@ def current_build_metadata() -> BuildMetadata:
     import booley
 
     attribution = booley.version_attribution
-    checkout_revision, checkout_updated_at = attribution.source_git_metadata()
+    checkout_revision, checkout_updated_at = _cached_source_git_metadata(attribution)
     image_version = os.environ.get("BOOLEY_VERSION", "")
     package_matches_image = not image_version or image_version == booley.__version__
     image_revision = os.environ.get("BOOLEY_SOURCE_REVISION", "")

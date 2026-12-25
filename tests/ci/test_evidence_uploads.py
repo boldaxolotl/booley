@@ -169,6 +169,7 @@ def _assert_uploads(workflow: dict, tmp_path: Path, actions: dict | None = None)
         "bwave-integration",
         "sidecar-smoke",
         "bwave-smoke",
+        "bwave-smoke-coverage",
         "ci-metrics",
     }, "the workflow diagnostic audit must exercise every diagnostic-producing job"
 
@@ -204,8 +205,8 @@ def test_riscv_candidate_script_evidence_reaches_the_upload(tmp_path: Path) -> N
 )
 def test_evidence_audit_rejects_upload_gaps(tmp_path: Path, gap: str) -> None:
     workflow = copy.deepcopy(_workflow())
-    steps = workflow["jobs"]["bwave-smoke"]["steps"]
     if gap in {"missing-junit", "missing-incremental"}:
+        steps = workflow["jobs"]["bwave-smoke-coverage"]["steps"]
         upload = next(
             step for step in steps if step.get("name") == "Upload coverage release test timing"
         )
@@ -214,11 +215,13 @@ def test_evidence_audit_rejects_upload_gaps(tmp_path: Path, gap: str) -> None:
             path for path in upload["with"]["path"].splitlines() if not path.endswith(suffix)
         )
     elif gap == "narrow-openroad-gate":
+        steps = workflow["jobs"]["bwave-smoke"]["steps"]
         upload = next(
             step for step in steps if step.get("name") == "Upload OpenROAD runtime evidence"
         )
         upload["if"] = "always() && needs.changes.outputs.riscv_image == 'true'"
     else:
+        steps = workflow["jobs"]["bwave-smoke"]["steps"]
         steps[:] = [
             step for step in steps if step.get("name") != "Upload OpenROAD runtime evidence"
         ]
@@ -239,14 +242,19 @@ def test_composite_publication_gate_cannot_hide_evidence(tmp_path: Path) -> None
 
 
 def test_smoke_evidence_is_uploaded_after_container_cleanup() -> None:
-    steps = _workflow()["jobs"]["bwave-smoke"]["steps"]
-    cleanup = next(
-        index
-        for index, step in enumerate(steps)
-        if step.get("name") == "Clean up image validation containers"
-    )
-    for name in ("Upload coverage release test timing", "Upload OpenROAD runtime evidence"):
-        index = next(index for index, step in enumerate(steps) if step.get("name") == name)
+    workflow = _workflow()
+    for job_name, upload_name in (
+        ("bwave-smoke", "Upload OpenROAD runtime evidence"),
+        ("bwave-smoke-verilator", "Upload Verilator acceptance evidence"),
+        ("bwave-smoke-coverage", "Upload coverage release test timing"),
+    ):
+        steps = workflow["jobs"][job_name]["steps"]
+        cleanup = next(
+            index
+            for index, step in enumerate(steps)
+            if step.get("name") == "Clean up image validation containers"
+        )
+        index = next(index for index, step in enumerate(steps) if step.get("name") == upload_name)
         assert index > cleanup
 
 
@@ -271,7 +279,7 @@ def test_plugin_evidence_audit_rejects_upload_gaps(
 
 def test_evidence_audit_rejects_publication_before_producer(tmp_path: Path) -> None:
     workflow = _workflow()
-    steps = workflow["jobs"]["bwave-smoke"]["steps"]
+    steps = workflow["jobs"]["bwave-smoke-coverage"]["steps"]
     upload = next(
         step for step in steps if step.get("name") == "Upload coverage release test timing"
     )

@@ -290,6 +290,7 @@ def _named_module(text: str, known: frozenset[str]) -> str | None:
     return None
 
 
+@cache
 def _tests_module_path(dotted: str) -> str | None:
     base = REPOSITORY_ROOT / Path(*dotted.split("."))
     for candidate in (base.with_suffix(".py"), base / "__init__.py"):
@@ -319,6 +320,7 @@ def _is_test_module(relative: str) -> bool:
     return name.startswith("test_") and name.endswith(".py")
 
 
+@cache
 def module_test_coverage(known: frozenset[str]) -> dict[str, frozenset[str]]:
     """Map each source module to the test modules that cover it.
 
@@ -335,9 +337,14 @@ def module_test_coverage(known: frozenset[str]) -> dict[str, frozenset[str]]:
         sources: set[str] = set()
         imported: set[str] = set()
         for node in ast.walk(ast.parse(path.read_text(encoding="utf-8"))):
-            sources |= _booley_targets(node, known)
-            imported |= _helper_imports(node, path)
-            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            if isinstance(node, (ast.Import, ast.ImportFrom)):
+                sources |= _booley_targets(node, known)
+                imported |= _helper_imports(node, path)
+            elif (
+                isinstance(node, ast.Constant)
+                and isinstance(node.value, str)
+                and node.value.startswith("booley")
+            ):
                 named = _named_module(node.value, known)
                 if named is not None:
                     sources.add(named)

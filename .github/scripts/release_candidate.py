@@ -9,6 +9,7 @@ import urllib.request
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
+import ci_changes
 import release_publication
 import release_publication_evidence
 import release_readiness
@@ -30,10 +31,10 @@ VALIDATION_WORKFLOWS = (
     ("docker_publish_run", "docker-publish.yml", "Publish Docker image"),
 )
 TESTS_DISPATCH_INPUTS = {
-    "windows_shard_count": "4",
+    "windows_shard_count": str(ci_changes.DEFAULT_WINDOWS_SHARD_COUNT),
     "windows_shard_benchmark": "false",
-    "linux_shard_count": "3",
-    "linux_scheduler": "loadscope",
+    "linux_shard_count": str(ci_changes.DEFAULT_LINUX_SHARD_COUNT),
+    "linux_scheduler": ci_changes.DEFAULT_LINUX_SCHEDULER,
     "linux_shard_benchmark": "false",
     "riscv_measurement": "automatic",
 }

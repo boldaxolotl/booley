@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import importlib.metadata
 import subprocess
 from dataclasses import dataclass
 from enum import StrEnum
@@ -93,6 +92,8 @@ def _read_source_version(root: Path) -> str:
 
 
 def _distribution_attribution(package_file: Path) -> VersionAttribution | None:
+    import importlib.metadata
+
     resolved = package_file.resolve()
     for name in ("booley-rtl", "booley"):
         for dist in importlib.metadata.distributions(name=name):

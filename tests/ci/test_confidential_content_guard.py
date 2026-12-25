@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
 import runpy
 import shutil
 import subprocess
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -15,7 +17,7 @@ from time import perf_counter
 import pytest
 import yaml
 from tests.path_tool_fake import PathToolFake
-from tests.subprocess_budget import SUBPROCESS_TIMEOUT_S, run_bounded_child
+from tests.subprocess_budget import run_bounded_child
 from tests.time_budget import scaled
 
 SCANNER = Path(__file__).parents[2] / ".github/scripts/confidential_content_guard.py"
@@ -122,21 +124,63 @@ def _words(*terms: str) -> str:
     return f"[private]\nwords = {json.dumps(list(terms))}\n"
 
 
+_GUARD_LOCK = threading.Lock()
+
+
+def _guard_modules():
+    """Import confidential_content_guard and gh_api_read once for in-process CLI calls."""
+    scripts_dir = str(SCANNER.parent)
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import confidential_content_guard
+    import gh_api_read
+
+    return confidential_content_guard, gh_api_read
+
+
 def _guard(
     repo: Path, *args: str, stdin: str = "", env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
     """Run the guard CLI in `repo`; its key directory is isolated unless `env` names another."""
-    # subprocess.run rather than run_bounded_child: the guard reads its input on stdin.
-    return subprocess.run(
-        [sys.executable, str(_CHILD_SLEEP_FAKE), str(SCANNER), "--repo", str(repo), *args],
-        input=stdin,
-        capture_output=True,
-        check=False,
-        env=os.environ | {KEY_DIR: str(repo / ".git/guard-keys")} | (env or {}),
-        text=True,
-        encoding="utf-8",
-        timeout=SUBPROCESS_TIMEOUT_S,
-    )
+    guard_mod, gh_api_mod = _guard_modules()
+    argv = ["--repo", str(repo), *args]
+    cmd = [sys.executable, str(SCANNER), *argv]
+    merged_env = os.environ | {KEY_DIR: str(repo / ".git/guard-keys")} | (env or {})
+    with _GUARD_LOCK:
+        old_env = dict(os.environ)
+        old_stdin, old_stdout, old_stderr = sys.stdin, sys.stdout, sys.stderr
+        old_sleep = gh_api_mod.sleep
+        in_stream = io.TextIOWrapper(io.BytesIO(stdin.encode("utf-8")), encoding="utf-8")
+        out_buf = io.BytesIO()
+        err_buf = io.BytesIO()
+        out_stream = io.TextIOWrapper(out_buf, encoding="utf-8")
+        err_stream = io.TextIOWrapper(err_buf, encoding="utf-8")
+        returncode = 0
+        try:
+            os.environ.clear()
+            os.environ.update(merged_env)
+            sys.stdin, sys.stdout, sys.stderr = in_stream, out_stream, err_stream
+            gh_api_mod.sleep = lambda _seconds: None
+            try:
+                returncode = guard_mod.main(argv)
+            except SystemExit as exc:
+                if exc.code is None:
+                    returncode = 0
+                elif isinstance(exc.code, int):
+                    returncode = exc.code
+                else:
+                    err_stream.write(f"{exc.code}\n")
+                    returncode = 1
+        finally:
+            out_stream.flush()
+            err_stream.flush()
+            stdout_text = out_buf.getvalue().decode("utf-8", errors="replace")
+            stderr_text = err_buf.getvalue().decode("utf-8", errors="replace")
+            sys.stdin, sys.stdout, sys.stderr = old_stdin, old_stdout, old_stderr
+            gh_api_mod.sleep = old_sleep
+            os.environ.clear()
+            os.environ.update(old_env)
+    return subprocess.CompletedProcess(cmd, returncode, stdout=stdout_text, stderr=stderr_text)
 
 
 def _seal(repo: Path, vocabulary: str | None = None) -> dict[str, str]:

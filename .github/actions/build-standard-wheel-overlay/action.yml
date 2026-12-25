@@ -1,0 +1,45 @@
+# Callers: bwave-smoke, bwave-smoke-verilator, and bwave-smoke-coverage in the
+# Tests workflow. Each builds booley-standard-substrate:ci first.
+name: Build standard wheel overlay
+description: >-
+  Build or restore the cached bwave-builder stage, then build the standard
+  wheel overlay image (booley-test) on booley-standard-substrate:ci.
+
+inputs:
+  write-bwave-cache:
+    description: >-
+      "true" lets a push to main write the shared sandbox-bwave-builder cache
+      scope; only bwave-smoke sets it.
+    default: "false"
+
+runs:
+  using: composite
+  steps:
+    - name: Build bwave-builder stage
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+      with:
+        context: .
+        file: src/booley/data/docker/Dockerfile.wheel
+        target: bwave-builder
+        load: true
+        tags: booley-bwave-builder:ci
+        cache-from: type=gha,scope=sandbox-bwave-builder
+        cache-to: >-
+          ${{ inputs.write-bwave-cache == 'true' && github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+          'type=gha,scope=sandbox-bwave-builder,mode=max,ignore-error=true' || '' }}
+
+    - name: Build standard wheel overlay
+      shell: bash
+      run: |
+        parent_id="$(docker image inspect booley-standard-substrate:ci --format '{{.Id}}')"
+        wheel_source="$(PYTHONPATH=src python -P -c 'from pathlib import Path; from booley.runtime.images.build_stamp import resolve_wheel_source_fingerprint; print(resolve_wheel_source_fingerprint(Path.cwd()))')"
+        input_hash="$(PYTHONPATH=src python -P -m booley.runtime.images.image_contract --repo . --layer wheel-overlay --flavor standard --parent-id "${parent_id}" --wheel-source-fingerprint "${wheel_source}")"
+        docker buildx build --builder default --load \
+          --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \
+          --build-arg BOOLEY_IMAGE_SCHEMA=1 \
+          --build-arg "BOOLEY_IMAGE_INPUT_HASH=${input_hash}" \
+          --build-arg "BOOLEY_IMAGE_PARENT_ID=${parent_id}" \
+          --file src/booley/data/docker/Dockerfile.wheel \
+          --tag booley-test \
+          --build-context booley-substrate=docker-image://booley-standard-substrate:ci \
+          --build-context bwave-builder=docker-image://booley-bwave-builder:ci .

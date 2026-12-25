@@ -151,8 +151,11 @@ def test_simulation_record_names_outside_the_package_use_record_names() -> None:
     for path in source_checkout_files(_ROOT, "src", "tests", "qa"):
         if path.suffix != ".py":
             continue
+        raw = path.read_bytes()
+        if _FORBIDDEN.encode("ascii") not in raw.lower():
+            continue
         relative = path.relative_to(_ROOT).as_posix()
-        for line, scope, name in _defined_names(ast.parse(path.read_bytes())):
+        for line, scope, name in _defined_names(ast.parse(raw)):
             if _FORBIDDEN not in name.lower():
                 continue
             if relative in _OTHER_CONCEPT_FILES and not _RECORD_WORDS.search(name):

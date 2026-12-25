@@ -69,7 +69,7 @@ from booley.flows.sim.backends.shared import (
 )
 from booley.flows.sim.backends.supervision import SimulatorLaunch, run_supervised
 from booley.flows.sim.backends.trace_finalization import finalize_trace, native_pending_publisher
-from booley.flows.sim.config import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
+from booley.flows.sim.trace_recipe import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S
 from booley.flows.sim.trace_session import TraceSession
 
 # The dump module's explicit ``$dumpfile`` name — identical to iverilog's

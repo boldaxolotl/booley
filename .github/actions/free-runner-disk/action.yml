@@ -26,10 +26,17 @@ runs:
           echo "::endgroup::"
         }
         report_free_disk before
-        sudo rm -rf \
-          /usr/local/lib/android \
-          /usr/share/dotnet \
-          /opt/ghc \
-          /usr/local/.ghcup \
-          /opt/hostedtoolcache/CodeQL
-        report_free_disk after
+        disk_target="${docker_root:-/}"
+        avail_kb="$(df -kP "${disk_target}" 2>/dev/null | awk 'NR==2 && $4 ~ /^[0-9]+$/ {print $4}' || true)"
+        # Skip the slow (~90s) toolchain removal when the runner already has >= 50 GiB free.
+        if [ -n "${avail_kb}" ] && [ "${avail_kb}" -ge 52428800 ]; then
+          echo "Skipping runner disk cleanup: $((avail_kb / 1048576)) GiB free on ${disk_target} (>= 50 GiB threshold)"
+        else
+          sudo rm -rf \
+            /usr/local/lib/android \
+            /usr/share/dotnet \
+            /opt/ghc \
+            /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL
+          report_free_disk after
+        fi

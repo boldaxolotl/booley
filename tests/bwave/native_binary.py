@@ -43,7 +43,7 @@ def fake_native_binary(directory: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     launcher = fake.executable
     if os.name != "nt":
         launcher = directory / "bwave-native"
-        script = f'#!/bin/sh\nexec "{sys.executable}" "{fake.executable}" "$@"\n'
+        script = f'#!/bin/sh\nexec "{sys.executable}" -I "{fake.executable}" "$@"\n'
         launcher.write_bytes(script.encode("utf-8"))
         launcher.chmod(0o755)
     monkeypatch.setenv("BOOLEY_BWAVE_BIN", str(launcher))

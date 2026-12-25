@@ -46,6 +46,7 @@ CATEGORIES = (
     "cargo_deny",
     "full",
 )
+STANDARD_SMOKE_JOBS = ("bwave-smoke", "bwave-smoke-verilator", "bwave-smoke-coverage")
 CONDITIONAL_JOBS = (
     "docs-check",
     "site-build",
@@ -60,7 +61,7 @@ CONDITIONAL_JOBS = (
     "build-dist",
     "package-artifacts",
     "sidecar-smoke",
-    "bwave-smoke",
+    *STANDARD_SMOKE_JOBS,
     "riscv-image",
     "scanner-smoke",
     "renovate-config",
@@ -76,7 +77,7 @@ RISCV_IMAGE_JOB = "riscv-image"
 # exactly when a job that consumes `pr-dist` is: the image jobs then start
 # on the bare build instead of waiting for package-artifacts' validations.
 DIST_JOB = "build-dist"
-DIST_CONSUMERS = frozenset({"package-artifacts", "bwave-smoke", RISCV_IMAGE_JOB})
+DIST_CONSUMERS = frozenset({"package-artifacts", *STANDARD_SMOKE_JOBS, RISCV_IMAGE_JOB})
 ALWAYS_JOBS = ("changes", "release-semantic")
 # A push to main runs only these jobs. Mergify merges a batch's PRs one by one:
 # the merge of the batch's last PR reproduces the tree its queue candidate
@@ -94,7 +95,7 @@ MAIN_REF = "refs/heads/main"
 CI_TOOLING_JOBS = (
     "package-artifacts",
     "sidecar-smoke",
-    "bwave-smoke",
+    *STANDARD_SMOKE_JOBS,
     "scanner-smoke",
     "lint",
     "test",
@@ -117,16 +118,16 @@ WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # RISC-V tooling stage instead of reusing the published image, so it must build
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
-DEFAULT_WINDOWS_SHARD_COUNT = 4
-# Ubuntu Python 3.11 legs: three duration-balanced shards keep each shard inside
-# the 15-minute step limit (see .github/ci/README.md, "Shard counts and
-# benchmarks"). A manual run may still pick 1 (one complete-suite job) or 2.
-# Ubuntu Python 3.14 runs the suite under coverage in the fixed six-shard
+DEFAULT_WINDOWS_SHARD_COUNT = 6
+# Ubuntu Python 3.11 legs: eight duration-balanced shards with worksteal keep
+# each shard well under 3 minutes (see .github/ci/README.md, "Shard counts and
+# benchmarks"). A manual run may still pick 1 (one complete-suite job), 2, 3, 4, or 6.
+# Ubuntu Python 3.14 runs the suite under coverage in the fixed twelve-shard
 # `coverage-shards` job instead.
-LINUX_SHARD_COUNTS = (1, 2, 3)
-DEFAULT_LINUX_SHARD_COUNT = 3
+LINUX_SHARD_COUNTS = (1, 2, 3, 4, 6, 8)
+DEFAULT_LINUX_SHARD_COUNT = 8
 LINUX_SCHEDULERS = ("loadscope", "worksteal")
-DEFAULT_LINUX_SCHEDULER = "loadscope"
+DEFAULT_LINUX_SCHEDULER = "worksteal"
 _LINUX_PYTHONS = ("3.11",)
 _STABLE_BASE_FILES = set(stable_base_inputs(Path(__file__).parents[2]))
 _STABLE_BASE_ORCHESTRATION_FILES = {"src/booley/data/docker/stable-base-inputs.txt"}
@@ -419,7 +420,7 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
     if categories & {"python_source", "python_tests"}:
         jobs.update({"lint", "test", "test-verify", "coverage-shards", "coverage"})
     if "rust" in categories:
-        jobs.update({"rust-test", "bwave-integration", "package-artifacts", "bwave-smoke"})
+        jobs.update({"rust-test", "bwave-integration", "package-artifacts", *STANDARD_SMOKE_JOBS})
     if categories & {"rust", "cargo_deny"}:
         jobs.add("cargo-deny")
     if "native_bwave" in categories:
@@ -427,9 +428,9 @@ def _path_category_jobs(categories: set[str]) -> set[str]:
     if "python_source" in categories:
         jobs.add("package-artifacts")
     if categories & {"docker_toolchain", "image_tests"}:
-        jobs.update({"package-artifacts", "bwave-smoke"})
+        jobs.update({"package-artifacts", *STANDARD_SMOKE_JOBS})
     if categories & {"standard_image", "riscv_image"}:
-        jobs.update({"package-artifacts", "bwave-smoke"})
+        jobs.update({"package-artifacts", *STANDARD_SMOKE_JOBS})
     if "sidecar" in categories:
         jobs.add("sidecar-smoke")
     if "renovate" in categories:

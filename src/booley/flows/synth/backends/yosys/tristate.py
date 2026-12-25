@@ -8,6 +8,7 @@ still drives a port stops the run with a message that names the ports.
 
 from __future__ import annotations
 
+import functools
 import gzip
 import re
 from collections.abc import Callable
@@ -145,15 +146,10 @@ def _area(cell: _Group) -> float:
         return float("inf")
 
 
-def find_tristate_buffer(liberty: Path) -> TristateBuffer | None:
-    """The smallest non-inverting tristate-buffer cell of *liberty*, if any.
-
-    A qualifying cell has one data input, one enable input and one output whose
-    ``function`` is the data pin and whose ``three_state`` is the enable pin or
-    its negation. Inverting cells, bus pins and other expressions do not qualify,
-    so an unusual liberty gets the missing-cell failure, never a wrong polarity.
-    """
-    text = _read_liberty(liberty)
+@functools.lru_cache(maxsize=32)
+def _cached_tristate_buffer(path_str: str, mtime_ns: int, size: int) -> TristateBuffer | None:
+    del mtime_ns, size  # cache invalidation key only
+    text = _read_liberty(Path(path_str))
     if text is None:
         return None
     found = [
@@ -164,6 +160,21 @@ def find_tristate_buffer(liberty: Path) -> TristateBuffer | None:
     if not found:
         return None
     return min(found, key=lambda item: (item[1], item[0].cell))[0]
+
+
+def find_tristate_buffer(liberty: Path) -> TristateBuffer | None:
+    """The smallest non-inverting tristate-buffer cell of *liberty*, if any.
+
+    A qualifying cell has one data input, one enable input and one output whose
+    ``function`` is the data pin and whose ``three_state`` is the enable pin or
+    its negation. Inverting cells, bus pins and other expressions do not qualify,
+    so an unusual liberty gets the missing-cell failure, never a wrong polarity.
+    """
+    try:
+        st = liberty.stat()
+    except OSError:
+        return None
+    return _cached_tristate_buffer(str(liberty), st.st_mtime_ns, st.st_size)
 
 
 def tristate_map_verilog(buffer: TristateBuffer) -> str:

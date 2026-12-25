@@ -25,14 +25,12 @@ from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.config_paths import resolve_toml
 from booley.flows.invocation import default_timeout_ms, resolve_timeout_ms
 from booley.flows.sim.record_reports import is_report_link, simulation_booley_dir
+from booley.flows.sim.trace_recipe import DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_MS
 from booley.targets.flow_names import config_section
 
 DEFAULT_MAX_RUNDIR_BYTES = 5 * 1024**3
 DEFAULT_SIM_TIMEOUT_MS: Final[int] = default_timeout_ms("sim")
 DEFAULT_SIM_BUILD_TIMEOUT_MS: Final[int] = 3_600_000
-# One attempt's budget for every post-run VCD-to-FST conversion (30 minutes).
-DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_MS: Final[int] = 1_800_000
-DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_S: Final[int] = DEFAULT_SIM_TRACE_CONVERT_TIMEOUT_MS // 1000
 _RUN_CWD_FIELDS = frozenset({"record", "target", "test", "attempt"})
 
 
