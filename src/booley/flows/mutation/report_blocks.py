@@ -12,15 +12,7 @@ from collections.abc import Mapping
 from typing import Any
 
 from booley.presentation.colors import strip_ansi
-from booley.presentation.report_blocks import (
-    Block,
-    Highlight,
-    ReportBlocks,
-    Rows,
-    Section,
-    Text,
-    Tone,
-)
+from booley.presentation.report_blocks import Block, ReportBlocks, Rows, Section, Text, Tone
 
 _NONE = "—"
 # Survivors first: the order of the table.
@@ -73,7 +65,7 @@ def mutation_report_blocks(detail: Mapping[str, Any]) -> ReportBlocks | None:
     if not failed and not classified:
         return None
     summary: list[Block] = []
-    highlights: list[Highlight] = []
+    highlights: list[tuple[str, str, Tone]] = []
     sections: list[Section] = [("Mutation Summary", summary)]
     if classified:
         detected, survived = detail["detected"], detail["not_detected"]
