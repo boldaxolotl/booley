@@ -1088,11 +1088,11 @@ def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world
             "clickCanvas": {"x": 200, "y": 30}
         },  # 14: the Shift-click above placed a Marker, so the ruler is lower
         {"holdNext": win},  # 15
-        {"key": "0"},  # 16
-        pointer("down", 0, 30),  # 17
-        pointer("move", 400),  # 18
-        {"release": win},  # 19
-        pointer("up", 400),  # 20
+        {"key": "0"},  # 16: optimistic fit shows 0:1000 immediately while the fetch is held
+        pointer("down", 40, 30),  # 17: drag 100..200 ns on the live projected 0:1000 ruler
+        pointer("move", 80),  # 18
+        {"release": win},  # 19: the fit answer lands mid-drag; band stays locked in ticks
+        pointer("up", 80),  # 20
     ]
     out = _run_probe(
         assets,
@@ -1135,15 +1135,15 @@ def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world
     assert views[13]["fetchCount"] == views[12]["fetchCount"] and views[13]["cursorText"] == ""
     ticks = [f["url"] for f in out["fetches"] if urlsplit(f["url"]).path == pt]
     assert [parse_qs(urlsplit(u).query)["tick"] for u in ticks] == [["119"]]
-    # The selection is held in ticks: a window that lands mid-drag moves the band and unit.
+    # Optimistic fit projects 0:1000 immediately, and the selection stays held in ticks when the answer lands.
     assert band(18) == (
-        {"hidden": False, "left": "0px", "width": "400px"},
-        "118 ns \u2013 119 ns (length 1 ns)",
+        {"hidden": False, "left": "40px", "width": "40px"},
+        "0.100 \u00b5s \u2013 0.200 \u00b5s (length 0.100 \u00b5s)",
     )
-    assert views[19]["zoomBand"] == {"hidden": False, "left": "47.19921875px", "width": "1px"}
+    assert views[19]["zoomBand"] == {"hidden": False, "left": "40px", "width": "40px"}
     assert (
         views[19]["zoomReadout"]["text"]
-        == "0.118 \u00b5s \u2013 0.119 \u00b5s (length 0.001 \u00b5s)"
+        == "0.100 \u00b5s \u2013 0.200 \u00b5s (length 0.100 \u00b5s)"
     )
     assert _window_ticks(out) == [
         "0:400",
@@ -1152,7 +1152,7 @@ def test_ruler_drag_and_shift_drag_zoom_to_the_interval_and_escape_cancels(world
         "112:137",
         "118:119",
         "0:1000",
-        "118:119",
+        "100:200",
     ]
     assert out["dragging"] == ""
 
@@ -2625,13 +2625,13 @@ def test_shift_click_places_markers_named_around_existing_ones_and_times_them_fr
     assert _marker_times(views[3]) == ["M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns"]
     assert views[3]["cursorText"] == "Cursor: 50 ns"
     assert views[3]["fetchCount"] == views[2]["fetchCount"] + 1
-    # A plain drag still pans; a Marker placed while its window is in flight survives the answer.
+    # A plain drag pans optimistically right away; a Marker placed while its window is in flight survives the answer.
     assert views[5]["fetchCount"] == views[3]["fetchCount"] + 1
-    assert views[5]["range"] == views[3]["range"] == "0 ns \u2013 100 ns"
-    assert _marker_times(views[6])[-1] == "M5 -40 ns" and views[6]["range"] == views[5]["range"]
+    assert views[5]["range"] == "50 ns \u2013 150 ns"
+    assert _marker_times(views[6])[-1] == "M5 +10 ns" and views[6]["range"] == views[5]["range"]
     assert views[7]["range"] == "50 ns \u2013 150 ns"
     assert _marker_times(views[7]) == [
-        "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 -40 ns"
+        "M1 -20 ns", "M3 +10 ns", "M2 -25 ns", "M4 +30 ns", "M5 +10 ns"
     ]  # fmt: skip
     assert views[6]["fetchCount"] == views[5]["fetchCount"] and _count(out, point) == 1
     # Shift on a flag neither places a Marker nor moves it: a click does nothing, a drag zooms to the interval.
@@ -2673,12 +2673,12 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
         {"drag": {"fromX": 280, "fromY": 60, "toX": 100, "loseCapture": True}},  # 14
         {"drag": {"fromX": 280, "fromY": 60, "toX": 300, "releaseOutside": True}},  # 15
         {"holdNext": win},  # 16
-        {"key": "-"},  # 17
-        pointer("down", 400),  # 18
-        pointer("move", 200),  # 19
-        {"release": win},  # 20: the window lands mid-drag
+        {"key": "-"},  # 17: optimistic zoom-out moves the 100 ns Cursor from x=400 to x=200
+        pointer("down", 200),  # 18
+        pointer("move", 100),  # 19
+        {"release": win},  # 20: the window lands mid-drag; Cursor stays under the pointer
         {"key": "Escape"},  # 21
-        pointer("up", 200),  # 22
+        pointer("up", 100),  # 22
         {"pointer": {"type": "down", "x": 200, "y": 60, "shiftKey": True}},  # 23
         {"hover": {"x": 200, "y": 60}},  # 24
         pointer("move", 300),  # 25
@@ -2709,7 +2709,7 @@ def test_dragging_the_cursor_moves_it_and_asks_for_values_once_after_release(wor
     assert v[14]["fetchCount"] == v[9]["fetchCount"]
     assert cursors[15] == "100 ns"  # stays inside the visible window
     assert [q["tick"] for q in _requests(out, point)] == [["70"], ["100"]]
-    assert (cursors[19], cursors[20], cursors[22]) == ("50 ns", "100 ns", "100 ns")
+    assert (cursors[19], cursors[20], cursors[22]) == ("50 ns", "50 ns", "100 ns")
     assert v[24]["grab"] is False
     assert _window_ticks(out) == ["0:100", "0:200", "100:150", "125:175", "138:163"]
 
@@ -3433,3 +3433,60 @@ def test_a_later_cursor_click_or_a_failed_pan_beats_a_jump_still_answering(world
     last = out_pan["views"][9]
     assert last["errorHidden"] is False and last["range"] == "44 ns \u2013 64 ns"
     assert last["cursorText"] == ""
+
+
+def test_optimistic_viewport_draws_immediately_and_reverts_on_window_error(world, tmp_path):
+    win = "/api/waveform/window"
+    steps: list[Any] = [
+        {"holdNext": win},
+        {"key": "ArrowRight"},  # 2: pans 200:400 -> 240:440 immediately before answer
+        {"failNext": win},
+        {"holdNext": win},
+        {"key": "+"},  # 5: zooms 240:440 -> 290:390 immediately before answer
+        {"release": win},  # 6: superseded pan resolves (ignored)
+        {"release": win},  # 7: zoom fails -> range reverts to committed 200:400
+    ]
+    scenario = _link_view(world, [("A", {})], steps)
+    initial_win = {
+        "start": 200,
+        "end": 400,
+        "columns": 400,
+        "rows": [
+            {
+                "name": "tb.clk",
+                "width": 1,
+                "initial": {"bits": "0", "value": "0"},
+                "changes": [{"tick": 300, "count": 1, "bits": "1", "value": "1"}],
+            }
+        ],
+    }
+    scenario["routes"][win] = [_ok(initial_win)]
+    with wf._client(world) as client:
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "opt")
+
+    def _edge_xs(step: int) -> list[float]:
+        lo = out["views"][step - 1]["opCount"] if step > 0 else 0
+        hi = out["views"][step]["opCount"]
+        ops = out["ops"][lo:hi]
+        # Vertical transition edge: moveTo(x, y1) followed by lineTo(x, y2) with y1 != y2.
+        return [
+            ops[i]["args"][0]
+            for i in range(len(ops) - 1)
+            if ops[i]["op"] == "moveTo"
+            and ops[i + 1]["op"] == "lineTo"
+            and ops[i]["args"][0] == ops[i + 1]["args"][0]
+            and ops[i]["args"][1] != ops[i + 1]["args"][1]
+        ]
+
+    # Committed view 200:400 across 400px -> transition at tick 300 sits at x=200.
+    assert 200 in _edge_xs(0)
+    # Optimistic pan to 240:440 -> tick 300 shifts to (300 - 240) / 200 * 400 = 120.
+    assert out["views"][2]["range"] == "240 ns \u2013 440 ns"
+    assert 120 in _edge_xs(2)
+    # Optimistic 2x zoom to 290:390 -> tick 300 shifts to (300 - 290) / 100 * 400 = 40.
+    assert out["views"][5]["range"] == "290 ns \u2013 390 ns"
+    assert 40 in _edge_xs(5)
+    # After the failed fetch settles, viewport and transition edge revert to 200:400 (x=200).
+    assert out["views"][7]["range"] == "200 ns \u2013 400 ns"
+    assert 200 in _edge_xs(7)
+    assert out["views"][7]["errorHidden"] is False
