@@ -35,8 +35,8 @@ def _test_workflow() -> dict:
     return _workflow("test.yml")
 
 
-# Eighteen coverage shards keep each shard plus the combine step under the 3-minute CI target.
-COVERAGE_SHARD_COUNT = 18
+# Twenty coverage shards target keeping each shard plus the combine step under 3 minutes.
+COVERAGE_SHARD_COUNT = 20
 
 
 def _named_step(job: dict, name: str) -> dict:

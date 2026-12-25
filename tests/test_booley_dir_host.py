@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -216,3 +217,45 @@ class TestCheckoutOwnBooleyDir:
         link = project_a / "link"
         symlink_or_skip(link, target_b, target_is_directory=True)
         assert resolve_booley_toml(link / "..") == project_a / ".booley" / "config" / "booley.toml"
+
+
+def test_waiver_cache_recovers_from_unreadable_toml_and_unlistable_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Transient read errors are never cached and an unlistable dir still detects old paths."""
+    if os.name != "posix" or os.geteuid() == 0:
+        pytest.skip("POSIX non-root permissions required")
+
+    from booley.core import booley_layout
+
+    monkeypatch.delenv("BOOLEY_DIR", raising=False)
+    booley = tmp_path / "project" / ".booley"
+    (booley / "mywaivers").mkdir(parents=True)
+    toml_path = booley / "booley.toml"
+    toml_path.write_text(
+        '[coverage.waivers]\nanchor = "project_data_repository"\ndirectory = "mywaivers"\n',
+        encoding="utf-8",
+    )
+
+    toml_path.chmod(0o000)
+    try:
+        assert booley_layout.configured_project_data_waiver_dirs(booley) == ()
+        # booley.toml itself is still an old layout marker, while the unreadable
+        # waiver dir is not yet known until permissions are restored.
+        before = booley_layout.old_layout_error(booley)
+        assert before is not None and "mywaivers/" not in before.remaining
+    finally:
+        toml_path.chmod(0o644)
+
+    assert booley_layout.configured_project_data_waiver_dirs(booley) == ("mywaivers",)
+    after = booley_layout.old_layout_error(booley)
+    assert after is not None and "mywaivers/" in after.remaining
+
+    # Execute-only directory: os.scandir fails with PermissionError, so
+    # old_layout_error falls back to direct path probes and still refuses.
+    booley.chmod(0o111)
+    try:
+        unlisted = booley_layout.old_layout_error(booley)
+        assert unlisted is not None and "mywaivers/" in unlisted.remaining
+    finally:
+        booley.chmod(0o755)

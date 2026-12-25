@@ -99,10 +99,11 @@ runs:
         echo "input_hash=${input_hash}" >> "${GITHUB_OUTPUT}"
 
     # Load into the local docker store (not push) so callers can `docker run` it.
-    # Only the main-branch cache writer uses the container buildx driver to
-    # export the shared GHA cache; every other caller builds the thin substrate
-    # directly on the host daemon (`--builder default`), skipping the ~50s OCI
-    # tarball export/load round-trip.
+    # Only the main-branch cache writer uses the container buildx driver to keep
+    # the shared GHA cache scope warm for rollback/debugging (enforced by
+    # test_sandbox_image_contract.py); every other caller builds the thin
+    # substrate directly on the host daemon (`--builder default`), skipping the
+    # ~50s OCI tarball export/load round-trip.
     - name: Build candidate from published stable base
       if: >-
         steps.runtime-base.outputs.build != 'true' &&

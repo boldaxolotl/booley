@@ -118,12 +118,13 @@ WINDOWS_MARK_EXPRESSION = f"os_specific and {SUITE_MARK_EXPRESSION}"
 # RISC-V tooling stage instead of reusing the published image, so it must build
 # the RISC-V image even when the dispatched commit does not touch its inputs.
 RISCV_MEASUREMENT_ARMS = ("automatic", "cold")
-DEFAULT_WINDOWS_SHARD_COUNT = 8
+DEFAULT_WINDOWS_SHARD_COUNT = 10
 # Ubuntu Python 3.11 legs: PR runs default to a focused compatibility leg (0)
 # because `coverage-shards` already runs the complete suite on Ubuntu Python
-# 3.14 in 18 shards, and `schedule` (nightly) plus `full-python-matrix.yml`
-# cover the complete Python 3.11 suite. A manual run may still pick 0
-# (focused compatibility), 1 (one complete-suite job), 2, 3, 4, 6, or 8.
+# 3.14 in 20 shards, while `schedule` (nightly), `workflow_call` (release
+# tags), release validation dispatches, and `full-python-matrix.yml` cover the
+# complete Python 3.11 suite. A manual run may still pick 0 (focused
+# compatibility), 1 (one complete-suite job), 2, 3, 4, 6, or 8.
 LINUX_SHARD_COUNTS = (0, 1, 2, 3, 4, 6, 8)
 DEFAULT_LINUX_SHARD_COUNT = 0
 NIGHTLY_LINUX_SHARD_COUNT = 8
@@ -774,7 +775,7 @@ def main() -> int:
             )
         linux_shard_count = (
             NIGHTLY_LINUX_SHARD_COUNT
-            if args.event_name == "schedule" and args.linux_shard_count == 0
+            if args.event_name in ("schedule", "workflow_call") and args.linux_shard_count == 0
             else args.linux_shard_count
         )
         _write_outputs(

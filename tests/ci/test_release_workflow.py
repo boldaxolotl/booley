@@ -282,6 +282,14 @@ def test_tests_dispatch_inputs_select_complete_suite() -> None:
             elif spec["type"] == "boolean":
                 assert sent[name] in ("true", "false")
     assert (sent["windows_shard_benchmark"], sent["linux_shard_benchmark"]) == ("false", "false")
+    linux_shards = int(sent["linux_shard_count"])
+    assert linux_shards == ci_changes.NIGHTLY_LINUX_SHARD_COUNT
+    matrix = ci_changes.build_test_matrix(int(sent["windows_shard_count"]), linux_shards)[
+        "include"
+    ]
+    linux_entries = [entry for entry in matrix if entry["os"] == "ubuntu-latest"]
+    assert len(linux_entries) == linux_shards
+    assert all(entry["mode"] == "shard" for entry in linux_entries)
 
     main_push = ci_changes.is_main_push("workflow_dispatch", "refs/heads/release/1.2.3")
     assert main_push is False

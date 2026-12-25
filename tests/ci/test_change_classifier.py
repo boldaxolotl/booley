@@ -1107,7 +1107,7 @@ def test_default_linux_inputs_run_ubuntu_compatibility_and_nightly_shards(tmp_pa
     assert build_test_matrix(10) == todays_matrix
     default_opts = {"shard-count": "0", "scheduler": "worksteal", "shard-benchmark": "false"}
 
-    for event in ("pull_request", "push", "workflow_call"):
+    for event in ("pull_request", "push"):
         outputs = _classify(
             repo,
             base,
@@ -1124,11 +1124,12 @@ def test_default_linux_inputs_run_ubuntu_compatibility_and_nightly_shards(tmp_pa
         assert (outputs["linux_shard_count"], outputs["linux_scheduler"]) == ("0", "worksteal")
         assert " ".join(rendered.split()) == _TODAYS_LINUX_FULL_COMMAND
 
-    nightly = _classify(
-        repo, base, head, event_name="schedule", windows_shard_count=10, linux_options=default_opts
-    )
-    assert nightly["linux_shard_count"] == "8"
-    assert json.loads(nightly["test_matrix"]) == build_test_matrix(10, linux_shard_count=8)
+    for event in ("schedule", "workflow_call"):
+        complete = _classify(
+            repo, base, head, event_name=event, windows_shard_count=10, linux_options=default_opts
+        )
+        assert complete["linux_shard_count"] == "8"
+        assert json.loads(complete["test_matrix"]) == build_test_matrix(10, linux_shard_count=8)
 
 
 @pytest.mark.parametrize("count", [1, 2])

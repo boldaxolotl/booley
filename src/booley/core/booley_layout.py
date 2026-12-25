@@ -250,11 +250,11 @@ _MOVED_PATH_ENTRIES: tuple[tuple[str, str, tuple[str, ...], BooleyDirPart], ...]
 
 @functools.lru_cache(maxsize=256)
 def _cached_waiver_dir_from_toml(
-    path_str: str, _mtime_ns: int, _size: int, _ino: int
+    path_str: str, _mtime_ns: int, _ctime_ns: int, _size: int, _ino: int
 ) -> str | None:
     try:
         data = read_booley_toml(Path(path_str)) or {}
-    except (OSError, BooleyTomlError):
+    except BooleyTomlError:
         return None
     coverage = as_dict(data.get("coverage"))
     waivers = as_dict(coverage.get("waivers")) if coverage is not None else None
@@ -266,23 +266,22 @@ def _cached_waiver_dir_from_toml(
     return directory if directory is not None and _is_safe_relative_posix(directory) else None
 
 
-def configured_project_data_waiver_dirs(
-    booley_dir: Path, *, _top_entries: Mapping[str, os.DirEntry[str]] | None = None
+def _configured_project_data_waiver_dirs(
+    booley_dir: Path, top_entries: Mapping[str, os.DirEntry[str]] | None = None
 ) -> tuple[str, ...]:
-    """Read configured ``project_data_repository`` waiver directories fail-soft."""
     groups: list[tuple[Path, ...]] = []
-    if _top_entries is None:
+    if top_entries is None:
         if not CONFIG_FOLDER.under(booley_dir).is_symlink():
             groups.append((BOOLEY_TOML.under(booley_dir), PIPELINE_TOML.under(booley_dir)))
         groups.append(tuple(entry.under(booley_dir) for entry in _LEGACY_PROJECT_CONFIG_MARKERS))
     else:
-        config_entry = _top_entries.get("config")
+        config_entry = top_entries.get("config")
         if config_entry is not None and not config_entry.is_symlink():
             groups.append((BOOLEY_TOML.under(booley_dir), PIPELINE_TOML.under(booley_dir)))
         legacy = tuple(
             entry.under(booley_dir)
             for entry in _LEGACY_PROJECT_CONFIG_MARKERS
-            if entry.pattern in _top_entries
+            if entry.pattern in top_entries
         )
         if legacy:
             groups.append(legacy)
@@ -291,13 +290,21 @@ def configured_project_data_waiver_dirs(
         chosen = next((path for path in candidates if path.is_file()), None)
         if chosen is None:
             continue
-        st = chosen.stat()
-        directory = _cached_waiver_dir_from_toml(
-            str(chosen), st.st_mtime_ns, st.st_size, st.st_ino
-        )
+        try:
+            st = chosen.stat()
+            directory = _cached_waiver_dir_from_toml(
+                str(chosen), st.st_mtime_ns, st.st_ctime_ns, st.st_size, st.st_ino
+            )
+        except OSError:
+            continue
         if directory is not None and directory not in found:
             found.append(directory)
     return tuple(found)
+
+
+def configured_project_data_waiver_dirs(booley_dir: Path) -> tuple[str, ...]:
+    """Read configured ``project_data_repository`` waiver directories fail-soft."""
+    return _configured_project_data_waiver_dirs(booley_dir)
 
 
 def _dir_present_inside(booley_dir: Path, relative: str) -> bool:
@@ -338,12 +345,12 @@ def _collapse_overlapping_dirs(directories: Sequence[str]) -> tuple[str, ...]:
 
 
 def _waiver_dir_findings(
-    booley_dir: Path, *, _top_entries: Mapping[str, os.DirEntry[str]] | None = None
+    booley_dir: Path, *, top_entries: Mapping[str, os.DirEntry[str]] | None = None
 ) -> tuple[dict[str, BooleyDirPath], tuple[str, ...]]:
     """Classify configured waiver directories into dynamic moves and ambiguous config prefixes."""
     unmigrated: list[str] = []
     ambiguous: list[str] = []
-    for directory in configured_project_data_waiver_dirs(booley_dir, _top_entries=_top_entries):
+    for directory in _configured_project_data_waiver_dirs(booley_dir, top_entries):
         if directory == "config" or directory.startswith("config/"):
             if _dir_present_inside(booley_dir, directory) and not _dir_present_inside(
                 booley_dir, f"config/{directory}"
@@ -368,6 +375,28 @@ def _waiver_dir_findings(
     return moves, tuple(ambiguous)
 
 
+def _remaining_moved_paths(
+    booley_dir: Path, top_entries: Mapping[str, os.DirEntry[str]] | None
+) -> tuple[str, ...]:
+    skip_common: bool | None = None
+    found: list[str] = []
+    for old, first, rest, part in _MOVED_PATH_ENTRIES:
+        if top_entries is not None:
+            entry = top_entries.get(first)
+            if entry is None:
+                continue
+            if rest and (entry.is_symlink() or not entry.is_dir(follow_symlinks=False)):
+                continue
+        if part is BooleyDirPart.COMMON:
+            if skip_common is None:
+                skip_common = _common_state_routes_to_main(booley_dir)
+            if skip_common:
+                continue
+        if (top_entries is not None and not rest) or _present_inside(booley_dir, old):
+            found.append(old)
+    return tuple(found)
+
+
 def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
     """The refusal for a Booley Directory still holding old Booley state paths, else ``None``.
 
@@ -385,30 +414,13 @@ def old_layout_error(booley_dir: Path) -> OldBooleyLayoutError | None:
         return None
     try:
         with os.scandir(booley_dir) as it:
-            top_entries = {entry.name: entry for entry in it}
+            top_entries: Mapping[str, os.DirEntry[str]] | None = {
+                entry.name: entry for entry in it
+            }
     except OSError:
-        return None
-    waiver_moves, ambiguous_waiver_dirs = _waiver_dir_findings(
-        booley_dir, _top_entries=top_entries
-    )
-    skip_common: bool | None = None
-    remaining_list: list[str] = []
-    for old, first, rest, part in _MOVED_PATH_ENTRIES:
-        entry = top_entries.get(first)
-        if entry is None:
-            continue
-        if part is BooleyDirPart.COMMON:
-            if skip_common is None:
-                skip_common = _common_state_routes_to_main(booley_dir)
-            if skip_common:
-                continue
-        if not rest or (
-            not entry.is_symlink()
-            and entry.is_dir(follow_symlinks=False)
-            and _present_inside(booley_dir, old)
-        ):
-            remaining_list.append(old)
-    remaining = tuple(remaining_list) + tuple(waiver_moves)
+        top_entries = None
+    waiver_moves, ambiguous_waiver_dirs = _waiver_dir_findings(booley_dir, top_entries=top_entries)
+    remaining = _remaining_moved_paths(booley_dir, top_entries) + tuple(waiver_moves)
     if not remaining and not ambiguous_waiver_dirs:
         return None
     all_paths: dict[str, BooleyDirPath] = {**MOVED_BOOLEY_DIR_PATHS, **waiver_moves}

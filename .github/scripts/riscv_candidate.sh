@@ -122,8 +122,8 @@ build_candidate() {
     --repo . --layer wheel-overlay --flavor riscv --parent-id "${riscv_id}" \
     --wheel-source-fingerprint "${wheel_source}")"
   local -a wheel_ctx_args=(--build-context booley-substrate=docker-image://booley-riscv-substrate:ci)
-  if docker image inspect booley-bwave-builder:ci >/dev/null 2>&1; then
-    wheel_ctx_args+=(--build-context bwave-builder=docker-image://booley-bwave-builder:ci)
+  if [[ -n "${BWAVE_BUILDER_CONTEXT:-}" ]]; then
+    wheel_ctx_args+=(--build-context "bwave-builder=${BWAVE_BUILDER_CONTEXT}")
   fi
   docker buildx build --builder default --load \
     --build-arg "BOOLEY_WHEEL_SOURCE_FINGERPRINT=${wheel_source}" \

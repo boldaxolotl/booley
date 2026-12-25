@@ -397,20 +397,28 @@ def main() -> None:
     assert os.geteuid() != 0, "probe must run as the image's unprivileged agent user"
     with tempfile.TemporaryDirectory(prefix="booley-agent-policy-") as temporary:
         root = Path(temporary)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
-            tasks: dict[str, concurrent.futures.Future[Any]] = {
-                "versions": pool.submit(_assert_versions, *_recipe_versions()),
-                "t3code_policy": pool.submit(_assert_t3code_policy_is_read_only),
-                "installed_packages": pool.submit(_assert_npm_tree),
-                "sdk_cli": pool.submit(_assert_sdk_uses_system_claude),
-                "booley_configuration": pool.submit(_assert_booley_configuration, root),
-                "codex_policy": pool.submit(_assert_codex_policy, root),
-                "codex_hooks": pool.submit(_assert_codex_hooks_pinned, root),
-                "claude_tools": pool.submit(_assert_claude_policy, root),
-            }
-            diagnostics = pool.submit(_assert_diagnostics)
-            evidence = {key: fut.result() for key, fut in tasks.items()}
-            diagnostics.result()
+        # Checks that share the process's real HOME stay sequential so CLIs
+        # never contend on ~/.claude or ~/.codex state; isolated temp-dir
+        # suites run concurrently inside their own bounded 4-worker pools.
+        versions = _assert_versions(*_recipe_versions())
+        t3code_policy = _assert_t3code_policy_is_read_only()
+        installed_packages = _assert_npm_tree()
+        sdk_cli = _assert_sdk_uses_system_claude()
+        booley_configuration = _assert_booley_configuration(root)
+        codex_policy = _assert_codex_policy(root)
+        codex_hooks = _assert_codex_hooks_pinned(root)
+        claude_tools = _assert_claude_policy(root)
+        _assert_diagnostics()
+        evidence = {
+            "versions": versions,
+            "t3code_policy": t3code_policy,
+            "installed_packages": installed_packages,
+            "sdk_cli": sdk_cli,
+            "booley_configuration": booley_configuration,
+            "codex_policy": codex_policy,
+            "codex_hooks": codex_hooks,
+            "claude_tools": claude_tools,
+        }
     rendered = json.dumps(evidence, indent=2, sort_keys=True)
     if args.evidence is not None:
         args.evidence.parent.mkdir(parents=True, exist_ok=True)
