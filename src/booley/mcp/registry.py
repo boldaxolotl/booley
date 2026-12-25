@@ -85,9 +85,10 @@ BUILTIN_ENDPOINTS: tuple[McpToolInfo, ...] = (
             "compile, elaborate, and link the ordinary untraced simulator image "
             "without running tests, or mode=elab_only_standalone to add the "
             "reusable-module sweep. "
-            "Do NOT use --trace for initial pass/fail checks — tracing adds "
-            "overhead and is only useful after a failure, when you need waveforms "
-            "for debugging via the B-Wave (`bwave`) MCP tool."
+            "Do NOT use --trace for ordinary pass/fail checks — tracing adds "
+            "overhead. Use it after a failure, when you need waveforms for debugging "
+            "via the B-Wave (`bwave`) MCP tool. When the user asks to see a waveform, "
+            "trace the first run, so that it need not be repeated."
         ),
         kind="flow",
         input_model="booley.flows.flow_inputs:SimInput",

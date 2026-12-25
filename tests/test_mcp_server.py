@@ -761,9 +761,9 @@ def test_bwave_definition_states_the_investigation_contract():
     assert "backwards cycle by cycle" in description
     assert "suspected trigger actually occurred" in description
     assert "before editing RTL" in description
-    # Detailed syntax and presentation guidance are discovered through these entry points.
-    assert 'extra_args=["skill"]' in description
-    assert 'extra_args=["--help"]' in description
+    # The skill is for debugging work, not a call to make before every use.
+    assert 'For debugging work, first read extra_args=["skill"]' in description
+    assert "First call extra_args" not in description
     for phrase in (
         "preview_open",
         "T3 Code's preview panel",

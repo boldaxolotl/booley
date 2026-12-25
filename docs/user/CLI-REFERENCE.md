@@ -302,7 +302,7 @@ Measure how well the testbench catches bugs. Small deliberate faults (Mutants) a
 
 ### `booley flow sim`
 
-Compile and run the RTL simulation tests of one or more Targets and report pass or fail for each test. Use it to check that a change still passes its tests. Add --mode elab-only to check that the design compiles and elaborates without running tests, or --mode elab-only-standalone to also sweep the reusable modules on their own. Leave --trace off for pass/fail runs: tracing slows simulation, so enable it only to capture waveforms of a failing test, then inspect them with `bwave`.
+Compile and run the RTL simulation tests of one or more Targets and report pass or fail for each test. Use it to check that a change still passes its tests. Add --mode elab-only to check that the design compiles and elaborates without running tests, or --mode elab-only-standalone to also sweep the reusable modules on their own. Leave --trace off for pass/fail runs: tracing slows simulation, so enable it only to capture waveforms, then inspect them with `bwave`.
 
 | Option | Description |
 |---|---|
@@ -316,7 +316,7 @@ Compile and run the RTL simulation tests of one or more Targets and report pass 
 | `--seed {N,random}` | Seed for every selected Test Run (1..2147483647), or 'random' to draw one seed per Test Run. When omitted, each Test Run uses the seed its --test names, else the Target's Default Seed. Cannot combine with a --test that names a seed, or with --resume-from. |
 | `--tests-file TESTS_FILE` | Read Test Run selectors from PATH, one per line; blanks and # comments ignored. When omitted, use --test or the configured suite and skip policy. Cannot combine with --test or --resume-from. |
 | `--resume-from SIMULATION_JSON` | Resume one exact Simulation Record simulation.json. When omitted, start a new Simulation Record; resumes ordinary, Cocotb, and coverage Simulation Records from unfinished work items. |
-| `--trace` | Enable waveform trace (debugging only — do not use for pass/fail checks). Default: off for new Simulation Records; resume restores the manifest's trace policy and rejects this flag. |
+| `--trace` | Enable waveform trace (to debug or view waveforms — do not use for pass/fail checks). Default: off for new Simulation Records; resume restores the manifest's trace policy and rejects this flag. |
 | `--no-kill` | Skip zombie process cleanup. When omitted, zombie process cleanup is enabled. |
 | `--timeout DURATION` | Active-time budget for each Flow work unit. Overrides [flows.&lt;name&gt;].timeout_ms. Use seconds, 30m, or 1h30m. When omitted, use [flows.sim].timeout_ms, or the Flow's default active-time budget when not configured. |
 | `-q, --quiet` | Suppress human progress, live EDA output and log footers. Default: off. |

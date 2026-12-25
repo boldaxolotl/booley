@@ -6,6 +6,7 @@ import argparse
 import fnmatch
 import json
 import re
+import shlex
 import subprocess
 from datetime import UTC, datetime
 from pathlib import Path
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.host_shell import quote_arg
+from booley.mcp.catalog import utility_tool_def
 from booley.runtime.runtime_context import RuntimeLocation
 from tests.bwave.native_binary import require_native_binary
 from tests.bwave.session_store_support import isolate_temporary_store
@@ -1100,34 +1102,64 @@ def test_gui_guidance_describes_preview_panel(tmp_path, monkeypatch, capfd):
     assert history_failures({"bwave --help": top.stdout, "bwave gui --help": gui_help}) == []
 
 
-def test_skill_gui_example_executes_cleanly(tmp_path, monkeypatch, fake_rust, capsys):
-    import shlex
+_RECIPE_NAMES = {
+    "<target>": "sim_soc",
+    "<bus>": "mem_",
+    "<valid>": "tb.dut.mem_valid",
+    "<ready>": "tb.dut.mem_ready",
+    "<addr>": "tb.dut.mem_addr",
+    "<data>": "tb.dut.mem_rdata",
+    "<start>": "0",
+    "<end>": "12",
+}
 
+
+def _skill_recipe() -> tuple[str, list[list[str]]]:
+    """The skill's waveform section and its commands, with the placeholders filled in."""
+    skill = BOOLEY_ROOT / "crates" / "bwave" / "docs" / "skills" / "bwave.md"
+    section = skill.read_text(encoding="utf-8").split("## Showing the human a waveform")[1]
+    filled = re.sub(r"<\w+>", lambda name: _RECIPE_NAMES[name[0]], section)
+    lines = [line for line in filled.splitlines() if line.startswith("bwave ")]
+    return section, [shlex.split(line)[1:] for line in lines]
+
+
+def _tool_recipe() -> tuple[str, list[list[str]]]:
+    """The MCP tool description and its commands, exactly as written."""
+    text = utility_tool_def("bwave")["description"]
+    return text, [json.loads(args) for args in re.findall(r"extra_args=(\[.*?\])", text)]
+
+
+@pytest.mark.native_bwave
+@pytest.mark.parametrize("recipe", [_skill_recipe, _tool_recipe], ids=["skill", "tool"])
+def test_waveform_recipe_finds_and_opens_the_bus(tmp_path, monkeypatch, capsys, recipe):
     from booley.bwave import gui_view
-    from booley.bwave import view_url as vu
+
+    guidance, commands = recipe()
+    # Before the native binary is needed, so guidance without a recipe fails instead of skipping.
+    assert {"list", "find", "gui"} <= {word for command in commands for word in command[:2]}
+    assert "do not take a snapshot" in " ".join(guidance.split())
 
     proj = _setup_gui_project(tmp_path, monkeypatch)
-    trace = _make_trace(proj)
-    _register_in_project(proj, trace, "dut")
-    fake_rust["signals"] = ["tb.clk", "tb.dut.valid", "tb.dut.ready", "tb.dut.data"]
+    binary = str(require_native_binary())
+    vcd = Path(__file__).with_name("fixtures") / "valid_ready_bus.vcd"
+    run_bounded_child([binary, "build", str(vcd), "-o", "bus.fst"], check=True)
+    _register_in_project(proj, proj / "bus.fst", "sim_soc")
 
-    skill_md = (BOOLEY_ROOT / "crates" / "bwave" / "docs" / "skills" / "bwave.md").read_text(
-        encoding="utf-8"
+    output = ""
+    for command in commands:
+        if command[0] == "gui":  # the native binary hands these arguments to this helper
+            gui_view.main(command[1:])
+            view = waveform_query(capsys.readouterr().out.strip())
+        else:
+            output += run_bounded_child([binary, *command], check=True).stdout
+
+    assert re.findall(r"cycle (\d+) dut\.mem_valid 1", output) == ["3", "8"]
+    assert re.findall(r"cycle (\d+) hsk 1", output) == ["4", "8", "9"]
+    shown = " ".join(value for key, value in view if key in ("group", "row", "ticks"))
+    assert shown == (
+        "tb.clk%h Handshake tb.dut.mem_valid%h tb.dut.mem_ready%h "
+        "Address tb.dut.mem_addr[31:0]%h Data tb.dut.mem_rdata[31:0]%h 0:120"
     )
-    examples = [line for line in skill_md.splitlines() if line.startswith("bwave gui ")]
-    assert examples, "expected a `bwave gui ...` example in crates/bwave/docs/skills/bwave.md"
-    gui_view.main(shlex.split(examples[0])[2:])
-    url = capsys.readouterr().out.strip()
-    grouped: list[tuple[str, list[str]]] = []
-    for k, v in waveform_query(url):
-        if k == "group":
-            grouped.append((v, []))
-        elif k == "row" and grouped:
-            grouped[-1][1].append(vu.parse_row(v).name)
-    assert [(name, tuple(rows)) for name, rows in grouped] == [
-        ("Control", ("tb.dut.valid", "tb.dut.ready")),
-        ("Data", ("tb.dut.data",)),
-    ]
 
 
 @pytest.mark.parametrize(
