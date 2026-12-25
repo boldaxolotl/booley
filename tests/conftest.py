@@ -432,10 +432,6 @@ def pytest_configure(config: pytest.Config) -> None:
 
     _isolate_xdist_worker_temp()
     _configure_time_budgets(config, timeout_plugin_loaded(config))
-    if not config.option.help:
-        from tests import fusesoc_launcher_pool
-
-        fusesoc_launcher_pool.install()
 
 
 def _configure_time_budgets(config: pytest.Config, timeout_loaded: bool) -> None:
@@ -515,10 +511,6 @@ def pytest_sessionfinish(session: pytest.Session, exitstatus: int) -> None:
 def pytest_unconfigure(config: pytest.Config) -> None:
     """Stamp a green run's coverage report, then remove the worker-only temp root."""
     global _XDIST_WORKER_TEMP
-
-    from tests import fusesoc_launcher_pool
-
-    fusesoc_launcher_pool.shutdown()
 
     stamp = config.stash.get(_COVERAGE_STAMP, None)
     if stamp is not None and config.stash.get(_SESSION_PASSED, False):
