@@ -68,17 +68,18 @@ For "show me X in the waveform", these commands are enough. Replace each
 `<...>`, and give signals by full name, such as `tb.dut.mem_valid`:
 
 ```bash
-bwave @<target> list -s "*<bus>*"
+bwave @<target> list -s "*<bus>*" --format json
 bwave @<target> find <valid> rising --limit 5
 bwave @<target> find hsk "'h1" --virtual "hsk = *<valid> & *<ready>" --limit 5
 bwave gui @<target> -g "Handshake=<valid>" -g "Handshake=<ready>" -g "Address=<addr>%h" -g "Data=<data>%h" -t <start>:<end>
 ```
 
-1. `list` finds the signal names in one narrow query. A full name is the
-   `# scope:` line, a dot, and the row's name without its bit range.
-2. Run one `find`. `rising` gives the cycle each request starts. The Virtual
-   Signal `hsk` gives every accepted transfer, including back-to-back ones
-   that hold valid high.
+1. `list` finds the signal names in one narrow query. A full name is
+   `data.scope_prefix`, a dot, and the signal's `name` without its bit range,
+   or only the `name` when `scope_prefix` is empty.
+2. Run one `find`. `rising` gives each cycle where valid goes high, so it
+   misses back-to-back requests that hold valid high. The Virtual Signal `hsk`
+   gives every accepted transfer, including those.
 3. `gui` opens one grouped view. Start the window a few cycles before the
    first transaction and end it a few cycles after the last.
 

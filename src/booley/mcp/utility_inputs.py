@@ -36,15 +36,16 @@ class BwaveInput(BaseModel):
         "Prefer B-Wave over $display prints; use prints only if B-Wave cannot capture "
         "the evidence, and say why. Diagnose compile errors from compiler output. "
         "Queries need no GUI; for humans, compose a scoped, grouped view and relay "
-        "omitted-signal warnings. To show a bus in the waveform, adapt these calls: "
-        'extra_args=["@sim_soc", "list", "-s", "*mem_*"] finds the signal names; '
+        "omitted-signal warnings. To show a bus's waveform, adapt: "
+        'extra_args=["@sim_soc", "list", "-s", "*mem_*", "--format", "json"] '
+        "lists names (full: scope_prefix.name, no bit range); "
         'extra_args=["@sim_soc", "find", "tb.dut.mem_valid", "rising", "--limit", "5"] '
-        'finds the first requests, or extra_args=["@sim_soc", "find", "hsk", "\'h1", '
+        'finds where valid rises, or extra_args=["@sim_soc", "find", "hsk", "\'h1", '
         '"--virtual", "hsk = *tb.dut.mem_valid & *tb.dut.mem_ready", "--limit", "5"] the '
         'first accepted transfers; extra_args=["gui", "@sim_soc", "-g", '
         '"Handshake=tb.dut.mem_valid", "-g", "Handshake=tb.dut.mem_ready", "-g", '
         '"Address=tb.dut.mem_addr%h", "-g", "Data=tb.dut.mem_rdata%h", "-t", "0:12"] '
-        "views the cycles around them. If @<target> is not registered, rerun `sim` for "
+        "shows them. If @<target> is not registered, rerun `sim` for "
         "that Target with `trace: true`. `bwave gui` prints a Waveform Viewer URL served "
         "by the Sandbox's Dashboard. Open that URL with T3 Code's `preview_open` when "
         "that MCP tool is offered. Otherwise, give the engineer the link and say it "

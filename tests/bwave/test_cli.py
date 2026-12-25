@@ -1146,13 +1146,21 @@ def test_waveform_recipe_finds_and_opens_the_bus(tmp_path, monkeypatch, capsys, 
     _register_in_project(proj, proj / "bus.fst", "sim_soc")
 
     output = ""
+    names: set[str] = set()
     for command in commands:
         if command[0] == "gui":  # the native binary hands these arguments to this helper
             gui_view.main(command[1:])
             view = waveform_query(capsys.readouterr().out.strip())
+        elif "list" in command[:2]:  # compose full names as the guidance says
+            listed = json.loads(run_bounded_child([binary, *command], check=True).stdout)["data"]
+            prefix = listed["scope_prefix"]
+            names = {f"{prefix}.{signal['name']}".split("[")[0] for signal in listed["signals"]}
         else:
             output += run_bounded_child([binary, *command], check=True).stdout
 
+    # The bus spans two scopes, so a name needs the scopes below the shared one.
+    bus = {f"tb.dut.mem_{name}" for name in ("valid", "ready", "addr", "rdata")}
+    assert names == bus | {"tb.mon.mem_valid"}
     assert re.findall(r"cycle (\d+) dut\.mem_valid 1", output) == ["3", "8"]
     assert re.findall(r"cycle (\d+) hsk 1", output) == ["4", "8", "9"]
     shown = " ".join(value for key, value in view if key in ("group", "row", "ticks"))

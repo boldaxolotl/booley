@@ -7,6 +7,9 @@ $var wire 1 # mem_ready $end
 $var wire 32 $ mem_addr [31:0] $end
 $var wire 32 % mem_rdata [31:0] $end
 $upscope $end
+$scope module mon $end
+$var wire 1 " mem_valid $end
+$upscope $end
 $upscope $end
 $enddefinitions $end
 #0
