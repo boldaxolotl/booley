@@ -28,9 +28,7 @@ impl Direction {
         match text {
             "next" => Ok(Direction::Next),
             "previous" => Ok(Direction::Previous),
-            other => Err(format!(
-                "direction must be next or previous, not '{other}'"
-            )),
+            other => Err(format!("direction must be next or previous, not '{other}'")),
         }
     }
 }

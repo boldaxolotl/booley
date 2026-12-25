@@ -152,9 +152,7 @@ impl ColumnCache {
 
     /// Like `load_without_probe`, and also skips `ScopeIndex` construction for
     /// queries (`window`, `seek`) that never list scopes.
-    pub fn load_for_window(
-        store_path: &Path,
-    ) -> Result<ColumnCache, crate::fst::StoreLoadError> {
+    pub fn load_for_window(store_path: &Path) -> Result<ColumnCache, crate::fst::StoreLoadError> {
         crate::fst::load_fst_with(store_path, false, false)
     }
 
@@ -196,7 +194,10 @@ impl ColumnCache {
         }
         let mut out = Vec::with_capacity(names.len());
         for &name in names {
-            match wanted.get(name).and_then(|&(full, stripped)| full.or(stripped)) {
+            match wanted
+                .get(name)
+                .and_then(|&(full, stripped)| full.or(stripped))
+            {
                 Some(idx) => out.push(idx),
                 None => return Err(self.exact_signal(name, option).unwrap_err()),
             }

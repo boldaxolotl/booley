@@ -433,9 +433,11 @@ impl FstBacking {
         end: u64,
         mut sink: impl FnMut(usize, u64, String) -> ControlFlow<()>,
     ) {
-        self.read_window_raw(handles, start, end, |index, time, raw| match raw.to_canonical() {
-            Some(v) => sink(index, time, v),
-            None => ControlFlow::Continue(()),
+        self.read_window_raw(handles, start, end, |index, time, raw| {
+            match raw.to_canonical() {
+                Some(v) => sink(index, time, v),
+                None => ControlFlow::Continue(()),
+            }
         });
     }
 
@@ -910,8 +912,8 @@ pub(crate) fn load_fst_with(
     }
     probe_handles.sort_unstable();
     probe_handles.dedup();
-    let probe_data = FstBacking::read_many(&mut reader, &probe_handles)
-        .map_err(StoreLoadError::Unreadable)?;
+    let probe_data =
+        FstBacking::read_many(&mut reader, &probe_handles).map_err(StoreLoadError::Unreadable)?;
     let empty: Vec<(u64, String)> = Vec::new();
     let trans_of = |var_idx: usize| -> &Vec<(u64, String)> {
         probe_data.get(&handles[var_idx]).unwrap_or(&empty)
