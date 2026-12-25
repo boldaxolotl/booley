@@ -42,12 +42,14 @@ row the trace lacks.
 ``?record=<id>``, plus ``view=`` and ``ticks=``/``columns=`` or ``tick=``; ``row`` and ``ticks``
 are spelled as in a view URL, and ``view`` is any non-empty name the page gives one view. All
 waveform routes accept at most 256 rows, and window/point routes cap engine output at 16 MiB
-(window ``columns`` up to 8192). A newer window or point request for a view stops the older engine
-process of that kind. ``GET /api/waveform/jump`` takes ``?worktree=&trace=&view=
-&row=NAME%RADIX&tick=&direction=next|previous`` and optionally ``&match=change|LITERAL``; it
-answers the engine's ``{"change": null | {"tick", "bits", "value"}, ...}`` for the next or previous
-change of that one row, with the window route's named-trace rule, engine cap, deadline, and output
-cap, and a newer jump of a view stops the older one. The Host of these routes must be
+(window ``columns`` up to 8192). A newer window or point request for a view supersedes the older
+request of that kind (stopping its engine process immediately in one-shot mode, or after a brief
+grace period in persistent mode so a fast warm worker stays reusable). ``GET /api/waveform/jump``
+takes ``?worktree=&trace=&view=&row=NAME%RADIX&tick=&direction=next|previous`` and optionally
+``&match=change|LITERAL``; it answers the engine's ``{"change": null | {"tick", "bits", "value"}, ...}``
+for the next or previous change of that one row, with the window route's named-trace rule, engine
+cap, deadline, and output cap, and a newer jump of a view supersedes the older one. The Host of
+these routes must be
 ``127.0.0.1`` or ``localhost``, as for the
 POST routes; errors are 400, 403, 404, 409 (no built store, or a superseded request), 413 (output
 over 16 MiB), 429 (too many engine processes running), 500 and 503 (no native B-Wave binary, or an
@@ -59,9 +61,10 @@ guard.
 
 from __future__ import annotations
 
+import contextlib
 import sys
 import threading
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
@@ -474,11 +477,15 @@ def _waveform_picker_routes(
 
 
 def _waveform_routes(
-    main: Path, booley_dir: Path, slots: Path | None, proc_root: Path
+    main: Path,
+    booley_dir: Path,
+    slots: Path | None,
+    proc_root: Path,
+    *,
+    queries: web_waveform.EngineQueries,
 ) -> list[Route]:
     """``GET /waveform``, ``/waveform/open``, and ``/api/waveform/*`` routes."""
     assets = package_data_dir() / "dashboard_web"
-    queries = web_waveform.EngineQueries()
     recorded = web_waveform.RecordedTraces(
         JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     )
@@ -766,6 +773,7 @@ def create_app(
     cgroup: Path = Path("/sys/fs/cgroup"),
     features: frozenset[str] = frozenset(),
     flow_classes: Mapping[str, type[BuiltinFlow[Any]]] | None = None,
+    persistent_engine: bool = False,
 ) -> Starlette:
     """The page and JSON application of the Project whose main checkout is *main*.
 
@@ -777,6 +785,14 @@ def create_app(
     reader = JobReader(booley_dir, main=main, slots_root=slots, proc_root=proc_root)
     sampler, processes = ResourceSampler(cgroup), ProcessSampler(proc_root)
     titles, lock = ThreadTitles(), threading.Lock()
+    queries = web_waveform.EngineQueries(persistent=persistent_engine)
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            queries.close()
 
     def snapshot(request: Request) -> Response:
         wt, branch, count, regs = _snapshot_worktree(main, booley_dir, request)
@@ -807,9 +823,10 @@ def create_app(
             Route("/api/snapshot", snapshot),
             *_view_routes(main, booley_dir, reader, lock),
             *_run_routes(main, booley_dir, reader, lock),
-            *_waveform_routes(main, booley_dir, slots, proc_root),
+            *_waveform_routes(main, booley_dir, slots, proc_root, queries=queries),
         ],
         exception_handlers={_RefusalError: _refuse},
+        lifespan=lifespan,
     )
 
 
@@ -823,6 +840,7 @@ def serve(project_root: Path, port: int) -> int:
         resolve_main_checkout_root(project_root),
         BooleyPaths.from_ambient(project_root).common_dir,
         features=features,
+        persistent_engine=True,
     )
     try:
         sock = loopback_http.listen(HOST, port)

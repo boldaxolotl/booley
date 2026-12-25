@@ -79,6 +79,10 @@ enum Command {
     /// next or previous change of one exact signal relative to a tick.
     #[command(hide = true)]
     Seek(SeekArgs),
+    /// Internal Dashboard engine command (not part of the public surface):
+    /// persistent JSON-lines query server over stdio.
+    #[command(hide = true)]
+    Serve,
     /// Snapshot all signals at a single time point
     #[command(long_about = include_str!("../docs/public/commands/value.md"))]
     Value(ValueArgs),
@@ -2074,6 +2078,7 @@ impl Command {
             | Self::Window(_)
             | Self::Inspect(_)
             | Self::Seek(_)
+            | Self::Serve
             | Self::Schema
             | Self::Docs(_)
             | Self::Skill => None,
@@ -2134,6 +2139,16 @@ fn main() {
         Command::Window(a) => run_window(a),
         Command::Inspect(a) => run_inspect(a),
         Command::Seek(a) => run_seek(a),
+        Command::Serve => {
+            if let Err(error) =
+                bwave::serve::run_stdio(|path| trace_registration::store_structure(path).token())
+            {
+                if error.kind() != io::ErrorKind::BrokenPipe {
+                    eprintln!("ERROR: serve failed: {error}");
+                    process::exit(1);
+                }
+            }
+        }
         Command::Value(a) => run_value(a),
         Command::Find(a) => run_find(a, marker_bound),
         Command::Sample(a) => run_sample(a, marker_bound),

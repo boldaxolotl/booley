@@ -284,7 +284,7 @@ impl RawChanges {
 /// `start` and, per column of `(start, end]` that holds a change,
 /// `(last change tick, changes, value at the column end)`. A write equal to
 /// the value before it is not a change.
-struct Thinner {
+pub(crate) struct Thinner {
     start: u64,
     end: u64,
     columns: u64,
@@ -295,7 +295,7 @@ struct Thinner {
 }
 
 impl Thinner {
-    fn new(start: u64, end: u64, columns: u64) -> Self {
+    pub(crate) fn new(start: u64, end: u64, columns: u64) -> Self {
         Thinner {
             start,
             end,
@@ -308,7 +308,7 @@ impl Thinner {
 
     /// Take the next write, in tick order; writes at or before `start` set the
     /// value in effect at `start` (the last wins).
-    fn push(&mut self, tick: u64, value: RawFstValue<'_>) {
+    pub(crate) fn push(&mut self, tick: u64, value: RawFstValue<'_>) {
         if tick <= self.start {
             self.initial.assign(value);
             self.changes.push(tick, value);
@@ -332,7 +332,7 @@ impl Thinner {
         }
     }
 
-    fn finish(self) -> (String, Vec<(u64, u64, String)>) {
+    pub(crate) fn finish(self) -> (String, Vec<(u64, u64, String)>) {
         let initial = self.initial.to_canonical();
         let changes = self
             .thinned
