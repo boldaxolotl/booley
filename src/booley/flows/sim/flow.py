@@ -307,9 +307,10 @@ class SimulateFlow(
         "compile, elaborate, and link the ordinary untraced simulator image "
         "without running tests, or mode=elab_only_standalone to add the "
         "reusable-module sweep. "
-        "Do NOT use --trace for initial pass/fail checks — tracing adds "
-        "overhead and is only useful after a failure, when you need waveforms "
-        "for debugging via the B-Wave (`bwave`) MCP tool."
+        "Do NOT use --trace for ordinary pass/fail checks — tracing adds "
+        "overhead. Use it after a failure, when you need waveforms for debugging "
+        "via the B-Wave (`bwave`) MCP tool. When the user asks to see a waveform, "
+        "trace the first run, so that it need not be repeated."
     )
     cli_help: ClassVar[CliHelp | None] = CliHelp(
         summary=(
@@ -318,8 +319,8 @@ class SimulateFlow(
             "Add --mode elab-only to check that the design compiles and elaborates "
             "without running tests, or --mode elab-only-standalone to also sweep the "
             "reusable modules on their own. Leave --trace off for pass/fail runs: "
-            "tracing slows simulation, so enable it only to capture waveforms of a "
-            "failing test, then inspect them with `bwave`."
+            "tracing slows simulation, so enable it only to capture waveforms, "
+            "then inspect them with `bwave`."
         ),
         example="booley flow sim --target sim_soc --test reset",
     )

@@ -107,7 +107,7 @@
       "trace": {
         "type": "boolean",
         "default": false,
-        "description": "Enable waveform trace (debugging only \u2014 do not use for pass/fail checks)"
+        "description": "Enable waveform trace (to debug or view waveforms \u2014 do not use for pass/fail checks)"
       },
       "no_kill": {
         "type": "boolean",

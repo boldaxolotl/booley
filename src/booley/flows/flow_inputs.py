@@ -126,7 +126,7 @@ class SimInput(FlowInput):
     )
     trace: bool = Field(
         False,
-        description="Enable waveform trace (debugging only — do not use for pass/fail checks)",
+        description="Enable waveform trace (to debug or view waveforms — do not use for pass/fail checks)",
     )
     no_kill: bool = Field(False, description="Skip zombie process cleanup")
 
