@@ -14,7 +14,6 @@ from booley.core.boundary import as_dict, as_float, as_int, as_str_list, require
 from booley.core.timefmt import format_duration, format_human_datetime_safe
 from booley.harness.dashboard import web_templates
 from booley.harness.dashboard.jobs import JobView, job_elapsed_seconds
-from booley.harness.dashboard.web_job_report_flows import render_flow_sections
 from booley.harness.dashboard.web_job_report_runs import RootReportView, render_root_report
 from booley.harness.dashboard.web_report_blocks import render_sections
 from booley.harness.dashboard.web_snapshot import job_label
@@ -335,19 +334,14 @@ def _raw_preview(text: str, raw_report_url: str, *, clipped: bool | None = None)
     )
 
 
-def _body_sections(
-    endpoint: str, report: Mapping[str, Any], *, blocks: Sequence[Section] = ()
-) -> str:
+def _body_sections(report: Mapping[str, Any], *, blocks: Sequence[Section] = ()) -> str:
     budget, sections = [_MAX_NODES], []
     if blocks:
         sections.append(render_sections(blocks))
     elif detail := as_dict(report.get("detail")):
-        if flow_html := render_flow_sections(endpoint, detail):
-            sections.append(flow_html)
-        else:
-            sections.append(
-                f'<section class="card"><h2>Details</h2>{_render_mapping(detail, 0, budget)}</section>'
-            )
+        sections.append(
+            f'<section class="card"><h2>Details</h2>{_render_mapping(detail, 0, budget)}</section>'
+        )
     if extras := {k: v for k, v in report.items() if k not in _ENVELOPE_KEYS}:
         sections.append(
             f'<section class="card"><h2>Additional fields</h2>'
@@ -433,9 +427,7 @@ def _valid_body(
         f'<div class="raw-json-body">{_raw_preview(pretty, raw_report_url, clipped=pretty_clipped)}</div></details>'
     )
     content = (
-        root_view.body_html
-        if root_view is not None
-        else _body_sections(job.record.endpoint, report, blocks=blocks)
+        root_view.body_html if root_view is not None else _body_sections(report, blocks=blocks)
     )
     return banner + overview + content + raw_section
 

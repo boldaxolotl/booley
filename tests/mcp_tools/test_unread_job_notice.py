@@ -25,6 +25,7 @@ from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.mutation.report_blocks_support import mutation_report
 from tests.flows.sim.report_blocks_support import (
     coverage_report,
     coverage_target,
@@ -312,14 +313,24 @@ async def test_notice_line_facts():
         },
         endpoint="reviewer",
     )
-    _write("analysis-job", endpoint="coverage_analyst", ended_at="2026-01-01T00:09:00Z", argv=[])
+    # A Mutation Job that stopped in a phase takes its headline from the blocks too.
+    _write(
+        "mutation-job",
+        endpoint="mutation",
+        status=jobrec.STATUS_FAILED,
+        exit_code=2,
+        ended_at="2026-01-01T00:10:00Z",
+        argv=["python", "-m", "booley.flows.mutation.flow", "--target", "mut_top"],
+    )
     _report(
-        "analysis-job",
+        "mutation-job",
         {
-            "mcp_tool": "coverage_analyst",
-            "detail": {"closure_recommendation": "coverage_ready", "eligibility": "eligible"},
+            "flow": "mutation",
+            **mutation_report(
+                {"failed": True, "phase": "baseline_elaboration", "reason": "pristine source"}
+            ),
         },
-        endpoint="coverage_analyst",
+        endpoint="mutation",
     )
     measure_result = session_jobs_dir() / "measure-job" / "result.json"
     measure_result.parent.mkdir(parents=True, exist_ok=True)
@@ -357,8 +368,9 @@ async def test_notice_line_facts():
         " · call 'booley_poll' with run_id=synth-job for the full result.",
         f"{NOTICE} review-job · reviewer · Target default · no_findings · Review: no_findings"
         " · call 'booley_poll' with run_id=review-job for the full result.",
-        f"{NOTICE} analysis-job · coverage_analyst · Target default · coverage_ready"
-        " · call 'booley_poll' with run_id=analysis-job for the full result.",
+        f"{NOTICE} mutation-job · mutation · Target mut_top · ERROR"
+        " · Mutation: stopped in phase baseline_elaboration"
+        " · call 'booley_poll' with run_id=mutation-job for the full result.",
     ]
 
 
