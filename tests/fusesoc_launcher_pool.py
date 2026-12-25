@@ -425,11 +425,9 @@ def _run_forked_child(
         os.environ.update(request["env"])
         launcher_mod.main(request["argv"])
     except SystemExit as exc:
-        if exc.code is None:
-            code = 0
-        elif isinstance(exc.code, int):
+        if isinstance(exc.code, int):
             code = exc.code
-        else:
+        elif exc.code is not None:
             sys.stderr.write(f"{exc.code}\n")
             code = 1
     except Exception:  # noqa: BLE001 — child process must report any failure and exit non-zero

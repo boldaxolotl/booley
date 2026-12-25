@@ -170,30 +170,23 @@ class PathToolFake:
 
 
 def _serve_tool_in_process(
-    fake: PathToolFake,
-    args: list[str],
-    environ: Mapping[str, str] | None,
-    cwd: str | os.PathLike[str] | None,
+    fake: PathToolFake, args: list[str], environ: Mapping[str, str] | None, cwd: Any
 ) -> tuple[int, bytes, bytes] | None:
     """Serve simple ``PathToolFake`` calls in-process; return ``None`` to use the subprocess."""
     source_env = os.environ if environ is None else environ
     with _IN_PROCESS_LOCK:
         rules: list[dict[str, Any]] = json.loads(fake.rules_file.read_text(encoding="utf-8"))
-        done = (
-            [
-                json.loads(line)
-                for line in fake.log_file.read_text(encoding="utf-8").split("\n")[:-1]
-            ]
+        raw = (
+            fake.log_file.read_text(encoding="utf-8").split("\n")[:-1]
             if fake.log_file.exists()
             else []
         )
-        first = next((rule for rule in rules if all(word in args for word in rule["words"])), None)
+        done = [json.loads(line) for line in raw]
+        first = next((rule for rule in rules if all(w in args for w in rule["words"])), None)
         if first is None:
-            msg = f"path tool fake: no answer for {' '.join(args)}\n"
-            return 127, b"", msg.encode("utf-8")
+            return 127, b"", f"path tool fake: no answer for {' '.join(args)}\n".encode()
         sequence = [rule for rule in rules if rule["words"] == first["words"]]
-        seen = sum(1 for entry in done if entry["words"] == first["words"])
-        rule = sequence[min(seen, len(sequence) - 1)]
+        rule = sequence[min(sum(e["words"] == first["words"] for e in done), len(sequence) - 1)]
         if rule["hang_s"] is not None or rule["reads_input"] or rule["script"]:
             return None
         if rule["output"] is not None:
@@ -204,28 +197,26 @@ def _serve_tool_in_process(
         entry = {"args": args, "words": first["words"], "input": None, "env": sorted(source_env)}
         with fake.log_file.open("ab", buffering=0) as handle:
             handle.write((json.dumps(entry) + "\n").encode("utf-8"))
-        return (
-            int(rule["returncode"]),
-            str(rule["stdout"]).encode("utf-8"),
-            str(rule["stderr"]).encode("utf-8"),
-        )
+        return int(rule["returncode"]), str(rule["stdout"]).encode(), str(rule["stderr"]).encode()
 
 
 def _matches_tool_target(
     args: Any, kwargs: Mapping[str, Any], name: str, executable: Path
 ) -> bool:
-    if kwargs.get("shell") or kwargs.get("executable") or not executable.exists():
-        return False
-    if not isinstance(args, (list, tuple)) or not args:
-        return False
-    if kwargs.get("stdin") not in _SAFE_STREAMS or kwargs.get("stdout") not in _SAFE_STREAMS:
-        return False
-    if kwargs.get("stderr") not in (*_SAFE_STREAMS, subprocess.STDOUT):
+    if (
+        kwargs.get("shell")
+        or kwargs.get("executable")
+        or not executable.exists()
+        or not isinstance(args, (list, tuple))
+        or not args
+        or kwargs.get("stdin") not in _SAFE_STREAMS
+        or kwargs.get("stdout") not in _SAFE_STREAMS
+        or kwargs.get("stderr") not in (*_SAFE_STREAMS, subprocess.STDOUT)
+    ):
         return False
     found = os.fsdecode(args[0])
     if found == name:
-        env = kwargs.get("env")
-        path = (os.environ if env is None else env).get("PATH", "")
+        path = (os.environ if kwargs.get("env") is None else kwargs["env"]).get("PATH", "")
         resolved = _which(name, path=path)
         if resolved is None:
             return False
@@ -247,9 +238,8 @@ def _install_in_process_bridge(
     class Popen(base):  # type: ignore[valid-type, misc]
         def __init__(self, args: Any, *rest: Any, **kwargs: Any) -> None:
             if not rest and _matches_tool_target(args, kwargs, name, fake.executable):
-                tool_args = [os.fsdecode(word) for word in args[1:]]
                 served = _serve_tool_in_process(
-                    fake, tool_args, kwargs.get("env"), kwargs.get("cwd")
+                    fake, [os.fsdecode(w) for w in args[1:]], kwargs.get("env"), kwargs.get("cwd")
                 )
                 if served is not None:
                     self._init_in_process(args, *served, kwargs)
