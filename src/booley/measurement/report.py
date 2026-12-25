@@ -13,20 +13,24 @@ on the rules entry's metric); the 20-line cap counts file and submodule lines to
 while protected and constraint edits get their own uncapped lines; red and amber are
 words in Markdown, never colour (the report opens with the state in words: Red, Amber
 with the header's reasons, Green; a rules change names its class, "loosened" and so on,
-in its text); integers print whole and floats with ``:.12g`` (Δ signed) so float noise
-never reaches the report; in Markdown, specials in user text are backslash-escaped. An unmet
+in its text); a number is rounded to suit its unit (a custom metric: to 6
+significant digits), with more digits where rounding would
+hide an unmet or met bound, a Δ or a worse value (the JSON keeps full precision); in
+Markdown, specials in user text are backslash-escaped. An unmet
 lint or mutation bound lists the first findings or survived Mutants behind it after the failing tests.
 """
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
 from booley.core.atomic_files import atomic_replace_bytes
 from booley.core.timefmt import format_duration
+from booley.measurement.flow_metrics import metric_declarations
 from booley.measurement.run_document import is_measured, stored_custom_metrics
 from booley.presentation.colors import bold
 from booley.presentation.report_blocks import (
@@ -46,12 +50,37 @@ _MISSING = "—"
 _Address = tuple[str, str]  # (identity, flow)
 
 
-def _num(value: float | None, *, signed: bool = False) -> str:
-    """Integers whole; floats to 12 significant digits, which drops float noise."""
-    if value is None:
-        return _MISSING
-    sign = "+" if signed else ""
-    return f"{value:{sign}d}" if isinstance(value, int) else format(value, f"{sign}.12g")
+# Decimals shown for each unit the built-in Flows declare.
+_DECIMALS = {
+    "ns": 3,
+    **dict.fromkeys(("%", "MHz", "kGE", "BRAM tiles"), 1),
+    **dict.fromkeys(("ps", "μm²", "cells", "LUTs", "FFs", "DSPs"), 0),
+    **dict.fromkeys(("cycles", "tests", "Mutants", "errors", "warnings"), 0),
+}
+_CUSTOM_DIGITS = 6  # significant digits of a custom metric
+_MAX_EXTRA = 340  # digits that write out even the smallest float
+
+
+def _exact(value: float) -> Decimal:
+    """The number a verdict compares: its shortest digits, or every digit of a whole float."""
+    return Decimal(value if value % 1 == 0 else str(value))
+
+
+def _number(value: float, unit: str | None, extra: int = 0, *, signed: bool = False) -> str:
+    """*value* with the decimals of a built-in *unit* (None: a custom metric) plus *extra*."""
+    exact, sign = _exact(value), "+" if signed else ""
+    if unit is not None:
+        return format(exact, f"{sign}z.{_DECIMALS[unit] + extra}f")
+    if exact == exact.to_integral_value():
+        return format(exact, f"{sign}z.0f")
+    if len(exact.as_tuple().digits) <= _CUSTOM_DIGITS + extra:
+        return format(value, sign)  # the shortest digits, which ``g`` cannot always produce
+    return format(value, f"{sign}.{_CUSTOM_DIGITS + extra}g")
+
+
+def _fewest_extra(shows_fact: Callable[[int], bool]) -> int:
+    """The fewest extra digits that show a fact which holds at full precision."""
+    return next(extra for extra in range(_MAX_EXTRA) if shows_fact(extra))
 
 
 def _count(count: int, noun: str) -> str:
@@ -65,11 +94,14 @@ class _Names:
         self.target: dict[_Address, str] = {}
         self.entry: dict[tuple[str, str, str], Mapping[str, Any]] = {}
         self.unit: dict[tuple[str, str, str], str] = {}  # custom metrics, by metric name
+        self.builtin_unit: dict[tuple[str, str, str], str | None] = {}  # None: a custom metric
         for rules in document["rules"]:
             address = (rules["identity"], rules["flow"])
             self.target[address] = rules["target"]
+            units = {item.name: item.unit for item in metric_declarations(rules["flow"])}
             for entry in (*rules["bounds"], *rules["tracked"]):
                 self.entry[(*address, entry["key"])] = entry
+                self.builtin_unit[(*address, entry["key"])] = units.get(entry["metric"])
             for custom in stored_custom_metrics(rules):
                 self.unit[(*address, custom.name)] = custom.unit
 
@@ -86,7 +118,43 @@ class _Names:
         entry = self.entry[(identity, flow, key)]
         if "limit" not in entry:
             return "tracked"
-        return f"{'≤' if entry['limit'] == 'max' else '≥'} {_num(entry['value'])}"
+        value, unit = entry["value"], self.builtin_unit[(identity, flow, key)]
+        extra = _fewest_extra(lambda n: Decimal(_number(value, unit, n)) == _exact(value))
+        return f"{'≤' if entry['limit'] == 'max' else '≥'} {_number(value, unit, extra)}"
+
+    def value(self, identity: str, flow: str, key: str, value: float | None) -> str:
+        """*value*, on the same side of its bound as at full precision."""
+        if value is None:
+            return _MISSING
+        entry, unit = self.entry[(identity, flow, key)], self.builtin_unit[(identity, flow, key)]
+        if "limit" not in entry:
+            return _number(value, unit)
+        bound, is_max = _exact(entry["value"]), entry["limit"] == "max"
+
+        def met(number: Decimal) -> bool:
+            return number <= bound if is_max else number >= bound
+
+        extra = _fewest_extra(
+            lambda n: met(Decimal(_number(value, unit, n))) == met(_exact(value))
+        )
+        return _number(value, unit, extra)
+
+    def delta(self, identity: str, flow: str, key: str, delta: float) -> str:
+        """The signed Δ, zero only when it is."""
+        unit = self.builtin_unit[(identity, flow, key)]
+        extra = _fewest_extra(lambda n: bool(Decimal(_number(delta, unit, n))) == bool(delta))
+        return _number(delta, unit, extra, signed=True)
+
+    def move(self, identity: str, flow: str, key: str, old: float, new: float) -> str:
+        """Two different values, ordered as at full precision."""
+        unit = self.builtin_unit[(identity, flow, key)]
+
+        def ordered(extra: int) -> bool:
+            shown = [Decimal(_number(value, unit, extra)) for value in (old, new)]
+            return shown[0] != shown[1] and (shown[0] < shown[1]) == (old < new)
+
+        extra = _fewest_extra(ordered)
+        return f"{_number(old, unit, extra)} → {_number(new, unit, extra)}"
 
 
 def _tone(document: Mapping[str, Any]) -> Tone:
@@ -229,7 +297,7 @@ def _failing(document: Mapping[str, Any], names: _Names) -> Section:
     blocks: list[Block] = []
     for item in document["view"]["excerpts"]:
         address, key = (item["identity"], item["flow"]), item["key"]
-        value = _num(results[(*address, key)]["value"])
+        value = names.value(*address, key, results[(*address, key)]["value"])
         bound = names.bound(*address, key)
         blocks.append(
             Text(f"{names.label(*address)} {key}: {value} vs {bound}, {item['verdict']}", "fail")
@@ -260,7 +328,7 @@ def _metrics(document: Mapping[str, Any], names: _Names) -> Section:
             shown = (
                 str(delta["missing"])
                 if delta["delta"] is None
-                else _num(delta["delta"], signed=True)
+                else names.delta(*key, delta["delta"])
             )
             verdict = result["verdict"]
             cells = (
@@ -268,7 +336,7 @@ def _metrics(document: Mapping[str, Any], names: _Names) -> Section:
                 table["flow"],
                 entry["test_run"] or entry["prefix"] or "",
                 names.metric(*key[:2], entry["metric"]),
-                _num(result["value"]),
+                names.value(*key, result["value"]),
                 names.bound(*key),
                 shown,
                 verdict.replace("_", " "),
@@ -297,7 +365,7 @@ def _warnings(document: Mapping[str, Any], names: _Names) -> Section:
     dropped = {(item["identity"], item["flow"]) for item in base_run["tests_dropped"]}
     for item in base_run["tests_dropped"]:
         label = names.label(item["identity"], item["flow"])
-        move = f"{_num(item['base_total'])} → {_num(item['total'])}"
+        move = f"{item['base_total']} → {item['total']}"
         blocks.append(Text(f"`tests_total` dropped: {label} {move}", "warn"))
     if base_run["toolchain_changes"]:
         changed = ", ".join(base_run["toolchain_changes"])
@@ -306,7 +374,7 @@ def _warnings(document: Mapping[str, Any], names: _Names) -> Section:
         address = (item["identity"], item["flow"])
         if names.entry[(*address, item["key"])]["metric"] == "tests_total" and address in dropped:
             continue
-        move = f"{_num(item['base_value'])} → {_num(item['value'])}"
+        move = names.move(*address, item["key"], item["base_value"], item["value"])
         blocks.append(
             Text(f"worse than base: {names.label(*address)} {item['key']} {move}", "warn")
         )
@@ -365,10 +433,8 @@ def _failing_tests(document: Mapping[str, Any], names: _Names) -> Section:
         values = table["values"] or {"plain": {}}
         if values["plain"].get("tests_failed", 0) <= 0:
             continue
-        failed, total = (
-            _num(values["plain"]["tests_failed"]),
-            _num(values["plain"].get("tests_total")),
-        )
+        failed = values["plain"]["tests_failed"]
+        total = values["plain"].get("tests_total", _MISSING)
         label = names.label(table["identity"], table["flow"])
         blocks.append(Text(f"{label}: {failed} failed of {total} tests", "fail"))
         listed = values.get("counted_items", {}).get("tests_failed", [])  # absent in older runs
