@@ -2166,7 +2166,44 @@ def test_help_popover_opens_and_closes_by_key_button_escape_and_outside_click(wo
     assert sum("/api/waveform/window?" in f["url"] for f in out["fetches"]) == 1
 
 
-def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, tmp_path):
+def test_help_shows_four_titled_groups_starting_with_zoom(world, tmp_path):
+    with wf._client(world) as client:
+        scenario = {**_row_scenario(world), "steps": [{"key": "?"}]}
+        out = _run_probe(_waveform_assets(client), scenario, tmp_path / "groups")
+    groups = out["help"]["groups"]
+    # The groups, their controls and their order are the contract of issue #8475.
+    assert {g["title"]: [r["text"] or r["how"] for r in g["rows"]] for g in groups} == {
+        "Navigate": [
+            "Scroll wheel", ["+", "-"], "Drag the time ruler", ["f"], ["←", "→"],
+            "Drag the waveform", ["Home", "End"],
+        ],
+        "Cursor and markers": [
+            "Click the waveform", "Drag the cursor", [".", ","], "Find value in the header",
+            "Shift-click the waveform", "Drag a marker flag", "Right-click a marker flag",
+        ],
+        "Signals": ["Right-click a name", ["Alt+↑", "Alt+↓"], ["Delete"]],
+        "Other": [["Escape"], ["?"]],
+    }  # fmt: skip
+    assert [g["title"] for g in groups] == ["Navigate", "Cursor and markers", "Signals", "Other"]
+    assert all(g["titleTag"] == "H2" and g["labelled"] for g in groups)
+    assert all(r["does"] for r in out["help"]["rows"])
+
+
+# Keys that act on the page but have no help line, on purpose: second keys for a listed control.
+_UNLISTED_KEYS = {"=", "_", "0", "F", "Backspace"}
+# The Find value box handles its own keys; the help lists only the button that opens it.
+_FIND_BOX_KEYS = {"Enter"}
+# Every printable ASCII key and the named keys of a full keyboard.
+_KEYBOARD = [
+    *map(chr, range(0x20, 0x7F)),
+    *(f"Arrow{d}" for d in ("Left", "Right", "Up", "Down")),
+    *("Home", "End", "PageUp", "PageDown", "Insert", "Delete", "Backspace", "Tab", "Enter"),
+    "Escape",
+    *(f"F{n}" for n in range(1, 13)),
+]
+
+
+def test_keys_act_only_from_the_shortcut_list_and_are_in_the_help_or_unlisted(world, tmp_path):
     with wf._client(world) as client:
         assets = _waveform_assets(client)
         shown = _run_probe(
@@ -2174,30 +2211,15 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
         )
         shortcuts = shown["shortcuts"]
         assert shortcuts is not None, "the page has no SHORTCUTS list"
-        assert [(r["keys"] or r["how"], r["does"]) for r in shown["views"][1]["help"]["rows"]] == [
-            (e.get("keys") or e["gesture"], e["does"]) for e in shortcuts
-        ]
-        all_keys = [k for e in shortcuts for k in e.get("keys", [])]
-        # The keys the viewer acted on before the list existed, plus "?".
-        assert set(all_keys) == {
-            "ArrowLeft", "ArrowRight", "Home", "End", "+", "=", "-", "_", "0", "f", "F",
-            "Delete", "Backspace", "Escape", "?", ",", ".", "ArrowUp", "ArrowDown",
-        }  # fmt: skip
-        moves = [r for r in shown["views"][1]["help"]["rows"] if "ArrowUp" in r["keys"]]
-        assert [r["text"] for r in moves] == [["Alt+↑", "Alt+↓"]]
-        assert any("gesture" in e for e in shortcuts)
-        gestures = {e["gesture"]: e["does"] for e in shortcuts if "gesture" in e}
-        assert gestures["Shift-click the waveform"] == "Place a marker"
-        assert gestures["Drag a marker flag"] == "Move the marker"
-        assert "Move the cursor" in gestures.values()
-        zoom_in = next(e["does"] for e in shortcuts if "+" in e.get("keys", []))
-        assert "cursor" in zoom_in and "cursor" in gestures["Scroll wheel"]
-        assert gestures["Right-click a marker flag"] == "Open the Remove Marker menu"
-        assert "Drag or click the scroll bar under the waveform" in gestures
+        all_keys = {k for e in shortcuts for k in e.get("keys", [])}
+        in_help = {k for r in shown["help"]["rows"] for k in r["keys"]}
+        assert all_keys - in_help == _UNLISTED_KEYS
+        assert in_help <= all_keys
 
         names = ["tb.a", "tb.b", "tb.e", "tb.c", "tb.d"]
         echo = _ok(_picker_window([(n, 8, "00") for n in names]), echoTicks=True)
         scenario = _row_scenario(world, windows=[echo])
+        find_keys = [k for k in _KEYBOARD if k != "Escape"]  # Escape closes the box
         scenario["steps"] = [
             {"clickRow": {"index": 0}},
             {"rebind": {"from": "+", "to": "y"}},
@@ -2205,8 +2227,9 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
             {"key": "y", "altKey": True},  # Alt does not fire an entry without it
             {"key": "ArrowDown"},  # and the move entry needs Alt
             {"unbindAll": True},
-            *[{"key": k} for k in [*all_keys, "y"]],
-            {"key": "ArrowDown", "altKey": True},
+            *[{"key": k, "altKey": alt} for k in _KEYBOARD for alt in (False, True)],
+            {"clickButton": "wave-find-open"},
+            *[{"findKey": {"key": k}} for k in find_keys],
         ]
         out = _run_probe(assets, scenario, tmp_path / "b")
 
@@ -2221,8 +2244,12 @@ def test_help_lists_every_shortcut_and_the_keys_act_only_from_that_list(world, t
     fetched = views[1]["fetchCount"]
     assert views[3]["keyPrevented"] is True and views[3]["fetchCount"] == fetched + 1
     assert ticks == ["0:100", "25:75"]  # and nothing after "y" was unbound
-    # With every key unbound, no original key does anything.
-    for view in views[4:]:
+    in_box = views[-len(find_keys) :]
+    assert all(v["find"]["hidden"] is False for v in in_box)
+    acted = {k for k, v in zip(find_keys, in_box, strict=True) if v["keyPrevented"]}
+    assert acted == _FIND_BOX_KEYS
+    # With the list emptied, no key does anything: the page has no other key handling.
+    for view in views[4 : -len(find_keys) - 1]:
         assert view["keyPrevented"] is False and view["fetchCount"] == fetched + 1
         assert view["help"]["hidden"] is True and _picked(view) == "10000"
 
@@ -2327,7 +2354,6 @@ def test_find_bar_steps_through_a_value_x_and_z_and_reopens_at_the_match(
         {"findType": "Z"},
         {"clickButton": "wave-find-previous"},  # 10
         {"advance": 1000},
-        {"key": "?"},
     ]
     scenario = _jump_view(world, [_jump_answer(t) for t in (50, 900, 50, 55, 45)], steps)
     with wf._client(world) as client:
@@ -2357,8 +2383,6 @@ def test_find_bar_steps_through_a_value_x_and_z_and_reopens_at_the_match(
     }  # fmt: skip
     query = parse_qs(urlsplit(reopened).query)
     assert (query["ticks"], query["cursor"]) == (["40:60"], ["45"])
-    hows = [r["how"] for r in out["views"][-1]["help"]["rows"]]
-    assert "Find value in the header or the row menu" in hows
 
 
 def test_header_button_opens_the_find_bar_for_exactly_one_picked_row(world, tmp_path):
