@@ -1235,7 +1235,7 @@ REDIRECTED_GOLDEN = "\n".join(
 def test_redirected_progress_records_are_byte_identical(tmp_path, monkeypatch):
     from booley.presentation.colors import strip_ansi
 
-    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)
+    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)  # boundary: color tty
     monkeypatch.setattr(
         "booley.flows.terminal_progress.utc_now_rfc3339", lambda: "2026-10-05T13:00:00Z"
     )
@@ -1672,7 +1672,7 @@ def test_tty_redraw_keeps_a_short_row_under_an_indented_line(tmp_path):
 
 
 def test_tty_redraw_counts_cells_not_bytes_after_narrowing(tmp_path, monkeypatch):
-    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)
+    monkeypatch.setattr("booley.presentation.colors.COLORS_ENABLED", True)  # boundary: color tty
     wide = "\u6f22" * 30  # two cells each: more than one row once narrowed
     with _live_region(tmp_path) as (sink, screen, redraw):
         redraw(lambda: sink.observe("stdout", f"{wide}\n".encode()))
