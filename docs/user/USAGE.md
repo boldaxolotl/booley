@@ -275,8 +275,8 @@ card in the Dashboard to open a default view of its top-level signals.
 
 Inside the Waveform Viewer:
 
-- **Shortcuts:** press `?` or click **?** in the header to list the viewer's
-  keys and mouse gestures.
+- **Shortcuts:** press `?` or click **?** in the header to list the main
+  keys and mouse gestures. `Escape` closes the list.
 - **Zoom:** scroll wheel, the **+**, **−**, and **Fit** buttons, or the `+`,
   `-`, `0`, and `f` keys. Zooming in or out keeps the cursor in place while it
   is in view, to the nearest tick and as far as the ends of the trace allow.
