@@ -28,6 +28,11 @@ from booley.runtime import job_records, job_slots
 from booley.runtime.pid import ProcessIdentity
 from tests.conftest import symlink_or_skip
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.sim.report_blocks_support import (
+    coverage_report,
+    coverage_target,
+    simulation_record,
+)
 from tests.git_support import git
 from tests.memory_budget_support import DASHBOARD, fail_budget, pin_budget
 from tests.subprocess_budget import run_bounded_child
@@ -939,13 +944,6 @@ def _reviewer_report() -> dict[str, Any]:
 
 
 def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
-    cov_t = {
-        "simulation": "pass",
-        "collection": "complete",
-        "evaluation": "pass",
-        "coverage_metrics": {"line": {"percent": 94.0, "threshold": 80.0, "met": True}},
-    }
-    cov_r = {"grade": "pass", "observation_counts": {"functional": {"pass": 4, "fail": 0}}}
     synth_run = target_run(
         {"area_kge": 14.5, "wns_ns": -0.3}, passed=False, infra_error="yosys killed (OOM)"
     )
@@ -954,7 +952,10 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
             "r-cov",
             "sim",
             0,
-            {"detail": {"coverage": True, "targets": {"top": cov_t}, "records": {"top": cov_r}}},
+            coverage_report(
+                {"top": coverage_target("pass", {"line": (94.0, 80.0)})},
+                {"top": simulation_record()},
+            ),
         ),
         ("r-synth", "synth", 2, implementation_report("synth", {"top": synth_run})),
         ("r-rev", "reviewer", 1, _reviewer_report()),
@@ -1049,9 +1050,13 @@ def test_snapshot_projects_facts_and_metrics_across_flows(world, monkeypatch):
         meas_page = client.get(jobs["r-meas"]["report_url"])
     assert jobs["r-cov"]["metrics"] == [
         {"label": "Coverage line", "value": "94% (min 80%, met)", "semantic": "pass"},
-        {"label": "Tests", "value": "4/4 passed", "semantic": "pass"},
+        {"label": "Tests", "value": "1/1 passed", "semantic": "pass"},
     ]
-    assert any(f["label"].strip() == "Coverage line" for f in jobs["r-cov"]["facts"])
+    assert {
+        "label": "line",
+        "value": "Coverage: 94% · Minimum: 80% · Status: met",
+        "semantic": "pass",
+    } in jobs["r-cov"]["facts"]
     assert jobs["r-synth"]["metrics"] == [
         {"label": "Area", "value": "14.5", "semantic": ""},
         {"label": "WNS", "value": "-0.3", "semantic": ""},
@@ -1649,18 +1654,6 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         status="running",
         started="2026-10-08T10:00:05Z",
     )
-    cov_d = {
-        "coverage": True,
-        "targets": {
-            "t_pass": {
-                "simulation": "pass",
-                "collection": "complete",
-                "evaluation": "pass",
-                "coverage_metrics": {"line": {"percent": 91.5, "threshold": 80.0, "met": True}},
-            }
-        },
-        "records": {},
-    }
     _job(
         world,
         "run-p",
@@ -1674,7 +1667,7 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         report={
             "eda_tool": "verilator",
             "resources": {"cpu_user_s": 1.0, "cpu_sys_s": 0.5, "peak_rss_mb": 32.0},
-            "detail": cov_d,
+            **coverage_report({"t_pass": coverage_target("pass", {"line": (91.5, 80.0)})}),
         },
     )
     synth_run = target_run({"area_kge": 10.5}, passed=False, infra_error='<script>&"x"')
@@ -1766,7 +1759,7 @@ def test_job_card_details_expand_and_survive_polling(world, monkeypatch, tmp_pat
         "Infra error",
         "&lt;script&gt;&amp;&quot;x&quot;",
         "job-facts-grid",
-        "fact-indent sem-pass",
+        '<dt class="sem-pass">line</dt>',
     ):
         assert text in initial_res, text
     before_details = next(

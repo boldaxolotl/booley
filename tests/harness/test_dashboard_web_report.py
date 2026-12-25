@@ -17,6 +17,11 @@ import pytest
 
 from booley.runtime import job_records
 from tests.flows.implementation_blocks_support import implementation_report, target_run
+from tests.flows.sim.report_blocks_support import (
+    coverage_report,
+    coverage_target,
+    simulation_record,
+)
 from tests.harness import test_dashboard_web as web_tests
 from tests.harness.test_dashboard_web import STARTED, _client, _job, _snapshot
 from tests.subprocess_budget import run_bounded_child
@@ -386,6 +391,15 @@ def _write_flow(
     )
 
 
+def _write_coverage(
+    world_obj: Any, run_id: str, targets: dict[str, Any], records: dict[str, Any]
+) -> None:
+    report = coverage_report(targets, records)
+    _write_flow(
+        world_obj, run_id, "sim", report["detail"], exit_code=1, blocks=report["report_blocks"]
+    )
+
+
 def _write_specialist(
     world_obj: Any,
     run_id: str,
@@ -501,31 +515,13 @@ def test_report_page_escapes_html_and_enforces_strict_csp(world, monkeypatch):
         exit_code=1,
     )
     _write_raw_job(world, "run-bad-xss", f"not json {xss}".encode(), location="jobs")
-    cov_t = {
-        "simulation": "pass",
-        "collection": "ok",
-        "evaluation": "fail",
-        "error": xss,
-        "coverage_metrics": {f"m-{xss}": {"percent": 40.0, "threshold": 80.0, "met": False}},
-    }
-    obs = {
-        "test": f"test-{xss}",
-        "functional": "fail",
-        "assertions": "fail",
-        "failure_class": xss,
-        "cycle_count": 7,
-        "detail": xss,
-    }
-    _write_flow(
+    record = simulation_record("fail", failed=True, warnings=(xss,))
+    record["observations"][0].update(test=f"test-{xss}", failure_class=xss, detail={"reason": xss})
+    _write_coverage(
         world,
         "run-sim-xss",
-        "sim",
-        {
-            "coverage": True,
-            "targets": {f"t-{xss}": cov_t},
-            "records": {f"t-{xss}": {"grade": "fail", "warnings": [xss], "observations": [obs]}},
-        },
-        exit_code=1,
+        {f"t-{xss}": coverage_target("fail", {f"m-{xss}": (40.0, 80.0)}, error=xss)},
+        {f"t-{xss}": record},
     )
     finding = {
         "severity": "error",
@@ -777,26 +773,17 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
         ],
     }
     _write_flow(world, "sim-rec", "sim", {}, exit_code=1, blocks=rec_blocks)
-    cov_metrics = {
-        "line": {"percent": 92.5, "threshold": 80.0, "met": True},
-        "branch": {"percent": 60.0, "threshold": 75.0, "met": False},
-    }
-    cov_t = {
-        "simulation": "pass",
-        "collection": "ok",
-        "evaluation": "fail",
-        "coverage_metrics": cov_metrics,
-    }
-    cov_rec = {
-        "grade": "pass",
-        "observations": [{"test": "cov_smoke", "functional": "pass", "cycle_count": 50}],
-    }
-    _write_flow(
+    _write_coverage(
         world,
         "sim-cov",
-        "sim",
-        {"coverage": True, "targets": {"uart_tb": cov_t}, "records": {"uart_tb": cov_rec}},
-        exit_code=1,
+        {
+            "uart_tb": coverage_target("fail", {"line": (92.5, 80.0), "branch": (60.0, 75.0)}),
+            "spi_tb": coverage_target("blocked", collection="collector_error"),
+            "gpio_tb": coverage_target("not_requested", collection="incomplete"),
+            "i2c_tb": coverage_target("not_requested", error="merge failed"),
+            "ok_tb": coverage_target("pass", {"line": (99.0, 80.0)}),
+        },
+        {"uart_tb": simulation_record()},
     )
     elab_blocks = {
         "headline": "1/2 Targets elaborated",
@@ -829,6 +816,8 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
         {"targets": 2, "targets_passed": 1, "elab_failed": 1, "cycle_counts": cyc},
         exit_code=1,
     )
+    old_cov = {"coverage": True, "targets": {"uart": {"evaluation": "fail"}}, "records": {}}
+    _write_flow(world, "sim-old-cov", "sim", old_cov)
     _write_flow(world, "sim-old", "sim", {"campaigns": {"uart": {}}})
     _write_flow(world, "sim-bare", "sim", {"records": {"uart": {"grade": "pass"}}})
 
@@ -852,17 +841,17 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
     )
 
     cov = pages["sim-cov"].text
-    for tok in (
-        "<h2>Coverage</h2>",
-        "<h2>Simulation Targets</h2>",
-        "line: 92.5%",
-        "vs 80%",
-        "met",
-        "branch: 60%",
-        "vs 75%",
-        "unmet",
-    ):
-        assert tok in cov, tok
+    for heading in ("Coverage", "Coverage Metrics", "Simulation Targets", "Test Runs"):
+        assert f"<h2>{heading}</h2>" in cov, heading
+    failing_row = '<tr class="row-fail"><td>{}</td><td>'
+    for target in ("uart_tb", "spi_tb", "gpio_tb", "i2c_tb"):
+        assert failing_row.format(target) in cov, target
+    assert failing_row.format("ok_tb") not in cov
+    assert '<li class="row-fail">i2c_tb: merge failed</li>' in cov
+    assert (
+        '<tr class="row-fail"><td>branch</td><td>uart_tb</td><td>60%</td><td>75%</td>'
+        '<td><span class="pill pill-destructive">unmet</span></td></tr>' in cov
+    )
     assert "<h2>Details</h2>" not in cov
 
     elab = pages["sim-elab"].text
@@ -870,104 +859,10 @@ def test_report_page_renders_sim_and_coverage_flows(world, monkeypatch):
     elab_body = elab[elab.index("<h2>Elaboration Check</h2>") :]
     assert elab_body.index("bad_tb") < elab_body.index("ok_tb") and "syntax error" in elab
 
-    for name in ("sim-legacy", "sim-old", "sim-bare"):
+    for name in ("sim-legacy", "sim-old-cov", "sim-old", "sim-bare"):
         older = pages[name].text
         assert "<h2>Details</h2>" in older, name
         assert "Simulation (Legacy)" not in older and "Older simulation report" not in older
-
-
-def _coverage_of(records: dict[str, Any]) -> dict[str, Any]:
-    """A coverage run's detail: the report whose page still reads Simulation Records."""
-    targets = {name: {"simulation": "pass", "evaluation": "pass"} for name in records}
-    return {"coverage": True, "targets": targets, "records": records}
-
-
-def test_report_page_sim_edge_counts_blocked_coverage_and_many_targets(world, monkeypatch):
-    _write_flow(
-        world,
-        "sim-asrt",
-        "sim",
-        _coverage_of(
-            {
-                "uart": {
-                    "grade": "fail",
-                    "observation_counts": {
-                        "functional": {"pass": 1, "fail": 1},
-                        "assertions": {"dirty": 1, "clean": 1},
-                    },
-                    "observations": [
-                        {"test": "t_dirty", "functional": "pass", "assertions": "dirty"},
-                        {"test": "t_fn_fail", "functional": "fail", "assertions": "clean"},
-                    ],
-                }
-            }
-        ),
-        exit_code=1,
-    )
-    _write_flow(
-        world,
-        "sim-trunc-axes",
-        "sim",
-        _coverage_of(
-            {
-                "uart": {
-                    "grade": "fail",
-                    "observation_counts": {
-                        "functional": {"pass": 4, "fail": 1},
-                        "assertions": {"dirty": 1},
-                    },
-                    "observation_total": 5,
-                    "observations_truncated": True,
-                    "observations": [{"test": "t_fn", "functional": "fail"}],
-                }
-            }
-        ),
-        exit_code=1,
-    )
-    _write_flow(
-        world,
-        "sim-cov-blocked",
-        "sim",
-        {
-            "coverage": True,
-            "targets": {
-                "uart": {
-                    "simulation": "pass",
-                    "collection": "collector_error",
-                    "evaluation": "blocked",
-                    "coverage_metrics": {},
-                }
-            },
-            "records": {},
-        },
-        exit_code=2,
-    )
-    many_recs = {f"t{i:03d}": {"grade": "pass"} for i in range(100)}
-    many_recs["t_fail_last"] = {
-        "grade": "fail",
-        "observations": [{"test": "t_late", "functional": "fail"}],
-    }
-    _write_flow(world, "sim-many", "sim", _coverage_of(many_recs), exit_code=1)
-
-    pages = _fetch_reports(world, monkeypatch)
-    asrt = pages["sim-asrt"].text
-    assert (
-        '<td><span class="mono">0</span></td><td><span class="mono">2</span></td><td><span class="mono">2</span></td>'
-        in asrt
-    )
-    trunc_axes = pages["sim-trunc-axes"].text
-    assert "≤4" in trunc_axes and "≥1" in trunc_axes
-
-    blocked = pages["sim-cov-blocked"].text
-    assert (
-        'class="row-fail"' in blocked
-        and '<span class="pill pill-destructive">collector_error</span>' in blocked
-        and '<span class="pill pill-destructive">blocked</span>' in blocked
-    )
-
-    many = pages["sim-many"].text
-    assert "t_fail_last" in many and "Test Runs · t_fail_last" in many
-    assert "Showing 100 of 101 targets." in many
 
 
 def test_report_page_renders_lint_flow(world, monkeypatch):

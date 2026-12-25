@@ -1,8 +1,8 @@
-"""The blocks a Simulation run without coverage stores in ``report.json``.
+"""The blocks a Simulation run stores in ``report.json``.
 
 The report page, the result card and the Job notice read ``report_blocks`` instead of
-decoding the Simulation Records or the Elaboration Check results. The builder reads the
-detail the Flow has just built and trusts it.
+decoding the coverage results, the Simulation Records or the Elaboration Check results.
+The builder reads the detail the Flow has just built and trusts it.
 """
 
 from __future__ import annotations
@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from decimal import Decimal
 from typing import Any
 
 from booley.presentation.report_blocks import Block, ReportBlocks, Rows, Section, Text, Tone
 
 _MAX_CELL = 500
+_MAX_HIGHLIGHTS = 4
 _HIGHLIGHTED_FAILURES = 2
+_STATES = ("simulation", "collection", "evaluation")
 _LISTED_CYCLES = 5
 _NONE = "—"
 _GRADES = ("pass", "inconclusive", "fail", "error")  # mildest first
@@ -213,6 +216,110 @@ def _record_blocks(records: Mapping[str, Any]) -> ReportBlocks:
     )
 
 
+def _percent(value: float | None) -> str:
+    return "n/a" if value is None else f"{Decimal(str(value)).normalize():f}%"
+
+
+def _coverage_tone(result: Mapping[str, Any]) -> Tone:
+    if (
+        result["collection"] != "complete"
+        or result["simulation"] == "fail"
+        or result["evaluation"] in {"fail", "blocked"}
+        or result.get("error")
+        or any(metric["met"] is False for metric in result.get("coverage_metrics", {}).values())
+    ):
+        return "fail"
+    return "met" if result["evaluation"] == "pass" else None
+
+
+def _metric(name: str, target: str, entry: Mapping[str, Any]) -> tuple[_Row, _Highlight]:
+    """One metric's table row and highlight; *target* is empty when the run has one Target."""
+    percent, threshold = _percent(entry["percent"]), entry["threshold"]
+    status, minimum, value = _NONE, _NONE, percent
+    tone: Tone = None
+    if threshold is not None:
+        met, minimum = entry["met"], _percent(threshold)
+        status, tone = ("met", "met") if met else ("unmet", "fail")
+        value = f"{percent} (min {minimum}, {'met' if met else 'missed'})"
+    cells = (name, *((target,) if target else ()), percent, minimum, status)
+    label = f"{target} · Coverage {name}" if target else f"Coverage {name}"
+    return (cells, tone), (label, value, tone)
+
+
+def _met(targets: Mapping[str, Any]) -> str:
+    met = sum(result["evaluation"] == "pass" for result in targets.values())
+    return f"{met}/{len(targets)} Targets met"
+
+
+def _coverage_sections(targets: Mapping[str, Any], metrics: Sequence[_Row]) -> list[Section]:
+    rows: list[_Row] = [
+        ((target, *(result[key] for key in _STATES)), _coverage_tone(result))
+        for target, result in targets.items()
+    ]
+    errors = [
+        Text(f"{target}: {_cell(error)}", "fail")
+        for target, result in targets.items()
+        if (error := result.get("error"))
+    ]
+    headers = ("Target", "Simulation", "Collection", "Evaluation")
+    sections: list[Section] = [("Coverage", [_table(headers, rows), *errors])]
+    if metrics:
+        headers = (
+            "Metric",
+            *(("Target",) if len(targets) > 1 else ()),
+            "Coverage",
+            "Minimum",
+            "Status",
+        )
+        sections.append(("Coverage Metrics", [_table(headers, metrics)]))
+    return sections
+
+
+def _coverage_highlights(
+    targets: Mapping[str, Any], metrics: Sequence[_Highlight], simulation: Sequence[_Highlight]
+) -> tuple[_Highlight, ...]:
+    """Metrics and the test count, then the first failures: Test Runs, metrics, or a Target."""
+    tones: dict[str, Tone] = {name: _coverage_tone(result) for name, result in targets.items()}
+    failing: list[_Highlight] = [
+        (target, " · ".join(f"{state} {targets[target][state]}" for state in _STATES), "fail")
+        for target, tone in tones.items()
+        if tone == "fail"
+    ]
+    # simulation[0] is the Tests highlight, which _record_blocks puts first
+    failures = [item for item in (*simulation[1:], *metrics) if item[2] == "fail"] or failing[:1]
+    failures = failures[:_HIGHLIGHTED_FAILURES]
+    shown: list[_Highlight] = list(metrics)
+    if not metrics:
+        met = set(tones.values()) == {"met"}
+        shown = [("Coverage", _met(targets), "fail" if failures else "met" if met else None)]
+    kept = [item for item in (*shown, *simulation[:1]) if item not in failures]
+    return (*kept[: _MAX_HIGHLIGHTS - len(failures)], *failures)
+
+
+def _coverage_blocks(
+    targets: Mapping[str, Any], records: Mapping[str, Any] | None
+) -> ReportBlocks:
+    """The coverage results, then the Simulation Records of the Targets that have one."""
+    metrics = [
+        _metric(name, target if len(targets) > 1 else "", entry)
+        for target, result in targets.items()
+        for name, entry in result.get("coverage_metrics", {}).items()
+    ]
+    simulation = _record_blocks(records) if records else None
+    return ReportBlocks(
+        f"Coverage: {_met(targets)}",
+        _coverage_highlights(
+            targets,
+            [highlight for _, highlight in metrics],
+            simulation.highlights if simulation else (),
+        ),
+        (
+            *_coverage_sections(targets, [row for row, _ in metrics]),
+            *(simulation.sections if simulation else ()),
+        ),
+    )
+
+
 def _elaboration_blocks(targets: Sequence[Mapping[str, Any]]) -> ReportBlocks:
     rows: list[_Row] = [
         (
@@ -244,9 +351,13 @@ def _elaboration_blocks(targets: Sequence[Mapping[str, Any]]) -> ReportBlocks:
 
 
 def simulation_report_blocks(detail: Mapping[str, Any]) -> ReportBlocks | None:
-    """The blocks of a finished run without coverage; ``None`` when it has no results."""
-    if records := detail.get("records"):
+    """The blocks of a finished run; ``None`` when it has no results."""
+    records = detail.get("records")
+    targets = detail.get("targets")
+    if targets and detail.get("coverage"):
+        return _coverage_blocks(targets, records)
+    if records:
         return _record_blocks(records)
-    if targets := detail.get("targets"):
+    if targets:
         return _elaboration_blocks(targets)
     return None

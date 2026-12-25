@@ -58,8 +58,8 @@ highlights from them, and the Job notice its headline. A missing or malformed
 value is ignored, and the page opens with the `detail` section instead. `lint`
 writes it once its linter has run, `sim` once it has results, `synth` and `fpga`
 once they have Target results, and the Reviewer and Coverage Analyst when they
-complete a review, re-check, or analysis. A coverage run, a dry run, a run that
-failed in preparation, and a Specialist run that ends in an error have none. The
+complete a review, re-check, or analysis. A dry run, a run that failed in
+preparation, and a Specialist run that ends in an error have none. The
 structured MCP result leaves it out.
 
 ## Progress
