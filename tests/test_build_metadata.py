@@ -76,13 +76,17 @@ def test_payload_fingerprint_describes_imported_wheel_not_old_image(monkeypatch)
     assert build_metadata.current_build_metadata().payload_fingerprint == "wheel-payload"
 
 
-def test_source_without_git_does_not_borrow_wheel_or_image_revision(tmp_path, monkeypatch):
+def _use_source_checkout(monkeypatch, root):
     monkeypatch.setattr(
         booley,
         "version_attribution",
-        VersionAttribution(version="9.9.9", origin=VersionOrigin.SOURCE, source_root=tmp_path),
+        VersionAttribution(version="9.9.9", origin=VersionOrigin.SOURCE, source_root=root),
     )
     monkeypatch.setattr(booley, "__version__", "9.9.9")
+
+
+def test_source_without_git_does_not_borrow_wheel_or_image_revision(tmp_path, monkeypatch):
+    _use_source_checkout(monkeypatch, tmp_path)
     _bake_wheel_revision(monkeypatch, "wheel123")
     monkeypatch.setenv("BOOLEY_VERSION", "9.9.9")
     monkeypatch.setenv("BOOLEY_SOURCE_REVISION", "image123")
@@ -100,11 +104,7 @@ def test_transient_git_metadata_failure_is_not_cached(tmp_path, monkeypatch):
 
     repo = tmp_path / "checkout"
     (repo / ".git").mkdir(parents=True)
-    attribution = VersionAttribution(
-        version="9.9.9", origin=VersionOrigin.SOURCE, source_root=repo
-    )
-    monkeypatch.setattr(booley, "version_attribution", attribution)
-    monkeypatch.setattr(booley, "__version__", "9.9.9")
+    _use_source_checkout(monkeypatch, repo)
 
     # Empty .git dir simulates a failed Git lookup: must not be cached.
     first = build_metadata.current_build_metadata()

@@ -681,6 +681,26 @@ def _answer(
     return 2, "", f"fake docker: unsupported command: {' '.join(command)}\n"
 
 
+def _record_and_load(
+    here: Path, command: list[str], environ: Mapping[str, str]
+) -> tuple[Path, _State]:
+    with (here / "fake_docker_calls.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(command) + "\n")
+    seen = {name: value for name, value in environ.items() if name.startswith("DOCKER_")}
+    with (here / "fake_docker_environments.jsonl").open("a", encoding="utf-8") as log:
+        log.write(json.dumps(seen) + "\n")
+    if command[:1] == ["build"]:
+        (here / "build-started").touch()
+    state_path = here / "fake_docker_state.json"
+    return state_path, json.loads(state_path.read_text(encoding="utf-8"))
+
+
+def _maybe_remove_after(here: Path, state: _State, command: list[str]) -> None:
+    if state["remove_after"] and _holds(state["remove_after"], command):
+        for name in ("docker", "docker.cmd"):
+            (here / name).unlink(missing_ok=True)
+
+
 def _serve_in_process(
     here: Path, command: list[str], environ: Mapping[str, str] | None = None
 ) -> tuple[int, bytes, bytes] | None:
@@ -690,24 +710,16 @@ def _serve_in_process(
     source_env = os.environ if environ is None else environ
     with _IN_PROCESS_LOCK:
         state_path = here / "fake_docker_state.json"
-        state = json.loads(state_path.read_text(encoding="utf-8"))
-        if state["pause"] and _holds(" ".join(state["pause"]), command):
+        pause = json.loads(state_path.read_text(encoding="utf-8"))["pause"]
+        if pause and _holds(" ".join(pause), command):
             return None
-        with (here / "fake_docker_calls.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps(command) + "\n")
-        seen = {name: value for name, value in source_env.items() if name.startswith("DOCKER_")}
-        with (here / "fake_docker_environments.jsonl").open("a", encoding="utf-8") as log:
-            log.write(json.dumps(seen) + "\n")
-        if command[:1] == ["build"]:
-            (here / "build-started").touch()
+        state_path, state = _record_and_load(here, command, source_env)
         try:
             code, out, err = _answer(here, state, command, source_env)
         except Exception:  # noqa: BLE001 — match subprocess crash (exit 1 + traceback on stderr)
             return 1, b"", traceback.format_exc().encode("utf-8", "replace")
         state_path.write_bytes(json.dumps(state).encode("utf-8"))
-        if state["remove_after"] and _holds(state["remove_after"], command):
-            for name in ("docker", "docker.cmd"):
-                (here / name).unlink(missing_ok=True)
+        _maybe_remove_after(here, state, command)
     return code, out.encode("utf-8", "surrogateescape"), err.encode("utf-8", "surrogateescape")
 
 
@@ -720,15 +732,7 @@ def _wait_for(marker: Path, seconds: float) -> None:
 
 
 def _serve_call(here: Path, command: list[str]) -> int:
-    with (here / "fake_docker_calls.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps(command) + "\n")
-    seen = {name: value for name, value in os.environ.items() if name.startswith("DOCKER_")}
-    with (here / "fake_docker_environments.jsonl").open("a", encoding="utf-8") as log:
-        log.write(json.dumps(seen) + "\n")
-    if command[:1] == ["build"]:
-        (here / "build-started").touch()
-    state_path = here / "fake_docker_state.json"
-    state = json.loads(state_path.read_text(encoding="utf-8"))
+    state_path, state = _record_and_load(here, command, os.environ)
     code, out, err = _answer(here, state, command)
     pause = bool(state["pause"]) and _holds(" ".join(state["pause"]), command)
     if pause:
@@ -740,9 +744,7 @@ def _serve_call(here: Path, command: list[str]) -> int:
     # bytes: Docker's line ends on Windows too, and a reply may hold a byte that is not UTF-8
     sys.stdout.buffer.write(out.encode("utf-8", "surrogateescape"))
     sys.stderr.buffer.write(err.encode("utf-8", "surrogateescape"))
-    if state["remove_after"] and _holds(state["remove_after"], command):
-        for name in ("docker", "docker.cmd"):
-            (here / name).unlink(missing_ok=True)
+    _maybe_remove_after(here, state, command)
     if pause:
         (here / "paused").touch()
         _wait_for(here / "resumed", state["deadline"])
