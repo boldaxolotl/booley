@@ -412,6 +412,10 @@ const snap = () => ({
   headerText: walkEls(byId('wave-header')).map((e) => e.textContent).join(' '),
   headerHidden: byId('wave-header').hidden,
   dragging: canvas.dataset.dragging || '',
+  scroll: els['wave-scroll'] ? {
+    thumb: [els['wave-scroll'].children[0]?.style.left, els['wave-scroll'].children[0]?.style.width],
+    ticks: els['wave-scroll'].children.slice(1).map((c) => `${c.dataset.kind} ${c.style.left}`),
+  } : null,
   grab: canvas.dataset.grab === 'true',
   zoomBand: els['wave-zoom-band'] ? { hidden: els['wave-zoom-band'].hidden, left: els['wave-zoom-band'].style.left, width: els['wave-zoom-band'].style.width } : null,
   zoomReadout: els['wave-zoom-readout'] ? { hidden: els['wave-zoom-readout'].hidden, text: els['wave-zoom-readout'].textContent } : null,
@@ -544,6 +548,12 @@ const rowCell = (index) => (scenario.rowCell === 'value'
       const { type, x, y, shiftKey, id } = s.pointer, evt = { button: 0, pointerId: id ?? 1, clientX: x, clientY: y, shiftKey: Boolean(shiftKey), preventDefault() {} };
       if (type !== 'up') canvas._emit(`pointer${type}`, evt); // a move reaches the canvas, then the window
       if (type !== 'down') emitWin(`pointer${type}`, evt);
+    } else if (s.scroll !== undefined) {
+      // [down, ...moves] in track px; `up: false` keeps the button held.
+      const [down, ...moves] = s.scroll, evt = (x) => ({ button: 0, pointerId: 1, clientX: x, clientY: 0, preventDefault() {} });
+      if (down !== null) els['wave-scroll']?._emit('pointerdown', evt(down));
+      for (const x of moves) emitWin('pointermove', evt(x));
+      if (s.up !== false) { emitWin('pointerup', evt(moves.at(-1) ?? down)); if (els['wave-scroll']) emitDoc('click', { target: els['wave-scroll'] }); }
     } else if (s.splitter !== undefined) {
       byId(s.splitter.id)._emit('pointerdown', { button: 0, pointerId: 1, clientX: 0, preventDefault() {} });
       for (const x of s.splitter.moves) emitWin('pointermove', { pointerId: 1, clientX: x });
