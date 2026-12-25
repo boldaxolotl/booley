@@ -183,6 +183,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/harness/test_dashboard_web_status.py",
     "tests/harness/test_dashboard_web_waveform_engine.py",
     "tests/harness/test_dashboard_web_waveform_load.py",
+    "tests/harness/test_dashboard_web_waveform_persistent.py",
     "tests/harness/test_mcp_config.py",
     "tests/harness/test_measure_children.py",
     "tests/harness/test_measure_children_flows.py",

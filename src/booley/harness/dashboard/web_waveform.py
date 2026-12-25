@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import re
 import stat
 import subprocess
@@ -36,6 +37,7 @@ from booley.core.boundary import (
 )
 from booley.flows.sim.record_reports import projection_traces, trace_display_name
 from booley.harness.dashboard.jobs import JobReader
+from booley.harness.dashboard.waveform_worker import ServeWorker, WorkerClosedError, WorkerReply
 from booley.harness.dashboard.web_snapshot import finished_sim_runs
 
 # A Target's ``simulation.json`` path to its (mtime, size) and the traces it names.
@@ -45,6 +47,13 @@ LIST_TIMEOUT_S: float = 60
 WINDOW_TIMEOUT_S: float = 30
 # Each engine process holds one of the 40 threads that run the routes.
 ENGINE_CAP = 4
+# Idle persistent workers kept warm between requests, and when they expire.
+MAX_IDLE_WORKERS = 2
+IDLE_WORKER_TTL_S: float = 60.0
+# How long a superseding persistent request waits before killing a stuck worker.
+PERSISTENT_SUPERSEDE_GRACE_S: float = 0.25
+# Serve error code returned when a store is not structurally viable.
+_SERVE_UNUSABLE_CODE = 3
 # How long a newer request waits for the process it stopped to be reaped.
 REAP_WAIT_S: float = 5
 MAX_WINDOW_ROWS = view_records.MAX_VIEW_ROWS
@@ -143,20 +152,27 @@ def _require_usable_store(real: Path) -> None:
     if inspection.structure is StoreStructure.UNCHECKED:
         raise WaveformRefusedError(409, f"{real} could not be checked: {inspection.detail}")
     if not inspection.structurally_usable:
-        raise WaveformRefusedError(
-            409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
-        )
+        raise _unusable_store_error(real)
 
 
-def _usable_store(trace: str) -> Path:
+def _unusable_store_error(real: Path) -> WaveformRefusedError:
+    return WaveformRefusedError(
+        409, f"{real} has no built waveform store: run `bwave gui` on it to build one"
+    )
+
+
+def _usable_store(trace: str, *, check_usable: bool = True) -> Path:
     real = _resolve_trace_path(trace)
     if real is None or not Path(trace).is_absolute():
         raise WaveformRefusedError(404, "view record not found")
-    _require_usable_store(real)
+    if check_usable:
+        _require_usable_store(real)
     return real
 
 
-def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) -> Path:
+def _named_store(
+    worktree: Path, trace: str | None, recorded: RecordedTraces, *, check_usable: bool = True
+) -> Path:
     """The resolved trace *trace* names when a session, view record, or Job of *worktree* names it."""
     if not trace:
         raise WaveformRefusedError(400, "trace is required: pass an absolute path as ?trace=")
@@ -172,7 +188,8 @@ def _named_store(worktree: Path, trace: str | None, recorded: RecordedTraces) ->
         raise WaveformRefusedError(
             404, "trace is not named by a B-Wave session, view record, or Job of this worktree"
         )
-    _require_usable_store(real)
+    if check_usable:
+        _require_usable_store(real)
     return real
 
 
@@ -208,14 +225,19 @@ def view_record(worktree: Path, params: QueryParams) -> dict[str, Any]:
 
 
 def _resolve_store_and_rows(
-    recorded: RecordedTraces, worktree: Path, params: QueryParams, *, with_radix: bool
+    recorded: RecordedTraces,
+    worktree: Path,
+    params: QueryParams,
+    *,
+    with_radix: bool,
+    check_usable: bool = True,
 ) -> tuple[Path, list[str], str]:
     """The store to query, the requested rows, and the trace path as it was requested."""
     if "record" in params:
         if "trace" in params or "row" in params:
             raise WaveformRefusedError(400, "record cannot be combined with trace or row")
         record = _load_record_param(worktree, params)
-        store = _usable_store(record.selection.trace)
+        store = _usable_store(record.selection.trace, check_usable=check_usable)
         rows = (
             [f"{row.name}%{row.radix}" for row in record.selection.all_rows]
             if with_radix
@@ -223,17 +245,26 @@ def _resolve_store_and_rows(
         )
         return store, rows, record.selection.trace
     trace = params.get("trace")
-    store = _named_store(worktree, trace, recorded)
+    store = _named_store(worktree, trace, recorded, check_usable=check_usable)
     return store, params.getlist("row"), trace or ""
+
+
+def _is_serve_unsupported(returncode: int | None, stderr: str) -> bool:
+    """Whether *returncode* and *stderr* show the binary lacks the ``serve`` subcommand."""
+    if returncode == 2 and ("serve" in stderr or "unrecognized subcommand" in stderr):
+        return True
+    return returncode == 127 and "no answer for serve" in stderr
 
 
 class _Query:
     """One request for an engine process, from its arrival to the end of that process."""
 
-    def __init__(self, view: str | None) -> None:
+    def __init__(self, view: str | None, *, is_persistent: bool = False) -> None:
         self.view = view
+        self.is_persistent = is_persistent
         self.process: subprocess.Popen[bytes] | None = None
         self.superseded = False
+        self.superseded_at: float | None = None
 
 
 def _superseded() -> WaveformRefusedError:
@@ -244,14 +275,269 @@ class EngineQueries:
     """The engine processes of one application's waveform routes.
 
     At most ``ENGINE_CAP`` run at once, and a request over that cap is refused rather
-    than queued. A newer query of a view kills the older one's process.
+    than queued. A newer query of a view supersedes the older one (stopping its process
+    immediately in one-shot mode, or after ``PERSISTENT_SUPERSEDE_GRACE_S`` in persistent
+    mode so a fast warm worker keeps its cache). When *persistent* is enabled on POSIX,
+    up to ``MAX_IDLE_WORKERS`` idle ``bwave serve`` workers stay warm between requests
+    until ``IDLE_WORKER_TTL_S`` elapses.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, *, persistent: bool = False) -> None:
         # Guards the queries, and wakes one waiting for its view's older process to be reaped.
         self._changed = threading.Condition()
         self._live: set[_Query] = set()
         self._latest: dict[str, _Query] = {}
+        self.persistent = persistent
+        self._closed = False
+        self._idle_workers: list[ServeWorker] = []
+        self._reap_timer: threading.Timer | None = None
+        self._serve_unsupported: set[str] = set()
+
+    def can_serve(self, binary: str) -> bool:
+        return (
+            os.name == "posix"
+            and self.persistent
+            and not self._closed
+            and binary not in self._serve_unsupported
+        )
+
+    def close(self) -> None:
+        """Stop and reap all idle persistent workers; active ones close on release."""
+        with self._changed:
+            self._closed = True
+            if self._reap_timer is not None:
+                self._reap_timer.cancel()
+                self._reap_timer = None
+            workers = list(self._idle_workers)
+            self._idle_workers.clear()
+        for worker in workers:
+            worker.close()
+
+    def _schedule_reap_locked(self) -> None:
+        """Schedule a single daemon timer for the soonest idle-worker expiry."""
+        if self._reap_timer is not None:
+            self._reap_timer.cancel()
+            self._reap_timer = None
+        if self._closed or not self._idle_workers:
+            return
+        earliest_expiry = min(w.last_used for w in self._idle_workers) + IDLE_WORKER_TTL_S
+        delay = max(0.01, earliest_expiry - time.monotonic())
+        timer = threading.Timer(delay, self._reap_expired_idle)
+        timer.daemon = True
+        self._reap_timer = timer
+        timer.start()
+
+    def _reap_expired_idle(self) -> None:
+        to_close: list[ServeWorker] = []
+        now = time.monotonic()
+        with self._changed:
+            self._reap_timer = None
+            still_fresh: list[ServeWorker] = []
+            for idle in self._idle_workers:
+                if now - idle.last_used >= IDLE_WORKER_TTL_S or not idle.is_alive():
+                    to_close.append(idle)
+                else:
+                    still_fresh.append(idle)
+            self._idle_workers = still_fresh
+            self._schedule_reap_locked()
+        for dead in to_close:
+            dead.close()
+
+    def serve_request(
+        self,
+        binary: str,
+        payload: Mapping[str, Any],
+        *,
+        timeout_s: float,
+        view: str | None = None,
+        max_output_bytes: int | None = None,
+    ) -> WorkerReply | None:
+        """Run one framed request on a persistent ``bwave serve`` worker under the same cap.
+
+        Returns ``None`` if *binary* does not speak the ``serve`` protocol so callers can
+        fall back to the one-shot subcommand path.
+        """
+        if not self.can_serve(binary):
+            return None
+        query = _Query(view, is_persistent=True)
+        worker: ServeWorker | None = None
+        keep = False
+        try:
+            self._supersede(query)
+            worker, reused = self._acquire_worker(binary, query)
+            worker, reply = self._exchange(
+                worker,
+                binary,
+                query,
+                payload,
+                reused=reused,
+                timeout_s=timeout_s,
+                max_output_bytes=max_output_bytes,
+            )
+            if reply is None:
+                return None
+            # Framing completed cleanly, so a live warm worker stays reusable even if superseded.
+            if not reply.exceeded and not reply.timed_out:
+                keep = worker.is_alive()
+            if query.superseded:
+                raise _superseded()
+            if reply.exceeded:
+                assert max_output_bytes is not None
+                raise WaveformRefusedError(
+                    413, f"B-Wave output exceeded {_format_bytes(max_output_bytes)}"
+                )
+            if reply.timed_out:
+                raise WaveformRefusedError(503, f"B-Wave took longer than {timeout_s:g} s")
+            return reply
+        finally:
+            self._release_worker(query, worker, keep=keep)
+
+    def _exchange(
+        self,
+        worker: ServeWorker,
+        binary: str,
+        query: _Query,
+        payload: Mapping[str, Any],
+        *,
+        reused: bool,
+        timeout_s: float,
+        max_output_bytes: int | None,
+    ) -> tuple[ServeWorker, WorkerReply | None]:
+        try:
+            return worker, worker.request(
+                payload, timeout_s=timeout_s, max_output_bytes=max_output_bytes
+            )
+        except WorkerClosedError as exc:
+            if query.superseded:
+                raise _superseded() from exc
+            if not reused and _is_serve_unsupported(exc.returncode, exc.stderr):
+                with self._changed:
+                    self._serve_unsupported.add(binary)
+                return worker, None
+            worker.close()
+            fresh = self._spawn_worker(binary, query)
+            try:
+                return fresh, fresh.request(
+                    payload, timeout_s=timeout_s, max_output_bytes=max_output_bytes
+                )
+            except WorkerClosedError as retry_exc:
+                fresh.close()
+                if query.superseded:
+                    raise _superseded() from retry_exc
+                raise WaveformRefusedError(
+                    500, f"B-Wave worker failed: {retry_exc}"
+                ) from retry_exc
+
+    def _spawn_worker(self, binary: str, query: _Query) -> ServeWorker:
+        with self._changed:
+            if query.superseded:
+                raise _superseded()
+        try:
+            fresh = ServeWorker(binary)
+        except OSError as exc:
+            raise WaveformRefusedError(500, f"B-Wave could not start: {exc}") from exc
+        with self._changed:
+            if query.superseded:
+                fresh.kill()
+                fresh.close()
+                raise _superseded()
+            query.process = fresh.process
+        return fresh
+
+    def _pop_idle_worker(
+        self, binary: str, now: float, stale: list[ServeWorker]
+    ) -> ServeWorker | None:
+        """Pop one live, non-expired idle worker for *binary* (caller holds ``_changed``)."""
+        while self._idle_workers:
+            candidate = self._idle_workers.pop()
+            expired = now - candidate.last_used > IDLE_WORKER_TTL_S
+            if not expired and candidate.binary == binary and candidate.is_alive():
+                return candidate
+            stale.append(candidate)
+        return None
+
+    def _kill_past_grace_locked(self, view: str | None, now: float) -> None:
+        if view is None:
+            return
+        for running in self._live:
+            if (
+                running.view == view
+                and running.superseded_at is not None
+                and now - running.superseded_at >= PERSISTENT_SUPERSEDE_GRACE_S
+                and running.process is not None
+            ):
+                _kill(running.process)
+
+    def _wait_view_slot(self, query: _Query) -> None:
+        """Wait for an older query of *query.view* to finish, killing once its grace expires."""
+        if not self._may_start(query):
+            now = time.monotonic()
+            deadlines = [
+                running.superseded_at + PERSISTENT_SUPERSEDE_GRACE_S
+                for running in self._live
+                if running.view == query.view and running.superseded_at is not None
+            ]
+            remaining = (
+                max(0.0, min(deadlines) - now) if deadlines else PERSISTENT_SUPERSEDE_GRACE_S
+            )
+            if remaining > 0:
+                self._changed.wait_for(lambda: self._may_start(query), remaining)
+        self._kill_past_grace_locked(query.view, time.monotonic())
+        if not self._may_start(query):
+            self._changed.wait_for(lambda: self._may_start(query), REAP_WAIT_S)
+
+    def _acquire_worker(self, binary: str, query: _Query) -> tuple[ServeWorker, bool]:
+        stale: list[ServeWorker] = []
+        now = time.monotonic()
+        with self._changed:
+            self._wait_view_slot(query)
+            if query.superseded:
+                raise _superseded()
+            if self._closed:
+                raise WaveformRefusedError(503, "waveform engine is shutting down")
+            if len(self._live) >= ENGINE_CAP:
+                raise WaveformRefusedError(
+                    429, "too many waveform engine queries are running: retry shortly"
+                )
+            reused_worker = self._pop_idle_worker(binary, now, stale)
+            if reused_worker is None:
+                try:
+                    reused_worker = ServeWorker(binary)
+                except OSError as exc:
+                    raise WaveformRefusedError(500, f"B-Wave could not start: {exc}") from exc
+                reused = False
+            else:
+                reused = True
+            query.process = reused_worker.process
+            self._live.add(query)
+        for dead in stale:
+            dead.close()
+        return reused_worker, reused
+
+    def _release_worker(self, query: _Query, worker: ServeWorker | None, *, keep: bool) -> None:
+        to_close: list[ServeWorker] = []
+        now = time.monotonic()
+        with self._changed:
+            self._live.discard(query)
+            if query.view is not None and self._latest.get(query.view) is query:
+                del self._latest[query.view]
+            if worker is not None:
+                if keep and not self._closed and len(self._idle_workers) < MAX_IDLE_WORKERS:
+                    self._idle_workers.append(worker)
+                else:
+                    to_close.append(worker)
+            # Evict any idle workers that have aged past the TTL.
+            still_fresh: list[ServeWorker] = []
+            for idle in self._idle_workers:
+                if now - idle.last_used >= IDLE_WORKER_TTL_S or not idle.is_alive():
+                    to_close.append(idle)
+                else:
+                    still_fresh.append(idle)
+            self._idle_workers = still_fresh
+            self._schedule_reap_locked()
+            self._changed.notify_all()
+        for dead in to_close:
+            dead.close()
 
     def run(
         self,
@@ -287,16 +573,21 @@ class EngineQueries:
             self._release(query)
 
     def _supersede(self, query: _Query) -> None:
-        """Make *query* its view's latest, killing the process of the one it replaces."""
+        """Make *query* its view's latest, stopping the older one when it is one-shot."""
         if query.view is None:
             return
+        now = time.monotonic()
         with self._changed:
             older = self._latest.get(query.view)
             self._latest[query.view] = query
             if older is not None:
                 older.superseded = True
-                if older.process is not None:
+                if older.superseded_at is None:
+                    older.superseded_at = now
+                if not older.is_persistent and older.process is not None:
                     older.process.kill()
+                else:
+                    self._kill_past_grace_locked(query.view, now)
                 self._changed.notify_all()
 
     def _may_start(self, query: _Query) -> bool:
@@ -495,6 +786,18 @@ def _listing(queries: EngineQueries, binary: str, store: Path, *, limit: int = _
     return done.stdout.decode()
 
 
+def _full_listing(
+    queries: EngineQueries, binary: str, store: Path
+) -> tuple[dict[str, object], waveform_store.BWaveListMetadata]:
+    """Decode a complete hierarchy listing once, re-asking only if ``_LIST_LIMIT`` cut it."""
+    raw = _listing(queries, binary, store)
+    data, metadata = waveform_store.decode_list_data(raw)
+    if metadata.signal_count > _LIST_LIMIT:
+        raw = _listing(queries, binary, store, limit=metadata.signal_count)
+        data, metadata = waveform_store.decode_list_data(raw)
+    return data, metadata
+
+
 def default_view_target(
     queries: EngineQueries,
     recorded: RecordedTraces,
@@ -507,11 +810,7 @@ def default_view_target(
     store = _named_store(worktree, params.get("trace"), recorded)
     binary = _native_binary()
     try:
-        raw = _listing(queries, binary, store)
-        metadata = waveform_store.decode_list_metadata(raw)
-        if metadata.signal_count > _LIST_LIMIT:
-            raw = _listing(queries, binary, store, limit=metadata.signal_count)
-        data = require_dict(require_dict(json.loads(raw)).get("data"))
+        data, _metadata = _full_listing(queries, binary, store)
     except ValueError as exc:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
     try:
@@ -524,6 +823,78 @@ def default_view_target(
         raise WaveformRefusedError(500, f"cannot store waveform view record: {exc}") from exc
 
 
+def _warm_error(error: str) -> str:
+    return error if error.startswith("ERROR:") else f"ERROR: {error}"
+
+
+def _defer_usable_check(queries: EngineQueries) -> bool:
+    binary = waveform_store.native_bwave_binary()
+    return binary is not None and queries.can_serve(binary)
+
+
+def _decode_serve_reply(
+    reply: WorkerReply, store: Path, *, refusal_prefix: str, classify_caller_input: bool = True
+) -> bytes:
+    """Turn a warm ``bwave serve`` reply into raw payload bytes or raise ``WaveformRefusedError``."""
+    if reply.returncode == _SERVE_UNUSABLE_CODE:
+        raise _unusable_store_error(store)
+    if reply.returncode != 0:
+        status = (
+            400
+            if classify_caller_input and waveform_store.rejected_caller_input(reply.returncode)
+            else 500
+        )
+        raise WaveformRefusedError(status, f"{refusal_prefix}: {_warm_error(reply.error)}")
+    return reply.stdout
+
+
+def _run_waveform_query(
+    queries: EngineQueries,
+    binary: str,
+    store: Path,
+    *,
+    serve_payload: Mapping[str, Any],
+    command: list[str],
+    refusal_prefix: str,
+    deferred_usable: bool,
+    timeout_s: float | None = None,
+    view: str | None = None,
+    max_output_bytes: int | None = None,
+    classify_caller_input: bool = True,
+) -> bytes:
+    """Run one waveform query on a warm worker when supported, else one-shot CLI."""
+    effective_timeout = WINDOW_TIMEOUT_S if timeout_s is None else timeout_s
+    effective_limit = MAX_WINDOW_OUTPUT_BYTES if max_output_bytes is None else max_output_bytes
+    if queries.can_serve(binary):
+        reply = queries.serve_request(
+            binary,
+            serve_payload,
+            timeout_s=effective_timeout,
+            view=view,
+            max_output_bytes=effective_limit,
+        )
+        if reply is not None:
+            return _decode_serve_reply(
+                reply,
+                store,
+                refusal_prefix=refusal_prefix,
+                classify_caller_input=classify_caller_input,
+            )
+    if deferred_usable:
+        _require_usable_store(store)
+    done = queries.run(
+        command, timeout_s=effective_timeout, view=view, max_output_bytes=effective_limit
+    )
+    if done.returncode != 0:
+        status = (
+            400
+            if classify_caller_input and waveform_store.rejected_caller_input(done.returncode)
+            else 500
+        )
+        raise WaveformRefusedError(status, f"{refusal_prefix}: {_engine_error(done)}")
+    return done.stdout
+
+
 def trace_info(
     queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> dict[str, Any]:
@@ -532,15 +903,38 @@ def trace_info(
 
     Accepts either inline ``trace`` + ``row`` parameters or ``record=<id>``.
     """
-    store, raw_rows, trace = _resolve_store_and_rows(recorded, worktree, params, with_radix=False)
+    defer = _defer_usable_check(queries)
+    store, raw_rows, trace = _resolve_store_and_rows(
+        recorded, worktree, params, with_radix=False, check_usable=not defer
+    )
     rows = _validate_rows(raw_rows, empty_message="row is required: name a signal of the trace")
     binary = _native_binary()
+    if queries.can_serve(binary):
+        reply = queries.serve_request(
+            binary, {"op": "info", "store": str(store), "rows": rows}, timeout_s=LIST_TIMEOUT_S
+        )
+        if reply is not None:
+            raw = _decode_serve_reply(
+                reply,
+                store,
+                refusal_prefix="B-Wave could not list the trace",
+                classify_caller_input=False,
+            )
+            try:
+                body = require_dict(json.loads(raw.decode("utf-8")), field="info")
+            except (ValueError, UnicodeDecodeError) as exc:
+                raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
+            return {
+                "time_unit": body.get("time_unit"),
+                "end_tick": body.get("end_tick"),
+                "trace_name": trace_display_name(Path(trace)),
+                "rows": body.get("rows"),
+            }
+    if defer:
+        _require_usable_store(store)
     try:
-        raw = _listing(queries, binary, store)
-        metadata = waveform_store.decode_list_metadata(raw)
-        if metadata.signal_count > _LIST_LIMIT:
-            raw = _listing(queries, binary, store, limit=metadata.signal_count)
-        info = waveform_store.decode_trace_info(raw)
+        data, metadata = _full_listing(queries, binary, store)
+        info = waveform_store.decode_trace_info_from_data(data, metadata)
     except ValueError as exc:
         raise WaveformRefusedError(500, f"B-Wave could not list the trace: {exc}") from exc
     return {
@@ -557,6 +951,9 @@ class WindowQuery:
 
     view: str
     options: tuple[str, ...]
+    signals: tuple[str, ...] = ()
+    time: str = ""
+    columns: int = 0
 
 
 def _require_view(params: QueryParams) -> str:
@@ -580,16 +977,21 @@ def _window_query(params: QueryParams, rows: list[str]) -> WindowQuery:
     """The window request *params* and *rows* spell; a 400 naming the parameter that is wrong."""
     view = _require_view(params)
     values = _validate_rows(rows, empty_message="row is required: name a signal as NAME%RADIX")
+    ticks_text = params.get("ticks", "")
+    columns_text = params.get("columns", "")
     try:
         options = waveform_store.window_options(
-            values,
-            params.get("ticks", ""),
-            params.get("columns", ""),
-            max_columns=MAX_WINDOW_COLUMNS,
+            values, ticks_text, columns_text, max_columns=MAX_WINDOW_COLUMNS
         )
-    except ValueError as exc:
+        start, end = waveform_store.parse_ticks(ticks_text)
+        signals = tuple(
+            f"{row.name}%{row.radix}" for row in (view_url.parse_row(v) for v in values)
+        )
+    except (ValueError, view_url.ViewUrlError) as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
-    return WindowQuery(view, options)
+    return WindowQuery(
+        view, options, signals=signals, time=f"{start}t:{end}t", columns=int(columns_text)
+    )
 
 
 def window_command(binary: str, store: Path, query: WindowQuery) -> list[str]:
@@ -604,19 +1006,28 @@ def window(
 
     Accepts at most 256 ``row`` parameters, ``columns`` up to 8,192, and 16 MiB of stdout.
     """
-    store, rows, _ = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
-    query = _window_query(params, rows)
-    command = window_command(_native_binary(), store, query)
-    done = queries.run(
-        command,
-        timeout_s=WINDOW_TIMEOUT_S,
-        view=f"window:{query.view}",
-        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    defer = _defer_usable_check(queries)
+    store, rows, _ = _resolve_store_and_rows(
+        recorded, worktree, params, with_radix=True, check_usable=not defer
     )
-    if done.returncode != 0:
-        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
-        raise WaveformRefusedError(status, f"B-Wave refused the window: {_engine_error(done)}")
-    return done.stdout
+    query = _window_query(params, rows)
+    binary = _native_binary()
+    return _run_waveform_query(
+        queries,
+        binary,
+        store,
+        serve_payload={
+            "op": "window",
+            "store": str(store),
+            "signals": list(query.signals),
+            "time": query.time,
+            "columns": query.columns,
+        },
+        command=window_command(binary, store, query),
+        refusal_prefix="B-Wave refused the window",
+        deferred_usable=defer,
+        view=f"window:{query.view}",
+    )
 
 
 @dataclass(frozen=True)
@@ -627,6 +1038,8 @@ class PointQuery:
     tick: int
     options: tuple[str, ...]
     at_end: bool = False
+    signals: tuple[str, ...] = ()
+    time: str = ""
 
 
 def _parse_tick(value: str | None) -> int:
@@ -644,12 +1057,15 @@ def _point_query(params: QueryParams, rows: list[str]) -> PointQuery:
     values = _validate_rows(rows, empty_message="row is required: name a signal as NAME%RADIX")
     tick = _parse_tick(params.get("tick"))
     at_end = tick == _U64_MAX
-    ticks = f"{_U64_MAX - 1}:{_U64_MAX}" if at_end else f"{tick}:{tick + 1}"
+    start, end = (_U64_MAX - 1, _U64_MAX) if at_end else (tick, tick + 1)
     try:
-        options = waveform_store.window_options(values, ticks, "1")
-    except ValueError as exc:
+        options = waveform_store.window_options(values, f"{start}:{end}", "1")
+        signals = tuple(
+            f"{row.name}%{row.radix}" for row in (view_url.parse_row(v) for v in values)
+        )
+    except (ValueError, view_url.ViewUrlError) as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
-    return PointQuery(view, tick, options, at_end=at_end)
+    return PointQuery(view, tick, options, at_end=at_end, signals=signals, time=f"{start}t:{end}t")
 
 
 def point_command(binary: str, store: Path, query: PointQuery) -> list[str]:
@@ -693,19 +1109,29 @@ def point(
 
     Accepts at most 256 ``row`` parameters and 16 MiB of stdout.
     """
-    store, rows, _ = _resolve_store_and_rows(recorded, worktree, params, with_radix=True)
-    query = _point_query(params, rows)
-    command = point_command(_native_binary(), store, query)
-    done = queries.run(
-        command,
-        timeout_s=WINDOW_TIMEOUT_S,
-        view=f"point:{query.view}",
-        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
+    defer = _defer_usable_check(queries)
+    store, rows, _ = _resolve_store_and_rows(
+        recorded, worktree, params, with_radix=True, check_usable=not defer
     )
-    if done.returncode != 0:
-        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
-        raise WaveformRefusedError(status, f"B-Wave refused the point: {_engine_error(done)}")
-    return _decode_point(done.stdout, query.tick, at_end=query.at_end)
+    query = _point_query(params, rows)
+    binary = _native_binary()
+    raw = _run_waveform_query(
+        queries,
+        binary,
+        store,
+        serve_payload={
+            "op": "window",
+            "store": str(store),
+            "signals": list(query.signals),
+            "time": query.time,
+            "columns": 1,
+        },
+        command=point_command(binary, store, query),
+        refusal_prefix="B-Wave refused the point",
+        deferred_usable=defer,
+        view=f"point:{query.view}",
+    )
+    return _decode_point(raw, query.tick, at_end=query.at_end)
 
 
 @dataclass(frozen=True)
@@ -714,6 +1140,10 @@ class JumpQuery:
 
     view: str
     options: tuple[str, ...]
+    signal: str = ""
+    from_tick: str = ""
+    direction: str = ""
+    match: str = "change"
 
 
 def _jump_query(params: QueryParams, rows: list[str]) -> JumpQuery:
@@ -733,8 +1163,17 @@ def _jump_query(params: QueryParams, rows: list[str]) -> JumpQuery:
     match = params.get("match", "change")
     if "\0" in match:  # no process argument can carry it
         raise WaveformRefusedError(400, "match: must not contain a NUL character")
-    options = (f"--signal={row.name}%{row.radix}", f"--from={tick}t")
-    return JumpQuery(view, (*options, f"--direction={direction}", f"--match={match}"))
+    signal = f"{row.name}%{row.radix}"
+    from_tick = f"{tick}t"
+    options = (
+        f"--signal={signal}",
+        f"--from={from_tick}",
+        f"--direction={direction}",
+        f"--match={match}",
+    )
+    return JumpQuery(
+        view, options, signal=signal, from_tick=from_tick, direction=direction, match=match
+    )
 
 
 def jump(
@@ -745,27 +1184,36 @@ def jump(
     Accepts one ``row``, a ``tick`` to start from, a ``direction``, and a ``match`` (``change`` by
     default, or a literal the engine judges); 16 MiB of stdout at most.
     """
-    store = _named_store(worktree, params.get("trace"), recorded)
+    defer = _defer_usable_check(queries)
+    store = _named_store(worktree, params.get("trace"), recorded, check_usable=not defer)
     query = _jump_query(params, params.getlist("row"))
-    command = [_native_binary(), "seek", *query.options, "--", str(store)]
-    done = queries.run(
-        command,
-        timeout_s=WINDOW_TIMEOUT_S,
+    binary = _native_binary()
+    return _run_waveform_query(
+        queries,
+        binary,
+        store,
+        serve_payload={
+            "op": "seek",
+            "store": str(store),
+            "signal": query.signal,
+            "from": query.from_tick,
+            "direction": query.direction,
+            "match": query.match,
+        },
+        command=[binary, "seek", *query.options, "--", str(store)],
+        refusal_prefix="B-Wave refused the jump",
+        deferred_usable=defer,
         view=f"jump:{query.view}",
-        max_output_bytes=MAX_WINDOW_OUTPUT_BYTES,
     )
-    if done.returncode != 0:
-        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
-        raise WaveformRefusedError(status, f"B-Wave refused the jump: {_engine_error(done)}")
-    return done.stdout
 
 
-def _scope_options(params: QueryParams) -> tuple[str, ...]:
+def _scope_request(params: QueryParams) -> tuple[str | None, tuple[str, ...]]:
     values = params.getlist("scope")
     if len(values) > 1:
         raise WaveformRefusedError(400, "scope: must appear at most once")
+    scope_path = values[0] if values else None
     try:
-        return waveform_store.scope_options(values[0] if values else None)
+        return scope_path, waveform_store.scope_options(scope_path)
     except ValueError as exc:
         raise WaveformRefusedError(400, str(exc)) from exc
 
@@ -779,18 +1227,20 @@ def scope(
     queries: EngineQueries, recorded: RecordedTraces, worktree: Path, params: QueryParams
 ) -> bytes:
     """List one scope's direct child scopes and signals as JSON using the window route's bounds."""
-    store = _named_store(worktree, params.get("trace"), recorded)
-    options = _scope_options(params)
-    command = scope_command(_native_binary(), store, options)
-    done = queries.run(
-        command, timeout_s=WINDOW_TIMEOUT_S, view=None, max_output_bytes=MAX_WINDOW_OUTPUT_BYTES
+    defer = _defer_usable_check(queries)
+    store = _named_store(worktree, params.get("trace"), recorded, check_usable=not defer)
+    scope_path, options = _scope_request(params)
+    binary = _native_binary()
+    return _run_waveform_query(
+        queries,
+        binary,
+        store,
+        serve_payload={"op": "scope", "store": str(store), "scope": scope_path},
+        command=scope_command(binary, store, options),
+        refusal_prefix="B-Wave refused the scope listing",
+        deferred_usable=defer,
+        view=None,
     )
-    if done.returncode != 0:
-        status = 400 if waveform_store.rejected_caller_input(done.returncode) else 500
-        raise WaveformRefusedError(
-            status, f"B-Wave refused the scope listing: {_engine_error(done)}"
-        )
-    return done.stdout
 
 
 def _matches_worktree(worktree: Path, raw_worktree: str) -> bool:
