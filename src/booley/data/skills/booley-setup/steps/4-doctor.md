@@ -112,9 +112,8 @@ Sandbox, so ask first if there are any.
 - **fail-path self-test**: Doctor infers the good case from the first marked
   Doctor Target and adds two lines per verification Flow: `good` must pass and
   `bad` must be *graded a failure*. Lint's bad case is built in. Lint's `good`
-  case must exit 0: when it fails only on warnings in the design, set
-  `[flows.lint].warnings_as_errors = false`, which still reports every warning,
-  and name the change in the final report. Simulation
+  case must exit 0: when it fails only on warnings in the design, Step 2 missed
+  setting `[flows.lint].warnings_as_errors = false`; set it now. Simulation
   WARNs `fail-path unvalidated` until Step 2's [self-test
   overlay](2-project-config.md#2c-the-slimmed-booleytoml-execution-policy)
   exists; a stale overlay that fails to build WARNs, so refresh it. Do not add a
@@ -243,7 +242,9 @@ Once both are green:
 - Report the lint warnings logged in plan §3, grouped by Target and class. Say
   in plain English which look like real bugs and which are style, recommend a
   fix for each group (change the RTL, or turn off that one class for that
-  Target), and offer to apply it.
+  Target), and offer to apply it. When setup set
+  `[flows.lint].warnings_as_errors = false`, say so and what it means: lint
+  reports warnings but passes.
 - List each host finding left for the user in item 5, with its `→` remedy.
 - Set `status: complete` in `SETUP-PLAN.md`, and include the plan's §3
   deviation log plus (unattended mode) any `review`-flagged decision rows the

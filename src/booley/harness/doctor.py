@@ -521,6 +521,7 @@ def _run_deep_phase(
 def _config_digest(project: ProjectAudit) -> str:
     """Digest the configuration a deep run validated, read before its checks start."""
     fingerprint = health.compute_fingerprint(project.common_booley_dir, project.project_root)
+    del fingerprint["upgrade_review_sha256"]  # acknowledging a review changes no configuration
     return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
 
 

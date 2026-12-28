@@ -149,11 +149,12 @@ The Flow checks need no Agent CLI login, so you can run the slow part first:
 2. Sign in, then run `booley doctor --agent-checks`. It runs plain Doctor and
    the agent calls, and no simulation, lint or synthesis.
 
-If the second run reports no failures and no warnings, the two together count
-as one qualifying deep run. They don't if the first run had other problems, or
-if Booley, the Sandbox Image or the Project's configuration (such as
-`booley.toml`, `tests.toml` or a `.core` file) changed in between. Doctor then
-says so, and you need a full `booley doctor --deep`.
+If the second run also reports no failures and no warnings except
+`upgrade.review-pending`, the two count as one qualifying deep run. They don't
+if the first run had other problems, or if Booley, the Sandbox Image or the
+Project's configuration (such as `booley.toml`, `tests.toml` or a `.core` file)
+changed in between. Doctor then says so, and you need a full `booley doctor
+--deep`.
 
 ## Self-test fixtures
 

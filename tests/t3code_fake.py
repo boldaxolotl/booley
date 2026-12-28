@@ -296,6 +296,9 @@ def t3_listener(
             self.wfile.write(body)
 
         def refresh_providers(self) -> None:
+            if refresh == "no-upgrade":
+                self.send_error(426)
+                return
             self.send_response(101)
             self.end_headers()
             self.close_connection = True
@@ -305,9 +308,14 @@ def t3_listener(
             assert refreshed is not None
             refreshed.append((call["tag"], call["payload"]))
             if refresh != "hang-up":
-                reply = {"_tag": "Exit", "requestId": call["id"], "exit": {"_tag": refresh}}
+                result = "Success" if refresh == "split" else refresh
+                reply = {"_tag": "Exit", "requestId": call["id"], "exit": {"_tag": result}}
                 data = json.dumps(reply, separators=(",", ":")).encode()
-                self.wfile.write(bytes([0x81, len(data)]) + data)
+                frame = bytes([0x81, len(data)]) + data
+                cut = frame.index(b'"exit"') if refresh == "split" else len(frame)
+                self.wfile.write(frame[:cut])
+                stop.wait(0.1 if refresh == "split" else 0)  # the reader sees two chunks
+                self.wfile.write(frame[cut:])
 
         def do_GET(self) -> None:
             if self.path == "/ws?orchestrationProtocol=2&wsTicket=one%2Buse":

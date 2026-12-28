@@ -2037,6 +2037,8 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
         pytest.param("env-own", "Success", 1, False, id="checked"),
         pytest.param("env-own", "Failure", 1, True, id="refused"),
         pytest.param("env-own", "hang-up", 1, True, id="hang-up"),
+        pytest.param("env-own", "split", 1, False, id="reply-in-two-chunks"),
+        pytest.param("env-own", "no-upgrade", 0, True, id="no-upgrade"),
         pytest.param("env-other", "Success", 0, False, id="not-this-t3-code"),
     ],
 )
@@ -2055,6 +2057,26 @@ def test_post_signin_has_booley_ui_check_its_providers(
 
     assert refreshed == [("server.refreshProviders", {})] * calls
     assert ("press refresh" in capsys.readouterr().err) is hint
+
+
+def test_broken_claude_config_still_has_booley_ui_check_its_providers(
+    first_run, tmp_path, monkeypatch
+) -> None:
+    volume, refreshed = tmp_path / "t3-volume", []
+    write_t3_server_cli(tmp_path, show="", pairing="")
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(volume))
+    login = auth_token.subscription_creds_path("claude", home=first_run.home)
+    login.parent.mkdir(parents=True, exist_ok=True)
+    login.write_bytes(_host_login_body("claude").replace("HOST", "SANDBOX").encode())
+    reg.claude_config_path(first_run.home).write_bytes(b"{not json")
+    with t3_listener("env-own", refreshed=refreshed) as port:
+        monkeypatch.setattr(reg, "T3_PORT", port)  # boundary: T3 Code's fixed port
+        write_t3_runtime(volume, pid=os.getpid(), port=port, environment_id="env-own")
+
+        assert incontainer_t3.main(["post-signin"]) == 1
+
+    assert refreshed == [("server.refreshProviders", {})]
 
 
 def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(

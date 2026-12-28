@@ -184,11 +184,14 @@ Authoring rules:
   upstream RTL the Project does not own, follow row 11's waiver and
   fileset-scope guidance. Never change existing Target shapes.
 - **Lint warnings on the design never pause setup.** The Target works: it found
-  something. Leave the RTL and the lint options as they are, log one line per
-  Target and class in plan §3 (count, a few `file:line`, the report path), and
-  carry on; the final summary reports them and the user decides there. This
-  holds even when the plan's check expected a clean run. Only a `FAIL` or
-  `ERROR` result needs work now.
+  something. Leave the RTL and the `.core` lint options as they are, log one
+  line per Target and class in plan §3 (count, a few `file:line`, the report
+  path), and carry on; the final summary reports them and the user decides
+  there. This holds even when the plan's check expected a clean run. Only a
+  `FAIL` or `ERROR` result needs work now. When the first Target marked
+  `doctor: [lint]` has such warnings, set `[flows.lint].warnings_as_errors =
+  false` now and log it in §3: deep Doctor needs that Target to exit 0, and the
+  setting still reports every warning.
 - **Synthesis inputs (SDC/XDC, memory timing surrogates, Tech Cell
   Replacement).** With synthesis enabled, follow `../refs/synth.md` → Step 2.
   Timing constraints are never authored here.

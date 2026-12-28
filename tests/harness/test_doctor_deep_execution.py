@@ -16,7 +16,7 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
-from booley.core import doctor_selftest
+from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.models import AgentResult
 from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
@@ -241,6 +241,8 @@ def test_agent_checks_run_only_the_agent_calls_over_the_same_config(tmp_path, mo
     earlier = replace(skipped, outcome=deep.DeepOutcome.INCOMPLETE, reasons=reasons)
     assert deep.record_deep_attempt(project.booley_dir, earlier)
     launches = script_flow(monkeypatch, "sim", lambda *_args: None)
+    review = booley_dir_parts.UPGRADE_REVIEW.under(project.booley_dir)
+    review.write_bytes(review.read_bytes() + b"\n")  # as acknowledging it would
     capsys.readouterr()
 
     run_doctor(tmp_path, agent_checks=True, record_clean=True)
