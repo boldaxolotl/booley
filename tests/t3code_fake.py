@@ -249,13 +249,16 @@ def write_t3_runtime(base: Path, *, pid: int | None, port: int, environment_id: 
 
 
 @contextlib.contextmanager
-def t3_listener(kind: str) -> Iterator[int]:
+def t3_listener(
+    kind: str, *, refreshed: list[object] | None = None, refresh: str = "Success"
+) -> Iterator[int]:
     """Serve a free loopback port and yield it.
 
     ``"drip"`` never completes a reply, ``"banner"`` does not speak HTTP, ``"not-t3"`` answers
     404, ``"nested"`` answers JSON too deep to parse, ``"oversized"`` answers ``env-own``'s
     descriptor padded past the size limit, and any other *kind* is the environment ID in a
-    T3 Code descriptor.
+    T3 Code descriptor. A provider refresh over the WebSocket is appended to *refreshed*
+    and ends with the *refresh* outcome; ``"hang-up"`` closes the connection instead.
     """
     stop = threading.Event()
     unusual = {
@@ -264,6 +267,8 @@ def t3_listener(kind: str) -> Iterator[int]:
     }
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"  # a client drops the socket after a 1.0 upgrade reply
+
         def handle(self) -> None:
             with contextlib.suppress(OSError):
                 if kind == "drip":
@@ -276,7 +281,46 @@ def t3_listener(kind: str) -> Iterator[int]:
                 else:
                     super().handle()
 
+        def do_POST(self) -> None:
+            token = self.headers["Authorization"]
+            if (self.path, token) != (
+                "/api/auth/websocket-ticket",
+                "Bearer token-for-orchestration:read",
+            ):
+                self.send_error(401)
+                return
+            body = b'{"ticket": "one+use"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def refresh_providers(self) -> None:
+            if refresh == "no-upgrade":
+                self.send_error(426)
+                return
+            self.send_response(101)
+            self.end_headers()
+            self.close_connection = True
+            head = self.rfile.read(6)  # one short masked frame: 2 header bytes, 4 mask bytes
+            payload = self.rfile.read(head[1] & 0x7F)
+            call = json.loads(bytes(b ^ head[2 + i % 4] for i, b in enumerate(payload)))
+            assert refreshed is not None
+            refreshed.append((call["tag"], call["payload"]))
+            if refresh != "hang-up":
+                result = "Success" if refresh == "split" else refresh
+                reply = {"_tag": "Exit", "requestId": call["id"], "exit": {"_tag": result}}
+                data = json.dumps(reply, separators=(",", ":")).encode()
+                frame = bytes([0x81, len(data)]) + data
+                cut = frame.index(b'"exit"') if refresh == "split" else len(frame)
+                self.wfile.write(frame[:cut])
+                stop.wait(0.1 if refresh == "split" else 0)  # the reader sees two chunks
+                self.wfile.write(frame[cut:])
+
         def do_GET(self) -> None:
+            if self.path == "/ws?orchestrationProtocol=2&wsTicket=one%2Buse":
+                self.refresh_providers()
+                return
             if kind == "not-t3" or self.path != "/.well-known/t3/environment":
                 self.send_error(404)
                 return

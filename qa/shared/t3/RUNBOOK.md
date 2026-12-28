@@ -90,7 +90,8 @@ host.
   inside the Sandbox via Booley UI's **Sign in to Claude** and **Sign in to
   Codex** project actions (or
   `claude auth login && python -m booley.harness.incontainer_t3 post-signin` /
-  `codex login --device-auth` in a container terminal) and confirm with
+  `codex login --device-auth && python -m booley.harness.incontainer_t3
+  post-signin` in a container terminal) and confirm with
   `qa$ booley session enter -- booley auth --status`. For Projects using
   `api_key`, export `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` in the `qa$`
   environment (or copy `~/.config/booley/openai-api-key` for a stored Codex

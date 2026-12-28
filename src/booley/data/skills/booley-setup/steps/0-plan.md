@@ -16,8 +16,8 @@ the template, with the row number and internal key only in parentheses.
 
 - **Interactive (default).** A human is present. Run the grill in Part C and
   the approval gate in Part D. This is the only approval in the whole skill:
-  after it, execution stops once, for the user to sign in inside the Sandbox
-  when no Agent CLI is signed in there yet.
+  after it, execution stops once, near the end, for the user to sign in inside
+  the Sandbox when no Agent CLI is signed in there yet.
 - **Unattended.** The session was handed an explicit, pre-approved end-to-end
   setup request and nobody will answer questions. Resolve every row by the rule
   below, set the plan status to `auto-approved`, and proceed to execution. The
@@ -542,7 +542,9 @@ Close with the **execution-time checks** list: every planned verification that
 needs the sandbox (fusesoc target resolution, `-march` compile check, ingest
 smoke, image EDA-tool probes, submodule population in a linked worktree). Steps
 2–4 run these; include the synthesis checks `../refs/synth.md` lists. A failed
-check that contradicts a decision triggers the deviation rule.
+check that contradicts a decision triggers the deviation rule. Word a lint check
+as "gives a verdict; warnings go in the final summary": lint warnings on the
+design are results, not failed checks.
 
 ## Part C — The grill (interactive mode only)
 

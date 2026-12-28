@@ -37,9 +37,12 @@ interruption.
 | 5 | **Parity** — diff Booley vs the repo's native flow, where EDA tools match. | host session; commands in the Sandbox | no (only if plan row 18 ≠ `none`) | `steps/5-parity.md` |
 | 6 | **Findings** — triage notes, write `SETUP-REPORT.md`, optional `/booley-feedback` draft. | host session | only with `--report` | `steps/6-findings.md` |
 
-Step 4 is the gate: setup is not complete until the final
-`booley doctor --deep` and `booley host doctor` both exit 0 **and report zero
-active (unwaived) warnings**. A deliberate project constraint may use a reviewed
+Step 4 is the gate: setup is not complete until the final deep Doctor and
+`booley host doctor` both exit 0 **and report zero active (unwaived) warnings**,
+and Doctor ends with `deep Doctor current`. Deep Doctor is one `booley doctor
+--deep` when the user is already signed in; otherwise it is `booley doctor
+--deep --skip-agent-checks` and, after sign-in, `booley doctor --agent-checks`.
+A deliberate project constraint may use a reviewed
 `.booley/config/doctor-waivers.toml` entry following Step 4's rules; an ignored
 warning may not. **Steps 5–6 are post-gate** and do not block the gate
 (`steps/5-parity.md`, `steps/6-findings.md`).
@@ -242,7 +245,8 @@ missing from the image, a target doesn't resolve):
   the open question in the plan's §3, surface it in the final report; do not
   improvise a new plan.
 - **Minor** (the decision stands, a detail shifts): apply the obvious fix and
-  append one line to the §3 deviation log.
+  append one line to the §3 deviation log. Lint warnings on the design are
+  always minor, with nothing to fix now (Step 2, "Lint warnings").
 
 ## The onboarding voice
 
@@ -273,29 +277,31 @@ answer and the plain-English reason it matters.
    2. Run `booley session enter -- booley auth --status`. When it reports a
       usable credential for the Agent CLI the user works with and for every CLI
       a `[models]` entry names, go on to Step 2.
-   3. Otherwise do the work that needs no login first: Step 2, and Step 4 up to
-      its deep Doctor run. Then ask the user to sign in and **end your turn and
-      wait**; Step 4 cannot pass without a usable Agent CLI. Only they can do
-      it, and the Sandbox does not use the host's login. Run `booley session
-      pair` for a fresh link just before you ask, because a link works once and
-      expires after 5 minutes. Tell them to open the link, click the thread
-      details icon at the top right, then the arrow next to **Booley
-      Dashboard**, pick **Sign in to Claude** or **Sign in to Codex** (each one
-      they use), and reply here with which ones when done. The link holds a
-      one-time token: give it only in that message, never in a file. When they
-      reply, repeat the status check before the deep Doctor run, so it runs
-      once. Under `auth = "api_key"` there is no sign-in: a missing key must be
-      exported in the shell that runs `booley session up --rebuild`.
-   4. Unattended, with nobody to sign in: continue, and report the missing
-      sign-in and the Doctor failure it causes.
+   3. Otherwise do everything that needs no login first: Step 2, and Step 4
+      through item 6. Sign-in is the last thing you ask for. Then ask the user
+      to sign in and **end your turn and wait**; Step 4 cannot pass without a
+      usable Agent CLI. Only they can do it, and the Sandbox does not use the
+      host's login. Run `booley session pair` for a fresh link just before you
+      ask, because a link works once and expires after 5 minutes. Tell them to
+      open the link, click the thread details icon at the top right, then the
+      arrow next to **Booley Dashboard**, pick **Sign in to Claude** or **Sign
+      in to Codex** (each one they use), click the sign-in link in the terminal,
+      follow its steps, and reply here with which ones when done. The Booley UI
+      link holds a one-time token: give it only in that message, never in a
+      file. When they reply, repeat the status check, then finish with Step 4
+      item 7. Under `auth = "api_key"` there is no sign-in: a missing key must
+      be exported in the shell that runs `booley session up --rebuild`.
+   4. Unattended, with nobody to sign in: stop after Step 4 item 6, leave Step
+      4 `pending`, and report that setup needs a sign-in and item 7.
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,
    then the doctor gate.
 5. After the Step 4 gate is green, set `status: complete` and give the final
    summary in chat: what was configured, the Doctor counts, every waiver, the
-   §3 deviation log, the `review`-flagged decisions the user should audit
-   (including synthesis left disabled), and host findings. State only Flow
-   results that a run showed, never success inferred from config. In report
-   mode, Flow claims follow `refs/reporting.md` → Delivered Flow results and
+   §3 deviation log, the lint warnings on the design (Step 4, "Final Report"),
+   the `review`-flagged decisions the user should audit (including synthesis
+   left disabled), and host findings. State only Flow results that a run
+   showed, never success inferred from config. In report mode, Flow claims
+   follow `refs/reporting.md` → Delivered Flow results and
    appear after Step 6 renders the report.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate. It produces

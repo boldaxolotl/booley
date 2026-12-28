@@ -32,7 +32,6 @@ from booley.runtime.session.incontainer_setup import (
     PAIRING_TTL,
     HttpServerInspectionRequest,
     agent_home,
-    apply_claude_post_signin,
     drop_codex_gateway,
     hide_gateway_from_claude,
     pair_t3_ui,
@@ -52,6 +51,7 @@ from booley.runtime.session.issuance_invalidation import (
     invalidate,
     journal_store,
 )
+from booley.runtime.session.post_signin import finish_signin
 from booley.runtime.session.sandbox_payload import (
     SandboxCocotbRequest,
     SandboxPayloadRequest,
@@ -314,7 +314,6 @@ __all__ = [
     "SandboxPayloadRequest",
     "SessionError",
     "agent_home",
-    "apply_claude_post_signin",
     "authorized_project_data_source",
     "create_pairing_link",
     "devcontainers_containers",
@@ -326,6 +325,7 @@ __all__ = [
     "enter",
     "exec_argv",
     "finalize_project",
+    "finish_signin",
     "hide_gateway_from_claude",
     "inspect_http_server",
     "inspect_install",

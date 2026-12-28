@@ -63,6 +63,8 @@ class Attempt:
 
     findings: tuple[DiagnosticFinding, ...] = ()
     missing: tuple[str, ...] = ()
+    config: str = "config"
+    agent_checks_only: bool = False
 
 
 @pytest.fixture
@@ -96,9 +98,73 @@ def attempt(monkeypatch):
     monkeypatch.setattr(doctor, "_run_flow_and_core_phase", flow_phase)
     # private: the deep phase starts real Flows and the Developer probe.
     monkeypatch.setattr(
-        doctor, "_run_deep_phase", lambda *_args: deep.DeepAttemptSummary(plan.missing, (), IMAGE)
+        doctor,
+        "_run_deep_phase",
+        lambda *_args: deep.DeepAttemptSummary(
+            plan.missing, (), IMAGE, plan.config, plan.agent_checks_only
+        ),
     )
     yield plan
+
+
+_AGENT_REASONS = ("agent-checks", "developer-probe", "model-access")
+_AWAITING = replace(
+    _record(deep.DeepOutcome.INCOMPLETE, reasons=_AGENT_REASONS), config_digest="config"
+)
+_NOT_AWAITING = "did not pass everything except the agent checks"
+_CHANGED = "changed since the last deep run"
+
+
+@pytest.mark.parametrize(
+    ("earlier", "run", "said"),
+    [
+        pytest.param(_AWAITING, {}, None, id="completes"),
+        pytest.param(None, {}, _NOT_AWAITING, id="no-earlier-run"),
+        pytest.param(
+            replace(_AWAITING, reasons=(*_AGENT_REASONS, "sim.selftest.bad")),
+            {},
+            _NOT_AWAITING,
+            id="other-check-missing",
+        ),
+        pytest.param(
+            replace(_AWAITING, outcome=deep.DeepOutcome.FAILED), {}, _NOT_AWAITING, id="failed"
+        ),
+        pytest.param(replace(_AWAITING, booley_version="old"), {}, _CHANGED, id="version"),
+        pytest.param(replace(_AWAITING, image_id=OTHER_IMAGE), {}, _CHANGED, id="image"),
+        pytest.param(_AWAITING, {"config": "edited"}, _CHANGED, id="config"),
+        pytest.param(replace(_AWAITING, config_digest=None), {}, _CHANGED, id="older-record"),
+        pytest.param(
+            _AWAITING, {"missing": ("model-access",)}, "stays incomplete: model-access", id="skip"
+        ),
+        pytest.param(
+            _AWAITING,
+            {"findings": (DiagnosticFinding(Severity.FAIL, "no login", check_id="agent.x"),)},
+            "stays incomplete: agent.x",
+            id="agent-failure",
+        ),
+        pytest.param(_record(), {"config": "edited"}, None, id="success-kept"),
+    ],
+)
+def test_agent_checks_complete_only_a_matching_deep_run(
+    tmp_path, booley_dir, attempt, capsys, earlier, run, said
+):
+    """``--agent-checks`` turns a deep run that lacks only them into a success, or leaves it."""
+    if earlier is not None:
+        assert deep.record_deep_attempt(booley_dir, earlier)
+    for name, value in {"agent_checks_only": True, **run}.items():
+        setattr(attempt, name, value)
+
+    status = run_doctor(tmp_path, agent_checks=True, record_clean=True).deep_status
+
+    output = capsys.readouterr().out
+    saved = deep.load_deep_record(booley_dir)
+    if earlier is _AWAITING and said is None:
+        assert (saved.outcome, saved.reasons) == (deep.DeepOutcome.SUCCESS, ())
+        assert saved.completed_at != earlier.completed_at
+    else:
+        assert saved == earlier
+    assert status.current is (said is None)
+    assert said is None or said in output
 
 
 @pytest.mark.parametrize(
@@ -145,6 +211,7 @@ def test_completed_attempt_replaces_one_schema2_record(tmp_path, booley_dir, att
         "image_id",
         "outcome",
         "reasons",
+        "config_digest",
     }
     assert first["schema_version"] == 2 and first["outcome"] == "success"
 

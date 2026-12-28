@@ -1,9 +1,10 @@
 # Step 4 — Doctor (final audit)
 
 > Part of the `booley-setup` skill. Run in order, or invoke this step alone
-> with `booley-setup 4`. This step is one plain `booley doctor` and one
-> `booley doctor --deep` in the Sandbox (`booley session enter -- …`, see
-> `SKILL.md`, "Host or container?"), plus one `booley host doctor` on the host.
+> with `booley-setup 4`. This step is one plain `booley doctor` and one deep
+> Doctor in the Sandbox (`booley session enter -- …`, see `SKILL.md`, "Host or
+> container?"), plus one `booley host doctor` on the host. Without a sign-in,
+> deep Doctor runs in two parts (items 6 and 7).
 
 Use this as the last Booley setup skill. The goal is a fully clean Doctor:
 zero failures and zero active (unwaived) warnings in the final host and deep
@@ -51,13 +52,15 @@ Sandbox, so ask first if there are any.
 2. Fix every `✗` FAIL and `!` WARN, using its `→` hint when present. Confirm
    each fix with the Flow, Target, or check that reported it; do not re-run the
    whole plain Doctor. If a warning describes a deliberate project constraint
-   that cannot or should not be changed, review and record a waiver as
-   described below; do not merely ignore it. Two warnings are expected here and
-   are settled later in this step, not fixed or waived now:
+   that cannot or should not be changed, review and record a waiver as described
+   below; do not merely ignore it. Two warnings are expected here and are
+   settled later in this step, not fixed or waived now:
    `guidance.links-unhealthy` after Step 2 wrote `AGENTS.md` (the host visit
    creates the links) and, with synthesis enabled, `sandbox.memory-unset`
-   (calibration sets it). With synthesis disabled, fix `sandbox.memory-unset`
-   now, from the Job peaks `booley resources` shows, as its `→` hint says.
+   (calibration sets it). Before the user has signed in, findings about a
+   missing Agent CLI login are expected too: item 7 settles them. With synthesis
+   disabled, fix `sandbox.memory-unset` now, from the Job peaks `booley
+   resources` shows, as its `→` hint says.
 3. With synthesis enabled, run the memory calibration in
    [`refs/synth.md`](../refs/synth.md#heaviest-synthesis-and-memory-calibration).
 4. **Commit `.booley/`** — see below, after recording the item 5 resume point.
@@ -77,9 +80,10 @@ Sandbox, so ask first if there are any.
    warning or failure (Host Bootstrap, the host clock) and another Project's
    unusable claim or journal file keep their severity: hand each to the user
    with its remedy.
-6. Run `booley doctor --deep` once in the Sandbox. It also runs every plain
-   check and is the final deep evidence over the exact configuration and waiver
-   file being delivered.
+6. Run deep Doctor once in the Sandbox: `booley doctor --deep` when the user is
+   signed in, else `booley doctor --deep --skip-agent-checks`. It also runs
+   every plain check and is the final deep evidence over the exact configuration
+   and waiver file being delivered.
    Confirm the deep smoke and self-test lines actually **executed** — a SKIP on
    the line you were counting on (e.g. selftests skipped for a missing Sandbox)
    is not a pass. `--deep` resolves every Target and runs the smokes, so
@@ -89,6 +93,16 @@ Sandbox, so ask first if there are any.
    with the affected Flow and Target directly, settle and commit the files,
    and rerun deep Doctor; a failed attempt does not count as the one
    successful final run.
+7. **After sign-in**, only when item 6 skipped the agent checks. Record `resume
+   at item 7` in plan §3, then ask for the sign-in as `SKILL.md`, "Execution
+   phase", item 3 says. Once the status check passes, run
+   `booley doctor --agent-checks` in the Sandbox: it checks the credentials and
+   each model and usually takes under a minute. Its last line must read `deep
+   Doctor current`. It completes item 6's run only while Booley, the Sandbox
+   Image and the configuration are unchanged, so change none of them in
+   between. After any such change (for example to a `[models]` entry the
+   provider refused), commit it and run the full `booley doctor --deep`
+   instead.
 
 ### `--deep` lines specific to setup completeness
 
@@ -97,7 +111,9 @@ Sandbox, so ask first if there are any.
 - **FPGA** (`fpga` enabled): `../refs/commercial-eda.md` → Step 4.
 - **fail-path self-test**: Doctor infers the good case from the first marked
   Doctor Target and adds two lines per verification Flow: `good` must pass and
-  `bad` must be *graded a failure*. Lint's bad case is built in. Simulation
+  `bad` must be *graded a failure*. Lint's bad case is built in. Lint's `good`
+  case must exit 0: when it fails only on warnings in the design, Step 2 missed
+  setting `[flows.lint].warnings_as_errors = false`; set it now. Simulation
   WARNs `fail-path unvalidated` until Step 2's [self-test
   overlay](2-project-config.md#2c-the-slimmed-booleytoml-execution-policy)
   exists; a stale overlay that fails to build WARNs, so refresh it. Do not add a
@@ -211,18 +227,24 @@ writes them and cleanup never removes them.
 
 ## Final Report
 
-Setup is complete when the final `booley host doctor` and the final
-`booley doctor --deep` both exit 0 **with zero active warnings**. Report to the
-user in the **onboarding voice** (`SKILL.md`): in plain English, what
-passed, which risks were explicitly accepted, and what they mean for using the
-project.
+Setup is complete when the final `booley host doctor` and deep Doctor (item 6,
+and item 7 when it applies) exit 0 **with zero active warnings** and Doctor ends
+with `deep Doctor current`. Report to the user in the **onboarding voice**
+(`SKILL.md`): in plain English, what passed, which risks were explicitly
+accepted, and what they mean for using the project.
 Once both are green:
 
 - Report the pass/fail/warn/waived/note/skip counts separately for the initial
-  container plain run (the starting point), the final container deep run, and
-  the host run, plus the files changed.
+  container plain run (the starting point), the final container deep run (both
+  parts when it ran in two), and the host run, plus the files changed.
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
-  permanent status. There must be no warning merely "left for later."
+  permanent status. There must be no Doctor warning merely "left for later."
+- Report the lint warnings logged in plan §3, grouped by Target and class. Say
+  in plain English which look like real bugs and which are style, recommend a
+  fix for each group (change the RTL, or turn off that one class for that
+  Target), and offer to apply it. When setup set
+  `[flows.lint].warnings_as_errors = false`, say so and what it means: lint
+  reports warnings but passes.
 - List each host finding left for the user in item 5, with its `→` remedy.
 - Set `status: complete` in `SETUP-PLAN.md`, and include the plan's §3
   deviation log plus (unattended mode) any `review`-flagged decision rows the

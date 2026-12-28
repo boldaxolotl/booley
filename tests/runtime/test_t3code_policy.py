@@ -121,14 +121,18 @@ def test_sandbox_login_adds_signin_actions_only_for_subscription_clis() -> None:
     assert scripts["value"][2] == {
         "id": "booley-signin-claude",
         "name": "Sign in to Claude",
-        "command": "claude auth login && python -m booley.harness.incontainer_t3 post-signin",
+        "command": (
+            "BROWSER=true claude auth login && python -m booley.harness.incontainer_t3 post-signin"
+        ),
         "icon": "configure",
         "runOnWorktreeCreate": False,
     }
     assert scripts["value"][3] == {
         "id": "booley-signin-codex",
         "name": "Sign in to Codex",
-        "command": "codex login --device-auth",
+        "command": (
+            "codex login --device-auth && python -m booley.harness.incontainer_t3 post-signin"
+        ),
         "icon": "configure",
         "runOnWorktreeCreate": False,
     }

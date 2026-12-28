@@ -350,7 +350,9 @@ Look for: a denied T3 Code tool executing or failing with an unexpected error,
 **Full access** selectable, **Start from remote** defaulting on for new
 threads, **Open in VS Code** enabled, `/etc/t3code/policy.json` writable or
 unmounted, sign-in actions disagreeing with `[agent] auth` / `[agent.auth]`,
-T3 Code's own Codex sign-in unlocked, or a `subscription` login lost across
+T3 Code's own Codex sign-in unlocked, a sign-in action opening the preview
+browser, a signed-in CLI not selectable in the model picker until its provider
+settings are refreshed, or a `subscription` login lost across
 `session down`/`up`, policy switch, or rebuild.
 Evidence: `ui-policy-*` screenshots (runtime-mode cap, new-thread Start from
 remote default off, disabled Open in VS Code, disabled-tool refusals in Claude

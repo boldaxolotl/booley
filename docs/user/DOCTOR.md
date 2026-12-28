@@ -112,7 +112,8 @@ receives. The full output of the last saved run is in
   (Claude Code before Codex) and one on each model a Specialist runs on, which
   proves the credentials work in this Sandbox. A model the provider refuses
   fails Doctor and names the `[models]` entry to change, instead of failing a
-  run later. `--skip-agent-checks` skips these calls;
+  run later. `--skip-agent-checks` skips these calls, so you can run the rest
+  [before you sign in](#deep-checks-before-you-sign-in);
 - a short simulation, lint, and ASIC synthesis, and an FPGA implementation when
   the Project uses the FPGA Flow, on each Target marked for Doctor (see
   [Marking Targets for Doctor](TARGETS.md#marking-targets-for-doctor)). An FPGA
@@ -131,12 +132,29 @@ Plain Doctor and `booley session up` each print one line about deep checks:
   the Sandbox Image replaced since. The line says why.
 
 A deep run qualifies when it runs in the Sandbox, in the Project's main
-checkout, without `--skip-agent-checks`, every check that applies actually ran,
-and it reports no failures and no warnings except `upgrade.review-pending`. A
-waived warning doesn't count as a check that ran.
+checkout, with its agent checks (in the same run or
+[after sign-in](#deep-checks-before-you-sign-in)), every check that applies
+actually ran, and it reports no failures and no warnings except
+`upgrade.review-pending`. A waived warning doesn't count as a check that ran.
 
 Doctor never starts deep checks on its own, and a due status doesn't count as a
 warning.
+
+### Deep checks before you sign in
+
+The Flow checks need no Agent CLI login, so you can run the slow part first:
+
+1. Run `booley doctor --deep --skip-agent-checks`. Deep checks stay due, with
+   only the agent checks missing.
+2. Sign in, then run `booley doctor --agent-checks`. It runs plain Doctor and
+   the agent calls, and no simulation, lint or synthesis.
+
+If the second run also reports no failures and no warnings except
+`upgrade.review-pending`, the two count as one qualifying deep run. They don't
+if the first run had other problems, or if Booley, the Sandbox Image or the
+Project's configuration (such as `booley.toml`, `tests.toml` or a `.core` file)
+changed in between. Doctor then says so, and you need a full `booley doctor
+--deep`.
 
 ## Self-test fixtures
 
