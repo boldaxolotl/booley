@@ -27,6 +27,7 @@ from tests.codex_config_support import count_parses, tomlkit_copy
 from tests.harness.agent_auth_support import pin_venue
 from tests.mcp_server_launch_fake import McpServerLaunchFake
 from tests.signin_text import SIGN_IN
+from tests.t3_cli_fake import write_t3_server_cli
 from tests.t3code_fake import serve_t3_code, step_t3_clock, t3_listener, write_t3_runtime
 from tests.time_budget import scaled
 
@@ -2028,6 +2029,32 @@ def test_post_signin_applies_claude_first_run_settings_without_overwriting_exist
     assert incontainer_t3.main(["post-signin"]) == 1
     assert "error:" in capsys.readouterr().err
     assert reg.claude_config_path(home).read_bytes() == b"{not json"
+
+
+@pytest.mark.parametrize(
+    ("listener", "refresh", "calls", "hint"),
+    [
+        pytest.param("env-own", "Success", 1, False, id="checked"),
+        pytest.param("env-own", "Failure", 1, True, id="refused"),
+        pytest.param("env-own", "hang-up", 1, True, id="hang-up"),
+        pytest.param("env-other", "Success", 0, False, id="not-this-t3-code"),
+    ],
+)
+def test_post_signin_has_booley_ui_check_its_providers(
+    first_run, tmp_path, monkeypatch, capsys, listener, refresh, calls, hint
+) -> None:
+    volume, refreshed = tmp_path / "t3-volume", []
+    write_t3_server_cli(tmp_path, show="", pairing="")
+    monkeypatch.setenv("PATH", str(tmp_path), prepend=os.pathsep)
+    monkeypatch.setenv("BOOLEY_T3_BASE_DIR", str(volume))
+    with t3_listener(listener, refreshed=refreshed, refresh=refresh) as port:
+        monkeypatch.setattr(reg, "T3_PORT", port)  # boundary: T3 Code's fixed port
+        write_t3_runtime(volume, pid=os.getpid(), port=port, environment_id="env-own")
+
+        assert incontainer_t3.main(["post-signin"]) == 0
+
+    assert refreshed == [("server.refreshProviders", {})] * calls
+    assert ("press refresh" in capsys.readouterr().err) is hint
 
 
 def test_start_incontainer_ui_short_circuits_before_resolving_start_dir(

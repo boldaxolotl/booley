@@ -172,6 +172,8 @@ if args[:2] == ["policy", "show"]:
         (here / "die").write_text("")
         time.sleep(1)
     say(cfg["show"])
+if args[:3] == ["auth", "session", "issue"]:
+    say("token-for-" + args[args.index("--scope") + 1])
 if args[:3] == ["auth", "pairing", "create"]:
     base = args[args.index("--base-url") + 1] if "--base-url" in args else ""
     reply = cfg["pairing"] if isinstance(cfg["pairing"], str) else json.dumps(cfg["pairing"])
@@ -197,7 +199,7 @@ def write_t3_server_cli(
     or ``"ws-rejected"``); it stops when its parent exits and records its PID in
     ``serve.pid`` beside the fake. ``policy show`` prints *show*. ``auth pairing create``
     prints *pairing* (as JSON unless it is a string) with ``{base}`` replaced by the
-    ``--base-url`` argument.
+    ``--base-url`` argument. ``auth session issue`` prints a token that names its scope.
     """
     serve_exit = {"ready": None, "refused": 77, "hang": "hang", "dies": None}[serve]
     config = {

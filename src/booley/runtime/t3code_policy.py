@@ -12,18 +12,22 @@ from booley.core.sandbox_layout import T3_WORKTREES_DIR
 # Agent CLI name to T3 Code driver name.
 _CLI_DRIVERS = {"claude": "claudeAgent", "codex": "codex"}
 
+_POST_SIGNIN = "python -m booley.harness.incontainer_t3 post-signin"
+
 _SIGNIN_SCRIPTS: dict[str, dict[str, object]] = {
     "claude": {
         "id": "booley-signin-claude",
         "name": "Sign in to Claude",
-        "command": "claude auth login && python -m booley.harness.incontainer_t3 post-signin",
+        # T3 Code's terminals set BROWSER to open pages in its preview browser, which runs in
+        # the Sandbox and cannot sign in. With a no-op, Claude prints the link to click.
+        "command": f"BROWSER=true claude auth login && {_POST_SIGNIN}",
         "icon": "configure",
         "runOnWorktreeCreate": False,
     },
     "codex": {
         "id": "booley-signin-codex",
         "name": "Sign in to Codex",
-        "command": "codex login --device-auth",
+        "command": f"codex login --device-auth && {_POST_SIGNIN}",
         "icon": "configure",
         "runOnWorktreeCreate": False,
     },
