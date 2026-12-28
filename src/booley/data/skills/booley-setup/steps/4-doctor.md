@@ -97,7 +97,10 @@ Sandbox, so ask first if there are any.
 - **FPGA** (`fpga` enabled): `../refs/commercial-eda.md` → Step 4.
 - **fail-path self-test**: Doctor infers the good case from the first marked
   Doctor Target and adds two lines per verification Flow: `good` must pass and
-  `bad` must be *graded a failure*. Lint's bad case is built in. Simulation
+  `bad` must be *graded a failure*. Lint's bad case is built in. Lint's `good`
+  case must exit 0: when it fails only on warnings in the design, set
+  `[flows.lint].warnings_as_errors = false`, which still reports every warning,
+  and name the change in the final report. Simulation
   WARNs `fail-path unvalidated` until Step 2's [self-test
   overlay](2-project-config.md#2c-the-slimmed-booleytoml-execution-policy)
   exists; a stale overlay that fails to build WARNs, so refresh it. Do not add a
@@ -222,7 +225,11 @@ Once both are green:
   container plain run (the starting point), the final container deep run, and
   the host run, plus the files changed.
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
-  permanent status. There must be no warning merely "left for later."
+  permanent status. There must be no Doctor warning merely "left for later."
+- Report the lint warnings logged in plan §3, grouped by Target and class. Say
+  in plain English which look like real bugs and which are style, recommend a
+  fix for each group (change the RTL, or turn off that one class for that
+  Target), and offer to apply it.
 - List each host finding left for the user in item 5, with its `→` remedy.
 - Set `status: complete` in `SETUP-PLAN.md`, and include the plan's §3
   deviation log plus (unattended mode) any `review`-flagged decision rows the

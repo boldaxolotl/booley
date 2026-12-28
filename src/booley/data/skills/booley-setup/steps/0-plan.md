@@ -542,7 +542,9 @@ Close with the **execution-time checks** list: every planned verification that
 needs the sandbox (fusesoc target resolution, `-march` compile check, ingest
 smoke, image EDA-tool probes, submodule population in a linked worktree). Steps
 2–4 run these; include the synthesis checks `../refs/synth.md` lists. A failed
-check that contradicts a decision triggers the deviation rule.
+check that contradicts a decision triggers the deviation rule. Word a lint check
+as "gives a verdict; warnings go in the final summary": lint warnings on the
+design are results, not failed checks.
 
 ## Part C — The grill (interactive mode only)
 

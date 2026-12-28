@@ -242,7 +242,9 @@ missing from the image, a target doesn't resolve):
   the open question in the plan's §3, surface it in the final report; do not
   improvise a new plan.
 - **Minor** (the decision stands, a detail shifts): apply the obvious fix and
-  append one line to the §3 deviation log.
+  append one line to the §3 deviation log. Lint warnings on the design are
+  always minor, with nothing to fix now (Step 2, "Lint
+  warnings").
 
 ## The onboarding voice
 
@@ -293,10 +295,11 @@ answer and the plain-English reason it matters.
    then the doctor gate.
 5. After the Step 4 gate is green, set `status: complete` and give the final
    summary in chat: what was configured, the Doctor counts, every waiver, the
-   §3 deviation log, the `review`-flagged decisions the user should audit
-   (including synthesis left disabled), and host findings. State only Flow
-   results that a run showed, never success inferred from config. In report
-   mode, Flow claims follow `refs/reporting.md` → Delivered Flow results and
+   §3 deviation log, the lint warnings on the design (Step 4, "Final Report"),
+   the `review`-flagged decisions the user should audit (including synthesis
+   left disabled), and host findings. State only Flow results that a run
+   showed, never success inferred from config. In report mode, Flow claims
+   follow `refs/reporting.md` → Delivered Flow results and
    appear after Step 6 renders the report.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate. It produces
