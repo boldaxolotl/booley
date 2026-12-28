@@ -3,8 +3,9 @@
 To run Flows (simulation, lint, synthesis, and so on), Booley needs to know
 facts about your project: its source files, top modules, tests, and EDA tools.
 It reads them from configuration files in your repository:
-[`.core` files](TARGETS.md), [`tests.toml`](TESTS.md), `booley.toml`, and a few
-others. The [Configuration reference](CONFIG.md) has the details.
+[`.core` files](TARGETS.md), [`tests.toml`](TESTS.md),
+[`booley.toml`](CONFIG.md#booleytoml), and a few others. The
+[Configuration reference](CONFIG.md) has the details.
 
 Setup is filling in those files for your project and testing the result. You can
 do it yourself, but the work is mostly mechanical, so we suggest using the
