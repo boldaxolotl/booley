@@ -366,10 +366,12 @@ Code and Codex. Each one bills under its own
 the Sandbox never reads or copies host logins; sign each CLI in once per
 Sandbox inside Booley UI (not its Welcome setup): click the thread details
 icon at the top right, then the arrow next to **Booley Dashboard**, and choose
-**Sign in to Claude** or **Sign in to Codex**. The login and session history
-stay across restarts and rebuilds. Codex sign-in uses a device code, so first
-enable device-code login in your ChatGPT security settings, or ask your
-workspace admin to allow it. Under `api_key`, keys come from your shell
+**Sign in to Claude** or **Sign in to Codex**. Then click the link in the
+terminal, which opens in your own browser; for Claude, paste the code it gives
+you back into the terminal. The login and session history stay across restarts
+and rebuilds. Codex sign-in uses a device code, so first enable device-code
+login in your ChatGPT security settings, or ask your workspace admin to allow
+it. Under `api_key`, keys come from your shell
 environment or, for Codex, from `booley auth --cli codex`. After you export a
 different set of credential variables or first run `booley auth --cli codex`,
 [apply the change](#applying-sandbox-changes) before the Sandbox starts

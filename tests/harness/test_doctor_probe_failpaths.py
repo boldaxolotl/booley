@@ -65,7 +65,7 @@ _CODEX_MISSING = (
                     Severity.NOTE,
                     "worker backend configured locally: Claude SDK; provider authorization was "
                     "not exercised and the CLI was not started by plain Doctor "
-                    "(run `booley doctor --deep` for a live check)",
+                    "(run `booley doctor --agent-checks` for a live check)",
                 )
             ],
         ),

@@ -61,11 +61,16 @@ def run_doctor(
     verbose: bool = False,
     concise: bool = False,
     skip_agent_checks: bool = False,
+    agent_checks: bool = False,
     record_clean: bool = False,
 ) -> doctor.DoctorRunResult:
     """Run the whole Doctor on a Project the host fixtures or `write_project` set up."""
     args = argparse.Namespace(
-        verbose=verbose, deep=deep, concise=concise, skip_agent_checks=skip_agent_checks
+        verbose=verbose,
+        deep=deep,
+        concise=concise,
+        skip_agent_checks=skip_agent_checks,
+        agent_checks=agent_checks,
     )
     return doctor.run_doctor_result(args, root, record_clean=record_clean)
 

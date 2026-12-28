@@ -7,6 +7,7 @@ import json
 import re
 import subprocess
 import tempfile
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -15,7 +16,7 @@ import pytest
 import booley
 from booley.audit.diagnostic_results import DiagnosticReport, Severity
 from booley.config import agent as agent_config
-from booley.core import doctor_selftest
+from booley.core import booley_dir_parts, doctor_selftest
 from booley.core.models import AgentResult
 from booley.harness import doctor, doctor_shared
 from booley.harness import doctor_deep as deep
@@ -35,6 +36,7 @@ from tests.harness.doctor_run_support import (
     git_init,
     run_doctor,
     runtime_setup,
+    script_flow,
     seed_sandbox_files,
     write_project,
 )
@@ -226,6 +228,34 @@ def test_deep_attempt_names_what_it_could_not_qualify(
     assert ("developer-probe" in record.reasons) is skip_agents
     assert record.image_id == (IMAGE if image == IMAGE else None)
     assert record.booley_version == booley.__version__
+
+
+def test_agent_checks_run_only_the_agent_calls_over_the_same_config(tmp_path, monkeypatch, capsys):
+    """``--agent-checks`` runs no Flow and accepts the digest the skipping run recorded."""
+    project = _sandbox_project(tmp_path, monkeypatch)
+    monkeypatch.setenv(SANDBOX_IMAGE_ID_ENV, IMAGE)
+    _result, skipped = _deep_run(project, skip_agents=True)
+    assert skipped.config_digest
+    # A test host lacks the EDA tools, so the skipping run is staged as otherwise clean.
+    reasons = ("agent-checks", "developer-probe", "model-access")
+    earlier = replace(skipped, outcome=deep.DeepOutcome.INCOMPLETE, reasons=reasons)
+    assert deep.record_deep_attempt(project.booley_dir, earlier)
+    launches = script_flow(monkeypatch, "sim", lambda *_args: None)
+    review = booley_dir_parts.UPGRADE_REVIEW.under(project.booley_dir)
+    review.write_bytes(review.read_bytes() + b"\n")  # as acknowledging it would
+    capsys.readouterr()
+
+    run_doctor(tmp_path, agent_checks=True, record_clean=True)
+
+    output = capsys.readouterr().out
+    assert launches == []
+    assert "Specialist provider live authorization check completed successfully" in output
+    assert "agent checks alone cannot complete" not in output
+    config = project.booley_dir / "config" / "booley.toml"
+    config.write_text(config.read_text(encoding="utf-8") + "\n# edited\n", encoding="utf-8")
+    assert deep.record_deep_attempt(project.booley_dir, earlier)
+    run_doctor(tmp_path, agent_checks=True, record_clean=True)
+    assert "configuration changed since the last deep run" in capsys.readouterr().out
 
 
 # sha256(selector)[:16], the stable completeness identifier Doctor requires per Target.
