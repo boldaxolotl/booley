@@ -597,6 +597,14 @@ def _add_doctor_subparser(sub) -> None:
             "Specialist provider authorization and model access probes"
         ),
     )
+    doctor_p.add_argument(
+        "--agent-checks",
+        action="store_true",
+        help=(
+            "Run plain Doctor plus the checks --skip-agent-checks leaves out; "
+            "completes an earlier clean --deep --skip-agent-checks run"
+        ),
+    )
 
 
 def _add_init_lint_arguments(init_p) -> None:
@@ -1072,12 +1080,12 @@ def _normalize_args(
 
 def _validate_doctor_args(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Reject incomplete Doctor automation profiles at the CLI boundary."""
-    if (
-        args.command == "doctor"
-        and getattr(args, "skip_agent_checks", False)
-        and not getattr(args, "deep", False)
-    ):
+    if args.command != "doctor":
+        return
+    if args.skip_agent_checks and not args.deep:
         parser.error("--skip-agent-checks requires --deep")
+    if args.agent_checks and args.deep:
+        parser.error("--agent-checks is not allowed with --deep, which runs them")
 
 
 def _global_options_parser() -> argparse.ArgumentParser:

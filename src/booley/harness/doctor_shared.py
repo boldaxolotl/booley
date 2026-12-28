@@ -94,6 +94,7 @@ class DoctorProfile:
     """Policy for one Doctor invocation."""
 
     agent_checks: bool = True
+    agent_checks_only: bool = False
     deep: bool = False
     report_unused_waivers: bool = True
 
@@ -102,6 +103,7 @@ class DoctorProfile:
         """Resolve CLI policy once at Doctor's boundary."""
         return cls(
             agent_checks=not getattr(args, "skip_agent_checks", False),
+            agent_checks_only=bool(getattr(args, "agent_checks", False)),
             deep=bool(getattr(args, "deep", False)),
         )
 
@@ -109,6 +111,11 @@ class DoctorProfile:
     def records_health_evidence(self) -> bool:
         """Whether this complete profile may bless normal runtime health."""
         return self.agent_checks
+
+    @property
+    def live_checks(self) -> bool:
+        """Whether this run may make agent calls."""
+        return self.deep or self.agent_checks_only
 
 
 @dataclass(frozen=True)
@@ -365,7 +372,7 @@ class Reporter:
             subject = f" subject={item.subject!r}" if item.subject is not None else ""
             self.note_(f"Doctor waiver did not match an active warning: {item.check}{subject}")
         self._print_summary()
-        if self.profile.deep:
+        if self.profile.live_checks:
             assert self.agent_calls is not None
             print(f"  {agent_usage_summary(self.agent_calls)}")
         self._print_verdict()

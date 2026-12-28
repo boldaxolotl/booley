@@ -59,6 +59,7 @@ def _parse_argv(monkeypatch, *argv):
         (["doctor", "--deep"], {"command": "doctor", "deep": True}),
         (["doctor", "--concise"], {"concise": True}),
         (["doctor", "--deep", "--skip-agent-checks"], {"skip_agent_checks": True}),
+        (["doctor", "--agent-checks"], {"agent_checks": True, "deep": False}),
         (["init", "--auth", "api-key"], {"auth": "api_key"}),
         (["init", "--scaffold", "demo"], {"style_lint": None}),
         (["init", "--scaffold", "demo", "--no-style-lint"], {"style_lint": False}),
@@ -113,6 +114,7 @@ def test_session_enter_help_names_the_booley_ui_terminal(monkeypatch, capsys):
             "--verbose/-v: not allowed with argument --concise",
         ),
         (["doctor", "--skip-agent-checks"], "--skip-agent-checks requires --deep"),
+        (["doctor", "--agent-checks", "--deep"], "--agent-checks is not allowed with --deep"),
         (["init", "--sim-tool", "verilator"], "unrecognized arguments: --sim-tool verilator"),
         (["init", "--lint-tool", "verilator"], "unrecognized arguments: --lint-tool verilator"),
         pytest.param(

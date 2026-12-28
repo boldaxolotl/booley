@@ -2,7 +2,8 @@
 
 The default doctor run is the final setup audit: Sandbox health,
 strict project config parsing, guidance-file presence, Flow selection, and
-Flow dry-runs. ``--deep`` adds real first-Target EDA smoke checks.
+Flow dry-runs. ``--deep`` adds real first-Target EDA smoke checks and live agent
+checks; ``--agent-checks`` adds only the agent checks.
 """
 
 from __future__ import annotations
@@ -273,7 +274,7 @@ def run_doctor_result(
     try:
         _run_runtime_phase(project, reporter, report_progress)
         _run_flow_and_core_phase(project, folders, reporter, report_progress)
-        summary = _run_deep_phase(project, folders, reporter) if deep else None
+        summary = _run_deep_phase(project, folders, reporter) if profile.live_checks else None
         result = reporter.result(reporter.finish())
     finally:
         if folders is not None:
@@ -323,7 +324,10 @@ def _report_deep_currency(
                     for f in blockers
                 ),
             )
-            if not doctor_deep.record_deep_attempt(booley_dir, attempt):
+            replaces = not summary.agent_checks_only or _completes_deep_run(
+                booley_dir, summary, attempt
+            )
+            if replaces and not doctor_deep.record_deep_attempt(booley_dir, attempt):
                 info("deep result was not saved")
     if summary is not None and not persist:
         # The status line below is the Project's record, not this run's.
@@ -331,6 +335,23 @@ def _report_deep_currency(
     status = doctor_deep.observe_deep_status(project_root)
     info(status.render())
     return replace(result, deep_status=status)
+
+
+def _completes_deep_run(
+    booley_dir: Path, summary: doctor_deep.DeepAttemptSummary, attempt: doctor_deep.DeepRecord
+) -> bool:
+    """Whether this ``--agent-checks`` run finishes the recorded deep run; says why when not."""
+    earlier = doctor_deep.load_deep_record(booley_dir)
+    if earlier is not None and earlier.outcome == doctor_deep.DeepOutcome.SUCCESS:
+        return False
+    gap = summary.completion_gap(earlier, version=booley.__version__)
+    if gap is not None:
+        info(f"agent checks alone cannot complete deep Doctor: {gap}")
+        return False
+    if attempt.outcome != doctor_deep.DeepOutcome.SUCCESS:
+        info(f"deep Doctor stays incomplete: {', '.join(attempt.reasons)}")
+        return False
+    return True
 
 
 def _run_project_phase(project_root: Path, reporter: Reporter) -> ProjectAudit | None:
@@ -465,30 +486,42 @@ def _run_flow_and_core_phase(
 def _run_deep_phase(
     project: ProjectAudit | None, folders: DoctorReportFolders | None, reporter: Reporter
 ) -> doctor_deep.DeepAttemptSummary:
-    doctor_shared.section("Deep checks")
+    """Run the live agent checks and, unless ``--agent-checks`` asked for only those, the rest."""
+    agents_only = reporter.profile.agent_checks_only
+    doctor_shared.section("Agent checks" if agents_only else "Deep checks")
     if project is None:
         reporter.skip_("deep checks skipped - project config invalid")
-        return doctor_deep.DeepAttemptSummary(("project-config",))
+        return doctor_deep.DeepAttemptSummary(("project-config",), agent_checks_only=agents_only)
     assert folders is not None
     tracker = doctor_deep.DeepCheckTracker()
     image_id, sandbox_version = doctor_deep.observe_sandbox_identity(project.project_root)
+    config_digest = _config_digest(project)
     _track_developer_probe(project, reporter, tracker)
-    _run_deep_checks(
-        project,
-        folders,
-        reporter.pass_,
-        reporter.warn_,
-        reporter.skip_,
-        reporter.fail_,
-        _note=reporter.note_,
-        _diagnostics=reporter.diagnostics,
-        completeness=tracker,
-    )
-    _run_core_resolution(project, reporter, tracker)
+    if not agents_only:
+        _run_deep_checks(
+            project,
+            folders,
+            reporter.pass_,
+            reporter.warn_,
+            reporter.skip_,
+            reporter.fail_,
+            _note=reporter.note_,
+            _diagnostics=reporter.diagnostics,
+            completeness=tracker,
+        )
+        _run_core_resolution(project, reporter, tracker)
     issues = _deep_identity_reasons(image_id, sandbox_version)
     if not reporter.profile.records_health_evidence:
         tracker.require("agent-checks")
-    return doctor_deep.DeepAttemptSummary(tracker.missing, issues, image_id)
+    return doctor_deep.DeepAttemptSummary(
+        tracker.missing, issues, image_id, config_digest, agents_only
+    )
+
+
+def _config_digest(project: ProjectAudit) -> str:
+    """Digest the configuration a deep run validated, read before its checks start."""
+    fingerprint = health.compute_fingerprint(project.common_booley_dir, project.project_root)
+    return hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).hexdigest()
 
 
 def _run_core_resolution(
@@ -600,8 +633,8 @@ def _run_developer_probe(
 ) -> AgentCallRecord | None:
     """Check that the Specialist provider is reachable and authorized.
 
-    ``--deep``-only and in-container-only, where Specialists run. Fail-soft for
-    probe LIMITATIONS (unreadable config, unusable temp directory, hit usage cap,
+    Only with ``--deep`` or ``--agent-checks``, and in-container-only, where Specialists
+    run. Fail-soft for probe LIMITATIONS (unreadable config, unusable temp directory, hit usage cap,
     timeout) — those degrade to a SKIP. But a failure of the agent CALL itself
     (auth, dead backend) is a real project defect — other agent calls would fail
     for the same reason — and is reported as a FAIL, not hidden in a SKIP
@@ -973,7 +1006,7 @@ def _run_project_checks(project: ProjectAudit | None, reporter: Reporter) -> Non
             reporter.pass_,
             reporter.warn_,
             _note=reporter.note_,
-            deep=reporter.profile.deep,
+            deep=reporter.profile.live_checks,
         )
 
 
@@ -1009,7 +1042,7 @@ def _check_agent_backend_health(
             f"worker backend configured locally: {cfg.active_backend.name}; "
             "provider authorization was not exercised and the CLI was not started "
             "by plain Doctor "
-            f"(run {runtime_context.sandbox_doctor(' --deep')} for a live check)"
+            f"(run {runtime_context.sandbox_doctor(' --agent-checks')} for a live check)"
         )
 
 

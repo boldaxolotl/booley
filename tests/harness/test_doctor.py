@@ -642,7 +642,7 @@ def test_doctor_backend_hint_matches_mode(tmp_path, monkeypatch, capsys, deep):
     monkeypatch.setattr(developer_probe, "probe_model_access", probe)  # boundary: provider call
     run_doctor(tmp_path, deep=deep)
     output = capsys.readouterr().out
-    assert ("run `booley doctor --deep`" in output) is not deep
+    assert ("run `booley doctor --agent-checks`" in output) is not deep
     assert ("worker backend configured locally: Codex" in output) is not deep
     assert ("Deep checks" in output) is deep
     assert (

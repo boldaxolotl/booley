@@ -1,7 +1,8 @@
 """Deep Doctor evidence: one record, replaced by each completed deep attempt.
 
 Currency is a pure function of that record, the executing Booley version, and the
-active immutable Sandbox Image. Config fingerprints and age belong to plain Doctor.
+active immutable Sandbox Image. Config fingerprints and age belong to plain Doctor; the
+record's own config digest only decides whether ``--agent-checks`` may complete it.
 This module also owns the bounded in-Sandbox identity probe and read-only status
 observation so host callers do not depend on dual-venue Doctor probing.
 """
@@ -30,6 +31,8 @@ from booley.runtime.session import SANDBOX_IMAGE_ID_ENV, exec_argv
 
 _SCHEMA_VERSION = 2
 _SHOWN_CHECKS = 8
+#: Everything ``--deep --skip-agent-checks`` leaves for a later ``--agent-checks`` run.
+_AGENT_CHECKS = frozenset({"agent-checks", "developer-probe", "model-access"})
 # Prints the issued image variable and the package version from inside a Sandbox.
 _IDENTITY_PROBE = (
     f"import os, booley; print(os.environ.get({SANDBOX_IMAGE_ID_ENV!r}, '')); "
@@ -55,6 +58,7 @@ class DeepRecord:
     image_id: str | None
     outcome: DeepOutcome
     reasons: tuple[str, ...] = ()
+    config_digest: str | None = None
 
 
 @dataclass(frozen=True)
@@ -99,6 +103,8 @@ class DeepAttemptSummary:
     missing_checks: tuple[str, ...] = ()
     identity_reasons: tuple[str, ...] = ()
     image_id: str | None = None
+    config_digest: str | None = None
+    agent_checks_only: bool = False
 
     @property
     def complete(self) -> bool:
@@ -116,8 +122,29 @@ class DeepAttemptSummary:
         else:
             outcome, reasons = DeepOutcome.INCOMPLETE, missing
         return DeepRecord(
-            utc_now_rfc3339(), version, self.image_id, outcome, tuple(sorted(set(reasons)))
+            utc_now_rfc3339(),
+            version,
+            self.image_id,
+            outcome,
+            tuple(sorted(set(reasons))),
+            self.config_digest,
         )
+
+    def completion_gap(self, earlier: DeepRecord | None, *, version: str) -> str | None:
+        """Say why agent checks alone cannot complete *earlier*; ``None`` when they can."""
+        if (
+            earlier is None
+            or earlier.outcome != DeepOutcome.INCOMPLETE
+            or not _AGENT_CHECKS.issuperset(earlier.reasons)
+        ):
+            return "the last deep run did not pass everything except the agent checks"
+        if None in (self.image_id, self.config_digest) or (
+            earlier.booley_version,
+            earlier.image_id,
+            earlier.config_digest,
+        ) != (version, self.image_id, self.config_digest):
+            return "Booley, the Sandbox Image or the configuration changed since the last deep run"
+        return None
 
 
 class DeepCheckTracker:
@@ -158,6 +185,7 @@ def load_deep_record(booley_dir: Path) -> DeepRecord | None:
             values["image_id"],
             DeepOutcome(values["outcome"]),
             tuple(str(item) for item in require_list(values["reasons"])),
+            values.get("config_digest"),  # absent before ``--agent-checks`` existed
         )
     except (OSError, ValueError, UnicodeError, KeyError, TypeError):
         return None

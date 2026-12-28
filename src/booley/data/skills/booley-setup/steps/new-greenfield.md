@@ -76,9 +76,9 @@ create the setup scratch root per `SKILL.md`, "Setup scratch":
   `.booley/.git` manually) and change nothing yourself.
 
   When the scaffold succeeds, record `scaffold: applied` and the exact command in
-  `SETUP-PLAN.md` §3. Then start the Sandbox and get the user signed in, as in
-  item 3 of `SKILL.md` → "Execution phase", and continue with the shared steps
-  below in this same session.
+  `SETUP-PLAN.md` §3. Then start the Sandbox as in item 3 of `SKILL.md` →
+  "Execution phase", which also says when to ask for the sign-in, and continue
+  with the shared steps below in this same session.
 - **Already scaffolded** (populated `.booley/` and a `.core`): don't
   re-ask what the scaffold already fixed — read the choices from the config,
   confirm them in the grill message as `pre-set`, and record them in SETUP-PLAN.
@@ -98,9 +98,8 @@ Then run **Step 2's
 [`AGENTS.md` section](2-project-config.md#2e-agentsmd-row-15) (optional — offer
 it) and Step 4 (the doctor gate)**. Follow Step 4's one plain and one deep
 Doctor run over the settled files; this summary does not schedule an additional
-run. Do **not** declare the project ready until the final
-`booley doctor --deep` and `booley host doctor` exit 0 with zero active
-warnings.
+run. Do **not** declare the project ready until Step 4's gate is green: deep
+Doctor and `booley host doctor` exit 0 with zero active warnings.
 For a scaffolded project
 the sim/lint/synth smokes should pass before a line of design is written; that
 green gate is the whole point of the mode. Confirm deep Doctor ran both the good

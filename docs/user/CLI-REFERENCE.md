@@ -248,6 +248,7 @@ Every public command's user options, as `--help` prints them;
 | `--concise` | Hide successful check rows while preserving findings and final counts |
 | `--deep` | Run real sim/lint/synthesis smoke checks and FPGA implementation |
 | `--skip-agent-checks` | With --deep, skip agent credential inspection and the live Specialist provider authorization and model access probes |
+| `--agent-checks` | Run plain Doctor plus the checks --skip-agent-checks leaves out; completes an earlier clean --deep --skip-agent-checks run |
 
 ### `booley flow`
 
