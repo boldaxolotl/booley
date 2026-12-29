@@ -23,8 +23,8 @@ Unattended, the plan file replaces the approval conversation (see
 
 **Audience — humans and Claude Code or Codex sessions.** A human can work
 through the `steps/` files by hand, or invoke the skill **from the host** and
-let the session plan, stop once for plan approval, and execute the rest without
-interruption.
+let the session plan, stop for plan approval, and execute the rest, pausing only
+near the end when the user still has to sign in.
 
 ## The steps
 
@@ -257,8 +257,29 @@ plain-English explanation before the artifact, explain each Booley term the
 first time it appears and link its packaged doc (`/booley-docs/<PAGE>.md`), and
 name the evidence behind every decision. This is a communication rule, not a
 decision rule: it changes how legibly a step explains itself, never *what* it
-does. Step 0's grill leans hardest on it: each question carries its recommended
-answer and the plain-English reason it matters.
+does. Step 0's grill leans hardest on it.
+
+**Give every recommendation its reason as cause and effect.** The reader knows
+RTL but has not seen your analysis, so write out each link, in this order:
+
+1. **Finding:** what the repo or the user's answers show (for a new project,
+   what the option does), and what that means.
+2. **Effect:** what the user would get if they chose the other option.
+3. **Way back:** what choosing the other option later would take, when it is
+   more than a setting.
+
+Every number says what it measures. Cite the evidence after the reason; a file
+name or a number is not a reason by itself. For example:
+
+- Unclear: "Simulation and lint. `area.pl` turns the FIFOs into logic, hence
+  700,000 NANDs. Synthesis later means moving the FIFOs into modules."
+- Clear: "Simulation and lint. Your two large FIFOs are plain arrays inside
+  `ctrl.v`. ASIC synthesis would build them from flip-flops and gates, not
+  SRAM, so the area and timing would describe the FIFOs instead of your
+  controller. Your own area script shows this: most of the 700,000 NANDs it
+  reports for the controller are FIFO. You can add synthesis later, but each
+  FIFO must first become its own module, so that Booley can replace it with a
+  small stand-in."
 
 ## Execution phase (after an approved plan)
 
@@ -278,31 +299,50 @@ answer and the plain-English reason it matters.
       usable credential for the Agent CLI the user works with and for every CLI
       a `[models]` entry names, go on to Step 2.
    3. Otherwise do everything that needs no login first: Step 2, and Step 4
-      through item 6. Sign-in is the last thing you ask for. Then ask the user
-      to sign in and **end your turn and wait**; Step 4 cannot pass without a
-      usable Agent CLI. Only they can do it, and the Sandbox does not use the
-      host's login. Run `booley session pair` for a fresh link just before you
-      ask, because a link works once and expires after 5 minutes. Tell them to
-      open the link, click the thread details icon at the top right, then the
-      arrow next to **Booley Dashboard**, pick **Sign in to Claude** or **Sign
-      in to Codex** (each one they use), click the sign-in link in the terminal,
-      follow its steps, and reply here with which ones when done. The Booley UI
-      link holds a one-time token: give it only in that message, never in a
-      file. When they reply, repeat the status check, then finish with Step 4
-      item 7. Under `auth = "api_key"` there is no sign-in: a missing key must
-      be exported in the shell that runs `booley session up --rebuild`.
+      through item 6. Sign-in is the last thing you ask for. Only the user can
+      do it, the Sandbox does not use the host's login, and Step 4 cannot pass
+      without a usable Agent CLI.
+
+      Under `auth = "api_key"` there is no sign-in and no link: ask the user to
+      run `booley session up --rebuild` in a shell that exports the missing key,
+      and **end your turn and wait**.
+
+      For a sign-in, the user is probably away by now, and a Booley UI link
+      works once and expires after 5 minutes. So ask in two messages, and **end
+      your turn and wait** after each:
+      - **Ready?** Say what passed, what is left (the sign-in, a short agent
+        check, and Step 5 or 6 when it applies), and that the sign-in link will
+        expire after 5 minutes. Also ask any question whose answer setup needs
+        to finish, so that they come back once. Optional changes, such as fixes
+        for lint warnings, wait for the final summary: a configuration change
+        here would mean another full deep Doctor run. End with "Are you ready to
+        open the link and sign in?"
+      - **The link.** Once they say yes, run `booley session pair` and send the
+        new link at once; act on their other answers after that. Tell them to
+        open it, click the thread details icon at the top right, then the arrow
+        next to **Booley Dashboard**, pick **Sign in to Claude** or **Sign in to
+        Codex** (each one they use), click the sign-in link in the terminal,
+        follow its steps, and reply here with which ones when done. The link
+        holds a one-time token: give it only in this message, never in a file.
+        If it expired, send a new one.
+
+      When you run inside the Sandbox, there is no link to send, because `booley
+      session` works only on the host: ask once, with the same steps in the
+      Booley UI the user already has open.
+
+      When they reply, repeat the status check, then finish with Step 4 item 7.
    4. Unattended, with nobody to sign in: stop after Step 4 item 6, leave Step
       4 `pending`, and report that setup needs a sign-in and item 7.
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,
    then the doctor gate.
-5. After the Step 4 gate is green, set `status: complete` and give the final
-   summary in chat: what was configured, the Doctor counts, every waiver, the
-   §3 deviation log, the lint warnings on the design (Step 4, "Final Report"),
+5. After the Step 4 gate is green, set `status: complete`. Give the final
+   summary in chat, after items 6 and 7 when they apply so that it covers their
+   reports (Step 4, "Final Report"): what was configured, the files created and
+   changed, every waiver, the §3 deviation log, the lint warnings on the design,
    the `review`-flagged decisions the user should audit (including synthesis
-   left disabled), and host findings. State only Flow results that a run
-   showed, never success inferred from config. In report mode, Flow claims
-   follow `refs/reporting.md` → Delivered Flow results and
-   appear after Step 6 renders the report.
+   left disabled), and host findings. State only Flow results that a run showed,
+   never success inferred from config. In report mode, Flow claims follow
+   `refs/reporting.md` → Delivered Flow results.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate. It produces
    `.booley/common/PARITY-REPORT.md` and a note in the final summary, never

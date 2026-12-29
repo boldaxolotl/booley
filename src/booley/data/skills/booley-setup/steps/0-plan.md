@@ -16,7 +16,7 @@ the template, with the row number and internal key only in parentheses.
 
 - **Interactive (default).** A human is present. Run the grill in Part C and
   the approval gate in Part D. This is the only approval in the whole skill:
-  after it, execution stops once, near the end, for the user to sign in inside
+  after it, execution stops only near the end, for the user to sign in inside
   the Sandbox when no Agent CLI is signed in there yet.
 - **Unattended.** The session was handed an explicit, pre-approved end-to-end
   setup request and nobody will answer questions. Resolve every row by the rule
@@ -549,8 +549,8 @@ design are results, not failed checks.
 ## Part C — The grill (interactive mode only)
 
 This is the skill's most user-facing moment: the **onboarding voice**
-(`SKILL.md`) is in full force. Every question carries its recommended answer and
-a plain-English reason it matters.
+(`SKILL.md`) is in full force. Every question carries its recommended answer,
+with the reason written as cause and effect.
 
 Refine the decision sheet with concrete options and their tradeoffs:
 
@@ -561,23 +561,22 @@ Refine the decision sheet with concrete options and their tradeoffs:
   invalidates much of the sheet. Defer a question that depends on another still
   open in the round. After each response, record settled decisions, leave
   unanswered ones open rather than silently inferring them, and recompute the
-  frontier. Every question carries a recommended answer, its evidence, and the
-  plain-English trade-off.
+  frontier.
 - **The mandatory rows are non-negotiable.** Always asked: row 4 (unless
   evidence-forced) and row 19 only when init left a field unset. Evidence-forced
   or pre-set rows get one confirmation line; defensible-default rows enter the
   defaults block; low-confidence or no-defensible-default rows become questions.
 - **The defaults block.** Present every expert row that is not evidence-forced
   or pre-set and has a defensible default as **one confirm block**: plain label,
-  proposed default, one-line why. End with **"Accept these defaults, or name
-  the ones to change."** A row leaves the block and becomes a question when its
-  confidence is `low`, no default is defensible (undetected sentinels,
-  ambiguous memory evidence, missing constraints, several native cores that
-  could own a Target, more than ~12 Targets), or its value depends on an
-  unanswered frontier question; rows depending on row 4 wait for that answer.
-  Rows the user names become `user-confirmed`; accepted defaults are `inferred`
-  at stated high or medium confidence. Unattended: take the defaults, without a
-  star.
+  proposed default, and one plain sentence with the finding and its effect. End
+  with **"Accept these defaults, or name the ones to change."** A row leaves the
+  block and becomes a question when its confidence is `low`, no default is
+  defensible (undetected sentinels, ambiguous memory evidence, missing
+  constraints, several native cores that could own a Target, more than ~12
+  Targets), or its value depends on an unanswered frontier question; rows
+  depending on row 4 wait for that answer. Rows the user names become
+  `user-confirmed`; accepted defaults are `inferred` at stated high or medium
+  confidence. Unattended: take the defaults, without a star.
 - **Codebase first**: never ask what the repo can answer. Ask to *confirm*
   low-confidence inferences, to *choose* where evidence genuinely
   under-determines (TB flavor, the Target set, host-EDA-tool placement), and to
@@ -590,7 +589,7 @@ Format every question like this:
 ```md
 ❓ **Q1** - **<question title>**: <question body, including choices when useful>
 
-➡️ <recommended answer, the supporting evidence, and why>
+➡️ **<recommended answer>.** <reason: finding, effect, way back> <evidence>
 ```
 
 Stop only when the frontier is empty and no row remains silently assumed: every

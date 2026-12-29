@@ -32,11 +32,10 @@ it with a project waiver.
 ## Workflow
 
 Before recreating the Sandbox (item 5, or during calibration), record in plan
-§3 `Step 4 status: pending, resume at item <N>` with the initial plain Doctor
-counts: recreating it ends a session that runs inside it. A resume starts at
-that item and never repeats the plain Doctor run or a completed calibration
-run. `--rebuild` also stops the user's running threads and Jobs in this
-Sandbox, so ask first if there are any.
+§3 `Step 4 status: pending, resume at item <N>`: recreating it ends a session
+that runs inside it. A resume starts at that item and never repeats the plain
+Doctor run or a completed calibration run. `--rebuild` also stops the user's
+running threads and Jobs in this Sandbox, so ask first if there are any.
 
 1. Run `booley doctor` once, from the repository root. It is a diagnostic run
    that lists the work, not the gate.
@@ -234,9 +233,23 @@ with `deep Doctor current`. Report to the user in the **onboarding voice**
 accepted, and what they mean for using the project.
 Once both are green:
 
-- Report the pass/fail/warn/waived/note/skip counts separately for the initial
-  container plain run (the starting point), the final container deep run (both
-  parts when it ran in two), and the host run, plus the files changed.
+- Give Doctor's result in one sentence, for example "Booley's health check
+  passes with no warnings". Leave out its check counts: they say nothing about
+  the user's project.
+- List every file setup created or changed, so the user sees what it did to
+  their repository. Build the list from Git, not from memory:
+  - `git diff --name-status <commit>`, with the commit from the plan's **Repo**
+    line. When the repository had no commit then, use `git ls-files`.
+  - `git ls-files -o --exclude-standard`, for new files not yet in Git.
+  - The files Git ignores, when they exist: the root `AGENTS.md` and `CLAUDE.md`
+    links, `.booley/common/docker/Dockerfile`, `.booley/common/SETUP-PLAN.md`,
+    `.booley/common/PARITY-REPORT.md` and `.booley/common/SETUP-REPORT.md`.
+
+  Leave out files that neither setup nor `booley init` wrote. Give each path
+  from the Project root, such as `.booley/config/booley.toml`, with a few words
+  on what the file is for. Group them as **Created** and **Changed**, and mark
+  each one that is not committed. For a changed file, say what changed; for a
+  link, name its target.
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
   permanent status. There must be no Doctor warning merely "left for later."
 - Report the lint warnings logged in plan §3, grouped by Target and class. Say

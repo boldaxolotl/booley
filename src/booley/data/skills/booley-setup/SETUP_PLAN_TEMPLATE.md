@@ -34,9 +34,9 @@
 
 | # | Decision | What it decides | Internal key | Value | Resolution | Confidence | Evidence / why | Open question |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 1 | Which jobs should Booley execute for you (simulate, lint, synthesize, FPGA build)? | Select the Booley Flows and a build Target for each job so only intended work runs. | Flows: enabled + Target per flow |  |  |  |  |  |
+| 1 | Which flows should Booley run for you (simulation, lint, synthesis, FPGA build)? | Select the Booley Flows and a build Target for each flow so only intended work runs. | Flows: enabled + Target per flow |  |  |  |  |  |
 | 2 | Where do Booley's build descriptions (`.core` files) live, and what are the build configurations called? | Choose who owns each build description and its Target names. | `.core` ownership/placement strategy & target names |  |  |  |  |  |
-| 3 | Which module is the top of the design? Does it need a flat-port wrapper? | Select the entry module for each job and adapt interface ports when the simulator needs flat signals. | Toplevel(s); flat-port wrapper? |  |  |  |  |  |
+| 3 | Which module is the top of the design? Does it need a flat-port wrapper? | Select the entry module for each flow and adapt interface ports when the simulator needs flat signals. | Toplevel(s); flat-port wrapper? |  |  |  |  |  |
 | 4 | Are your testbenches SystemVerilog, cocotb (Python), or both? | Choose how tests run and how their results are read; this controls the build and test layout. | Testbench flavor (sv/cocotb/mixed) |  |  |  |  |  |
 | 5 | Which log lines mean pass, fail, timeout, or bad input? | Recognize test outcomes without false passes; failure wins ties, and cocotb uses its result file. | Pass/fail/timeout/input-error sentinels (fail wins ties) |  |  |  |  |  |
 | 6 | Which tests exist, and which quick one proves the setup works? | Register the test list and a provisional smoke test, then measure the fastest useful check. | Test list + smoke test (provisional until timed) |  |  |  |  |  |
@@ -55,9 +55,9 @@
 - **12 · Should a quick build-without-running check (Elaboration Check) run?**
   (Elaboration Check / standalone need): <value> · <resolution> · <confidence> ·
   <evidence>
-- **13 · How long can jobs run, and how much memory does the heaviest synthesis
-  need?** (Timeouts, heaviest synth calibration Target, & sandbox memory):
-  <value> · <resolution> · <confidence> · <evidence>
+- **13 · How long can a flow run, and how much memory does the heaviest
+  synthesis need?** (Timeouts, heaviest synth calibration Target, & sandbox
+  memory): <value> · <resolution> · <confidence> · <evidence>
 - **15 · Do you want an `AGENTS.md` guide for Developer Agents working on this
   repo?** (AGENTS.md (wanted? merge fate; gotchas)): <value> · <resolution> ·
   <confidence> · <evidence>
