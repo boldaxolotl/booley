@@ -23,9 +23,10 @@ pass on it. It posts no status comments: read its state from the
 `dequeued` labels. Only an identity with write permission can post
 `@mergifyio queue` or `@mergifyio dequeue`.
 
-Release PRs need no queue command: `booley-release[bot]` release PRs enter
-automatically once
-[`booley-release/approval` passes](../RELEASES.md#approval-and-changing-release-notes).
+A `booley-release[bot]` release PR can enter the queue once
+`booley-release/approval` passes. A rule should queue it then;
+[RELEASES.md](../RELEASES.md#approval-and-changing-release-notes) says what to
+do when it does not.
 No other PR labeled `release` or on a `release/` branch can be queued;
 `.mergify.yml` holds the exact rule.
 

@@ -61,8 +61,12 @@ candidate commit only when every condition holds:
 - no foreign commit or branch tampering exists and `booley-release/branch-guard`
   is not `failure`.
 
-Once `booley-release/approval` is `success`, `.mergify.yml` auto-queues the PR
-at ordinary (`medium`) priority (dismissing approvals on `synchronize`).
+Once `booley-release/approval` is `success`, a `.mergify.yml` rule should queue
+the PR at ordinary (`medium`) priority (dismissing approvals on `synchronize`).
+Check that the PR gets the `queued` label. If it has none after five minutes and
+the `Mergify Merge Queue` check reads "Merge queue is ready", queue it yourself:
+post `@mergifyio queue` as in
+[Post a queue or dequeue command](agents/merge-queue.md#post-a-queue-or-dequeue-command).
 
 To change release notes, never push to `release/<v>` (which trips
 `foreign-commits` and invalidates the candidate). Close the pull request (so
