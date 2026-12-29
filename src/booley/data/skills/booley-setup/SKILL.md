@@ -325,13 +325,13 @@ name or a number is not a reason by itself. For example:
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,
    then the doctor gate.
 5. After the Step 4 gate is green, set `status: complete` and give the final
-   summary in chat: what was configured, the Doctor counts, every waiver, the
-   §3 deviation log, the lint warnings on the design (Step 4, "Final Report"),
-   the `review`-flagged decisions the user should audit (including synthesis
-   left disabled), and host findings. State only Flow results that a run
-   showed, never success inferred from config. In report mode, Flow claims
-   follow `refs/reporting.md` → Delivered Flow results and
-   appear after Step 6 renders the report.
+   summary in chat (Step 4, "Final Report"): what was configured, the files
+   created and changed, every waiver, the §3 deviation log, the lint warnings on
+   the design, the `review`-flagged decisions the user should audit (including
+   synthesis left disabled), and host findings. State only Flow results that a
+   run showed, never success inferred from config. In report mode, Flow claims
+   follow `refs/reporting.md` → Delivered Flow results and appear after Step 6
+   renders the report.
 6. **Step 5 — parity · optional.** Only if the plan's row 18 selects an oracle
    (≠ `none`): run `steps/5-parity.md` after the gate. It produces
    `.booley/common/PARITY-REPORT.md` and a note in the final summary, never

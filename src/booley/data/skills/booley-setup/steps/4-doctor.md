@@ -234,9 +234,19 @@ with `deep Doctor current`. Report to the user in the **onboarding voice**
 accepted, and what they mean for using the project.
 Once both are green:
 
-- Report the pass/fail/warn/waived/note/skip counts separately for the initial
-  container plain run (the starting point), the final container deep run (both
-  parts when it ran in two), and the host run, plus the files changed.
+- Give Doctor's result in one sentence, for example "Booley's health check
+  passes with no warnings". Leave out its check counts: they say nothing about
+  the user's project.
+- List every file setup created or changed, so the user sees what it did to
+  their repository. Take the list from Git (setup's commits, uncommitted files,
+  and ignored files), not from memory, and include what `booley init` wrote.
+  Give each file's path from the Project root, such as
+  `.booley/config/booley.toml`, and what it is for in a few words. Group them
+  as **Created** and **Changed**, and mark each file that is not committed. For
+  a changed file, say what changed; for a link, name its target. Leave out what
+  Booley generates while it runs: `.booley/build/`, `.booley/t3-worktrees/` and,
+  under `.booley/common/`, everything but the reports written for the user
+  (`SETUP-PLAN.md`, `PARITY-REPORT.md`, `SETUP-REPORT.md`).
 - Report every waiver with its check ID, subject (if any), reason, and expiry or
   permanent status. There must be no Doctor warning merely "left for later."
 - Report the lint warnings logged in plan §3, grouped by Target and class. Say

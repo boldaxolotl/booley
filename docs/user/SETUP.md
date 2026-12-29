@@ -63,8 +63,9 @@ have, and run the skill that fits:
    checks that agents can reach your models. The Sandbox doesn't use the login
    from your machine.
 
-Setup is done when Doctor reports no failures or warnings. If it stops partway,
-run the command again to resume.
+Setup is done when Doctor reports no failures or warnings. The agent's summary
+then lists every file it created or changed. If setup stops partway, run the
+command again to resume.
 
 ## 3. Give the agent its first task
 
