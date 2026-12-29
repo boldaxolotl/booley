@@ -1,0 +1,1 @@
+- `/booley-setup` now asks which *flows* Booley should run, instead of which *jobs*.
