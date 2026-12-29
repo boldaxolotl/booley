@@ -9,6 +9,208 @@ Packaged release history starts at 0.2.7. For older changes, see
 
 ## Unreleased
 
+## 0.6.1 - 29 DEC 2026
+
+### Regular features
+
+- **`booley doctor --agent-checks`.** Runs plain Doctor and the live agent
+  checks, and completes an earlier clean
+  `booley doctor --deep --skip-agent-checks`, so you can sign in last.
+- **Resume without rebuilding.** `booley flow sim --resume-from` runs the
+  remaining Test Runs on the build the interrupted run kept, for plain, Cocotb
+  and coverage runs
+  ([Resuming an interrupted run](https://github.com/boldaxolotl/Booley/blob/main/docs/user/FLOW-SIM.md#resuming-an-interrupted-run),
+  [#8101](https://github.com/boldaxolotl/booley/issues/8101)).
+- **Fast area estimates.** `booley flow synth --synth-mode logical` runs one
+  Yosys pass on a physical Target when you only want area. The next physical run
+  still reuses its OpenROAD results
+  ([#7699](https://github.com/boldaxolotl/booley/issues/7699)).
+- **Area by module.** A synthesis run with `--no-flatten` lists up to 10 modules
+  with the most area below its result row
+  ([#7702](https://github.com/boldaxolotl/booley/issues/7702)).
+- **Edit the view in the Waveform Viewer.** You can now do in the viewer what
+  needed a new `bwave gui` call before
+  ([Viewing waveforms](https://github.com/boldaxolotl/Booley/blob/main/docs/user/USAGE.md#viewing-waveforms)):
+  - **Markers:** `Shift`-click to place one, drag its flag to move it,
+    right-click the flag to remove it. The line under the waves shows each
+    Marker's time from the Cursor.
+  - **Rows:** select rows by name or value, then remove them, move them with
+    `Alt`+Up and `Alt`+Down, or set their radix and color from the right-click
+    menu.
+  - **Search:** press `.` and `,` for the selected row's next and previous
+    change, or click **Find value** to find a value, `x` or `z`.
+  - **Zoom and pan:** drag across the time ruler, or `Shift`-drag across the
+    waveform, to zoom to that interval. A scroll bar under the waveform shows
+    where you are in the trace and pans it.
+  - **Columns:** drag the borders of the signal names and Value columns to resize
+    them.
+  - **Help:** press `?` for the keys and mouse gestures.
+
+### Quality of life
+
+- **Before you upgrade.** This patch removes some commands, options and report
+  fields. If you upgrade from a version before 0.6.0, install 0.6.0 first and run
+  `booley init` and one Flow there: 0.6.1 no longer cleans up what older versions
+  left in a Project.
+  - **`bwave` on the host.** pip no longer installs a `bwave` command. In the
+    Sandbox, `bwave` is now the native binary. Replace
+    `bwave query <subcommand>` with `bwave <subcommand>`, `bwave open` with
+    `bwave gui`, and retired mode flags such as `--find` with the subcommand of
+    the same name. An older Sandbox image must be rebuilt
+    ([#8300](https://github.com/boldaxolotl/booley/issues/8300)).
+  - **`synth` and `fpga` JSON reports.** The per-Target reports hold only the
+    `implementation` object; the duplicate top-level fields are gone. In
+    scripts, read `passed` from `status.passed`, `area_kge` and `lut_count` from
+    `metrics`, `latches` from `conditions`, and baseline numbers from
+    `comparison.baseline.metrics`, all under `implementation`
+    ([#7831](https://github.com/boldaxolotl/booley/issues/7831)).
+  - **Specialist `--max-turns`.** Removed from every `booley specialist`. Delete
+    it from scripts; `--timeout` still limits each model call. The reviewer no
+    longer stops at 30 turns on Claude Code
+    ([#7736](https://github.com/boldaxolotl/booley/issues/7736)).
+  - **`booley coverage convert-waivers`.** Removed. Convert any v1 coverage
+    waiver file with 0.6.0 before you upgrade; 0.6.1 refuses it
+    ([#7816](https://github.com/boldaxolotl/booley/issues/7816)).
+  - **Unknown names in `booley.toml`.** An unknown table or key now fails Doctor,
+    and an unknown key in tables such as `[project]`, `[jobs]` or
+    `[flows.<name>]` stops the commands that read it. Delete the names Doctor
+    lists ([#7817](https://github.com/boldaxolotl/booley/issues/7817)).
+  - **Interrupted simulations.** A run started by 0.6.0 or earlier whose build
+    finished cannot be resumed. Finish it before you upgrade, or start again with
+    the command Booley prints.
+  - **Leftover Run Views.** Booley now removes a Run View as soon as its attempt
+    ends, and no longer keeps failed ones. When no simulation is running, delete
+    the old ones with
+    `rm -rf .booley/build/sim-runs .booley/build/simulation-run-locks/retention.lock`
+    ([#7821](https://github.com/boldaxolotl/booley/issues/7821)).
+  - **Custom MCP endpoints.** `McpToolResult` no longer has `lines_added` and
+    `lines_removed`, and `code_modifying` has no effect
+    ([#8122](https://github.com/boldaxolotl/booley/issues/8122)).
+  - **Leftovers from before 0.6.0.** If you skip 0.6.0, clean up by hand. Move
+    `.booley/config/cores/*.core` and the files they need into the RTL repository
+    (Doctor fails while they are there). Archive `.booley/.git` before you remove
+    it: older measured runs need its commits. Then delete
+    `.booley-projected-*.core` files, Booley's Git hooks,
+    `.booley/.managed/project-git-hooks.pyz`, any generated
+    `.devcontainer/devcontainer.json`, `/.booley` lines in `.git/info/exclude`,
+    and `stealth.*` entries in `doctor-waivers.toml`
+    ([#6357](https://github.com/boldaxolotl/booley/issues/6357),
+    [#7815](https://github.com/boldaxolotl/booley/issues/7815)).
+- **B-Wave.** `bwave register`, `markers`, `@ALIAS` queries and marker names in
+  time arguments run in the native binary in one process. `bwave list` shows 400
+  signals by default. A query on an alias or the default session caps `--limit`
+  at 10000 with a warning; an explicit store path has no cap. In
+  `--format json`, a `list` with no match adds `data.suggestions`, and `value`
+  adds `"past_end": true` for a time past the end of the trace.
+- **Flows on the terminal.** `booley flow` prints one line for each step that
+  succeeds and shows tool output only under a step that fails, times out or is
+  stopped. The final verdict is colored. Synthesis no longer prints
+  `STA_CONSTRAINT_CHECK:` lines, and its note on unconstrained paths gives the
+  counts and the log path; the log still has the details.
+- **Simulation and coverage.** Parallel simulation starts the Tests that took
+  longest in recent runs first, so a regression ends sooner. Coverage runs store
+  each raw database once and write no merged Verilator database. They check your
+  sources before and after the build, so an edit made while tests simulate no
+  longer discards the run.
+- **Doctor.** `booley doctor --deep` proves the lint fail path with a built-in bad
+  file, so you can remove a `lint_selftest_bad` Target from your Project;
+  `booley init --scaffold` no longer writes one. An Agent CLI you don't use is a
+  note, not a warning, while the other one is usable. An unset
+  `[sandbox].memory` is a note when ASIC synthesis and FPGA are off.
+- **`booley init` and `booley bootstrap`.** `booley init` no longer fails while the
+  Project's Sandbox is running; it tells you to run `booley session refresh`. It
+  no longer stops at a root `AGENTS.md` or `CLAUDE.md` it did not create: it keeps
+  a differing file that Git tracks, with a warning, and replaces an untracked one
+  with a link to `.booley/config/AGENTS.md`. `booley bootstrap` no longer takes
+  over a skill link that points at another Booley checkout.
+- **Sessions and image builds.** Commands wait up to about 2 seconds for another
+  Booley command before they print a "busy" message. A slow Docker query is
+  retried once. Image builds run fewer compiler jobs on a machine with little
+  memory per CPU. On Linux and macOS, `booley session enter` ends by the signal
+  that interrupted it, so a calling script sees the interruption.
+- **Docs.** The [CLI reference](https://booley.dev/docs/cli-reference/) lists every
+  public command's options. The user guide is shorter: Features, Specialists and
+  Worktrees are folded into other pages, and the old addresses redirect. The site
+  publishes `llms.txt` and `llms-full.txt` for agents.
+- **Project Setup.** `/booley-setup` now runs from start to finish in one agent
+  chat on the host. It starts the Sandbox itself, asks which flows Booley should
+  run and why, and asks you to approve the plan once. It asks you to sign in last,
+  after checking that you are ready. Lint warnings in your design no longer stop
+  it; it lists them at the end with a recommended fix, along with every file it
+  created or changed. ASIC synthesis and FPGA stay off when your repository has
+  no synthesis flow of its own, and the setup report is written only with
+  `/booley-setup --report`
+  ([Setup](https://github.com/boldaxolotl/Booley/blob/main/docs/user/SETUP.md)).
+- **Reports.** The Measurement Report shows each commit as a short hash with its
+  subject and its relation to `HEAD`, rounds each metric to suit its unit, and
+  lists changed files before the metrics. The report page, result card and Job
+  notice of a Job now agree with each other, and `mutation` reports list
+  survivors first. Reports written by an earlier version show generic details.
+- **Dashboard.** The Run form's Flow and Specialist picker groups the choices,
+  describes each one, and works from the keyboard.
+- **Reviewer.** A review runs its checklist and its hunt in one model call instead
+  of two, for about half the model time and tokens. A failed call is no longer
+  retried ([#7852](https://github.com/boldaxolotl/booley/issues/7852)).
+- **Developer Agents.** A Specialist whose Agent CLI is not signed in is refused
+  at once instead of queueing first. Booley's tools warn in a worktree that
+  `booley worktree prepare` has not finished. Simulation results repeat less
+  detail for passing Targets, and results name readable logs to link instead of
+  only JSON. Tool calls made back to back share one wait, so an agent gets its
+  run IDs sooner. Agents can read PDFs in every Sandbox, not only in the RISC-V
+  image.
+- **Waveform Viewer display.** Panning, zooming and dragging are faster, and the
+  waves redraw while you drag instead of after you stop. Times are in ps, ns, µs,
+  ms or s to suit the visible window. Zooming keeps the Cursor in place while it
+  is in view. Stretches too dense to draw are hatched in the row's color, and
+  hovering one shows how many changes it holds. The header fits on one line, the
+  **Signals** panel starts collapsed (click **Add signals**), and a link copied
+  after any change opens the view as it is now.
+
+### Bug fixes
+
+- **Synth Waivers.** A `comb_loop` waiver now accepts a loop that runs through
+  several instances inside the waived module, such as a ring oscillator built from
+  separate stages ([#8292](https://github.com/boldaxolotl/booley/issues/8292)).
+- **Baselines.** `--baseline` for `synth` and `fpga` again reuses a matching stored
+  Measurement Run, including one with latches or loops, and works when `GIT_DIR`
+  names another repository. `candidate:` and `baseline:` labels appear only in
+  runs with `--baseline`.
+- **Coverage memory.** Fixed a coverage run holding the whole Memory Budget, with
+  every other Job waiting behind it, until some coverage run in the Project had
+  merged its coverage ([#8020](https://github.com/boldaxolotl/booley/issues/8020)).
+- **Live progress.** Fixed flicker in the progress of `booley flow` on a terminal.
+- **Sign-in.** **Sign in to Claude** in Booley UI no longer opens the built-in
+  browser, which cannot sign in; click the link in the terminal instead. Claude
+  and Codex are ready as soon as you sign in, and Codex no longer shows as signed
+  out after the Sandbox starts. Doctor, `booley init` and `booley auth` now say
+  where to sign in.
+- **Doctor and worktrees.** `booley doctor --deep` no longer probes Claude models
+  when only Codex is signed in. The advice for removing a worktree now includes
+  `chmod -R u+w <worktree>`, which a worktree with a kept simulation build needs
+  on Linux and macOS.
+- **Cost estimates.** Fixed live and interrupted-call cost estimates for Claude
+  Opus 5.6, Sonnet 5.6, Fable 5.2 and other recent Claude point releases, which
+  used the higher rates of the original Claude 5 models
+  ([#8519](https://github.com/boldaxolotl/booley/issues/8519)).
+- **B-Wave stores.** Fixed `bwave build` dropping value changes when a VCD writes
+  one signal in both scalar and vector form, such as `b1 !` then `0!`
+  ([#8090](https://github.com/boldaxolotl/booley/issues/8090)). Fixed stores that
+  other FST readers read with missing values or wrong times, or could not open
+  ([#8092](https://github.com/boldaxolotl/booley/issues/8092)). Rebuild an
+  existing store to get both fixes. `bwave find --first`, `--last`, `--before`
+  and `--after` now return the earliest or latest match across all matched
+  signals ([#8258](https://github.com/boldaxolotl/booley/issues/8258)).
+- **Waveform Viewer.** Fixed overlapping time-ruler labels, and dragging the
+  Cursor by its line or triangle panning or zooming instead of moving it.
+
+### Internal work
+
+- Removed migration code for versions before 0.5 and other unused code, and moved
+  Doctor's checks, the MCP tool schemas and B-Wave's output into typed, shared
+  modules.
+- Lint, Reviewer and Coverage Analyst reports store the blocks that the report
+  page, result card and Job notice show.
+
 ## 0.6.0 - 18 DEC 2026
 
 ### Major features
