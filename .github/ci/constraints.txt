@@ -158,7 +158,7 @@ pyproject-hooks==1.3.3
     # via build
 pyright==1.1.414
     # via booley-rtl (pyproject.toml)
-pyslang==12.2.0
+pyslang==12.3.0
     # via booley-rtl (pyproject.toml)
 pytest==9.2.0
     # via
