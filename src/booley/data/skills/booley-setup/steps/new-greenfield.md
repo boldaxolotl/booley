@@ -27,13 +27,14 @@ fits in one batched message rather than a long session. If an answer exposes a
 dependent choice or contradicts another answer, recompute the frontier and ask
 only the newly unblocked questions in the next round.
 
-Assume the user is new to Booley, so each question carries a recommended answer
-and a plain-English reason. Use the same format for every question:
+Each question carries a recommended answer, with the reason written as cause and
+effect (SKILL.md, "The onboarding voice"). Use the same format for every
+question:
 
 ```md
 ❓ **Q1** - **<question title>**: <question body, including choices when useful>
 
-➡️ <recommended answer and why>
+➡️ **<recommended answer>.** <reason>
 ```
 
 The grill covers:

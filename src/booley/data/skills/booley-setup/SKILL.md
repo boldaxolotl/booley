@@ -257,8 +257,27 @@ plain-English explanation before the artifact, explain each Booley term the
 first time it appears and link its packaged doc (`/booley-docs/<PAGE>.md`), and
 name the evidence behind every decision. This is a communication rule, not a
 decision rule: it changes how legibly a step explains itself, never *what* it
-does. Step 0's grill leans hardest on it: each question carries its recommended
-answer and the plain-English reason it matters.
+does. Step 0's grill leans hardest on it.
+
+**Give every recommendation its reason as cause and effect.** The reader knows
+RTL but has not seen your analysis, so write out each link, in this order:
+
+1. **Finding:** what the repo or the user's answers show, and what that means.
+2. **Effect:** what the user would get if they chose the other option.
+3. **Way back:** what choosing the other option later would take, when it is
+   more than a setting.
+
+Every number says what it measures. Cite the evidence after the reason; a file
+name or a number is not a reason by itself. For example:
+
+- Unclear: "Simulation and lint. `area.pl` turns the FIFOs into logic, hence
+  700,000 NANDs. Synthesis later means moving the FIFOs into modules."
+- Clear: "Simulation and lint. Your two 32 KB FIFOs are plain arrays inside
+  `ctrl.v`. ASIC synthesis would build them from flip-flops and gates, not
+  SRAM, so the area and timing would describe the FIFOs instead of your
+  controller. Your own area script shows this: almost all of its 700,000 NANDs
+  are FIFO. You can add synthesis later, but each FIFO must first become its
+  own module, so that Booley can replace it with a small stand-in."
 
 ## Execution phase (after an approved plan)
 

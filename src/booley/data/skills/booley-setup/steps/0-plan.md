@@ -549,8 +549,8 @@ design are results, not failed checks.
 ## Part C — The grill (interactive mode only)
 
 This is the skill's most user-facing moment: the **onboarding voice**
-(`SKILL.md`) is in full force. Every question carries its recommended answer and
-a plain-English reason it matters.
+(`SKILL.md`) is in full force. Every question carries its recommended answer,
+with the reason written as cause and effect.
 
 Refine the decision sheet with concrete options and their tradeoffs:
 
@@ -561,8 +561,7 @@ Refine the decision sheet with concrete options and their tradeoffs:
   invalidates much of the sheet. Defer a question that depends on another still
   open in the round. After each response, record settled decisions, leave
   unanswered ones open rather than silently inferring them, and recompute the
-  frontier. Every question carries a recommended answer, its evidence, and the
-  plain-English trade-off.
+  frontier.
 - **The mandatory rows are non-negotiable.** Always asked: row 4 (unless
   evidence-forced) and row 19 only when init left a field unset. Evidence-forced
   or pre-set rows get one confirmation line; defensible-default rows enter the
@@ -590,7 +589,7 @@ Format every question like this:
 ```md
 ❓ **Q1** - **<question title>**: <question body, including choices when useful>
 
-➡️ <recommended answer, the supporting evidence, and why>
+➡️ **<recommended answer>.** <reason: finding, effect, way back> <evidence>
 ```
 
 Stop only when the frontier is empty and no row remains silently assumed: every
