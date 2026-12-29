@@ -568,15 +568,15 @@ Refine the decision sheet with concrete options and their tradeoffs:
   defaults block; low-confidence or no-defensible-default rows become questions.
 - **The defaults block.** Present every expert row that is not evidence-forced
   or pre-set and has a defensible default as **one confirm block**: plain label,
-  proposed default, one-line why. End with **"Accept these defaults, or name
-  the ones to change."** A row leaves the block and becomes a question when its
-  confidence is `low`, no default is defensible (undetected sentinels,
-  ambiguous memory evidence, missing constraints, several native cores that
-  could own a Target, more than ~12 Targets), or its value depends on an
-  unanswered frontier question; rows depending on row 4 wait for that answer.
-  Rows the user names become `user-confirmed`; accepted defaults are `inferred`
-  at stated high or medium confidence. Unattended: take the defaults, without a
-  star.
+  proposed default, and one plain sentence with the finding and its effect. End
+  with **"Accept these defaults, or name the ones to change."** A row leaves the
+  block and becomes a question when its confidence is `low`, no default is
+  defensible (undetected sentinels, ambiguous memory evidence, missing
+  constraints, several native cores that could own a Target, more than ~12
+  Targets), or its value depends on an unanswered frontier question; rows
+  depending on row 4 wait for that answer. Rows the user names become
+  `user-confirmed`; accepted defaults are `inferred` at stated high or medium
+  confidence. Unattended: take the defaults, without a star.
 - **Codebase first**: never ask what the repo can answer. Ask to *confirm*
   low-confidence inferences, to *choose* where evidence genuinely
   under-determines (TB flavor, the Target set, host-EDA-tool placement), and to

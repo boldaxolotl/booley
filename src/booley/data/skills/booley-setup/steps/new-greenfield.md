@@ -54,9 +54,10 @@ The grill covers:
 
 When the frontier is empty, summarize the shared understanding and ask the user
 to confirm it. Do not write config or scaffold the project before confirmation.
-Then record the answers in a minimal `SETUP-PLAN.md` (header with `Report:`,
-decision sheet, approval, and §3 status list; Steps 1 and 5 are `skipped`), and
-create the setup scratch root per `SKILL.md`, "Setup scratch":
+Then record the answers in a minimal `SETUP-PLAN.md` (header with `Report:` and
+`Repo:` with its commit, or `no commit yet`; decision sheet, approval, and §3
+status list; Steps 1 and 5 are `skipped`), and create the setup scratch root per
+`SKILL.md`, "Setup scratch":
 
 - **`SETUP-PLAN.md` approved with `scaffold: applied`** (checked first): the
   grill and scaffold already ran. Do not re-grill; continue with the shared
