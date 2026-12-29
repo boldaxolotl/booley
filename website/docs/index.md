@@ -37,14 +37,29 @@ document: Booley product datasheet
     <h2 class="sec" id="features"><span class="n">2</span>Features</h2>
     <dl class="feat">
       <div>
-        <dt>Sandboxed agents</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <rect class="fi-dash" x="3" y="7.5" width="22" height="17.5" rx="2"/>
+          <path class="fi-acc"
+            d="M14 7.5V2.3M11.6 4.5L14 2.1L16.4 4.5"/>
+          <path class="fi-ink"
+            d="M11.4 15V13a2.6 2.6 0 0 1 5.2 0v2"/>
+          <rect class="fi-ok" x="9.2" y="15" width="9.6" height="6.8" rx="1.2"/>
+          <circle class="fi-dot" cx="14" cy="18.4" r="1.15"/>
+        </svg>Sandboxed agents</dt>
         <dd>Agents run in the Booley Sandbox, a container that sees only your
         project, with internet access limited to the LLM provider. You can leave
         one running unattended on a long task; it can’t touch the rest of your
         machine.</dd>
       </div>
       <div>
-        <dt>One command per job</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <rect class="fi-fill" x="2.5" y="5" width="23" height="17" rx="2.5"/>
+          <path class="fi-acc-bold" d="M4.5 22H23.5"/>
+          <path class="fi-acc" d="M8 10.5L11.8 13.5L8 16.5"/>
+          <path class="fi-ink" d="M14.2 16.5H20"/>
+        </svg>One command per job</dt>
         <dd>Simulate, synthesize, lint, build for FPGA: one short command each,
         for agents and humans, the same whichever EDA tool runs underneath
         (built on open-source <a
@@ -53,7 +68,16 @@ document: Booley product datasheet
         scripts or misreads a log.</dd>
       </div>
       <div>
-        <dt>Many agents at once</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <path class="fi-ink" d="M7 14C11.5 14 11 6.5 16 6.5H20"/>
+          <path class="fi-ink" d="M7 14H20"/>
+          <path class="fi-ink" d="M7 14C11.5 14 11 21.5 16 21.5H20"/>
+          <circle class="fi-ink-fill" cx="5" cy="14" r="2.2"/>
+          <circle class="fi-acc-fill" cx="22.5" cy="6.5" r="2.3"/>
+          <circle class="fi-acc-fill" cx="22.5" cy="14" r="2.3"/>
+          <circle class="fi-acc-fill" cx="22.5" cy="21.5" r="2.3"/>
+        </svg>Many agents at once</dt>
         <dd>Run several Claude Code and Codex agents side by side in Booley UI,
         a web interface in your browser built on open-source <a
         href="https://github.com/pingdotgg/t3code">T3 Code</a>. Each agent works
@@ -61,21 +85,51 @@ document: Booley product datasheet
         other.</dd>
       </div>
       <div>
-        <dt>Memory-aware scheduling</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <path class="fi-fill"
+            d="M2.5 6.5H25.5V18.5H16.5V17A1.2 1.2 0 0 0 14.1 17V18.5H2.5Z"/>
+          <rect class="fi-ok" x="5" y="9" width="5" height="6.2" rx="0.8"/>
+          <rect class="fi-ok" x="11.5" y="9" width="5" height="6.2" rx="0.8"/>
+          <rect class="fi-dash" x="18" y="9" width="5" height="6.2" rx="0.8"/>
+          <path class="fi-ink"
+            d="M5.5 18.5V22M8.5 18.5V22M11.5 18.5V22M19 18.5V22M22 18.5V22"/>
+        </svg>Memory-aware scheduling</dt>
         <dd>A built-in scheduler learns how much memory each simulation or
         synthesis run needs and starts as many together as your machine can
         hold. Several agents can launch EDA tools at once without running the
         machine out of memory.</dd>
       </div>
       <div>
-        <dt>Design metrics with limits</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <path class="fi-ink" d="M3.5 23.5H24.5"/>
+          <path class="fi-acc-dash" d="M3.5 7.5H24.5"/>
+          <path class="fi-acc" d="M3.5 5.5V9.5M24.5 5.5V9.5"/>
+          <rect class="fi-fill" x="5.5" y="13.5" width="4.4" height="10"
+            rx="0.7"/>
+          <rect class="fi-ok" x="11.8" y="9.5" width="4.4" height="14"
+            rx="0.7"/>
+          <rect class="fi-fill" x="18.1" y="15.5" width="4.4" height="8"
+            rx="0.7"/>
+        </svg>Design metrics with limits</dt>
         <dd>Set limits on area, timing, coverage, lint findings, cycle counts or
         mutation score. One command measures a commit against all of them and
         writes a report, so a change that cuts area but halves Fmax fails
         instead of slipping through.</dd>
       </div>
       <div>
-        <dt>Waveform queries</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <path class="fi-ink"
+            d="M2.5 11.5H6V6.5H12.5V11.5H18.5V6.5H25.5"/>
+          <path class="fi-ok"
+            d="M9.5 16H19.5L21.8 19.2L19.5 22.4H9.5L7.2 19.2Z"/>
+          <path class="fi-ink" d="M2.5 16H5L7.2 19.2L5 22.4H2.5"/>
+          <path class="fi-ink" d="M25.5 16H24L21.8 19.2L24 22.4H25.5"/>
+          <path class="fi-acc" d="M14.5 4.2V25.5"/>
+          <path class="fi-acc-fill" d="M12.2 2.8H16.8L14.5 5.6Z"/>
+        </svg>Waveform queries</dt>
         <dd>The agent asks questions of real simulation traces (“when did
         <code>data_o</code> equal <code>0xDEADBEEF</code>?”) and can open a
         scoped waveform view for you in Booley UI. Without these queries, an
@@ -83,13 +137,33 @@ document: Booley product datasheet
         from the code alone, which is error-prone.</dd>
       </div>
       <div>
-        <dt>Mutation testing</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <path class="fi-ink" d="M2 5.2H5.5M2 9.2H5.5M14.5 7.2H18"/>
+          <path class="fi-fill"
+            d="M5.5 3.2H10.5A4 4 0 0 1 10.5 11.2H5.5Z"/>
+          <path class="fi-acc"
+            d="M21 7.2C24.8 7.5 25.2 15.5 22.4 18.2"/>
+          <path class="fi-acc" d="M21.8 15.8L22 18.5L24.7 18.1"/>
+          <path class="fi-ink"
+            d="M2 18.8H5.5M2 22.8H5.5M18.7 20.8H21.5"/>
+          <path class="fi-fill"
+            d="M5.5 16.8H10.5A4 4 0 0 1 10.5 24.8H5.5Z"/>
+          <circle class="fi-ok" cx="16.6" cy="20.8" r="2.1"/>
+        </svg>Mutation testing</dt>
         <dd>Booley plants small bugs in the RTL and counts how many the
         testbench catches. The resulting mutation score gives the agent a number
         to improve its testbench against.</dd>
       </div>
       <div>
-        <dt>Independent reviewers</dt>
+        <dt><svg class="feat__ic" viewBox="0 0 28 28" aria-hidden="true"
+            focusable="false">
+          <rect class="fi-fill" x="3.5" y="3.5" width="21" height="21" rx="2"/>
+          <path class="fi-ink" d="M7 9.2H14.5M7 14H13.5M7 18.8H14.5"/>
+          <path class="fi-acc" d="M17.2 9.2L18.6 10.6L21.2 7.8"/>
+          <path class="fi-acc" d="M17.2 14L18.6 15.4L21.2 12.6"/>
+          <path class="fi-acc" d="M17.2 18.8L18.6 20.2L21.2 17.4"/>
+        </svg>Independent reviewers</dt>
         <dd>AI reviewers that didn’t write the code follow guides written by
         hardware engineers, covering common RTL bugs, style rules and typical
         optimization opportunities. They catch bugs and rule violations that

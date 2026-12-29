@@ -137,12 +137,23 @@ p { margin: 0 0 14px; }
 /* ---- Features: one row per feature, its name left, what and why right ----
    The names line up in one column for scanning. Below 860px each name stacks
    above its text. */
-.feat { margin: 0; border-bottom: 1px solid var(--rule); }
-.feat > div { display: grid; grid-template-columns: 236px minmax(0, 1fr); gap: 0 32px; align-items: baseline;
+.feat { margin: 0; border-bottom: 1px solid var(--rule); display: grid; grid-auto-rows: 1fr; }
+.feat > div { display: grid; grid-template-columns: 276px minmax(0, 1fr); gap: 0 32px; align-items: center;
   border-top: 1px solid var(--rule-soft); padding: 13px 0 14px; }
 .feat > div:first-child { border-top-color: var(--rule); }
-.feat dt { font: 700 17px/1.5 var(--serif); }
+.feat dt { display: flex; align-items: center; gap: 12px; font: 700 17px/1.55 var(--serif); }
 .feat dd { margin: 0; font-size: 16.5px; line-height: 1.55; }
+.feat__ic { flex: none; width: 28px; height: 28px; margin: -2px 0; display: block; }
+.feat__ic .fi-ink { fill: none; stroke: var(--ink); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }
+.feat__ic .fi-ink-fill { fill: var(--ink); stroke: none; }
+.feat__ic .fi-dash { fill: none; stroke: var(--ink-2); stroke-width: 1.4; stroke-dasharray: 3 2.2; stroke-linecap: round; }
+.feat__ic .fi-fill { fill: var(--fill-2); stroke: var(--ink); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }
+.feat__ic .fi-ok { fill: var(--ok-fill); stroke: var(--mask); stroke-width: 1.45; stroke-linecap: round; stroke-linejoin: round; }
+.feat__ic .fi-acc { fill: none; stroke: var(--mask); stroke-width: 1.55; stroke-linecap: round; stroke-linejoin: round; }
+.feat__ic .fi-acc-bold { fill: none; stroke: var(--mask); stroke-width: 2.2; stroke-linecap: round; stroke-linejoin: round; }
+.feat__ic .fi-acc-dash { fill: none; stroke: var(--mask); stroke-width: 1.45; stroke-dasharray: 2.6 2.1; stroke-linecap: round; }
+.feat__ic .fi-acc-fill { fill: var(--mask); stroke: none; }
+.feat__ic .fi-dot { fill: var(--mask); stroke: none; }
 
 /* ordering information box */
 .order { border: 1px solid var(--rule); margin: 18px 0 0; font-family: var(--sans); }
@@ -251,6 +262,7 @@ td.st { white-space: nowrap; }
   .hdr nav { order: 2; }
   .mast { grid-template-columns: 1fr; padding-top: 28px; }
   .front, .feat > div, .an { grid-template-columns: 1fr; }
+  .feat { grid-auto-rows: auto; }
   .feat > div { gap: 4px 0; }
   .front .order { margin-top: 18px; }
     .an__fig { border-left: 0; border-top: 1px solid var(--rule); }
