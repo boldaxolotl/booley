@@ -1970,7 +1970,7 @@ fn signal_result_renders_text_and_json() {
     assert_eq!(err, "");
     // Pins the public `--format json` bytes, which this renderer must keep.
     let envelope = r##"{
-  "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.0/crates/bwave/schema/bwave.json",
+  "$schema": "https://raw.githubusercontent.com/boldaxolotl/booley/v0.6.1/crates/bwave/schema/bwave.json",
   "command": "signal",
   "data": {
     "mode": "async",
