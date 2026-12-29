@@ -58,8 +58,14 @@ def _anthropic(
 # table does not model, so readouts for very long prompts under-estimate.
 MODEL_PRICING: dict[str, ModelPricing] = {
     # --- Anthropic ---
-    # Current defaults (Anthropic pricing page, checked 2026-11-04).
+    # Rates from the Anthropic pricing page, checked 2026-12-30. Give each point
+    # release its own row: without one, "claude-opus-5-6" matches "claude-opus-5".
+    "claude-fable-5-2": _anthropic(8.00, 40.00, _CTX_1M, cache_read_multiplier=0.025),
+    "claude-mythos-5-2": _anthropic(8.00, 40.00, _CTX_1M, cache_read_multiplier=0.025),
+    "claude-opus-5-6": _anthropic(4.00, 20.00, _CTX_1M, cache_read_multiplier=0.05),
+    "claude-sonnet-5-6": _anthropic(2.00, 10.00, _CTX_1M, cache_read_multiplier=0.05),
     "claude-fable-5-1": _anthropic(10.00, 50.00, _CTX_1M, cache_read_multiplier=0.025),
+    "claude-mythos-5-1": _anthropic(10.00, 50.00, _CTX_1M, cache_read_multiplier=0.025),
     "claude-opus-5-5": _anthropic(4.00, 20.00, _CTX_1M, cache_read_multiplier=0.05),
     "claude-sonnet-5-5": _anthropic(2.00, 10.00, _CTX_1M, cache_read_multiplier=0.05),
     "claude-fable-5": _anthropic(10.00, 50.00, _CTX_1M),
