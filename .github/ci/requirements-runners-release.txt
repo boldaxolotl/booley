@@ -3,4 +3,4 @@
 -r requirements-runners.txt
 pytest-timeout==2.4.0
 pytest-xdist==3.9.0
-hypothesis==6.177.1
+hypothesis==6.179.0
