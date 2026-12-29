@@ -297,19 +297,29 @@ name or a number is not a reason by itself. For example:
       usable credential for the Agent CLI the user works with and for every CLI
       a `[models]` entry names, go on to Step 2.
    3. Otherwise do everything that needs no login first: Step 2, and Step 4
-      through item 6. Sign-in is the last thing you ask for. Then ask the user
-      to sign in and **end your turn and wait**; Step 4 cannot pass without a
-      usable Agent CLI. Only they can do it, and the Sandbox does not use the
-      host's login. Run `booley session pair` for a fresh link just before you
-      ask, because a link works once and expires after 5 minutes. Tell them to
-      open the link, click the thread details icon at the top right, then the
-      arrow next to **Booley Dashboard**, pick **Sign in to Claude** or **Sign
-      in to Codex** (each one they use), click the sign-in link in the terminal,
-      follow its steps, and reply here with which ones when done. The Booley UI
-      link holds a one-time token: give it only in that message, never in a
-      file. When they reply, repeat the status check, then finish with Step 4
-      item 7. Under `auth = "api_key"` there is no sign-in: a missing key must
-      be exported in the shell that runs `booley session up --rebuild`.
+      through item 6. Sign-in is the last thing you ask for. Only the user can
+      do it, the Sandbox does not use the host's login, and Step 4 cannot pass
+      without a usable Agent CLI. Under `auth = "api_key"` there is no sign-in:
+      a missing key must be exported in the shell that runs `booley session up
+      --rebuild`.
+
+      The user is probably away by now, and a Booley UI link works once and
+      expires after 5 minutes. So ask in two messages, and **end your turn and
+      wait** after each:
+      - **Ready?** Say what passed, that only the sign-in and a short agent
+        check remain, and that the sign-in link will expire after 5 minutes.
+        Ask every other open question here too, so that they come back once.
+        End with "Are you ready to open the link and sign in?"
+      - **The link.** Once they say yes, run `booley session pair` and send the
+        new link at once, before any other work. Tell them to open it, click the
+        thread details icon at the top right, then the arrow next to **Booley
+        Dashboard**, pick **Sign in to Claude** or **Sign in to Codex** (each
+        one they use), click the sign-in link in the terminal, follow its steps,
+        and reply here with which ones when done. The link holds a one-time
+        token: give it only in this message, never in a file. If it expired,
+        send a new one.
+
+      When they reply, repeat the status check, then finish with Step 4 item 7.
    4. Unattended, with nobody to sign in: stop after Step 4 item 6, leave Step
       4 `pending`, and report that setup needs a sign-in and item 7.
 4. **Steps 2 and 4 in order**, per the plan: finish config and `AGENTS.md`,

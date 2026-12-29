@@ -54,13 +54,14 @@ have, and run the skill that fits:
    files, adds an [`AGENTS.md`](USAGE.md#editing-project-instructions) with
    project instructions for future agents, then runs [Doctor](DOCTOR.md),
    Booley's health check, and fixes what it finds.
-3. **Sign in when it asks.** Last, the agent gives you a link to Booley UI,
-   Booley's web interface. Open it within 5 minutes. Click the thread details
-   icon at the top right, then the arrow next to **Booley Dashboard**, and pick
-   **Sign in to Claude** or **Sign in to Codex**. Click the link in the terminal
-   and follow the steps, then tell the agent you're done. It then checks that
-   agents can reach your models. The Sandbox doesn't use the login from your
-   machine.
+3. **Sign in when it asks.** Last, the agent asks whether you're ready to sign
+   in. Say yes when you're back at your computer, and it gives you a link to
+   Booley UI, Booley's web interface. Open it within 5 minutes. Click the thread
+   details icon at the top right, then the arrow next to **Booley Dashboard**,
+   and pick **Sign in to Claude** or **Sign in to Codex**. Click the link in the
+   terminal and follow the steps, then tell the agent you're done. It then
+   checks that agents can reach your models. The Sandbox doesn't use the login
+   from your machine.
 
 Setup is done when Doctor reports no failures or warnings. If it stops partway,
 run the command again to resume.

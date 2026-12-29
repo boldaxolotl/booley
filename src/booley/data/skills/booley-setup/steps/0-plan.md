@@ -16,7 +16,7 @@ the template, with the row number and internal key only in parentheses.
 
 - **Interactive (default).** A human is present. Run the grill in Part C and
   the approval gate in Part D. This is the only approval in the whole skill:
-  after it, execution stops once, near the end, for the user to sign in inside
+  after it, execution stops only near the end, for the user to sign in inside
   the Sandbox when no Agent CLI is signed in there yet.
 - **Unattended.** The session was handed an explicit, pre-approved end-to-end
   setup request and nobody will answer questions. Resolve every row by the rule
