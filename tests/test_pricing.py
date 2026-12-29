@@ -16,6 +16,7 @@ from tests.sandbox_venue_fake import place
         ("claude-haiku-4-5-20251001", "claude-haiku-4-5"),  # dated snapshot
         # A snapshot is not priced as the older, shorter-named model.
         ("claude-opus-5-5-20261101", "claude-opus-5-5"),
+        ("claude-opus-5-6[1m]", "claude-opus-5-6"),
         ("gpt-5.4-mini-20260101", "gpt-5.4-mini"),
         # A short key does not shadow a longer, more specific one.
         ("claude-sonnet-4-6", "claude-sonnet-4-6"),
@@ -45,10 +46,15 @@ def test_unknown_model_has_no_price_window_or_cost(model):
 
 
 def test_published_rows():
-    """Prices and windows as published: Anthropic and OpenAI pages, checked 2026-11-04."""
+    """Prices and windows as published: Anthropic page checked 2026-12-30, OpenAI 2026-11-04."""
     # model: ((input, output, cache_read, cache_write), context window)
     published = {
+        "claude-fable-5-2": ((8.00, 40.00, 0.20, 10.00), 1_000_000),
+        "claude-mythos-5-2": ((8.00, 40.00, 0.20, 10.00), 1_000_000),
+        "claude-opus-5-6": ((4.00, 20.00, 0.20, 5.00), 1_000_000),
+        "claude-sonnet-5-6": ((2.00, 10.00, 0.10, 2.50), 1_000_000),
         "claude-fable-5-1": ((10.00, 50.00, 0.25, 12.50), 1_000_000),
+        "claude-mythos-5-1": ((10.00, 50.00, 0.25, 12.50), 1_000_000),
         "claude-opus-5-5": ((4.00, 20.00, 0.20, 5.00), 1_000_000),
         "claude-sonnet-5-5": ((2.00, 10.00, 0.10, 2.50), 1_000_000),
         # Sonnet 5: $2/$10 is the standard price, not an introductory one.
