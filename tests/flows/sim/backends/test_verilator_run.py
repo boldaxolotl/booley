@@ -251,7 +251,6 @@ def test_document_launch_exits_zero_only_for_a_passed_run(
     tmp_path: Path, monkeypatch, capsys, printed: str, simulator_exit: int, expected_exit: int
 ):
     from booley.flows.sim import run_guard
-    from booley.flows.sim.adapter_contract import encode_simulation_work
 
     monkeypatch.setattr(run_guard, "install_parent_death_guard", lambda: None)
     build = tmp_path / "build"
