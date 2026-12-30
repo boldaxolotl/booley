@@ -154,38 +154,12 @@ def _release_pr(**overrides: Any) -> dict[str, Any]:
     return {**base, **overrides}
 
 
-def _queue_rules_by_name(config: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    rules = config.get("pull_request_rules") or []
-    matching = [r for r in rules if "queue" in (r.get("actions") or {})]
-    assert len(matching) == 1, f"expected only the release queue rule, got {rules}"
-    return {str(rule["name"]): rule for rule in matching}
-
-
-def _release_queue_rule(config: dict[str, Any]) -> dict[str, Any]:
-    rules = _queue_rules_by_name(config)
-    assert "queue approved release pull request" in rules
-    return rules["queue approved release pull request"]
-
-
 def test_mergify_queues_only_approved_validated_release_pr_at_ordinary_priority() -> None:
     config = _mergify_config()
-    queue_rule = _release_queue_rule(config)
-    dismiss_rules = [
-        r for r in config["pull_request_rules"] if "dismiss_reviews" in (r.get("actions") or {})
-    ]
-    assert len(dismiss_rules) == 1
-    assert dismiss_rules[0]["actions"]["dismiss_reviews"] == {
-        "approved": True,
-        "changes_requested": False,
-        "when": "synchronize",
-    }
-    # Dismissal must still fire if the PR is temporarily retargeted away from main.
-    assert _eval_mergify(dismiss_rules[0]["conditions"], _release_pr(base="other"))
-    assert queue_rule["actions"]["queue"] == {"name": "default"}
-
+    auto_queue = config["merge_protections_settings"]["auto_merge_conditions"]
     valid = _release_pr()
     default_queue = config["queue_rules"][0]
-    assert _eval_mergify(queue_rule["conditions"], valid)
+    assert _eval_mergify(auto_queue, valid)
     assert _eval_mergify(default_queue["queue_conditions"], valid)
     assert _mergify_priority(config, valid) == "medium"
     expedited_release = _release_pr(labels=["release", "urgent", "ci"])
@@ -193,7 +167,7 @@ def test_mergify_queues_only_approved_validated_release_pr_at_ordinary_priority(
     high_rules = [r for r in config["priority_rules"] if r["priority"] == "high"]
     assert all(not _eval_mergify(r["conditions"], expedited_release) for r in high_rules)
     ordinary = _release_pr(author="contributor", labels=[], head="feat/demo", approved_by=[])
-    assert not _eval_mergify(queue_rule["conditions"], ordinary)
+    assert not _eval_mergify(auto_queue, ordinary)
     assert _eval_mergify(default_queue["queue_conditions"], ordinary)
     assert _mergify_priority(config, {**ordinary, "labels": ["urgent"]}) == "high"
 
@@ -210,6 +184,10 @@ _MISSING_RELEASE_CONDITIONS: list[tuple[str, dict[str, Any]]] = [
                 "@github-actions/confidential-content": "success",
             }
         },
+    ),
+    (
+        "failed-approval-status",
+        {"checks": {**_release_pr()["checks"], "booley-release/approval": "failure"}},
     ),
     (
         "missing-candidate-status",
@@ -253,6 +231,7 @@ _MISSING_RELEASE_CONDITIONS: list[tuple[str, dict[str, Any]]] = [
             }
         },
     ),
+    ("wrong-base", {"base": "other"}),
     ("missing-release-label", {"labels": []}),
     ("non-release-branch", {"head": "feat/release"}),
     ("invalid-version-branch", {"head": "release/v1.2.10"}),
@@ -271,12 +250,12 @@ def test_mergify_refuses_release_pr_when_any_condition_is_missing(
     case_id: str, overrides: dict[str, Any]
 ) -> None:
     config = _mergify_config()
-    queue_rule = _release_queue_rule(config)
+    auto_queue = config["merge_protections_settings"]["auto_merge_conditions"]
     default_queue = config["queue_rules"][0]
-    assert _eval_mergify(queue_rule["conditions"], _release_pr())
+    assert _eval_mergify(auto_queue, _release_pr())
     assert _eval_mergify(default_queue["queue_conditions"], _release_pr())
 
     broken = _release_pr(**overrides)
-    assert not _eval_mergify(queue_rule["conditions"], broken), case_id
+    assert not _eval_mergify(auto_queue, broken), case_id
     if case_id != "draft-pr":
         assert not _eval_mergify(default_queue["queue_conditions"], broken), case_id

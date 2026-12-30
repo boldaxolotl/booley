@@ -24,7 +24,8 @@ pass on it. It posts no status comments: read its state from the
 `@mergifyio queue` or `@mergifyio dequeue`.
 
 A `booley-release[bot]` release PR can enter the queue once
-`booley-release/approval` passes. A rule should queue it then;
+`booley-release/approval` passes. `auto_merge_conditions` in `.mergify.yml`
+should queue it then, without a command;
 [RELEASES.md](../RELEASES.md#approval-and-changing-release-notes) says what to
 do when it does not.
 No other PR labeled `release` or on a `release/` branch can be queued;

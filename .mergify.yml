@@ -88,34 +88,26 @@ priority_rules:
 
 # Release pull requests enter the default queue automatically once approved and
 # validated; approved-reviews-by = boldaxolotl mirrors RELEASE_MAINTAINER (#3830).
-pull_request_rules:
-  - name: dismiss stale approvals on release pull request
-    conditions:
-      - or:
-          - label = release
-          - head ~= ^release/
-    actions:
-      dismiss_reviews:
-        approved: true
-        changes_requested: false
-        when: synchronize
-  - name: queue approved release pull request
-    conditions:
-      - base = main
-      - author = booley-release[bot]
-      - label = release
-      - -from-fork
-      - 'head ~= ^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-      - -draft
-      - approved-reviews-by = boldaxolotl
-      - check-success = booley-release/approval
-      - check-success = booley-release/candidate
-      - -check-failure = booley-release/branch-guard
-      - check-success = @github-actions/ci-required
-      - check-success = @github-actions/confidential-content
-    actions:
-      queue:
-        name: default
+# This takes effect only while Merge Protections is on in the Mergify dashboard.
+# Never set `true` or an empty list: either queues every ready pull request.
+# An approval can outlive a push, but booley-release/approval cannot: it is set
+# only on the exact commit the maintainer approved.
+merge_protections_settings:
+  # Keep the report in Mergify's check, as with status_comments above.
+  post_comment: false
+  auto_merge_conditions:
+    - base = main
+    - author = booley-release[bot]
+    - label = release
+    - -from-fork
+    - 'head ~= ^release/(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+    - -draft
+    - approved-reviews-by = boldaxolotl
+    - check-success = booley-release/approval
+    - check-success = booley-release/candidate
+    - -check-failure = booley-release/branch-guard
+    - check-success = @github-actions/ci-required
+    - check-success = @github-actions/confidential-content
 
 # Agents act through an authenticated repository writer. External contributors
 # submit ready PRs; a maintainer or repository agent queues them.
