@@ -12,11 +12,11 @@ from pathlib import Path
 
 import pytest
 
+from booley.flows import yosys_frontend
 from booley.flows.job_resources import judged_commands
 from booley.flows.lint.flow import LintFlow
 from booley.flows.sim.flow import SimulateFlow
 from booley.flows.synth.backends import pipeline
-from booley.flows.synth.backends.yosys import core
 from booley.flows.synth.flow import AsicSynthesizeFlow
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.target_parameters import ParameterValue
@@ -57,7 +57,9 @@ def test_real_typed_receiver(tmp_path, value, frontend):
     header = f'module top #(parameter {kind}NAME="X") (output ok);'
     (tmp_path / "top.sv").write_text(f"{header} assign ok=(NAME=={_sv_literal(value)}); endmodule")
     if frontend == "sv2v":
-        (tmp_path / core.SV2V_OUTPUT_NAME).write_text(_run(["sv2v", "top.sv"], tmp_path).stdout)
+        (tmp_path / yosys_frontend.SV2V_OUTPUT_NAME).write_text(
+            _run(["sv2v", "top.sv"], tmp_path).stdout
+        )
     spec = pipeline.SynthSpec(
         design_name="top",
         sources=(tmp_path / "top.sv",),

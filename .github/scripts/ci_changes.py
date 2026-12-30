@@ -182,7 +182,14 @@ _RELEASE_SENSITIVE_PREFIXES = (
     "tests/mcp_tools/",
     "tests/smoke/",
 )
-_RELEASE_SENSITIVE_FILES = {".dockerignore", "MANIFEST.in", "VERSION", "pyproject.toml"}
+_RELEASE_SENSITIVE_FILES = {
+    ".dockerignore",
+    "MANIFEST.in",
+    "VERSION",
+    "pyproject.toml",
+    # The RTL read step of every synth script.
+    "src/booley/flows/yosys_frontend.py",
+}
 _STANDARD_IMAGE_PREFIXES = _RELEASE_SENSITIVE_PREFIXES
 _STANDARD_IMAGE_FILES = _RELEASE_SENSITIVE_FILES
 _NATIVE_BWAVE_PREFIXES = ("src/booley/bwave/", "tests/bwave/")

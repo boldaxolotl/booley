@@ -27,13 +27,9 @@ from booley.evidence.recipe import (
     recipe_changes,
     recipe_snapshot_fingerprint,
 )
+from booley.flows import yosys_frontend
 from booley.flows.synth.backends.pipeline import Sv2vInputs, SynthSpec
-from booley.flows.synth.backends.yosys.core import (
-    DEFAULT_FRONTEND,
-    resolve_frontend,
-    resolve_slang_options,
-    synth_timing_config,
-)
+from booley.flows.synth.backends.yosys.core import synth_timing_config
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty, resolve_liberty_lenient
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES, SynthMode
 from booley.flows.synth.request import SynthRequest
@@ -113,21 +109,6 @@ class _TargetRecipe:
         ]
 
 
-def _refuse_systemverilog(resolved: ResolvedTarget, *, target: str) -> None:
-    """Raise :class:`BoundaryError` when a source the ``verilog`` frontend reads is SystemVerilog."""
-    names = [
-        f.name
-        for f in resolved.rtl_hdl_source_files
-        if f.file_type.startswith("systemVerilogSource")
-    ]
-    if names:
-        raise BoundaryError(
-            f"Target {target!r} has SystemVerilog sources ({', '.join(names[:3])}"
-            f"{', ...' if len(names) > 3 else ''}), but frontend 'verilog' reads only plain "
-            "Verilog: use frontend 'sv2v' or 'slang' for SystemVerilog"
-        )
-
-
 def _target_recipe(
     resolved: ResolvedTarget, args: SynthRequest | argparse.Namespace, *, target: str
 ) -> _TargetRecipe:
@@ -152,16 +133,16 @@ def _target_recipe(
         recipe.pop("advanced_settings_openroad", None)
         ppa = resolve_ppa_recipe(recipe, args, synth_mode=synth_mode, field_prefix=field_prefix)
     frontend = (
-        resolve_frontend(
+        yosys_frontend.resolve_frontend(
             recipe,
             override=getattr(args, "frontend", None),
             field=f"Target {target!r} flow_options.frontend",
         )
-        or DEFAULT_FRONTEND
+        or yosys_frontend.DEFAULT_FRONTEND
     )
     if frontend == "verilog":
-        _refuse_systemverilog(resolved, target=target)
-    slang_options = resolve_slang_options(
+        yosys_frontend.refuse_systemverilog(resolved, target=target)
+    slang_options = yosys_frontend.resolve_slang_options(
         recipe, field=f"Target {target!r} flow_options.slang_options"
     )
     return _TargetRecipe(flatten, synth_mode, declared, ppa, frontend, tuple(slang_options))
@@ -298,8 +279,10 @@ def synth_target_tools(flow_options: Mapping[str, Any], target: str) -> SynthToo
     """
     mode = resolve_synth_mode(flow_options, target=target)
     frontend = (
-        resolve_frontend(dict(flow_options), field=f"Target {target!r} flow_options.frontend")
-        or DEFAULT_FRONTEND
+        yosys_frontend.resolve_frontend(
+            dict(flow_options), field=f"Target {target!r} flow_options.frontend"
+        )
+        or yosys_frontend.DEFAULT_FRONTEND
     )
     tools = ["sv2v"] if frontend == "sv2v" else []
     tools.append("yosys")

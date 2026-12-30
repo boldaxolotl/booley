@@ -5,10 +5,9 @@ from __future__ import annotations
 import argparse
 import logging
 
-from booley.flows import flow_inputs
+from booley.flows import flow_inputs, yosys_frontend
 from booley.flows.cli_arguments import BuiltinArguments
 from booley.flows.cli_help import BASELINE_HELP, EXPERT_GUIDANCE, PPA_HELP, HelpGroup, HelpOption
-from booley.flows.synth.backends.yosys.core import FRONTEND_CHOICES
 from booley.flows.synth.mode import SYNTH_MODE_CHOICES
 from booley.flows.synth.ppa_config import add_ppa_arguments
 
@@ -138,7 +137,7 @@ class SynthArguments(BuiltinArguments):
         # Target's flow_options.frontend (else sv2v).
         parser.add_argument(
             "--frontend",
-            choices=list(FRONTEND_CHOICES),
+            choices=list(yosys_frontend.FRONTEND_CHOICES),
             default=None,
             help=flow_inputs.field_help(flow_inputs.SynthInput, "frontend"),
         )

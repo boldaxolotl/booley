@@ -48,7 +48,7 @@ from booley.evidence.timing import (
     per_clock_to_json,
     worst_clock,
 )
-from booley.flows import synth_waivers
+from booley.flows import synth_waivers, yosys_frontend
 from booley.flows.cli_help import CliHelp
 from booley.flows.eda_failures import (
     EdaFailure,
@@ -91,8 +91,6 @@ from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth import openroad_reuse, yosys_reuse
 from booley.flows.synth.backends.openroad.reporting import OpenRoadResults
 from booley.flows.synth.backends.pipeline import (
-    READ_SLANG_LOG,
-    READ_SLANG_PROBE,
     BoundaryOutcome,
     StageCommand,
     StageResults,
@@ -100,19 +98,15 @@ from booley.flows.synth.backends.pipeline import (
     SynthPlan,
     missing_stage_input,
     missing_stage_output,
-    read_slang_failure,
     stage_commands,
     tool_phases,
     tool_source_names,
-    yosys_tmpdir,
 )
 from booley.flows.synth.backends.yosys.core import (
-    DEFAULT_FRONTEND,
     NAND2_AREA_UM2,
     adds_slang_keep_hierarchy,
     echoed_source_lines,
     load_timing_config,
-    resolve_frontend,
     structure_traces_instances,
 )
 from booley.flows.synth.backends.yosys.discovery import resolve_liberty_lenient
@@ -1509,7 +1503,8 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 target=handle.selector,
             )
             frontend = (
-                resolve_frontend(dict(options), override=self.args.frontend) or DEFAULT_FRONTEND
+                yosys_frontend.resolve_frontend(dict(options), override=self.args.frontend)
+                or yosys_frontend.DEFAULT_FRONTEND
             )
         except (BoundaryError, FuseSocError, OSError, ValueError):
             return ()  # the run reports the same error
@@ -1684,7 +1679,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
             resource_phase(
                 target, "synth", split=SYNTH_PHASES, source_bytes=source_bytes, kill_logs=logs
             ),
-            yosys_tmpdir() as yosys_tmp,
+            yosys_frontend.yosys_tmpdir() as yosys_tmp,
         ):
             progress = _StageProgress(commands, self._get_timeout(), yosys_tmp)
             stages = self._stage_commands(plan)
@@ -1711,7 +1706,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         if failure is None and tool == "yosys" and plan.spec.frontend == "slang":
             if self._probe_read_slang(target, plan, progress).returncode == -1:
                 return progress.finish(tool)  # refused or timed out: nothing may start
-            failure = read_slang_failure(plan.build_dir)
+            failure = yosys_frontend.read_slang_failure(plan.build_dir)
             self._announce_step(tool, target)
         if failure is not None:
             return progress.finish(tool, failure)
@@ -1736,10 +1731,10 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
     ) -> SubprocessResult:
         """Ask Yosys for ``read_slang``; recorded on its own, outside the judged stages."""
         self._announce_step("read_slang check", target)
-        child = ChildIo(plan.build_dir, plan.build_dir / READ_SLANG_LOG)
+        child = ChildIo(plan.build_dir, plan.build_dir / yosys_frontend.READ_SLANG_LOG)
         with unjudged_commands():
             result = self._execute_boundary(
-                list(READ_SLANG_PROBE), timeout=progress.budget(), child=child
+                list(yosys_frontend.READ_SLANG_PROBE), timeout=progress.budget(), child=child
             )
         if result.returncode == -1:
             progress.results.append(result)
