@@ -1563,6 +1563,16 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
             },
             0.98,
         ),
+        # An output at 7/192 of the input, a ratio beyond any one divider.
+        (
+            {
+                "crossing": ("posedge", "posedge", 3.0),
+                "clk": 100,
+                "g": 3.645833,
+                **_pll("CLKOS", CLKI=3, CLKFB=2, CLKOP=7, CLKOS=128),
+            },
+            -1.571,
+        ),
         (
             {
                 "crossing": ("posedge", "posedge", 9.0),
@@ -1597,6 +1607,7 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
         "unconstrained-source",
         "cascaded-pll",
         "derived-rounding",
+        "large-ratio",
         "pll-bypass",
         "clock-divider",
         "half-cycle-path",
