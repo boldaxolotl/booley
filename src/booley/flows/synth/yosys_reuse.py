@@ -68,6 +68,7 @@ import shutil
 from pathlib import Path
 
 from booley.core.file_hash import file_sha256
+from booley.flows import yosys_frontend
 from booley.flows.synth import openroad_reuse
 from booley.flows.synth.backends import pipeline
 from booley.flows.synth.backends.yosys import core as syn_core
@@ -142,7 +143,7 @@ def collect_yosys_inputs(
     computed for this run.
     """
     spec = plan.spec
-    sv2v_output = plan.build_dir / syn_core.SV2V_OUTPUT_NAME
+    sv2v_output = plan.build_dir / yosys_frontend.SV2V_OUTPUT_NAME
     reason = _decline_reason(plan, sv2v_output)
     environment = openroad_reuse.environment_record(_ENV_EXACT, _ENV_PREFIXES)
     if reason is None and environment is None:

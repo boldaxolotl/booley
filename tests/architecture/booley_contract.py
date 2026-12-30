@@ -509,7 +509,7 @@ INTERFACE_CEILINGS: Mapping[str, InterfaceCeiling] = {
     "booley.eda": InterfaceCeiling(1, 1),
     "booley.eda.provisioning": InterfaceCeiling(19, 5),
     "booley.evidence": InterfaceCeiling(50, 7),
-    "booley.flows": InterfaceCeiling(227, 54),
+    "booley.flows": InterfaceCeiling(227, 55),
     "booley.flows.fpga": InterfaceCeiling(3, 2),
     "booley.flows.lint": InterfaceCeiling(1, 1),
     "booley.flows.mutation": InterfaceCeiling(2, 1),

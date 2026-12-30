@@ -23,6 +23,7 @@ from types import SimpleNamespace
 import pytest
 
 from booley.core.boundary import BoundaryError
+from booley.flows import yosys_frontend
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends import pipeline as syn_make
 from booley.flows.synth.backends.yosys import core as syn_core
@@ -921,7 +922,7 @@ def test_1095_false_pass_uses_offending_frontend_log(tmp_path, mode):
         "premap_check_dut.txt",
         "check_dut.txt",
         "synth_dut.v",
-        syn_core.SV2V_OUTPUT_NAME,
+        yosys_frontend.SV2V_OUTPUT_NAME,
         "reports/timing/overall.rpt",
         "reports/timing/overall.csv.rpt",
         "reports/timing/hold.rpt",

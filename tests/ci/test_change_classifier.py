@@ -891,6 +891,7 @@ def test_riscv_image_input_requests_extended_image_smoke(path: str) -> None:
         (".github/scripts/image_runtime_resources.py", True),
         # PR #351: synthesis changes must exercise the OpenROAD promotion probe.
         ("src/booley/flows/synth/flow.py", False),
+        ("src/booley/flows/yosys_frontend.py", False),
         ("src/booley/mcp/project_flow_loader.py", False),
         ("src/booley/runtime/agents/_artifacts.py", False),
         ("tests/runtime/test_agent_execution.py", False),
