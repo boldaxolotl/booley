@@ -120,15 +120,15 @@ class NativeVerdictAssessment:
 
 @dataclass(frozen=True)
 class NativeRun:
-    """What one native simulator run printed and the verdict its sentinels gave."""
+    """What one native simulator run printed and whether it passed."""
 
     output: str
-    verdict: bool | None
+    passed: bool
 
     @property
     def exit_code(self) -> int:
-        """0 exactly for a PASS verdict, so a shipped ``&&`` chain follows it."""
-        return 0 if self.verdict is True else 1
+        """0 exactly for a passed run, so a shipped ``&&`` chain follows it."""
+        return 0 if self.passed else 1
 
 
 def partial_result_identity(identity: AdapterTransportIdentity) -> AdapterTransportIdentity:
@@ -474,10 +474,10 @@ def publish_native_adapter_result(
     detail: str = "",
     termination: RunTermination | None = None,
 ) -> NativeRun:
-    """Publish terminal evidence for a native adapter and return its verdict.
+    """Publish terminal evidence for a native adapter and return its run.
 
-    The returned run's exit code follows the sentinel verdict alone, whether
-    or not an authenticated result is published.
+    The returned run passed exactly when the published result did, whether or
+    not an authenticated result is published.
     """
     termination = termination or RunTermination()
     assessment = assess_native_verdict(
@@ -487,6 +487,8 @@ def publish_native_adapter_result(
         fail_sentinels=fail_sentinels,
         termination=termination,
     )
+    trace_missing = trace_required and (trace is None or trace.status != "ok")
+    passed = assessment.passed and not trace_missing
     if identity is not None:
         write_adapter_result(
             identity,
@@ -494,14 +496,15 @@ def publish_native_adapter_result(
                 identity,
                 returncode,
                 assessment,
+                passed=passed,
                 failure_kind=failure_kind,
-                trace_required=trace_required,
+                trace_missing=trace_missing,
                 trace=trace,
                 detail=detail,
                 termination=termination,
             ),
         )
-    return NativeRun(output, assessment.verdict)
+    return NativeRun(output, passed)
 
 
 def assess_native_verdict(
@@ -558,28 +561,26 @@ def _native_adapter_result(
     returncode: int,
     assessment: NativeVerdictAssessment,
     *,
+    passed: bool,
     failure_kind: AdapterFailureKind,
-    trace_required: bool,
+    trace_missing: bool,
     trace: AdapterTraceResult | None,
     detail: str,
     termination: RunTermination,
 ) -> AdapterResult:
-    trace_missing, detail, inconclusive, kind = _native_result_fields(
-        trace_required, trace, detail, termination, assessment, failure_kind
+    detail, inconclusive, kind = _native_result_fields(
+        trace_missing, trace, detail, termination, assessment, failure_kind
     )
     effective_detail = termination.detail or detail
     test_results = _native_test_results(
         identity.selected_tests,
-        verdict=assessment.verdict,
-        returncode=returncode,
-        sva_errors=assessment.sva_errors,
-        inconclusive=assessment.inconclusive,
+        assessment,
         trace_missing=trace_missing,
         detail=effective_detail,
         termination=termination,
     )
     return AdapterResult(
-        passed=assessment.passed and not trace_missing,
+        passed=passed,
         inconclusive=inconclusive,
         sva_errors=assessment.sva_errors,
         tests=identity.selected_tests,
@@ -594,14 +595,13 @@ def _native_adapter_result(
 
 
 def _native_result_fields(
-    trace_required: bool,
+    trace_missing: bool,
     trace: AdapterTraceResult | None,
     detail: str,
     termination: RunTermination,
     assessment: NativeVerdictAssessment,
     failure_kind: AdapterFailureKind,
-) -> tuple[bool, str, bool, AdapterFailureKind]:
-    trace_missing = trace_required and (trace is None or trace.status != "ok")
+) -> tuple[str, bool, AdapterFailureKind]:
     if trace_missing and not detail and trace is not None:
         detail = trace.detail
     inconclusive = termination.kind == "completed" and (assessment.inconclusive or trace_missing)
@@ -610,36 +610,32 @@ def _native_result_fields(
         or failure_kind
         or _native_failure_kind(termination.kind == "timeout", trace_missing, inconclusive)
     )
-    return trace_missing, detail, inconclusive, kind
+    return detail, inconclusive, kind
 
 
 def _native_test_results(
     names: tuple[str, ...],
+    assessment: NativeVerdictAssessment,
     *,
-    verdict: bool | None,
-    returncode: int,
-    sva_errors: int,
-    inconclusive: bool,
     trace_missing: bool,
     detail: str,
     termination: RunTermination,
 ) -> tuple[AdapterTestResult, ...]:
     """Map native evidence to per-test verdicts.
 
-    ``inconclusive`` is the simulator's own verdict (no sentinel). A missing
-    requested waveform only downgrades a would-be pass: timeouts, aborts and
-    functional failures keep precedence so a trace problem never masks them.
+    The assessment is the simulator's own verdict. A missing requested
+    waveform only downgrades a would-be pass: timeouts, aborts and functional
+    failures keep precedence so a trace problem never masks them.
     """
-    passing = verdict is True and returncode == 0 and sva_errors == 0
     normalized = (
         "timeout"
         if termination.kind == "timeout"
         else "fail"
         if termination.aborted
         else ("inconclusive" if trace_missing else "pass")
-        if passing
+        if assessment.passed
         else "inconclusive"
-        if inconclusive
+        if assessment.inconclusive
         else "fail"
     )
     return tuple(
