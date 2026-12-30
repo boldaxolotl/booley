@@ -77,6 +77,8 @@ class TargetRef:
     doctor_selftest: bool = False
     # Authored explicit lint lacks its mandatory flow_options.tool selection.
     lint_flow_eda_tool_missing: bool = field(default=False, kw_only=True)
+    # The written ``flow_options.tool``, without the ``default_tool`` fallback of ``eda_tool``.
+    flow_options_tool: str | None = field(default=None, kw_only=True)
 
 
 @dataclass(frozen=True)
@@ -108,6 +110,8 @@ class TargetHandle:
     doctor_flows: tuple[str, ...] = ()
     declared_toplevel: str = ""
     lint_flow_eda_tool_missing: bool = field(default=False, kw_only=True)
+    # The written ``flow_options.tool``, without the ``default_tool`` fallback of ``eda_tool``.
+    flow_options_tool: str | None = field(default=None, kw_only=True)
     snapshot_id: str = field(default="", repr=False, compare=False)
     _factory_key: InitVar[object] = None
 

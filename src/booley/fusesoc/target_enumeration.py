@@ -27,6 +27,7 @@ def enumerated_ref(doc: Mapping[str, Any], name: str, vlnv: str, core_file: Path
     """Preserve one authored declaration and its explicit lint selection fact."""
     cocotb_module = core_discovery.core_target_flow_option(doc, name, "cocotb_module")
     flow = core_discovery.core_target_flow(doc, name)
+    tool = core_discovery.core_target_flow_option(doc, name, "tool")
     return TargetRef(
         name=name,
         vlnv=vlnv,
@@ -36,8 +37,8 @@ def enumerated_ref(doc: Mapping[str, Any], name: str, vlnv: str, core_file: Path
         cocotb_module=str(cocotb_module) if cocotb_module else None,
         doctor_flows=core_discovery.core_target_doctor_flows(doc, name),
         doctor_selftest=core_discovery.core_target_is_doctor_selftest(doc, name),
-        lint_flow_eda_tool_missing=flow == "lint"
-        and not core_discovery.core_target_flow_option(doc, name, "tool"),
+        lint_flow_eda_tool_missing=flow == "lint" and not tool,
+        flow_options_tool=None if tool is None or tool == "" else str(tool),
     )
 
 

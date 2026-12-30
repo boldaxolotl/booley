@@ -1028,7 +1028,7 @@ def _recorded_keys(
     [
         # Private seam: each method is the Flow's run step; see _label_seen.
         pytest.param(LintFlow, "_run_linter", "lint", "lint", None, id="lint"),
-        pytest.param(FpgaImplFlow, "_run_vivado", "fpga_impl", "fpga", None, id="fpga"),
+        pytest.param(FpgaImplFlow, "_run_command", "fpga_impl", "fpga", None, id="fpga"),
         pytest.param(
             AsicSynthesizeFlow,
             "_run_synth_stages",

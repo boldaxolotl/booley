@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from booley.flows.fpga.profiles import VIVADO_PROFILES
+from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
 from tests.time_budget import scaled
 
 _FIXTURE = Path(__file__).resolve().parents[4] / "fixtures" / "vivado_profile_characterization"

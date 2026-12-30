@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.evidence.recipe import recipe_changes
+from booley.flows.fpga.backends.vivado.profiles import resolve_fpga_profile
 from booley.flows.fpga.recipe import fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
 from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
 
@@ -25,6 +26,13 @@ def _resolved(root: Path) -> ResolvedTarget:
         build_root=root,
         edam_path=root / "core.eda.yml",
         flow_options={"tool": "vivado", "part": "xc7a35tcpg236-1"},
+    )
+
+
+def _snapshot(resolved: ResolvedTarget) -> dict:
+    profile = resolve_fpga_profile(resolved.flow_options, target="fpga_core")
+    return fpga_recipe_snapshot(
+        resolved, target="fpga_core", profile=profile, constraints=resolved.xdc_files
     )
 
 
@@ -46,7 +54,7 @@ def test_snapshot_fingerprint_tracks_the_target_recipe(
     tmp_path: Path, change: str, same: bool
 ) -> None:
     resolved = _resolved(tmp_path)
-    baseline = fpga_recipe_snapshot(resolved, target="fpga_core")
+    baseline = _snapshot(resolved)
     if change == "part":
         resolved = _with_options(resolved, part="xc7a200t")
     elif change == "xdc":
@@ -54,7 +62,7 @@ def test_snapshot_fingerprint_tracks_the_target_recipe(
     else:
         resolved = _with_options(resolved, ppa_profile=change)
 
-    changed = fpga_recipe_snapshot(resolved, target="fpga_core")
+    changed = _snapshot(resolved)
 
     assert (changed == baseline) is same
     assert (
@@ -65,7 +73,7 @@ def test_snapshot_fingerprint_tracks_the_target_recipe(
 def test_compact_profile_records_its_vivado_mapping(tmp_path: Path) -> None:
     resolved = _with_options(_resolved(tmp_path), ppa_profile="compact")
 
-    assert fpga_recipe_snapshot(resolved, target="fpga_core")["ppa_profile"]["mapping"] == {
+    assert _snapshot(resolved)["ppa_profile"]["mapping"] == {
         "synthesis_strategy": "Flow_AreaOptimized_high",
         "implementation_strategy": "Area_Explore",
         "applied": True,
@@ -82,7 +90,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
         constraint.write_text("create_clock -period 10 [get_ports clk]\n", encoding="utf-8")
         files = (ResolvedFile(name=str(constraint), file_type="xdc", core="::core:0"),)
         resolved = replace(_resolved(root), files=files)
-        snapshots.append(fpga_recipe_snapshot(resolved, target="fpga_core"))
+        snapshots.append(_snapshot(resolved))
 
     assert snapshots[0] == snapshots[1]
     assert snapshots[0]["constraints"] == [
@@ -96,7 +104,7 @@ def test_recipe_identity_ignores_isolated_checkout_path(tmp_path: Path) -> None:
 def test_schema_one_snapshot_is_not_silently_equivalent_to_profile_evidence(
     tmp_path: Path,
 ) -> None:
-    current = fpga_recipe_snapshot(_resolved(tmp_path), target="fpga_core")
+    current = _snapshot(_resolved(tmp_path))
     legacy = {key: value for key, value in current.items() if key != "ppa_profile"}
     legacy["schema"] = 1
 

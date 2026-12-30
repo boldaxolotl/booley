@@ -5,8 +5,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from booley.flows.fpga.backends.vivado.metrics import FPGA_METRIC_DECLARATIONS
-from booley.flows.fpga.backends.vivado.metrics import report_metric_values as _fpga_values
+from booley.flows.fpga.metrics import FPGA_METRIC_DECLARATIONS
+from booley.flows.fpga.metrics import report_metric_values as _fpga_values
 from booley.flows.lint.flow import LINT_METRIC_DECLARATIONS
 from booley.flows.metric_declarations import (
     FlowMetricValues,

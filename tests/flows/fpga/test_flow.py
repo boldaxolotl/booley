@@ -5,6 +5,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
+import importlib.metadata
 import io
 import json
 import math
@@ -20,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -31,13 +33,10 @@ from booley.flows import edam as edam_layer
 from booley.flows import run_evidence
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.backends.vivado import edam as fpga_edam
-from booley.flows.fpga.backends.vivado.metrics import FpgaMetrics
-
-# Private: the kill-log test below builds one; no public entry point exposes a prepared command.
-from booley.flows.fpga.flow import FpgaImplFlow, _PreparedFpgaCommand
-from booley.flows.fpga.profiles import VIVADO_PROFILES
+from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.job_estimates import JobRequest
 from booley.flows.progress_lifecycle import abort_open_progress
+from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_parameters import ParameterValue
 from booley.fusesoc import target_setup
 from booley.fusesoc.launcher import launcher_command
@@ -52,7 +51,12 @@ from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
 from tests.conftest import TtyOut
-from tests.flows.fpga.vivado_fake import FakeVivado, write_fpga_project
+from tests.flows.fpga.vivado_fake import (
+    EDALIZE_LEAKS_HANDLE,
+    FakeVivado,
+    run_fpga,
+    write_fpga_project,
+)
 from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import repository
@@ -60,11 +64,21 @@ from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
 
+# Modules the seam added or moved are imported where used, so this file collects on the
+# base commit, where the red evidence runs it.
+if TYPE_CHECKING:
+    from booley.flows.fpga.metrics import FpgaMetrics
+
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Captured before the autouse fixtures patch them, so the real-fusesoc run can
 # restore the genuine resolver and setup command.
 _REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
 _REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
+
+
+def _use_real_selection_and_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
 
 
 def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandle:
@@ -643,6 +657,8 @@ def test_dry_run_reports_no_target_metadata_when_later_target_setup_fails(
 
 def test_profile_patch_precedes_out_of_context_and_is_idempotent(tmp_path: Path) -> None:
     """Each Tcl patch lands once however often it is applied, the profile first."""
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
     tcl = tmp_path / "fpga_t.tcl"
     tcl.write_text("create_project fpga_t -force\n", encoding="utf-8")
 
@@ -662,6 +678,8 @@ def test_profile_patch_precedes_out_of_context_and_is_idempotent(tmp_path: Path)
 
 
 def test_balanced_profile_leaves_generated_tcl_byte_identical(tmp_path: Path) -> None:
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
     tcl = tmp_path / "fpga_t.tcl"
     original = b"create_project fpga_t -force\n"
     tcl.write_bytes(original)
@@ -671,16 +689,17 @@ def test_balanced_profile_leaves_generated_tcl_byte_identical(tmp_path: Path) ->
     assert tcl.read_bytes() == original
 
 
+def _apply_compact_to_missing_project(root: Path) -> None:
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
+    fpga_edam.apply_ppa_profile(root, "fpga_missing", VIVADO_PROFILES["compact"])
+
+
 @pytest.mark.parametrize(
     ("patch_tcl", "message"),
     [
         (lambda root: fpga_edam.enable_out_of_context(root, "fpga_missing"), "out_of_context"),
-        (
-            lambda root: fpga_edam.apply_ppa_profile(
-                root, "fpga_missing", VIVADO_PROFILES["compact"]
-            ),
-            r"ppa_profile 'compact'.*not found",
-        ),
+        (_apply_compact_to_missing_project, r"ppa_profile 'compact'.*not found"),
     ],
     ids=["out-of-context", "profile"],
 )
@@ -1177,6 +1196,85 @@ def test_invalid_target_recipe_fails_before_vivado(
     assert len(vivado.calls()) == 0
 
 
+@pytest.mark.parametrize(
+    ("tool", "mixed"),
+    [("bogus", False), ("verilator", False), ("bogus", True), ("False", False), ("0", False)],
+    ids=["bogus", "verilator", "mixed", "false", "zero"],
+)
+def test_unsupported_tool_is_an_error_naming_the_accepted_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution, tool, mixed
+) -> None:
+    """Selection precedes FuseSoC setup and Seat admission: neither hides the ``ERROR``."""
+    _use_real_selection_and_setup(monkeypatch)
+    resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
+        handle, fusesoc_cmd=launcher_command(), **kwargs
+    )
+    project = write_fpga_project(tmp_path / "project")
+    core = (project / "demo.core").read_text(encoding="utf-8")
+    edited = core.replace("tool: vivado, part", f"tool: {tool}, part")
+    if mixed:  # a second Target beside the supported one
+        edited = core + edited[edited.index("  fpga:") :].replace("fpga:", "fpga_b:", 1)
+    (project / "demo.core").write_bytes(edited.encode())
+    (project / ".booley/config/booley.toml").write_bytes(b"[flows.fpga]\n")  # no Seat Cap
+    vivado = FakeVivado.install(monkeypatch, project)
+
+    outcome, _ = run_fpga(project, *(["--target", "fpga_b"] if mixed else []))
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert f"'{tool}' is not supported; accepted values: vivado" in outcome.report_text
+    assert vivado.calls() == []
+
+
+def test_target_without_a_tool_runs_on_vivado(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution
+) -> None:
+    """``default_tool`` does not select the tool set; only a written ``tool`` does."""
+    _use_real_selection_and_setup(monkeypatch)
+    resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
+        handle, fusesoc_cmd=launcher_command(), **kwargs
+    )
+    project = write_fpga_project(tmp_path / "project")
+    core = (project / "demo.core").read_text(encoding="utf-8")
+    core = core.replace("default_tool: vivado", "default_tool: icarus")
+    core = core.replace("flow: generic", "flow: vivado").replace("tool: vivado, part", "part")
+    (project / "demo.core").write_bytes(core.encode())
+    vivado = FakeVivado.install(monkeypatch, project)
+
+    outcome, _ = run_fpga(project)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert len(vivado.calls()) == 1
+
+
+@EDALIZE_LEAKS_HANDLE
+def test_build_stored_before_the_tool_set_seam_is_reused(
+    tmp_path: Path, vivado: FakeVivado, resolution: _Resolution, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The key literal is the one the Flow stored before the seam; update it only when a
+    key input changes on purpose."""
+    monkeypatch.setattr(importlib.metadata, "version", lambda _name: "1.0")
+    _write_project_config(tmp_path)
+    resolution.edit = _exported
+    _run_fpga(tmp_path)
+    work_root = work_root_for(tmp_path, "fpga", "default")
+    record = work_root / ".booley-fpga-cache.json"
+    stored = json.loads(record.read_text(encoding="utf-8"))
+    for artifact in stored["artifacts"]:
+        artifact["sha256"] = hashlib.sha256(
+            (work_root / artifact["path"]).read_bytes()
+        ).hexdigest()
+    stored["schema"] = 3
+    stored["fingerprint"] = "1d0fce6537cd19c6e01c51108d83fe0663bcfebefbf331fe4be4ba83e990993b"
+    record.write_bytes(json.dumps(stored).encode())
+
+    outcome, _ = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    report = json.loads((tmp_path / "reports" / "fpga_default.json").read_text(encoding="utf-8"))
+    assert report["implementation"]["cache"]["cached"] is True
+    assert len(vivado.calls()) == 1
+
+
 def test_top_parameter_intent_is_checked_before_vivado(
     tmp_path: Path, vivado: FakeVivado, resolution: _Resolution
 ) -> None:
@@ -1242,8 +1340,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run the Flow on a project whose Target a real `fusesoc run --setup` resolves."""
     pytest.importorskip("fusesoc")
 
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     sources = {
@@ -1340,8 +1437,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vivado: FakeVivado
 ) -> None:
     """The FPGA Flow's own setup runner measures the setup, whatever its outcome."""
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     for name, text in {
@@ -1829,43 +1925,43 @@ def test_planning_error_lists_each_target_error(
     ],
 )
 def test_route_fact_yields_only_to_abnormal_termination(process, expected) -> None:
+    from booley.flows.fpga.backends.vivado import outcome as fpga_outcome
+    from booley.flows.fpga.metrics import FpgaMetrics
+
     metrics = FpgaMetrics(route_completed=True, returncode=0)
 
-    # Private seam: a signal, a timeout and the cgroup OOM counters reach Vivado's
+    # Below the Flow: a signal, a timeout and the cgroup OOM counters reach Vivado's
     # result only through the measuring runner, which no fake process can drive.
-    FpgaImplFlow()._apply_vivado_failure(metrics, process, "", "", "")
+    fpga_outcome.report_failure(metrics, process, "", ProjectSourcePaths())
 
     assert (metrics.returncode, metrics.infra_error) == (2 if expected else 0, expected)
     assert metrics.route_completed
 
 
-def test_vivado_run_logs_are_the_commands_kill_logs(tmp_path, state_file):
+def test_vivado_run_logs_are_the_commands_kill_logs(
+    tmp_path: Path, vivado: FakeVivado, monkeypatch: pytest.MonkeyPatch
+) -> None:
     from booley.flows import job_resources
 
-    runs = tmp_path / "wr" / "dut.runs"
-    logs = (
-        tmp_path / "wr" / "vivado.log",
-        runs / "synth_1" / "runme.log",
-        runs / "impl_1" / "runme.log",
-    )
-    # Private seam (OOM kill logs): no public entry point exposes a prepared command.
-    prepared = _PreparedFpgaCommand(["make"], tmp_path / "wr", "", False, None, console_logs=logs)
-    # The top-level Vivado log is the command's own output, not a run script's.
-    assert prepared.kill_logs == logs[1:]
-
-    flow = _flow(tmp_path, state_file)
+    _write_project_config(tmp_path)
     seen: list[tuple[Path, ...]] = []
+    execute = FpgaImplFlow._execute_boundary
 
-    def execute(cmd, **_kwargs):
+    def spy(flow, command, **kwargs):
         label = job_resources.current_label()
         assert label is not None
         seen.append(label.kill_logs)
-        return SubprocessResult(returncode=0)
+        return execute(flow, command, **kwargs)
 
-    flow._execute_boundary = execute
-    flow._run_vivado("fpga_default", ["make"], None, prepared.kill_logs)
+    # boundary: runs the command; its Job label is visible only while it runs
+    monkeypatch.setattr(FpgaImplFlow, "_execute_boundary", spy)
 
-    assert seen == [logs[1:]]
+    outcome, _ = _run_fpga(tmp_path)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    # The top-level Vivado log is the command's own output, not a run script's.
+    runs = work_root_for(tmp_path, "fpga", "default") / "fpga_default.runs"
+    assert seen == [(runs / "synth_1" / "runme.log", runs / "impl_1" / "runme.log")]
 
 
 def test_fpga_baseline_materializes_project_topologies(
@@ -1915,6 +2011,8 @@ _DIM = "\x1b[2m"
 
 
 def _passing_fpga(**overrides) -> FpgaMetrics:
+    from booley.flows.fpga.metrics import FpgaMetrics
+
     fields = {
         "lut_count": 12034,
         "ff_count": 8100,
@@ -2568,6 +2666,7 @@ def test_fpga_baseline_reuses_stored_measurement_run(
         "no_waivers",
         "malformed_findings",
         "malformed_waivers",
+        "unsupported_tool",
     ],
 )
 def test_fpga_baseline_falls_back_to_fresh_worktree(

@@ -399,6 +399,7 @@ class TargetCatalog:
             flow=ref.flow,
             eda_tool=ref.eda_tool,
             lint_flow_eda_tool_missing=ref.lint_flow_eda_tool_missing,
+            flow_options_tool=ref.flow_options_tool,
             drivable_by=tuple(flow for flow in TARGET_AWARE_FLOWS if flow_can_drive(flow, ref)),
             project_root=self.project_root,
             doctor_private=ref.doctor_selftest,

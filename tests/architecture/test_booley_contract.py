@@ -129,6 +129,7 @@ def test_flow_rule_selectors_preserve_same_flow_and_adapter_set_edges() -> None:
         ("D42", "booley.flows.lint.rogue", "booley.flows.mutation.flow", "seed.py"),
         ("D42", "booley.flows.rogue", "booley.flows.mutation.flow", "seed.py"),
         ("D42", "booley.flows.mutation.flow", "booley.flows.sim.build", "seed.py"),
+        ("D44", "booley.flows.fpga.rogue", "booley.flows.fpga.backends.vivado.edam", "seed.py"),
         ("D4", "booley.mcp.server_inspection", "booley.harness.setup.readiness", "seed.py"),
         ("D26", "booley.harness.host_diagnostics", "booley.harness.doctor", "seed.py"),
         ("D26", "booley.harness.setup.readiness", "booley.harness.init_cmd", "seed.py"),

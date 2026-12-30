@@ -141,13 +141,12 @@ def _synth_detail(metrics: Any) -> Any:
 
 def _fpga_metrics() -> Any:
     """FPGA metrics built from a real routed report plus a two-clock timing table."""
-    from booley.flows.fpga.backends.vivado import edam
-    from booley.flows.fpga.flow import FpgaImplFlow
+    from booley.flows.fpga.backends.vivado import edam, outcome
 
     text = (_FIXTURES / "vivado_routed_real_2025_2.rpt").read_text(encoding="utf-8")
     raw = edam.parse_fpga_reports(text + "\n" + _TWO_CLOCK_REPORT)
     # A public run needs Vivado; this turns parsed reports into the Flow's metrics.
-    return FpgaImplFlow._metrics_from_parsed_reports(raw, elapsed_s=1.0)
+    return outcome.metrics_from_reports(raw, elapsed_s=1.0)
 
 
 def _sim_values(tmp_path: Path, _monkeypatch: pytest.MonkeyPatch) -> Any:
