@@ -166,7 +166,8 @@ every process it started, except a detached Standalone Job. See
 A **Booley Flow** deterministically turns a structured request into EDA tool
 runs and their logs into metrics and a report. Once its Job is admitted, the
 Flow resolves the Target with FuseSoC, which also builds the EDA tool command
-for lint, sim, and fpga; synth renders its own Yosys and OpenROAD scripts.
+for lint, sim, and fpga with Vivado; synth renders its own Yosys and OpenROAD
+scripts, and fpga with nextpnr its own Yosys and nextpnr scripts.
 Mutation testing is a Flow (`booley flow mutation`), not a Specialist. A Flow
 that drives interchangeable EDA tools keeps one adapter per tool. Both catalogs
 are in [FLOW_REFERENCE.md](../user/FLOW_REFERENCE.md).

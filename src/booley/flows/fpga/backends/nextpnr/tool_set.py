@@ -3,19 +3,29 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import shlex
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from pathlib import Path
+from typing import Any
 
 from booley.core.boundary import BoundaryError
+from booley.core.directories import make_directories
+from booley.flows import yosys_frontend
+from booley.flows.base import SubprocessResult
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE
+from booley.flows.source_paths import ProjectSourcePaths
 from booley.fusesoc import target_setup
 
-from ...recipe import requested_ppa_profile, require_part
+from ...metrics import FpgaMetrics
+from ...recipe import ResolvedFpgaRecipe, requested_ppa_profile, require_part
+from ...tool_set import FpgaBuild
+from . import outcome
 
 # LFE5UM-45F-7BG381C: device, speed grade, package, temperature grade.
 _PART_RE = re.compile(
-    r"LFE5(?:U-12|UM?-(?:25|45|85)|UM5G-(?:25|45|85)(?=F-8))F-[678](?P<package>[A-Z]{2}\d{3})[CI]"
+    r"LFE5(?P<device>U-12|UM?-(?:25|45|85)|UM5G-(?:25|45|85)(?=F-8))F-(?P<speed>[678])"
+    r"(?P<package>[A-Z]{2}\d{3})[CI]"
 )
 # The packages nextpnr-ecp5 0.11.1 accepts per device size, as the part number spells them.
 _PACKAGES = {
@@ -24,18 +34,53 @@ _PACKAGES = {
     "45": ("BG256", "BG381", "BG554", "MG285", "TG144"),
     "85": ("BG381", "BG554", "BG756", "MG285"),
 }
+_FAMILY_OPTIONS = {"U": "--", "UM": "--um-", "UM5G": "--um5g-"}
+_PACKAGE_OPTIONS = {"BG": "CABGA", "MG": "CSFBGA", "TG": "TQFP"}
 _PLACER_SEED = 1
+_SCRIPT = "build.sh"
+# A clock constraint nextpnr applies: ASCII spaces only, and nothing after the unit.
+_FREQUENCY_RE = re.compile(
+    r'\s*FREQUENCY\s+(?:PORT|NET)\s+(?:"[^"\s]+"|[^"\s]+)\s+[0-9.]+\s+(?i:[KM]?HZ)\s*', re.ASCII
+)
+# A command that asks for a clock, also one glued to a command without a semicolon.
+_CLOCK_COMMAND_RE = re.compile(
+    r"^\W*(?:FREQUENCY|PERIOD)|(?:FREQUENCY|PERIOD)\s+(?:PORT|NET)\b", re.IGNORECASE
+)
+# So a source may instantiate an ECP5 primitive, such as the EHXPLLL PLL.
+_READ_CELLS = "read_verilog -lib -specify +/ecp5/cells_sim.v +/ecp5/cells_bb.v"
 
 
-def _check_part(part: str) -> None:
-    """Refuse a part number nextpnr-ecp5 has no device for."""
+def _device_options(part: str) -> list[str]:
+    """nextpnr-ecp5's options for *part*; refuse a part number it has no device for."""
     match = _PART_RE.fullmatch(part.upper())
-    size = part.partition("-")[2][:2]
+    family, _, size = match["device"].partition("-") if match else ("", "", "")
     if match is None or match["package"] not in _PACKAGES[size]:
         raise ValueError(
             f"fpga: part {part!r} is not a device nextpnr supports; supported families: Lattice "
             "ECP5 (LFE5U, LFE5UM, LFE5UM5G), written in full, such as LFE5U-25F-6BG381C"
         )
+    package = _PACKAGE_OPTIONS[match["package"][:2]] + match["package"][2:]
+    return [f"{_FAMILY_OPTIONS[family]}{size}k", "--speed", match["speed"], "--package", package]
+
+
+def _frontend(resolved: target_setup.ResolvedTarget, *, target: str) -> tuple[str, list[str]]:
+    """The Target's RTL frontend and its extra ``read_slang`` options."""
+    options, prefix = dict(resolved.flow_options), f"Target {target!r} flow_options"
+    frontend = yosys_frontend.resolve_frontend(options, field=f"{prefix}.frontend")
+    slang_options = yosys_frontend.resolve_slang_options(options, field=f"{prefix}.slang_options")
+    return frontend or yosys_frontend.DEFAULT_FRONTEND, slang_options
+
+
+def _check_clock_constraints(lpf: Path, *, target: str) -> None:
+    """Refuse a clock constraint in a form nextpnr skips, for most without a word."""
+    # As nextpnr reads the file: it drops comments, then joins the lines.
+    text = lpf.read_bytes().decode("utf-8", errors="replace")
+    for command in re.sub(r"(?:#|//).*", "", text).replace("\n", "").split(";"):
+        if _CLOCK_COMMAND_RE.search(command) and not _FREQUENCY_RE.fullmatch(command):
+            raise ValueError(
+                f"fpga: Target {target!r}: nextpnr ignores the clock constraint {command.strip()!r}; "
+                "write FREQUENCY PORT or FREQUENCY NET, in capitals, with a unit and a semicolon"
+            )
 
 
 @dataclass(frozen=True)
@@ -62,14 +107,18 @@ class NextpnrToolSet:
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str
     ) -> tuple[str, tuple[target_setup.ResolvedFile, ...]]:
-        """Check the part, the build mode, then the mandatory LPF fileset."""
+        """Check the part, the RTL frontend, the build mode, then the mandatory LPF fileset."""
         part = require_part(resolved.flow_options)
-        _check_part(part)
+        _device_options(part)
+        if _frontend(resolved, target=target)[0] == "verilog":
+            yosys_frontend.refuse_systemverilog(resolved, target=target)
         if resolved.flow_options.get("out_of_context") is True:
             raise ValueError(
                 f"fpga: Target {target!r}: out_of_context is not available for nextpnr"
             )
         if lpf_files := tuple(f for f in resolved.rtl_files if f.file_type.upper() == "LPF"):
+            for lpf in lpf_files:
+                _check_clock_constraints(lpf.absolute(resolved.build_root), target=target)
             return part, lpf_files
         raise ValueError(
             f"fpga: Target {target!r} has no FPGA constraints. Add a `file_type: LPF` fileset "
@@ -87,15 +136,94 @@ class NextpnrToolSet:
             )
         return NextpnrProfile(name)
 
-    def planned_command(self, work_root: str) -> tuple[str, ...]:  # noqa: ARG002 -- FpgaToolSet parameter
-        return ("nextpnr-ecp5", "--seed", str(_PLACER_SEED))
+    def planned_command(self, work_root: str) -> tuple[str, ...]:
+        return ("sh", f"{work_root}/{_SCRIPT}")
 
-    def prepare(self, *_args: Any, **_kwargs: Any) -> NoReturn:
-        """Refuse the build: this tool set only checks and plans a Target (#8553)."""
-        raise ValueError("building with nextpnr is not available yet")
+    def prepare(
+        self,
+        recipe: ResolvedFpgaRecipe,
+        *,
+        work_dir: Path,
+        work_root: Path,
+        synth_waiver_modules: tuple[str, ...],  # noqa: ARG002 -- FpgaToolSet parameter
+    ) -> FpgaBuild:
+        make_directories(work_root)
+        for name in outcome.OUTPUTS:  # so whatever is there after the run is this run's
+            (work_root / name).unlink(missing_ok=True)
+        frontend, slang_options = _frontend(recipe.resolved, target=recipe.target)
+        sources = [source.path for source in recipe.sources]
+        inputs, inc_dirs = yosys_frontend.yosys_inputs(
+            work_root,
+            frontend=frontend,
+            sources=sources,
+            inc_dirs=recipe.include_dirs,
+            defines=recipe.defines,
+        )
+        read_rtl = yosys_frontend.rtl_frontend_commands(
+            inputs,
+            recipe.top,
+            frontend=frontend,
+            inc_dirs=inc_dirs,
+            defines=list(recipe.defines),
+            params=recipe.vlogparams,
+            slang_options=slang_options,
+            keep_hierarchy=False,
+        )
+        synth = f"synth_ecp5 -top {recipe.top} -json {outcome.NETLIST}"
+        script = "\n".join([_READ_CELLS, read_rtl, synth, ""])
+        (work_root / "synth.ys").write_text(script, encoding="utf-8", newline="\n")
+        commands = [
+            ["yosys", "-l", outcome.YOSYS_LOG, "-s", "synth.ys"],
+            [
+                "nextpnr-ecp5",
+                *_device_options(recipe.part),
+                *("--json", outcome.NETLIST, "--report", outcome.REPORT),
+                *("--log", outcome.NEXTPNR_LOG, "--seed", str(_PLACER_SEED)),
+                *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
+                "--lpf-allow-unconstrained",
+                "--timing-allow-fail",  # Booley judges the reported timing
+            ],
+        ]
+        if frontend == "sv2v":
+            transpile = yosys_frontend.sv2v_argv(
+                sources,
+                list(recipe.include_dirs),
+                list(recipe.defines),
+                yosys_frontend.SV2V_OUTPUT_NAME,
+            )
+            commands.insert(0, transpile)
+        lines = [
+            'set -e\ncd "$(dirname "$0")"',
+            # A missing tool fails its own step below.
+            f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
+            *map(shlex.join, commands),
+        ]
+        (work_root / _SCRIPT).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        command = self.planned_command(str(work_root))
+        logs = (work_root / outcome.YOSYS_LOG, work_root / outcome.NEXTPNR_LOG)
+        return FpgaBuild(
+            work_dir=work_dir, work_root=work_root, command=command, console_logs=logs
+        )
 
-    # The Flow calls these only with what ``prepare`` returned.
-    run = read_run = read_findings = load_stored = store = prepare
+    def run(
+        self, build: FpgaBuild, execute: Callable[[list[str]], SubprocessResult]
+    ) -> SubprocessResult:
+        with yosys_frontend.yosys_tmpdir() as directory:
+            return execute(["env", f"TMPDIR={directory}", *build.command])
+
+    def read_run(
+        self, build: FpgaBuild, result: SubprocessResult, project_paths: ProjectSourcePaths
+    ) -> tuple[FpgaMetrics, str]:
+        return outcome.read_run(build, result, project_paths)
+
+    def read_findings(self, *_args: Any, **_kwargs: Any) -> tuple[()]:
+        """None: the tools refuse a latch, a combinational loop and a net with two drivers."""
+        return ()
+
+    def load_stored(self, *_args: Any, **_kwargs: Any) -> None:
+        """Nothing: an empty fingerprint turns build reuse off."""
+
+    store = load_stored
 
 
 NEXTPNR = NextpnrToolSet()

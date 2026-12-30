@@ -149,8 +149,7 @@ legacy
 gives SpyGlass a head start.
 
 - **Edalize has a flow-API node:** wire the Target's `flow_options.tool` value
-  ([TARGETS.md](../user/TARGETS.md)) through the built-in Booley Flow. The
-  `fpga` Flow always builds with Vivado.
+  ([TARGETS.md](../user/TARGETS.md)) through the built-in Booley Flow.
 - **Edalize has no node:** contribute one upstream first. Booley has no
   Project-defined escape hatch for host commands.
 

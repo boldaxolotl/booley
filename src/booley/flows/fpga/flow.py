@@ -600,7 +600,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if metrics.cached:
             metrics.cache_consumer_run_id = str(current_evidence.get("run_id", ""))
         else:
-            metrics.run_evidence = current_evidence
+            metrics.run_evidence = {**current_evidence, **metrics.run_evidence}
         return metrics
 
     def _load_cached_metrics(
@@ -643,6 +643,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         for cfg in configs:
             cur = current_results[cfg]
             lines.extend(self._structural_note_lines(cfg, cur))
+            lines.extend(
+                note_line(cfg, "NOTE", f"clock {clock} is unconstrained, so it has no setup slack")
+                for clock, timing in cur.per_clock.items()
+                if timing.period_ns is None and timing.fmax_mhz is not None
+            )
             if cur.failure_output:
                 lines.append(self._format_failure_output(cfg, cur))
             if cur.log_path:
@@ -696,7 +701,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             str(cur.bram_count) if cur.bram_count is not None else MISSING,
             str(cur.dsp_count) if cur.dsp_count is not None else MISSING,
             f"{cur.wns_ns:.3f} ns" if cur.wns_ns is not None else MISSING,
-            f"{cur.whs_ns:.3f} ns" if cur.whs_ns is not None else MISSING,
+            f"{cur.whs_ns:.3f} ns" if cur.whs_ns is not None else cur.hold_slack or MISSING,
             fmax,
             "cached" if cur.cached else f"{cur.elapsed_s:.1f}s",
             status_cell(status),

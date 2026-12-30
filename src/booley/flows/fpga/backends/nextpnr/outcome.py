@@ -1,0 +1,302 @@
+"""Read what a Yosys and nextpnr run left behind: metrics and failure ownership."""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
+from fractions import Fraction
+from itertools import product
+from pathlib import Path
+from typing import Any
+
+from booley.core.boundary import as_dict
+from booley.evidence.timing import ClockTiming
+from booley.flows import artifacts
+from booley.flows.base import SubprocessResult
+from booley.flows.eda_failures import (
+    classify_eda_failure,
+    find_missing_executable,
+    first_tool_diagnostic,
+)
+from booley.flows.source_paths import ProjectSourcePaths
+
+from ...metrics import FpgaMetrics
+from ...tool_set import FpgaBuild
+
+NETLIST = "netlist.json"
+REPORT = "report.json"
+VERSIONS = "versions.txt"
+YOSYS_LOG = "yosys.log"
+NEXTPNR_LOG = "nextpnr.log"
+OUTPUTS = (NETLIST, REPORT, VERSIONS, YOSYS_LOG, NEXTPNR_LOG)
+
+# nextpnr's target for a clock without a constraint. A clock constrained to 12 MHz
+# reads 12.000048: nextpnr stores its period in whole picoseconds.
+_UNCONSTRAINED_MHZ = 12.0
+_DROPPED_RE = re.compile(
+    r"^Warning: net '(.+)' does not exist in design, ignoring clock constraint$", re.MULTILINE
+)
+# The only record of the target of a clock that has no path between its own registers,
+# with the most its rounding hides.
+_TARGET_RES = {
+    re.compile(r"constraining clock net '(?P<net>.+)' to (?P<mhz>[\d.]+) MHz"): 0.005,
+    re.compile(r"Derived frequency constraint of (?P<mhz>[\d.]+) MHz for net (?P<net>\S+)"): 0.05,
+}
+# The cells a clock passes through, with the inputs it can come from.
+_CLOCK_PATH = {"LUT4": "A B C D", "DCCA": "CLKI", "CLKDIVF": "CLKI", "EHXPLLL": "CLKI"}
+_CLOCK_PATH |= {"DCSC": "CLK0 CLK1", "ECLKSYNCB": "ECLKI", "ECLKBRIDGECS": "CLK0 CLK1"}
+_CLOCK_PATH |= {"PFUMX": "ALUT BLUT C0", "L6MUX21": "D0 D1 SD", "DELAYG": "A", "DELAYF": "A"}
+_CLOCK_PATH |= {"CCU2C": "A0 B0 C0 D0 A1 B1 C1 D1 CIN"}
+# The divider mux of each PLL output, which may pass the input clock instead.
+_PLL_MUXES = {"CLKOP": "A", "CLKOS": "B", "CLKOS2": "C", "CLKOS3": "D"}
+# A source net of a clock, the clock's rate against it, and its delay in turns of the clock.
+_Source = tuple[object, Fraction, Fraction]
+# RTL that sv2v, Yosys or nextpnr rejects. A named file that cannot be opened is not RTL.
+_REJECTED_RE = re.compile(
+    r"^(?:\S+:\d+(?::\d+)?: (?:ERROR|Parse error|Lexical error): ?(?!.*(?:open|No such|not find) file)"
+    r"|ERROR: (?:Module .* referenced in module |Latch inferred for signal |Found \d+ problems in "
+    r"|Timing analysis failed due to combinational loops|Net '.*' is multiply driven )"
+    r"|Warning: Cell .* is a latch of type ).*$",
+    re.MULTILINE,
+)
+
+
+def read_run(
+    build: FpgaBuild, result: SubprocessResult, project_paths: ProjectSourcePaths
+) -> tuple[FpgaMetrics, str]:
+    """Interpret one run; also return the log text to persist."""
+    dirs = artifacts.artifacts_block(build.work_dir, dirs={"build": build.work_root}).get("dirs")
+    versions = build.work_root / VERSIONS
+    lines = versions.read_text(encoding="utf-8").splitlines() if versions.is_file() else []
+    metrics = FpgaMetrics(
+        hold_slack="not reported",
+        elapsed_s=result.duration_s,
+        timed_out=result.timed_out,
+        returncode=result.returncode,
+        dirs=as_dict(dirs) or {},
+        run_evidence={"tool_versions": dict(zip(("yosys", "nextpnr"), lines, strict=False))},
+    )
+    if result.returncode == 0 and not result.timed_out:
+        try:
+            _read_reports(metrics, build.work_root)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
+            metrics.returncode = 2
+            metrics.infra_error = f"nextpnr {REPORT} is missing or unreadable: {exc!r}"
+    else:
+        _apply_failure(metrics, result, project_paths)
+    return metrics, f"{result.stdout}\n{result.stderr}"
+
+
+def _read_reports(metrics: FpgaMetrics, work_root: Path) -> None:
+    """Fill *metrics* from the report nextpnr writes once routing is complete."""
+    report = json.loads((work_root / REPORT).read_text(encoding="utf-8"))
+    log = (work_root / NEXTPNR_LOG).read_text(encoding="utf-8", errors="replace")
+    used = {bel: int(row["used"]) for bel, row in report["utilization"].items()}
+    ends = (f"{path['from']} {path['to']}".split() for path in report["critical_paths"])
+    # From one edge of a clock to the other, nextpnr's Fmax counts the path twice.
+    halved = {e[1] for e in ends if len(e) == 4 and e[1] == e[3] and e[0] != e[2]}
+    for net, row in report["fmax"].items():
+        name, edges = _rtl_name(net), 2 if net in halved else 1
+        metrics.per_clock[name] = _clock_timing(name, row["achieved"], row["constraint"], edges)
+    slacks = [row.wns_ns for row in metrics.per_clock.values() if row.wns_ns is not None]
+    bits, drivers = _read_netlist(work_root / NETLIST)
+    for crossing, slack in _crossing_slacks(report, log, bits, drivers):
+        slacks.append(slack)
+        if slack < 0:
+            metrics.failure_output += f"{crossing}: setup slack {slack:.3f} ns\n"
+    metrics.wns_ns = min(slacks, default=None)
+    metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
+    metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
+    metrics.route_completed = True
+    if dropped := _DROPPED_RE.findall(log):
+        metrics.returncode = 2
+        nets = ", ".join(map(repr, dropped))
+        metrics.infra_error = f"nextpnr ignored the constraint on {nets}: no such port or net"
+    # nextpnr keeps the last constraint of a net, under any of its names, without a word.
+    asked: dict[object, dict[str, str]] = {}
+    for match in next(iter(_TARGET_RES)).finditer(log):
+        net = _rtl_name(match["net"])
+        asked.setdefault(bits.get(net, net), {})[match["mhz"]] = net
+    for found in asked.values():
+        if len(found) > 1:
+            metrics.returncode = 2
+            metrics.infra_error = "nextpnr ignored a constraint: " + " and ".join(
+                f"{mhz} MHz on {net!r}" for mhz, net in found.items()
+            )
+
+
+def _rtl_name(net: str) -> str:
+    """The name of a clock net before nextpnr buffered it."""
+    return net.removeprefix("$glbnet$").removesuffix("$TRELLIS_IO_IN")
+
+
+def _clock_timing(clock: str, fmax_mhz: float, target_mhz: float, edges: int) -> ClockTiming:
+    """One clock's figures; *edges* is 2 when its worst path has only half a period."""
+    # nextpnr counts whole picoseconds and reports their inverse.
+    path_ns = round(1e3 / fmax_mhz / edges, 3)
+    timing = ClockTiming(clock, critical_path_ps=path_ns * 1e3, fmax_mhz=round(fmax_mhz, 3))
+    if target_mhz != _UNCONSTRAINED_MHZ:
+        timing.period_ns = round(1e3 / target_mhz, 3)
+        timing.wns_ns = round(timing.period_ns / edges - path_ns, 3)
+    return timing
+
+
+def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any]]:
+    """The bit of each net name in the top module, and the clock cell driving each bit."""
+    modules = json.loads(path.read_text(encoding="utf-8"))["modules"].values()
+    top = next(module for module in modules if "top" in module["attributes"])
+    bits: dict[str, object] = {}  # aliases share one
+    for name, net in top["netnames"].items():
+        order = -1 if net.get("upto") else 1
+        for index, bit in enumerate(net["bits"][::order], net.get("offset", 0)):
+            bits[name] = bits[f"{name}[{index}]"] = bit
+    drivers = {
+        cell["connections"][port][0]: (cell, port)
+        for cell in top["cells"].values()
+        if cell["type"] in _CLOCK_PATH
+        for port, direction in cell["port_directions"].items()
+        if direction == "output" and cell["connections"][port]
+    }
+    return bits, drivers
+
+
+def _crossing_slacks(
+    report: Mapping[str, Any], log: str, bits: Mapping[str, object], drivers: Mapping[object, Any]
+) -> Iterator[tuple[str, float]]:
+    """Setup slack of the worst path between each two constrained clocks of one source.
+
+    nextpnr judges such a path in its log only, and not at all when both clocks have the
+    same delay from their source, come from one PLL, or have no path of their own. It also
+    allows the path a whole period, whatever the edges, rates and phases of the clocks.
+    """
+    targets = {
+        bits.get(_rtl_name(match["net"])): float(match["mhz"]) + rounding
+        for pattern, rounding in _TARGET_RES.items()
+        for match in pattern.finditer(log)
+    }
+    exact = {bits.get(_rtl_name(net)): row["constraint"] for net, row in report["fmax"].items()}
+    targets |= {bit: mhz for bit, mhz in exact.items() if bit in targets}
+    memo: dict[object, set[_Source]] = {}
+    for path in report["critical_paths"]:
+        ends = f"{path['from']} {path['to']}".split()
+        # An asynchronous end has no edge. nextpnr judges a clock's own paths itself.
+        if len(ends) != 4 or ends[1] == ends[3]:
+            continue
+        clocks = [bits.get(_rtl_name(net)) for net in (ends[1], ends[3])]
+        if not targets.keys() >= set(clocks):
+            continue
+        sources = [_clock_sources(clock, drivers, memo) for clock in clocks]
+        roots = [{root for root, _, _ in found} for found in sources]
+        common = roots[0] & roots[1]
+        # Two clocks may share an enable; the constrained sources are the clocks among them.
+        if common & targets.keys():
+            common &= targets.keys()
+        elif all(found & targets.keys() for found in roots):
+            continue
+        budgets = [
+            _budget_ns(
+                [targets[clock] for clock in clocks],
+                (launch[1], capture[1]),
+                (launch[2] + _edge(ends[0]), capture[2] + _edge(ends[2])),
+            )
+            for launch, capture in product(*sources)
+            if launch[0] == capture[0] and launch[0] in common
+        ]
+        if budgets:
+            slack = round(min(budgets) - sum(segment["delay"] for segment in path["path"]), 3)
+            yield f"{ends[0]} {_rtl_name(ends[1])} -> {ends[2]} {_rtl_name(ends[3])}", slack
+
+
+def _edge(edge: str) -> Fraction:
+    return Fraction(edge == "negedge", 2)
+
+
+def _budget_ns(
+    mhz: list[float], rates: tuple[Fraction, Fraction], turns: tuple[Fraction, Fraction]
+) -> float:
+    """The shortest time from a launch edge to the next capture edge.
+
+    Each clock has its target, its rate against the common source, and the turns of
+    its own period by which its edge is late.
+    """
+    # The source period in ns; of two targets that disagree, the faster one holds.
+    source_ns = 1e3 / max(target / float(rate) for target, rate in zip(mhz, rates, strict=True))
+    launch, capture = 1 / rates[0], 1 / rates[1]  # periods, in source periods
+    # Edges of both clocks lie on a grid of this step, shifted by their phases.
+    step = Fraction(
+        math.gcd(launch.numerator * capture.denominator, capture.numerator * launch.denominator),
+        launch.denominator * capture.denominator,
+    )
+    shift = turns[1] * capture - turns[0] * launch
+    return source_ns * float(shift % step or step)
+
+
+def _clock_sources(
+    bit: object, drivers: Mapping[object, Any], memo: dict[object, set[_Source]]
+) -> set[_Source]:
+    """The nets clock *bit* comes from, each with its rate against that net and its phase."""
+    if isinstance(bit, str):  # a constant
+        return set()
+    if bit in memo:
+        return memo[bit]
+    if bit not in drivers:
+        memo[bit] = {(bit, Fraction(1), Fraction())}
+        return memo[bit]
+    found = memo[bit] = set()  # empty until done, which ends a loop
+    cell, output = drivers[bit]
+    rate, shift = _clock_change(cell, output)
+    for port in _CLOCK_PATH[cell["type"]].split():
+        for net in cell["connections"].get(port, [])[:1]:
+            found |= {
+                (root, before * rate, turns * rate + shift)
+                for root, before, turns in _clock_sources(net, drivers, memo)
+            }
+    return found
+
+
+def _clock_change(cell: Mapping[str, Any], output: str) -> tuple[Fraction, Fraction]:
+    """How *cell* changes the rate of a clock at *output*, and the turns it delays it."""
+    parameters = cell.get("parameters", {})
+    if cell["type"] == "CLKDIVF":
+        return 1 / Fraction(parameters.get("DIV", "2.0")), Fraction()
+    if cell["type"] != "EHXPLLL":
+        return Fraction(1), Fraction()
+    if parameters.get(f"OUTDIVIDER_MUX{_PLL_MUXES.get(output)}") == "REFCLK":
+        return Fraction(1), Fraction()
+
+    def number(name: str, default: str) -> int:
+        return int(parameters.get(name, default), 2)
+
+    feedback = f"CLK{parameters.get('FEEDBK_PATH', 'CLKOP')[3:].strip('K_')}"
+    divider = number(f"{output}_DIV", "1")
+    rate = Fraction(
+        number("CLKFB_DIV", "1") * number(f"{feedback}_DIV", "1"),
+        number("CLKI_DIV", "1") * divider,
+    )
+    vco_turns = [
+        number(f"{port}_CPHASE", "0") + Fraction(number(f"{port}_FPHASE", "0"), 8)
+        for port in (output, feedback)
+    ]
+    return rate, (vco_turns[0] - vco_turns[1]) / divider
+
+
+def _apply_failure(
+    metrics: FpgaMetrics, result: SubprocessResult, project_paths: ProjectSourcePaths
+) -> None:
+    """Apply design-vs-infrastructure ownership to a run that did not finish."""
+    text = project_paths.project_text(f"{result.stdout}\n{result.stderr}")
+    failure = classify_eda_failure(
+        replace(result, stdout=text, stderr=""),
+        expected_stage="nextpnr",
+        expected_executable=find_missing_executable(text),
+        design_diagnostic="\n".join(match[0] for match in _REJECTED_RE.finditer(text)),
+    )
+    if failure is not None and failure.kind == "design":
+        metrics.returncode, metrics.failure_output = 1, failure.diagnostic
+        return
+    metrics.returncode = 2
+    metrics.failure_output = "\n".join(text.strip().splitlines()[-40:])
+    metrics.infra_error = failure.reason if failure else first_tool_diagnostic(text)

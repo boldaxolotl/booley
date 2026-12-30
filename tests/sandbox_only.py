@@ -121,6 +121,7 @@ SANDBOX_ONLY_PATHS: tuple[str, ...] = (
     "tests/docker/test_flexnet_relay_e2e.py",
     "tests/docker/test_reaper.py",
     "tests/docker/test_sandbox_dockerfile.py",
+    "tests/docker/test_sandbox_ecp5_e2e.py",
     "tests/docker/test_sandbox_verible_e2e.py",
     "tests/docker/test_sidecar_image_helpers.py",
     "tests/docker/test_verilator_acceptance_helpers.py",
