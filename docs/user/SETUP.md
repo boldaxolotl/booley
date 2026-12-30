@@ -11,8 +11,8 @@ Setup is filling in those files for your project and testing the result. You can
 do it yourself, but the work is mostly mechanical, so we suggest using the
 `booley-setup` agent skill, as this guide does.
 
-To try Booley without setting up a project, use the
-[PicoRV32 demo](https://github.com/boldaxolotl/booley-prj-picorv32#readme).
+To try Booley without setting up a project, open the
+[demo in your browser](https://booley.dev/demo/).
 
 ## Before you start
 
