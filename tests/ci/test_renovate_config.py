@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import dockerfile_syntax
 import yaml
 
 _ROOT = Path(__file__).parents[2]
@@ -160,3 +161,23 @@ def test_zizmor_updates_wait_for_dashboard_approval() -> None:
     ]
     assert any(rule.get("dependencyDashboardApproval") is True for rule in rules)
     assert not any(rule.get("groupName") == "ci-tooling" for rule in rules)
+
+
+def test_renovate_moves_every_copy_of_the_nextpnr_pin() -> None:
+    """A manager whose pattern misses its file never updates that copy, and nothing reports it."""
+    base = "src/booley/data/docker/Dockerfile.base"
+    found: dict[str, list[str]] = {}
+    for file in (base, ".github/contracts/session-runtime.toml"):
+        text = (_ROOT / file).read_text(encoding="utf-8")
+        for manager in _config()["customManagers"]:
+            if not any(re.search(p.strip("/"), file) for p in manager["managerFilePatterns"]):
+                continue
+            for pattern in manager["matchStrings"]:
+                for match in re.finditer(pattern.replace("(?<", "(?P<"), text):
+                    name = match.groupdict().get("depName") or manager.get("depNameTemplate")
+                    if name == "YosysHQ/nextpnr":
+                        found.setdefault(file, []).append(match["currentValue"])
+    pin = dockerfile_syntax.argument_default(
+        (_ROOT / base).read_text(encoding="utf-8"), "NEXTPNR_VERSION"
+    )
+    assert found == {base: [pin], ".github/contracts/session-runtime.toml": [pin]}

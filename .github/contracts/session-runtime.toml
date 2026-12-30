@@ -37,6 +37,7 @@ required_commands = [
   "yosys",
   "yosys-abc",
   "openroad",
+  "nextpnr-ecp5",
   "sv2v",
   "verible-verilog-format",
   "verible-verilog-lint",
@@ -54,6 +55,7 @@ required_paths = [
   "/usr/include/zlib.h",
   "/usr/include/lz4.h",
   "/usr/local/share/verilator/BOOLEY-SOURCE.txt",
+  "/usr/local/share/doc/nextpnr-ecp5/COPYING",
   "/usr/local/lib/ivl/blif-s.conf",
   "/usr/local/lib/ivl/blif.conf",
   "/usr/local/lib/ivl/blif.tgt",
@@ -137,6 +139,7 @@ absent_paths = [
 ]
 stripped_elf = [
   "/usr/local/bin/iverilog",
+  "/usr/local/bin/nextpnr-ecp5",
   "/usr/local/bin/sv2v",
   "/usr/local/bin/verible-verilog-format",
   "/usr/local/bin/verible-verilog-lint",
@@ -240,6 +243,7 @@ verible_bins="$(find /usr/local/bin -maxdepth 1 -name 'verible*' -printf '%f\n' 
 test "$verible_bins" = "$(printf 'verible-verilog-format\nverible-verilog-lint')"
 verible-verilog-format --version >/dev/null
 yosys -V >/dev/null
+nextpnr-ecp5 --version 2>&1 | grep -F '(Version nextpnr-0.11.1)'
 openroad -version >/dev/null
 sv2v --version >/dev/null
 verible-verilog-lint --version >/dev/null
@@ -338,6 +342,7 @@ for binary in \
   /usr/local/bin/iverilog \
   /usr/local/bin/vvp \
   /usr/local/bin/verilator_bin \
+  /usr/local/bin/nextpnr-ecp5 \
   /opt/chrome-headless-shell/chrome-headless-shell
 do
   test -x "$binary"
