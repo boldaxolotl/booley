@@ -363,7 +363,8 @@ def _rtl_frontend_commands(
 
     ``sv2v`` reads the single transpiled Verilog file with ``read_verilog`` +
     ``chparam``; ``verilog`` reads the raw Verilog sources the same way, with
-    ``inc_dirs`` and ``defines``; ``slang`` hands the raw SystemVerilog (plus
+    ``inc_dirs`` (its defines arrive as a header among *source_files*, since a
+    script splits a ``-D`` value at spaces); ``slang`` hands the raw SystemVerilog (plus
     ``inc_dirs`` / ``defines`` / ``slang_options``) to ``read_slang``.
     *keep_dead_logic* lowers processes without optimizing, so a loop gated by a
     constant stays.
@@ -389,12 +390,8 @@ def _rtl_frontend_commands(
         # ``techmap`` — see FORMAL_CELL_TYPES for why it is slang-only.
         hls = f"hierarchy -check -top {design_name}; {proc}; {CHFORMAL_REMOVE}"
     else:
-        # sv2v already expanded the includes and defines.
-        options = (
-            [f"-I {q(d)}" for d in inc_dirs] + [f"-D {d}" for d in defines]
-            if frontend == "verilog"
-            else []
-        )
+        # sv2v already expanded the includes; neither path takes ``-D`` (see above).
+        options = [f"-I {q(d)}" for d in inc_dirs] if frontend == "verilog" else []
         read_src = " ".join(["read_verilog", *options, *(q(f) for f in source_files)])
         chparam_cmd = ""
         if params:
@@ -502,7 +499,7 @@ def build_yosys_script(
     ``spec.frontend`` selects how the RTL enters Yosys — see
     :func:`_rtl_frontend_commands`, which builds the shared read-design prefix.
     The tech-mapping tail (dfflibmap → tristate map → ABC → stat) added here is
-    identical for both frontends. *tristate_buffer* is the liberty's tristate
+    identical for every frontend. *tristate_buffer* is the liberty's tristate
     buffer (:func:`~booley.flows.synth.backends.yosys.tristate.write_tristate_map`);
     with ``None``, a tristate that still drives a port stops the run.
 

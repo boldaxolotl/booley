@@ -88,6 +88,19 @@ def _loops(findings) -> Counter[tuple[str | None, str | None, tuple]]:
     return Counter((f.module, f.instance, f.instances) for f in findings if f.kind == "comb_loop")
 
 
+def test_verilog_defines_keep_spaces_in_both_scripts(tmp_path):
+    build = tmp_path / "build"
+
+    configure_synthesis(_spec("verilog", build, defines=('MSG="a; b"', "FLAG")), build)
+
+    header = (build / "booley_defines.vh").read_text(encoding="utf-8")
+    assert header == '`define MSG "a; b"\n`define FLAG\n'
+    for script in ("synth.ys", "structure.ys"):
+        lines = (build / script).read_text(encoding="utf-8").splitlines()
+        [read] = [line for line in lines if line.startswith("read_verilog")]
+        assert read.split()[1] == "booley_defines.vh"
+
+
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])
 def test_structure_script_ignores_flatten(tmp_path, frontend):
     build = tmp_path / "build"

@@ -360,12 +360,13 @@ otherwise the comparison mixes two recipes.
 ## Reusing earlier runs
 
 In physical mode Yosys always runs. OpenROAD, usually the slow part, is skipped
-when the frontend and everything it reads (the netlist Yosys wrote, the library
-and SDC, the tool and image versions) match this Target's last completed run in
-this checkout. The run then says it was reused and reports that run's numbers,
-which count like a fresh run. A comment-only or testbench-only RTL edit usually
-gives the same netlist and reuses; a changed clock period, or any logic change
-that alters the netlist, runs OpenROAD again. An SDC with Tcl beyond plain
+when the frontend is the same and everything OpenROAD reads (the netlist Yosys
+wrote, the library and SDC, the tool and image versions) matches this Target's
+last completed run in this checkout. The run then says it was reused and reports
+that run's numbers, which count like a fresh run. A comment-only or
+testbench-only RTL edit usually gives the same netlist and reuses; a changed
+clock period, or any logic change that alters the netlist, runs OpenROAD again.
+An SDC with Tcl beyond plain
 constraint commands, a run outside the Sandbox, a library that includes other
 files, and a preloaded library (`LD_PRELOAD`) always run OpenROAD. Booley
 deletes the stored results once no run has used the Target for 14 days. Pass
@@ -455,8 +456,9 @@ Target as `flow_options.frontend`, or override it for one run with
   newer, which the standard image meets; see
   [the image versions](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image).
 - **`verilog`**: Yosys reads plain Verilog sources directly, with no
-  conversion. A Target with a SystemVerilog source
-  (`file_type: systemVerilogSource`) ends in `ERROR`.
+  conversion. A SystemVerilog RTL source file (`file_type:
+  systemVerilogSource`) ends in `ERROR`; testbench files and include headers do
+  not count.
 
 For SystemVerilog, stay on `sv2v` unless it fails. Use `slang` when the design
 puts parameterized interfaces on module ports, or reads an interface's
@@ -469,8 +471,9 @@ design, try the other. Known failures and workarounds:
 [under `slang`](TROUBLESHOOTING.md#rtl-simulates-cleanly-but-synth-rejects-it-under-slang)
 and [after `sv2v`](TROUBLESHOOTING.md#yosys-rejects-transpiled-verilog-after-sv2v-succeeds).
 
-Assertions: `sv2v` drops SVA, and `slang` reads it but Booley removes it before
-mapping, so neither puts assertions into the netlist. If the design can switch
+Assertions: `sv2v` drops SVA, `slang` reads it but Booley removes it before
+mapping, and `verilog` takes plain Verilog only, which has no SVA, so no
+frontend puts assertions into the netlist. If the design can switch
 its assertions off with a define (such as `NO_ASSERTIONS`), set that define on
 the synthesis Target anyway; it keeps the frontend's work small.
 

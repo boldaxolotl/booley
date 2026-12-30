@@ -39,7 +39,7 @@ Keyed, in order:
 
 Records 6-9 identify the stage's tool and are computed once per run
 (:func:`sandbox_identity`); 1-5 and 10 are re-read after OpenROAD so a change
-during the run stores nothing.
+during the run stores nothing. Record 11 comes from the spec.
 
 Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
 the Flow inserts it into the command it runs, so neither the keyed invocation
