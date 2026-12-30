@@ -47,6 +47,7 @@ def _run(metrics: FpgaMetrics) -> ImplementationRun:
         "wns_ns": metrics.wns_ns,
         "whs_ns": metrics.whs_ns,
         "per_clock": per_clock_to_json(metrics.per_clock),
+        **({"hold_slack": metrics.hold_slack} if metrics.hold_slack else {}),
     }
     return ImplementationRun(
         passed=metrics.passed,
@@ -67,7 +68,7 @@ def _run(metrics: FpgaMetrics) -> ImplementationRun:
         },
         completion={
             "primary_metrics": metrics.has_primary_metrics,
-            "timing": metrics.wns_ns is not None and metrics.whs_ns is not None,
+            "timing": metrics.timing_known,
             "route": metrics.route_completed,
         },
         diagnostic_excerpt=metrics.failure_output or None,

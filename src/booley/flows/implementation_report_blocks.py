@@ -120,13 +120,18 @@ def _reasons(results: _Results) -> list[tuple[str, str, str]]:
 
 
 def _timing_cells(timing: Mapping[str, Any], fields: Sequence[tuple[str, str, str]]) -> list[str]:
-    return [_quantity(timing.get(key), unit) for key, _, unit in fields]
+    cells = {key: _quantity(timing.get(key), unit) for key, _, unit in fields}
+    if "hold_slack" in timing:  # the tool reports none
+        cells["whs_ns"] = timing["hold_slack"]
+    return list(cells.values())
 
 
 def _clock_row(target: str, clock: str, timing: Mapping[str, Any]) -> _Row:
     slacks = [timing[key] for key in ("wns_ns", "whs_ns") if timing[key] is not None]
     status, tone = _NONE, None
-    if slacks:
+    if timing["period_ns"] is None and timing["fmax_mhz"] is not None:
+        status = "unconstrained"
+    elif slacks:
         status, tone = ("violated", "fail") if min(slacks) < 0 else ("met", "met")
     return (target, clock, *_timing_cells(timing, _CLOCK_TIMING), status), tone
 
