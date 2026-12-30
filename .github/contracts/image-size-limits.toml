@@ -6,8 +6,8 @@ schema = 1
 # Chrome, plus the RISC-V tooling in the riscv image): each is the measurement
 # times 1.10, rounded up to the next 10 MB. docker_local_size_bytes and
 # registry_compressed_layer_bytes both come from the compressed content size,
-# which CI's Docker reports as `.Size`; a Docker that adds the unpacked layers to
-# `.Size` exceeds the former. Every ceiling remains below the committed 0.2.10
+# which CI's Docker reports as `.Size`; Docker 29.8.0 and later add the unpacked
+# layers to `.Size` and so exceed the former. Every ceiling remains below the committed 0.2.10
 # control, so accidental restoration of the OpenROAD development tree, Rust
 # toolchain, duplicate CLIs, or unstripped artifacts fails before promotion.
 [images.sandbox]
