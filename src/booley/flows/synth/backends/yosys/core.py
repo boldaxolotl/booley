@@ -188,7 +188,7 @@ def _quote_yosys_path(path) -> str:
     return f'"{s}"' if " " in s else s
 
 
-FRONTEND_CHOICES = ("sv2v", "slang")
+FRONTEND_CHOICES = ("sv2v", "slang", "verilog")
 
 _SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
 # read_slang accepts a long option with one dash too.
@@ -359,12 +359,14 @@ def _rtl_frontend_commands(
 
     This is the synthesis RTL frontend: source ingestion, hierarchy selection,
     process lowering, and formal-cell cleanup. Keeping it as one helper makes
-    the sv2v and slang paths converge before the technology-mapping stages.
+    every frontend's path converge before the technology-mapping stages.
 
     ``sv2v`` reads the single transpiled Verilog file with ``read_verilog`` +
-    ``chparam``; ``slang`` hands the raw SystemVerilog (plus ``inc_dirs`` /
-    ``defines`` / ``slang_options``) to ``read_slang``. *keep_dead_logic* lowers
-    processes without optimizing, so a loop gated by a constant stays.
+    ``chparam``; ``verilog`` reads the raw Verilog sources the same way, with
+    ``inc_dirs`` and ``defines``; ``slang`` hands the raw SystemVerilog (plus
+    ``inc_dirs`` / ``defines`` / ``slang_options``) to ``read_slang``.
+    *keep_dead_logic* lowers processes without optimizing, so a loop gated by a
+    constant stays.
     """
     q = _quote_yosys_path
     proc = "proc -noopt" if keep_dead_logic else "proc"
@@ -387,7 +389,13 @@ def _rtl_frontend_commands(
         # ``techmap`` — see FORMAL_CELL_TYPES for why it is slang-only.
         hls = f"hierarchy -check -top {design_name}; {proc}; {CHFORMAL_REMOVE}"
     else:
-        read_src = "; ".join(f"read_verilog {q(f)}" for f in source_files)
+        # sv2v already expanded the includes and defines.
+        options = (
+            [f"-I {q(d)}" for d in inc_dirs] + [f"-D {d}" for d in defines]
+            if frontend == "verilog"
+            else []
+        )
+        read_src = " ".join(["read_verilog", *options, *(q(f) for f in source_files)])
         chparam_cmd = ""
         if params:
             set_args = " ".join(

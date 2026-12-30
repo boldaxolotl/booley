@@ -44,7 +44,7 @@ the baseline build too:
 | `synth_mode` | `--synth-mode logical` | `physical` (default) runs placement and timing; `logical` stops after mapping. The option lowers a physical Target to logical for one run; it cannot raise a logical Target. See [Fast logical estimates](#fast-logical-estimates). |
 | `ppa_profile` | `--ppa-profile <compact\|balanced\|max_frequency>` | What to optimize for. Default: `balanced`. See [Optimization profiles](#optimization-profiles). |
 | `flatten` | `--flatten` / `--no-flatten` | Flatten the hierarchy before mapping, or keep it. Default: flatten. See [Finding where the area is](#finding-where-the-area-is). |
-| `frontend` | `--frontend <sv2v\|slang>` | How SystemVerilog is read. Default: `sv2v`; switch only when it fails. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
+| `frontend` | `--frontend <sv2v\|slang\|verilog>` | How the RTL is read. Default: `sv2v`; use `slang` when it fails, or `verilog` for plain Verilog without conversion. See [RTL frontend](#rtl-frontend-sv2v-vs-slang). |
 | `slang_options` | none | Options passed unchanged to the `slang` frontend. Add `--single-unit` when the RTL relies on macros from a header included only once at the top of the file list. |
 | `advanced_settings_yosys`, `advanced_settings_openroad` | expert options (`booley flow synth --help`) | Override single settings of the profile. See [Optimization profiles](#optimization-profiles). |
 | none | `--baseline <git-ref>` | Also synthesize the Target at that revision and add the change in percent to every row. Its timing reports are kept beside the current run's; the JSON report names both. Shared rules: [Running Flows](FLOW_REFERENCE.md#common-options). |
@@ -268,7 +268,7 @@ targets:
       synth_mode: physical       # physical (default) | logical
       ppa_profile: balanced      # compact | balanced (default) | max_frequency
       flatten: true              # default true
-      frontend: sv2v             # sv2v (default) | slang
+      frontend: sv2v             # sv2v (default) | slang | verilog
       # slang_options: [--single-unit]   # raw options for the slang frontend
       # advanced_settings_yosys: {abc_recipe: balanced}   # expert settings nest here
       # advanced_settings_openroad: {utilization_pct: 50}  # physical mode only
@@ -360,12 +360,12 @@ otherwise the comparison mixes two recipes.
 ## Reusing earlier runs
 
 In physical mode Yosys always runs. OpenROAD, usually the slow part, is skipped
-when everything it reads (the netlist Yosys wrote, the library and SDC, the
-tool and image versions) matches this Target's last completed run in this
-checkout. The run then says it was reused and reports that run's numbers, which
-count like a fresh run. A comment-only or testbench-only RTL edit usually gives
-the same netlist and reuses; a changed clock period, or any logic change that
-alters the netlist, runs OpenROAD again. An SDC with Tcl beyond plain
+when the frontend and everything it reads (the netlist Yosys wrote, the library
+and SDC, the tool and image versions) match this Target's last completed run in
+this checkout. The run then says it was reused and reports that run's numbers,
+which count like a fresh run. A comment-only or testbench-only RTL edit usually
+gives the same netlist and reuses; a changed clock period, or any logic change
+that alters the netlist, runs OpenROAD again. An SDC with Tcl beyond plain
 constraint commands, a run outside the Sandbox, a library that includes other
 files, and a preloaded library (`LD_PRELOAD`) always run OpenROAD. Booley
 deletes the stored results once no run has used the Target for 14 days. Pass
@@ -445,7 +445,7 @@ same logic as synthesis with the memory left out.
 
 ## RTL frontend (sv2v vs slang)
 
-Yosys reads the RTL through one of two frontends. Set it on the synthesis
+Yosys reads the RTL through one of three frontends. Set it on the synthesis
 Target as `flow_options.frontend`, or override it for one run with
 `--frontend`:
 
@@ -454,15 +454,18 @@ Target as `flow_options.frontend`, or override it for one run with
 - **`slang`**: Yosys reads SystemVerilog directly. It needs Yosys 0.67 or
   newer, which the standard image meets; see
   [the image versions](SUPPORTED-EDA-TOOLS.md#versions-in-the-sandbox-image).
+- **`verilog`**: Yosys reads plain Verilog sources directly, with no
+  conversion. A Target with a SystemVerilog source
+  (`file_type: systemVerilogSource`) ends in `ERROR`.
 
-Stay on `sv2v` unless it fails. Use `slang` when the design puts
-parameterized interfaces on module ports, or reads an interface's parameters
-hierarchically (`localparam KEEP_W = s_axis_tx.KEEP_W`); sv2v cannot convert
-either. Both frontends feed the same mapping and timing steps, so the choice
-does not change how area and timing are measured.
+For SystemVerilog, stay on `sv2v` unless it fails. Use `slang` when the design
+puts parameterized interfaces on module ports, or reads an interface's
+parameters hierarchically (`localparam KEEP_W = s_axis_tx.KEEP_W`); sv2v cannot
+convert either. All frontends feed the same mapping and timing steps, so the
+choice does not change how area and timing are measured.
 
-Neither frontend handles everything, so when one rejects the design, try the
-other. Known failures and workarounds:
+Neither SystemVerilog frontend handles everything, so when one rejects the
+design, try the other. Known failures and workarounds:
 [under `slang`](TROUBLESHOOTING.md#rtl-simulates-cleanly-but-synth-rejects-it-under-slang)
 and [after `sv2v`](TROUBLESHOOTING.md#yosys-rejects-transpiled-verilog-after-sv2v-succeeds).
 

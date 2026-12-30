@@ -113,11 +113,26 @@ class _TargetRecipe:
         ]
 
 
+def _refuse_systemverilog(resolved: ResolvedTarget, *, target: str) -> None:
+    """Raise :class:`BoundaryError` when a source the ``verilog`` frontend reads is SystemVerilog."""
+    names = [
+        f.name
+        for f in resolved.rtl_hdl_source_files
+        if f.file_type.startswith("systemVerilogSource")
+    ]
+    if names:
+        raise BoundaryError(
+            f"Target {target!r} has SystemVerilog sources ({', '.join(names[:3])}"
+            f"{', ...' if len(names) > 3 else ''}), but frontend 'verilog' reads only plain "
+            "Verilog: use frontend 'sv2v' or 'slang' for SystemVerilog"
+        )
+
+
 def _target_recipe(
-    flow_options: Mapping[str, Any], args: SynthRequest | argparse.Namespace, *, target: str
+    resolved: ResolvedTarget, args: SynthRequest | argparse.Namespace, *, target: str
 ) -> _TargetRecipe:
     """Resolve and validate the effective recipe of one Target."""
-    recipe = dict(flow_options)
+    recipe = dict(resolved.flow_options)
     declared = resolve_synth_mode(recipe, target=target)
     synth_mode = effective_synth_mode(declared, getattr(args, "synth_mode", None), target=target)
     cli_flatten = getattr(args, "flatten", None)
@@ -144,6 +159,8 @@ def _target_recipe(
         )
         or DEFAULT_FRONTEND
     )
+    if frontend == "verilog":
+        _refuse_systemverilog(resolved, target=target)
     slang_options = resolve_slang_options(
         recipe, field=f"Target {target!r} flow_options.slang_options"
     )
@@ -204,7 +221,7 @@ def synthesis_spec(
     an invalid recipe; in-process callers catch ``SystemExit``.
     """
     sources, inc_dirs = _spec_inputs(resolved)
-    recipe = _target_recipe(resolved.flow_options, args, target=target)
+    recipe = _target_recipe(resolved, args, target=target)
     yosys, openroad = recipe.ppa.settings()
     sdc_files = resolved.sdc_files if recipe.synth_mode.runs_openroad else ()
     timing = synth_timing_config(
@@ -325,7 +342,7 @@ def synthesis_recipe_snapshot(
             constraint_recipe_entry(sdc_file.core, digest, fallback_vlnv=resolved.vlnv)
         )
 
-    recipe = _target_recipe(resolved.flow_options, args, target=target)
+    recipe = _target_recipe(resolved, args, target=target)
     synth_mode = recipe.synth_mode
     liberty, _found = resolve_liberty_lenient(None)
     override = (

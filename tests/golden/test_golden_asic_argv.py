@@ -58,7 +58,10 @@ _PARAMETERS = "WIDTH, SYNTHESIS"
 
 def _write_project(project: Path, recipe: str = "", parameters: str = _PARAMETERS) -> None:
     """Write the golden core and its fixture sources under *project*."""
-    (project / "golden.core").write_text(_CORE % (recipe, parameters), encoding="utf-8")
+    core = _CORE % (recipe, parameters)
+    if "frontend: verilog" in recipe:  # the file type, not the extension, names the language
+        core = core.replace("systemVerilogSource", "verilogSource")
+    (project / "golden.core").write_text(core, encoding="utf-8")
     (project / ".booley").mkdir()
     for name in ("rtl/include/defs.svh", "rtl/pkg.sv", "rtl/dut.sv", "tb/tb_dut.sv"):
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -133,6 +136,8 @@ def test_synth_planned_commands_golden(
         ("synth.ys", "synth_ys_slang.txt", ", frontend: slang", (), _PARAMETERS),
         # read_slang with no define or parameter to pass.
         ("synth.ys", "synth_ys_slang_bare.txt", ", frontend: slang, flatten: false", (), ""),
+        # read_verilog of the sources with -I/-D, and chparam.
+        ("synth.ys", "synth_ys_verilog.txt", ", frontend: verilog", (), _PARAMETERS),
     ],
 )
 def test_synth_configured_build_golden(

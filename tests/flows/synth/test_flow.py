@@ -1017,6 +1017,11 @@ def test_recipe_carries_the_target_and_call_options(synth_cli: SynthCli) -> None
         ),
         pytest.param('frontend = "verilator"\n', r"frontend must be one of", id="frontend"),
         pytest.param(
+            'frontend = "verilog"\n',
+            r"SystemVerilog sources \(\S+pkg\.sv, \S+dut\.sv\).*'sv2v' or 'slang'",
+            id="systemverilog-target",
+        ),
+        pytest.param(
             'slang_options = "--single-unit"\n',
             r"slang_options must be a non-empty list",
             id="slang-options",
@@ -3951,7 +3956,7 @@ def test_tool_termination_is_classified(
 
 @pytest.mark.parametrize("cell", ["$_DLATCH_P_", "$_DLATCH_PN0_"])
 @pytest.mark.parametrize("mode", ["logical", "physical"])
-@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+@pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_public_flow_modern_latch_design_failure(synth_cli: SynthCli, mode, frontend, cell):
     result, report = _run_latch_case(
         synth_cli,
@@ -4351,7 +4356,7 @@ def _run_generated_latch_case(
 
 
 @pytest.mark.skipif(os.name == "nt", reason="the stage fakes are POSIX shell scripts")
-@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+@pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 @pytest.mark.parametrize("mode", ["logical", "physical"])
 def test_public_generated_latch_failure(synth_cli: SynthCli, frontend, mode, monkeypatch):
     # A runner's file clock can lag its dispatch clock; the fakes' outputs must still be fresh.
@@ -4654,11 +4659,12 @@ def test_captured_comb_loop_cases_reach_verdict(
     ("fixture", "frontend", "exit_code", "multi_driven", "area_um2"),
     [
         ("tristate_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, 28.196),
+        ("tristate_sv2v_yosys_0_71.txt", "verilog", EXIT_SUCCESS, 0, 28.196),
         ("tristate_slang_yosys_0_71.txt", "slang", EXIT_SUCCESS, 0, 28.196),
         ("tristate_hier_sv2v_yosys_0_71.txt", "sv2v", EXIT_SUCCESS, 0, None),
         ("tristate_short_sv2v_yosys_0_71.txt", "sv2v", EXIT_FAILURE, 4, None),
     ],
-    ids=["sv2v", "slang", "hier", "short"],
+    ids=["sv2v", "verilog", "slang", "hier", "short"],
 )
 def test_captured_tristate_cases_reach_verdict(
     synth_cli: SynthCli, fixture, frontend, exit_code, multi_driven, area_um2
@@ -4849,12 +4855,14 @@ def _judged_case(
     *,
     artifacts: dict[str, str] | None = None,
     structure_rc: int = 0,
+    frontend: str = "sv2v",
 ) -> tuple[EndpointOutcome, dict[str, Any]]:
     """A clean run whose structure check writes *structure*; *waivers* is TOML."""
     return _run_latch_case(
         synth_cli,
         {
             "cell": "NAND2",
+            "frontend": frontend,
             "artifacts": artifacts or {},
             "extra_toml": waivers,
             "structure": (
@@ -4880,25 +4888,31 @@ def _critical_rows(text: str) -> list[str]:
     return [line for line in text.splitlines() if "CRITICAL --" in line]
 
 
-def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
+@pytest.mark.parametrize(
+    ("frontend", "icg"), [("sv2v", "icg_wrap"), ("verilog", "icg_00010")], ids=["sv2v", "verilog"]
+)
+def test_waived_icg_latch_and_ring_oscillator_pass(
+    synth_cli: SynthCli, frontend: str, icg: str
+) -> None:
     # Real Yosys 0.71 output (#7183, #7184) reduced to the ICG wrapper's latch
     # and the ring oscillator `u_o`.
-    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/", "u_o.")
+    # Only under sv2v can a hex-looking suffix be its type specialization.
+    structure = _only_structure(_SV2V_STRUCTURE, "icg_wrap/", "u_o.").replace("icg_wrap", icg)
 
-    first, _ = _judged_case(synth_cli, structure)
+    first, _ = _judged_case(synth_cli, structure, frontend=frontend)
 
     assert first.exit_code == EXIT_FAILURE
     waivers = _pasted_entries(first.report_text)
     assert waivers.count("[[synth_waivers]]") == 2
     waivers += _waiver("spare", "latch")
 
-    second, report = _judged_case(synth_cli, structure, waivers)
+    second, report = _judged_case(synth_cli, structure, waivers, frontend=frontend)
 
     text = second.report_text
     assert second.exit_code == EXIT_SUCCESS
     assert report["status"]["passed"] is True
     assert "RESULT: PASS" in text
-    assert "WAIVED -- latch in icg_wrap: TODO: why icg_wrap holds this latch on purpose" in text
+    assert f"WAIVED -- latch in {icg}: TODO: why {icg} holds this latch on purpose" in text
     assert (
         "WAIVED -- comb_loop in osc (u_o): TODO: why osc holds this comb_loop on purpose" in text
     )
@@ -4906,11 +4920,13 @@ def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
     assert _critical_rows(text) == []
 
     # A completed check that finds nothing passes and lists every waiver unused.
-    clean, _ = _judged_case(synth_cli, _only_structure(_SV2V_STRUCTURE), waivers)
+    clean, _ = _judged_case(
+        synth_cli, _only_structure(_SV2V_STRUCTURE), waivers, frontend=frontend
+    )
 
     assert clean.exit_code == EXIT_SUCCESS
     unused = re.findall(r"Synth Waiver (\S+ \(\w+\)) is unused", clean.report_text)
-    assert unused == ["icg_wrap (latch)", "osc (comb_loop)", "spare (latch)"]
+    assert unused == [f"{icg} (latch)", "osc (comb_loop)", "spare (latch)"]
 
 
 @pytest.mark.parametrize(
@@ -4944,11 +4960,20 @@ def test_waived_icg_latch_and_ring_oscillator_pass(synth_cli: SynthCli) -> None:
         ),
     ],
 )
+@pytest.mark.parametrize("frontend", ["sv2v", "verilog"])
 def test_each_unwaived_or_unattributable_finding_fails(
-    synth_cli: SynthCli, capture: tuple[str, str], keep: str, waivers: str, row: str, entries: int
+    synth_cli: SynthCli,
+    capture: tuple[str, str],
+    keep: str,
+    waivers: str,
+    row: str,
+    entries: int,
+    frontend: str,
 ) -> None:
     # Real Yosys 0.71 output (#7183, #7184), each reduced to one finding.
-    result, report = _judged_case(synth_cli, _only_structure(capture, keep), waivers)
+    result, report = _judged_case(
+        synth_cli, _only_structure(capture, keep), waivers, frontend=frontend
+    )
 
     text = result.report_text
     assert result.exit_code == EXIT_FAILURE
@@ -4966,12 +4991,13 @@ def test_each_unwaived_or_unattributable_finding_fails(
     )
 
 
-def test_waived_wrapper_accepts_its_ring_of_instances(synth_cli: SynthCli) -> None:
+@pytest.mark.parametrize("frontend", ["sv2v", "verilog"])
+def test_waived_wrapper_accepts_its_ring_of_instances(synth_cli: SynthCli, frontend: str) -> None:
     # Real Yosys 0.71 output: a wrapper whose ring runs through a nand2 and two
     # inv instances, one in a generate block.
     structure = load_capture("structure_loops_yosys_0_71.txt")["ring/sv2v/structure_dut.txt"]
 
-    first, _ = _judged_case(synth_cli, structure)
+    first, _ = _judged_case(synth_cli, structure, frontend=frontend)
 
     assert first.exit_code == EXIT_FAILURE
     assert _critical_rows(first.report_text) == [
@@ -4982,7 +5008,7 @@ def test_waived_wrapper_accepts_its_ring_of_instances(synth_cli: SynthCli) -> No
     assert waivers.count("[[synth_waivers]]") == 1
     assert 'module = "ring_ro"' in waivers
 
-    second, report = _judged_case(synth_cli, structure, waivers)
+    second, report = _judged_case(synth_cli, structure, waivers, frontend=frontend)
 
     text = second.report_text
     assert second.exit_code == EXIT_SUCCESS

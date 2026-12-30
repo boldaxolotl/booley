@@ -94,7 +94,7 @@ def test_the_form_follows_the_placement_rule():
     labels = {field.label: field for field in synth.fields}
     assert labels["--dry-run"].kind == "toggle"
     assert labels["--flatten/--no-flatten"].kind == "three-way"
-    assert labels["--frontend"].choices == ("sv2v", "slang")
+    assert labels["--frontend"].choices == ("sv2v", "slang", "verilog")
     assert labels["--timeout"].kind == "text"
     assert "--report-dir" not in labels  # Output is extra arguments
     assert "-q/--quiet" in synth.extra_hint()

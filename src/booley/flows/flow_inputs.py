@@ -147,10 +147,11 @@ class SynthInput(FlowInput):
         description="Flatten the hierarchy before tech-mapping (overrides the "
         "selected Target's flow_options.flatten).",
     )
-    frontend: Literal["sv2v", "slang"] | None = Field(
+    frontend: Literal["sv2v", "slang", "verilog"] | None = Field(
         None,
-        description="RTL frontend: 'sv2v' (transpile + read_verilog) or 'slang' "
-        "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image). "
+        description="RTL frontend: 'sv2v' (transpile + read_verilog), 'slang' "
+        "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image) or 'verilog' "
+        "(Yosys read_verilog, plain Verilog sources only). "
         "Overrides the selected Target's flow_options.frontend (default sv2v).",
     )
     synth_mode: Literal["physical", "logical"] | None = Field(

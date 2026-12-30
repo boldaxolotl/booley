@@ -152,6 +152,7 @@ class Bench:
             Path(sdc).parent.mkdir(exist_ok=True)
             Path(sdc).write_text(self.sdc)
         mode = "logical" if target == LOGICAL_TARGET else "physical"
+        language = "verilogSource" if self.frontend == "verilog" else "systemVerilogSource"
         return target_setup.ResolvedTarget(
             name=target,
             vlnv="::dut:0",
@@ -159,7 +160,7 @@ class Bench:
             eda_tool="yosys",
             flow_options={"tool": "yosys", "synth_mode": mode, "frontend": self.frontend},
             files=(
-                target_setup.ResolvedFile(name="src/dut.sv", file_type="systemVerilogSource"),
+                target_setup.ResolvedFile(name="src/dut.sv", file_type=language),
                 target_setup.ResolvedFile(name=sdc, file_type="SDC"),
             ),
             parameters={},
