@@ -42,6 +42,8 @@ _PACKAGES = {
 _FAMILY_OPTIONS = {"U": "--", "UM": "--um-", "UM5G": "--um5g-"}
 _PACKAGE_OPTIONS = {"BG": "CABGA", "MG": "CSFBGA", "TG": "TQFP"}
 _SCRIPT = "build.sh"
+# The ``read_slang`` options known to name no file or folder the key would miss.
+_KEYED_SLANG_OPTIONS = frozenset({"--single-unit"})
 # A clock constraint nextpnr applies: ASCII spaces only, and nothing after the unit.
 _FREQUENCY_RE = re.compile(
     r'\s*FREQUENCY\s+(?:PORT|NET)\s+(?:"[^"\s]+"|[^"\s]+)\s+[0-9.]+\s+(?i:[KM]?HZ)\s*', re.ASCII
@@ -97,12 +99,18 @@ def _may_read_a_memory_file(recipe: ResolvedFpgaRecipe) -> bool:
 
 
 def _reuse_key(
-    recipe: ResolvedFpgaRecipe, scripts: Mapping[str, str], *, tools: tuple[str, ...]
+    recipe: ResolvedFpgaRecipe,
+    scripts: Mapping[str, str],
+    *,
+    tools: tuple[str, ...],
+    slang_options: list[str],
 ) -> str:
     """The build-reuse key, or "" when an input of the build cannot be known."""
     versions = {tool: probe_tool_version(tool) for tool in tools}
     if UNKNOWN_VERSION in versions.values():
         reason = f"unknown tool version in {versions}"
+    elif not _KEYED_SLANG_OPTIONS.issuperset(slang_options):
+        reason = f"slang_options {slang_options} may name inputs outside the hashed folders"
     elif _may_read_a_memory_file(recipe):
         reason = "the design may read a memory file outside the hashed folders"
     else:
@@ -246,6 +254,7 @@ class NextpnrToolSet:
                 recipe,
                 {"synth.ys": yosys_script, _SCRIPT: build_script},
                 tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
+                slang_options=slang_options if frontend == "slang" else [],
             ),
             console_logs=logs,
         )

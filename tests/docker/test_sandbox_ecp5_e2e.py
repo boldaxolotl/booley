@@ -75,6 +75,24 @@ _PLLS = (
     " EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) second (.CLKI(m), .CLKFB(g), .CLKOP(g));"
 )
 _CLK_100 = 'FREQUENCY PORT "clk" 100 MHZ;\n'
+_LATCH = """\
+module top(input clk, input d, output reg q);
+  always @* if (clk) q = d;
+endmodule
+"""
+_LOOP = """\
+module top(input clk, input d, output q);
+  wire a;
+  assign a = ~(a & d);
+  assign q = a & clk;
+endmodule
+"""
+_TWO_DRIVERS = """\
+module top(input clk, input d, output q);
+  assign q = d;
+  assign q = clk;
+endmodule
+"""
 
 
 def _write(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> None:
@@ -166,6 +184,26 @@ def test_baseline_builds_the_old_revision(tmp_path: Path) -> None:
         "delta_pct": 50.0,
         "unavailable_reason": None,
     }
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    "rtl", [_LATCH, _LOOP, _TWO_DRIVERS], ids=["latch", "comb-loop", "two-drivers"]
+)
+def test_refused_structure_fails_again_and_as_a_baseline(tmp_path: Path, rtl: str) -> None:
+    first, text = _build(tmp_path, rtl, "")
+    again, _ = _build(tmp_path, rtl, "")
+
+    assert first["status"]["grade"] == again["status"]["grade"] == "fail", text
+    assert again["cache"]["cached"] is False
+
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "top.v", "top.lpf", "ecp5.core", ".booley/config")
+    git(tmp_path, "commit", "-qm", "refused structure")
+    report, text = _build(tmp_path, _CHAIN, _CLK_100, "--baseline", "HEAD")
+
+    assert report["status"]["grade"] == "error", text
+    assert report["comparison"]["baseline"]["status"]["grade"] == "fail", text
 
 
 @pytest.mark.slow()

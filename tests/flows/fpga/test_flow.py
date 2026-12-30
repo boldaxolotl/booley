@@ -1826,7 +1826,10 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
 
 
 def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
-    """Commit RTL that reads a file outside the Project, or return versions that lack one."""
+    """Commit RTL or options that may read outside the Project, or versions that lack one."""
+    if unknown == "slang-options":
+        _edit(project, _ECP5, f"{_ECP5}, frontend: slang, slang_options: [-I, /headers]")
+        git(project, "commit", "-qam", "headers")
     if unknown == "memory-file":
         rtl = b'module top; initial $readmemh("/rom.hex", rom); endmodule\n'
         (project / "rtl" / "top.sv").write_bytes(rtl)
@@ -1834,7 +1837,7 @@ def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
     return {"sv2v": ""} if unknown == "version" else {}
 
 
-@pytest.mark.parametrize("unknown", ["version", "memory-file"])
+@pytest.mark.parametrize("unknown", ["version", "memory-file", "slang-options"])
 def test_nextpnr_build_with_an_unknown_input_is_not_reused(
     nextpnr_project: Path, build_ecp5, unknown: str
 ) -> None:
@@ -1846,7 +1849,24 @@ def test_nextpnr_build_with_an_unknown_input_is_not_reused(
     assert report["cache"]["cached"] is False
 
 
-@pytest.mark.parametrize("stored", ["nextpnr", "vivado", "version", "memory-file"])
+def test_nextpnr_design_the_tools_refuse_is_never_reused(
+    nextpnr_project: Path, build_ecp5
+) -> None:
+    build_ecp5(_ecp5_answer())  # leaves a passing build in the same work root
+    rtl = nextpnr_project / "rtl" / "top.sv"
+    rtl.write_bytes(rtl.read_bytes() + b"// now with a latch\n")
+    latch = ("yosys", 1, "ERROR: Latch inferred for signal `q' from always_comb process.")
+
+    for _ in range(2):
+        outcome, report = build_ecp5(_ecp5_answer(), latch)
+
+        assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+        assert report["cache"]["cached"] is False
+
+
+@pytest.mark.parametrize(
+    "stored", ["nextpnr", "vivado", "version", "memory-file", "no-slack-keys"]
+)
 def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
     nextpnr_project: Path, build_ecp5, stored: str
 ) -> None:
@@ -1873,10 +1893,12 @@ def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
     assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
     assert re.search(r"Δ \+25.0% +Δ \+50.0% +Δ \+100.0% +Δ -50.0%", fresh.report_text)
     revision = git(nextpnr_project, "rev-parse", "HEAD").strip()
-    payload = reuse.baseline_payload_from_report(report, flow="fpga")
+    payload = copy.deepcopy(reuse.baseline_payload_from_report(report, flow="fpga"))
     payload["recipe"]["snapshot"]["flow_options"]["tool"] = (
         "vivado" if stored == "vivado" else "nextpnr"
     )
+    if stored == "no-slack-keys":
+        del payload["metrics"]["wns_ns"], payload["metrics"]["whs_ns"]
     reuse.write_stored_baseline_run(
         nextpnr_project,
         revision,
@@ -1891,7 +1913,7 @@ def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
     comparison = again["comparison"]
-    assert comparison["baseline_reused"] is (stored == "nextpnr")
+    assert comparison["baseline_reused"] is (stored in {"nextpnr", "no-slack-keys"})
     assert comparison["deltas"] == report["comparison"]["deltas"]
     assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
 
