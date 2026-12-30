@@ -24,15 +24,14 @@ import json
 import os
 import re
 import shutil
-import tempfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NamedTuple
 
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
+from booley.flows import yosys_frontend
 from booley.flows.eda_failures import EdaFailure, infrastructure_failure
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.synth.backends.openroad import reporting as openroad_reporting
@@ -45,7 +44,6 @@ from booley.flows.synth.mode import SynthMode, runs_openroad
 from booley.flows.synth.timing import StaTimingConfig
 from booley.flows.synth.warnings import SynthDiagnostics, parse_synth_diagnostics
 from booley.flows.target_parameters import ParameterValue
-from booley.runtime.platform_paths import posix_relpath
 
 # ---------------------------------------------------------------------------
 # Spec / plan / outcome types
@@ -185,13 +183,15 @@ def _configure_openroad(spec: SynthSpec, build_dir: Path) -> SynthSpec:
         spec.design_name,
         spec.liberty,
         Path(f"sta_{spec.design_name}.v"),
-        tuple(Path(_rel(path, build_dir)) for path in staged),
+        tuple(Path(yosys_frontend.build_relative(path, build_dir)) for path in staged),
         openroad_timing.openroad_pdk_paths(),
         Path("reports/timing"),
         build_dir,
         spec.timing,
         target=spec.target or spec.design_name,
-        source_sdc_paths=tuple(Path(_rel(path, build_dir)) for path in spec.timing.sdc),
+        source_sdc_paths=tuple(
+            Path(yosys_frontend.build_relative(path, build_dir)) for path in spec.timing.sdc
+        ),
     )
     return replace(spec, timing=spec.timing._replace(sdc=staged))
 
@@ -228,8 +228,8 @@ def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
         "yosys.log",
         "sta.log",
         "openroad.log",
-        READ_SLANG_LOG,
-        syn_core.SV2V_OUTPUT_NAME,
+        yosys_frontend.READ_SLANG_LOG,
+        yosys_frontend.SV2V_OUTPUT_NAME,
         syn_core.effective_params_filename(design),
         f"stat_{design}.txt",
         f"premap_check_{design}.txt",
@@ -255,37 +255,22 @@ def _clear_stage_artifacts(build_dir: Path, design: str) -> None:
             shutil.rmtree(directory)
 
 
-def _rel(path: Path, build_dir: Path) -> str:
-    """POSIX path of *path* relative to the build dir (the stages' cwd).
-
-    The tools walk each ``..`` physically from their cwd. Under a symlinked
-    Booley Directory entry (a Codespace's ``/work/.booley``) the lexical
-    ``..`` climbs out of the link target instead of back to ``/work``, so when
-    the lexical path does not reach *path*, recompute it from the build dir's
-    physical location. *path* keeps its own spelling either way.
-    """
-    lexical = posix_relpath(path, build_dir)
-    if (build_dir / lexical).resolve() == Path(path).resolve():
-        return lexical
-    return posix_relpath(Path(path).absolute(), build_dir.resolve())
-
-
 def tool_source_names(source: Path, build_dir: Path) -> tuple[str, str]:
     """The two names synthesis output gives the staged *source*.
 
     sv2v and the other frontends print the build-dir-relative path their command
     hands them; the source-provenance text prints the absolute path.
     """
-    return _rel(source, build_dir), str(source)
+    return yosys_frontend.build_relative(source, build_dir), str(source)
 
 
 def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
-    """Render ``synth.ys`` with build-dir-relative inputs (:func:`_yosys_inputs`).
+    """Render ``synth.ys`` with build-dir-relative inputs (:func:`_spec_inputs`).
 
     The script builder's ``work_dir`` is ``.`` so every emitted netlist/stat
     path is build-dir-relative too.
     """
-    yosys_sources, inc_dirs = _yosys_inputs(spec, build_dir)
+    yosys_sources, inc_dirs = _spec_inputs(spec, build_dir)
     # The builder reads ``spec.defines`` for every frontend. sv2v has already
     # consumed them and ``verilog`` reads them from a header, so read_verilog
     # takes no ``-D``; the post-frontend parameter
@@ -305,26 +290,22 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
     _write_script(build_dir / "synth.ys", script)
 
 
+def _spec_inputs(spec: SynthSpec, build_dir: Path) -> tuple[list[Path], list[Path]]:
+    """The Yosys inputs of *spec*."""
+    return yosys_frontend.yosys_inputs(
+        build_dir,
+        frontend=spec.frontend,
+        sources=spec.sources,
+        inc_dirs=spec.inc_dirs,
+        defines=spec.defines,
+    )
+
+
 def _write_structure_script(spec: SynthSpec, build_dir: Path) -> None:
     """Render ``structure.ys`` with the inputs ``synth.ys`` reads."""
-    sources, inc_dirs = _yosys_inputs(spec, build_dir)
+    sources, inc_dirs = _spec_inputs(spec, build_dir)
     script = syn_core.build_structure_script(spec, sources=sources, inc_dirs=inc_dirs)
     _write_script(build_dir / structure.STRUCTURE_SCRIPT, script)
-
-
-def _yosys_inputs(spec: SynthSpec, build_dir: Path) -> tuple[list[Path], list[Path]]:
-    """Build-dir-relative Yosys inputs: sv2v's output, or the raw sources.
-
-    For ``verilog`` this also writes the defines header the sources are read after.
-    """
-    if spec.frontend == "sv2v":
-        return [Path(syn_core.SV2V_OUTPUT_NAME)], []
-    sources = [Path(_rel(f, build_dir)) for f in spec.sources]
-    if spec.frontend == "verilog" and spec.defines:
-        header = "".join(f"`define {d.replace('=', ' ', 1)}\n" for d in spec.defines)
-        (build_dir / "booley_defines.vh").write_text(header, encoding="utf-8", newline="\n")
-        sources.insert(0, Path("booley_defines.vh"))
-    return sources, [Path(_rel(d, build_dir)) for d in spec.inc_dirs]
 
 
 def _write_script(path: Path, script: str) -> None:
@@ -363,24 +344,6 @@ def _write_recipe_artifact(spec: SynthSpec, build_dir: Path) -> None:
     (build_dir / "synthesis_recipe.json").write_text(text, encoding="utf-8")
 
 
-@contextmanager
-def yosys_tmpdir() -> Iterator[Path]:
-    """A fresh short temporary directory for one run's Yosys, removed on exit.
-
-    The pinned Yosys's ABC hangs once TMPDIR is longer than 35 characters
-    (#4730), and a measurement checkout makes the Job's TMPDIR about 75. The
-    directory sits directly under ``/tmp``, Yosys's own fallback, never under
-    ``TMPDIR``. Synthesis runs only in the Linux Sandbox; the other branch lets
-    the Flow's tests run on a Windows test host.
-    """
-    root = Path("/tmp") if os.name == "posix" else Path(tempfile.gettempdir())
-    directory = Path(tempfile.mkdtemp(prefix="booley-yosys-", dir=root))
-    try:
-        yield directory
-    finally:
-        shutil.rmtree(directory, ignore_errors=True)
-
-
 def tool_phases(mode: SynthMode | str, frontend: str) -> tuple[str, ...]:
     """The tool phases one synthesis run goes through, in run order.
 
@@ -401,9 +364,6 @@ def tool_phases(mode: SynthMode | str, frontend: str) -> tuple[str, ...]:
 #: OpenROAD's command; the Flow adds the Job's thread count, which the reuse key omits.
 OPENROAD_ARGV: tuple[str, ...] = ("openroad", "-no_init", "-exit", "run_openroad.tcl")
 YOSYS_ARGV: tuple[str, ...] = ("yosys", "-s", "synth.ys")
-#: Preflight of the slang frontend; its output goes to :data:`READ_SLANG_LOG`.
-READ_SLANG_PROBE: tuple[str, ...] = ("yosys", "-Q", "-p", "help read_slang")
-READ_SLANG_LOG = ".booley_read_slang.log"
 
 
 class Sv2vInputs(NamedTuple):
@@ -431,11 +391,11 @@ def stage_commands(
     for tool in tool_phases(mode, frontend):
         if tool == "sv2v":
             argv = tuple(
-                syn_core.sv2v_argv(
-                    [Path(_rel(f, build_dir)) for f in sv2v.sources],
-                    [Path(_rel(d, build_dir)) for d in sv2v.inc_dirs],
+                yosys_frontend.sv2v_argv(
+                    [Path(yosys_frontend.build_relative(f, build_dir)) for f in sv2v.sources],
+                    [Path(yosys_frontend.build_relative(d, build_dir)) for d in sv2v.inc_dirs],
                     list(sv2v.defines),
-                    syn_core.SV2V_OUTPUT_NAME,
+                    yosys_frontend.SV2V_OUTPUT_NAME,
                 )
             )
         else:
@@ -463,7 +423,7 @@ def missing_stage_input(spec: SynthSpec, command: StageCommand) -> EdaFailure | 
 def required_outputs(design_name: str, tool: str) -> tuple[tuple[str, bool], ...]:
     """``(name, must be non-empty)`` for each file *tool* leaves in the build dir."""
     if tool == "sv2v":
-        return ((syn_core.SV2V_OUTPUT_NAME, True),)
+        return ((yosys_frontend.SV2V_OUTPUT_NAME, True),)
     if tool == "yosys":
         return (
             ("yosys.log", True),
@@ -486,14 +446,6 @@ def missing_stage_output(spec: SynthSpec, build_dir: Path, tool: str) -> EdaFail
         path = build_dir / name
         if not path.is_file() or (nonempty and path.stat().st_size == 0):
             return infrastructure_failure("missing_output", tool, name)
-    return None
-
-
-def read_slang_failure(build_dir: Path) -> EdaFailure | None:
-    """The probe's verdict: a Yosys without ``read_slang`` says it has no such command."""
-    log = build_dir / READ_SLANG_LOG
-    if log.is_file() and "No such command" in log.read_text(encoding="utf-8", errors="replace"):
-        return infrastructure_failure("missing_required_file", "yosys", "read_slang")
     return None
 
 
@@ -565,34 +517,6 @@ def _false_pass_failure(
         if failure:
             return failure, name.removesuffix(".log")
     return None, None
-
-
-# Parser spelling: zachjs/sv2v src/Language/SystemVerilog/Parser/Parse.y;
-# Yosys hierarchy spelling: YosysHQ/yosys passes/hierarchy/hierarchy.cc.
-_SOURCE_LOCATION = r"[^\s:]+\.(?:sv|v|vh|svh):[0-9]+(?::[0-9]+)?"
-_DESIGN_PATTERNS = {
-    "sv2v": (
-        rf"(?i)(?:parse|syntax) error[^\n]*{_SOURCE_LOCATION}",
-        rf"(?i){_SOURCE_LOCATION}[^\n]*(?:parse|syntax) error",
-        rf"(?i)unsupported (?:RTL construct|SystemVerilog feature)[^\n]*{_SOURCE_LOCATION}",
-    ),
-    "yosys": (
-        rf"(?i){_SOURCE_LOCATION}:?\s*(?:ERROR|error):\s*(?:syntax error\b|parse error\b|expected (?:expression|identifier|statement|declaration|type|token)\b|expected ['\"`]|unexpected token\b|use of undeclared identifier\b)[^\n]*",
-        rf"(?i)ERROR: syntax error at {_SOURCE_LOCATION}",
-        r"ERROR: Module [^\n]+ referenced in module [^\n]+ in cell [^\n]+ is not part of the design\.",
-        rf"(?i)unsupported (?:RTL construct|SystemVerilog feature)[^\n]*{_SOURCE_LOCATION}",
-        r"Area for cell type (?!\$scopeinfo\b)\S+ is unknown!",
-    ),
-}
-
-
-def _design_diagnostic(stage: str | None, text: str) -> str | None:
-    """Recognize audited frontend diagnostics with positive RTL evidence."""
-    patterns = _DESIGN_PATTERNS.get(stage, ()) if stage is not None else ()
-    for line in text.splitlines():
-        if any(re.search(pattern, line) for pattern in patterns):
-            return line.strip()[:500]
-    return None
 
 
 def _stage_evidence(
@@ -762,7 +686,7 @@ def boundary_output(
         stage_marker=stage_marker,
         stage_failure=_stale_output_failure(plan, fresh_text) if returncode == 0 else None,
         design_diagnostic=(design_failure if stage == "yosys" else None)
-        or _design_diagnostic(stage, stage_log),
+        or yosys_frontend.design_diagnostic(stage, stage_log),
         openroad_diagnostic=(
             _generic_master_diagnostic(diagnostic_sources.get("openroad", ""))
             if runs_openroad(spec.timing.mode) and stage == "openroad"
@@ -946,7 +870,7 @@ def _source_provenance_text(work_dir: Path, files: list[Path], paths: ProjectSou
         "The failing line is in the concatenated sv2v_converted.v, which loses "
         "per-source provenance (sv2v emits no `line directives).",
     ]
-    module = _enclosing_module(work_dir / syn_core.SV2V_OUTPUT_NAME, line_no)
+    module = _enclosing_module(work_dir / yosys_frontend.SV2V_OUTPUT_NAME, line_no)
     source = _source_file_for_module(module, files) if module else None
     if module and source:
         declared_in = paths.project_path(str(source))

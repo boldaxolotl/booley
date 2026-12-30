@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.boundary import BoundaryError
+from booley.flows import yosys_frontend
 from booley.flows.job_resources import judged_commands
 from booley.flows.synth import timing as synth_timing
 from booley.flows.synth.backends import pipeline as syn_make
@@ -70,7 +71,7 @@ def _run_yosys(
     build_dir = tmp_path / "build"
     configure_synthesis(_spec(liberty=liberty, **overrides), build_dir)
     (build_dir / "sv2v_converted.v").write_text(rtl, encoding="utf-8")
-    with syn_make.yosys_tmpdir() as yosys_tmp:
+    with yosys_frontend.yosys_tmpdir() as yosys_tmp:
         result = subprocess.run(
             ["yosys", "-q", "-s", "synth.ys"],
             cwd=build_dir,
@@ -940,7 +941,7 @@ class TestSv2vArgv:
     """`sv2v_argv` — one transpile command line for every caller (F-31)."""
 
     def test_shape(self):
-        argv = syn_core.sv2v_argv(
+        argv = yosys_frontend.sv2v_argv(
             [Path("rtl/pkg.sv"), Path("rtl/dut.sv")],
             [Path("rtl/inc")],
             ["SYNTHESIS", "WIDTH=8"],
@@ -991,22 +992,22 @@ class TestFrontendKnobResolution:
     """`resolve_frontend` / `resolve_slang_options` — one reader for both Flows."""
 
     def test_absent_knob_is_none(self):
-        assert syn_core.resolve_frontend({}) is None
+        assert yosys_frontend.resolve_frontend({}) is None
 
     def test_cli_override_wins(self):
-        assert syn_core.resolve_frontend({"frontend": "sv2v"}, override="slang") == "slang"
+        assert yosys_frontend.resolve_frontend({"frontend": "sv2v"}, override="slang") == "slang"
 
     def test_unknown_frontend_rejected(self):
         with pytest.raises(BoundaryError, match="must be one of"):
-            syn_core.resolve_frontend({"frontend": "verific"})
+            yosys_frontend.resolve_frontend({"frontend": "verific"})
 
     def test_slang_options_absent_is_empty(self):
-        assert syn_core.resolve_slang_options({}) == []
+        assert yosys_frontend.resolve_slang_options({}) == []
 
     def test_slang_options_bare_string_rejected(self):
         """The TOML footgun: a bare string would iterate character-by-character."""
         with pytest.raises(BoundaryError, match="non-empty list"):
-            syn_core.resolve_slang_options({"slang_options": "--single-unit"})
+            yosys_frontend.resolve_slang_options({"slang_options": "--single-unit"})
 
 
 @pytest.mark.parametrize(
