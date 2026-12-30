@@ -1287,6 +1287,7 @@ def test_nextpnr_dry_run_plans_an_ecp5_target(
     (unit,) = outcome.detail["work_units"]
     assert unit["eda_tool"] == "nextpnr"
     assert [Path(path).name for path in unit["constraints"]] == ["timing.xdc"]
+    # ADR 0115 has Booley fix and record the placer seed.
     assert unit["recipe"]["ppa_profile"] == {
         "name": "balanced",
         "adapter": "nextpnr",
@@ -1296,6 +1297,18 @@ def test_nextpnr_dry_run_plans_an_ecp5_target(
     _edit(nextpnr_project, _ECP5, f"{_ECP5}, arch: ice40")
     written, _ = run_fpga(nextpnr_project, "--dry-run")
     assert written.detail["work_units"] == [unit]
+
+
+def test_nextpnr_trellis_target_is_set_up_as_written(
+    nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    """``trellis`` fixes ``arch`` itself and refuses it as an argument."""
+    _edit(nextpnr_project, "flow: generic", "flow: trellis")
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = run_fpga(nextpnr_project, "--dry-run")
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
 
 
 @pytest.mark.parametrize(
