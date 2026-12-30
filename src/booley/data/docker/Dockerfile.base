@@ -89,8 +89,8 @@ RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
 # Yosys + ABC + native slang frontend, built from source.
 #
 # Each compiler job needs about 2 GiB, so a host with many CPUs and little memory
-# (such as a Docker Desktop WSL2 VM) would run out. The Yosys and Icarus steps
-# bound their jobs by MemTotal; Verilator's fixed -j4 is already bounded.
+# (such as a Docker Desktop WSL2 VM) would run out. The Yosys, Icarus and nextpnr
+# steps bound their jobs by MemTotal; Verilator's fixed -j4 is already bounded.
 #
 # Yosys 0.67 replaced the old `make config-gcc` Makefile flow with CMake
 # (>=3.28; the Ubuntu 26.04 builder ships 4.2.3). The SystemVerilog `read_slang` frontend
@@ -201,6 +201,77 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
         > /usr/local/share/verilator/BOOLEY-SOURCE.txt \
     && rm -rf /tmp/verilator
 
+# nextpnr-ecp5, headless and without Python bindings; the ECP5 device databases
+# are embedded in the binary. Project Trellis only generates them: its revision
+# is the one this nextpnr commit's own CI builds with, so it needs no pin here.
+#
+# The builder's own Boost lacks program_options and its headers shadow Ubuntu's,
+# so this step, the last to compile in this stage, removes it. Boost is linked
+# statically: the runtime image has none. Generating the 85k database alone
+# needs about 4 GiB, so the databases are built one at a time. IPO is off because
+# its link step starts one job per CPU whatever the job limit is.
+# renovate: datasource=github-tags depName=YosysHQ/nextpnr versioning=regex:^nextpnr-(?<major>\d+)\.(?<minor>\d+)(?:\.(?<patch>\d+))?$
+ARG NEXTPNR_VERSION=nextpnr-0.11.1
+# pin-companion: NEXTPNR_VERSION
+ARG NEXTPNR_REF=62e659ed6748e9f60b2a4aa25dd4fe79a9605881
+RUN echo ">>> Building ${NEXTPNR_VERSION} (${NEXTPNR_REF}) for ECP5 from source (this takes a while)..." \
+    && apt-get update && apt-get install -y --no-install-recommends \
+        libboost-filesystem-dev libboost-iostreams-dev libboost-program-options-dev \
+        libboost-thread-dev libicu-dev libzstd-dev \
+    && rm -rf /var/lib/apt/lists/* \
+        /usr/local/include/boost /usr/local/lib/cmake/[Bb]oost* /usr/local/lib/libboost_* \
+    && cpus="$(nproc)" \
+    && mem_jobs="$(($(sed -n 's/^MemTotal: *\([0-9]*\) kB$/\1/p' /proc/meminfo) / 2097152))" \
+    && jobs="$((mem_jobs < cpus ? mem_jobs : cpus))" \
+    && jobs="$((jobs < 1 ? 1 : jobs))" \
+    && echo ">>> Using $jobs compiler jobs ($cpus CPUs; MemTotal allows $mem_jobs at 2 GiB each)" \
+    && git init /tmp/nextpnr \
+    && cd /tmp/nextpnr \
+    && git remote add origin https://github.com/YosysHQ/nextpnr.git \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${NEXTPNR_REF}" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${NEXTPNR_REF}" \
+    && TRELLIS_REF="$(sed -n 's/^ *TRELLIS_REVISION: \([0-9a-f]\{40\}\)$/\1/p' .github/workflows/arch_ci.yml)" \
+    && git init /tmp/prjtrellis \
+    && cd /tmp/prjtrellis \
+    && git remote add origin https://github.com/YosysHQ/prjtrellis.git \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${TRELLIS_REF}" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${TRELLIS_REF}" \
+    && booley-retry git -c protocol.version=0 submodule update --init database \
+    && sed -i '/^set(boost_libs /s/ system)/)/' libtrellis/CMakeLists.txt \
+    && cmake -B build -S libtrellis \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=gcc \
+        -DCMAKE_CXX_COMPILER=g++ \
+        -DCMAKE_INSTALL_PREFIX=/tmp/trellis \
+        -DBUILD_ECPBRAM=OFF -DBUILD_ECPMULTI=OFF -DBUILD_ECPPACK=OFF \
+        -DBUILD_ECPPLL=OFF -DBUILD_ECPUNPACK=OFF \
+    && cmake --build build --parallel "$jobs" \
+    && cmake --install build \
+    && cd /tmp/nextpnr \
+    && cmake -B build -S . \
+        -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_CXX_COMPILER=g++ \
+        -DARCH=ecp5 -DBUILD_GUI=OFF -DBUILD_PYTHON=OFF -DUSE_IPO=OFF \
+        -DBoost_USE_STATIC_LIBS=ON \
+        -DTRELLIS_INSTALL_PREFIX=/tmp/trellis \
+        -DCURRENT_GIT_VERSION="${NEXTPNR_VERSION}" \
+    && cmake --build build --target nextpnr-ecp5-bba \
+    && cmake --build build --parallel "$jobs" \
+    && cmake --install build --strip \
+    && nextpnr-ecp5 --version 2>&1 | grep -F "(Version ${NEXTPNR_VERSION})" \
+    && doc=/usr/local/share/doc/nextpnr-ecp5 \
+    && install -D -m 0644 COPYING "$doc/COPYING" \
+    && install -m 0644 3rdparty/json11/LICENSE.txt "$doc/json11-LICENSE" \
+    && sed '/^\/\//!q' 3rdparty/oourafft/fftsg.cc > "$doc/oourafft-LICENSE" \
+    && printf '%s\n' \
+        "nextpnr source revision: ${NEXTPNR_REF}" \
+        "Project Trellis source revision: ${TRELLIS_REF}" \
+        'Eigen (MPL-2.0) source: https://gitlab.com/libeigen/eigen' \
+        > "$doc/BOOLEY-SOURCE.txt" \
+    && rm -rf /tmp/nextpnr /tmp/prjtrellis /tmp/trellis
+
 # Minimal Sandbox. The immutable upstream development image remains the
 # EDA builder, but none of its compilers, Docker tooling, Pandoc, LLVM, CMake,
 # headers, or build caches become runtime layers.
@@ -266,6 +337,8 @@ COPY --from=eda-artifacts /usr/local/share/verilator/ /usr/local/share/verilator
 COPY --from=eda-artifacts /usr/local/share/pkgconfig/verilator.pc /usr/local/share/pkgconfig/verilator.pc
 COPY --from=eda-artifacts /usr/local/share/man/man1/iverilog* /usr/local/share/man/man1/vvp.1 /usr/local/share/man/man1/
 COPY --from=eda-artifacts /usr/local/share/man/man1/verilator* /usr/local/share/man/man1/
+COPY --from=eda-artifacts /usr/local/bin/nextpnr-ecp5 /usr/local/bin/nextpnr-ecp5
+COPY --from=eda-artifacts /usr/local/share/doc/nextpnr-ecp5/ /usr/local/share/doc/nextpnr-ecp5/
 
 # OpenROAD — physical synthesis: placement, buffering/sizing, and estimated
 # wire RC. The binary remains byte-identical to the digest-pinned builder and
@@ -282,7 +355,7 @@ COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz /usr/
 COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/openroad/source-manifest.json
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
     && test ! -e /opt/or-tools \
-    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin; do \
+    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin /usr/local/bin/nextpnr-ecp5; do \
         out="$(ldd "$bin" 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
     done \
@@ -614,6 +687,7 @@ RUN python -c 'import importlib.util; assert importlib.util.find_spec("booley") 
     && { out="$(ldd /opt/chrome-headless-shell/chrome-headless-shell 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; } \
     && yosys -V \
+    && nextpnr-ecp5 --version \
     && iverilog -V \
     && verilator --version \
     && verible-verilog-lint --version

@@ -239,6 +239,15 @@
       "depNameTemplate": "YosysHQ/yosys"
     },
     {
+      "description": "Copy of the nextpnr pin: the session runtime probe.",
+      "customType": "regex",
+      "managerFilePatterns": ["/^\\.github/contracts/session-runtime\\.toml$/"],
+      "matchStrings": ["\\(Version (?<currentValue>nextpnr-[\\d.]+)\\)"],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "YosysHQ/nextpnr",
+      "versioningTemplate": "regex:^nextpnr-(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?$"
+    },
+    {
       "description": "Copy of the Icarus Verilog pin: the supported-tools row.",
       "customType": "regex",
       "managerFilePatterns": ["/^docs/user/SUPPORTED-EDA-TOOLS\\.md$/"],
@@ -523,6 +532,7 @@
       "description": "EDA tools: monthly, one PR per tool (no group name).",
       "matchDepNames": [
         "YosysHQ/yosys",
+        "YosysHQ/nextpnr",
         "steveicarus/iverilog",
         "verilator/verilator",
         "zachjs/sv2v",
