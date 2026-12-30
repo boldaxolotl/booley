@@ -42,6 +42,9 @@ FEATURE_FLAGS: tuple[FeatureFlag, ...] = (
         " (sv2v frontend)",
         8060,
     ),
+    FeatureFlag(
+        "fpga-nextpnr", "booley flow fpga: build Lattice ECP5 parts with Yosys and nextpnr", 8299
+    ),
 )
 
 

@@ -58,6 +58,8 @@ class VivadoToolSet:
     display_name = "Vivado"
     licensed_tools: tuple[str, ...] = ("vivado",)
     reuse_tools: frozenset[str] = frozenset({"vivado"})
+    supports_baseline = True
+    setup_options: Mapping[str, str] = {}
     top_comb_loop_note = fpga_structural.TOP_COMB_LOOP_NOTE
 
     def device_inputs(

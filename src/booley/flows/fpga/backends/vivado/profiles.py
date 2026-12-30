@@ -7,7 +7,8 @@ from dataclasses import dataclass
 from typing import Any
 
 from booley.core.boundary import BoundaryError
-from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE, validate_ppa_profile
+
+from ...recipe import requested_ppa_profile
 
 
 @dataclass(frozen=True)
@@ -55,12 +56,7 @@ def resolve_fpga_profile(
     flow_options: Mapping[str, Any], *, override: Any = None, target: str
 ) -> VivadoProfile:
     """Resolve call override, Target setting, then the portable default."""
-    configured = flow_options.get("ppa_profile", DEFAULT_PPA_PROFILE)
-    value = override if override is not None else configured
-    field = (
-        "ppa_profile" if override is not None else f"Target {target!r} flow_options.ppa_profile"
-    )
-    return VIVADO_PROFILES[validate_ppa_profile(value, field=field)]
+    return VIVADO_PROFILES[requested_ppa_profile(flow_options, override=override, target=target)]
 
 
 def validate_vivado_profile(profile: VivadoProfile) -> VivadoProfile:
