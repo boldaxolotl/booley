@@ -97,6 +97,7 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     )
     for path in (
         "/usr/local/bin/iverilog",
+        "/usr/local/bin/nextpnr-ecp5",
         "/usr/local/bin/verilator_bin",
         "/usr/local/bin/verilator_coverage_bin",
         "/usr/local/bin/verible-verilog-lint",
@@ -752,6 +753,7 @@ _RUNTIME_LOADER_BINARIES = (
     "/usr/local/bin/iverilog",
     "/usr/local/bin/vvp",
     "/usr/local/bin/verilator_bin",
+    "/usr/local/bin/nextpnr-ecp5",
     "/opt/chrome-headless-shell/chrome-headless-shell",
 )
 _REQUIRED_RUNTIME_PACKAGES = (
