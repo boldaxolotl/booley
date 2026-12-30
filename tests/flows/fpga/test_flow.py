@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1381,6 +1382,19 @@ def test_nextpnr_run_is_refused(
     assert "is not supported" not in outcome.report_text
 
 
+_NEXTPNR_STRUCTURES = json.loads(
+    (Path(__file__).parents[2] / "fixtures/nextpnr_structural/recorded.json").read_text("utf-8")
+)
+_REJECTED = "ERROR: Found 1 problems in 'check -assert'."
+_LOOPS = "ERROR: Timing analysis failed due to combinational loops."
+_EMPTY_NETLIST = {"modules": {"top": {"cells": {}, "netnames": {}}}}
+_CLEAN_STRUCTURE = {
+    "structure.json": _EMPTY_NETLIST,
+    "elaborated.json": _EMPTY_NETLIST,
+    "drivers.txt": "",
+}
+
+
 def _ecp5_answer(
     *, clk: float | None = 200, g: float | None = 200, g_pin: str = "a", **answer: object
 ) -> dict:
@@ -1405,11 +1419,11 @@ def _ecp5_answer(
         str(output): {
             "type": cell,
             "port_directions": {clock: "input", "B": "input", "C": "input", out: "output"},
-            "connections": {clock: nets[pin], "B": nets[side], "C": ["1"], out: [output]},
+            "connections": {clock: nets[pin][-1:], "B": nets[side], "C": ["1"], out: [output]},
             "parameters": answer.get("parameters", {}) if output == 6 else {},
         }
         for pin, side, output, (cell, clock, out) in (
-            ("a", "enable", 5, ("LUT4", "A", "Z")),
+            (answer.get("clk_pin", "a"), "enable", 5, ("LUT4", "A", "Z")),
             (g_pin, answer.get("side", "enable"), 6, answer.get("gate", ("LUT4", "A", "Z"))),
         )
     }
@@ -1449,7 +1463,18 @@ def _ecp5_answer(
                 },
             }
         },
+        **_CLEAN_STRUCTURE,
     }
+
+
+def _writing(files: dict) -> str:
+    """A fake tool's script that writes *files*, JSON unless text; None is left out."""
+    texts = {
+        name: text if isinstance(text, str) else json.dumps(text)
+        for name, text in files.items()
+        if text is not None
+    }
+    return f"for n, t in {texts!r}.items(): open(n, 'w').write(t)"
 
 
 @pytest.fixture
@@ -1463,7 +1488,7 @@ def build_ecp5(
     def build(files: dict, failed: tuple[str, int, str] | None = None):
         writes = {
             "sv2v": {},
-            "yosys": {"netlist.json": json.dumps(files["netlist"])},
+            "yosys": {"netlist.json": files["netlist"]},
             "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
         }
         for tool, outputs in writes.items():
@@ -1473,12 +1498,20 @@ def build_ecp5(
             if failed and failed[0] == tool:
                 fake.answer(returncode=failed[1], stderr=f"{failed[2]}\n")
                 continue
-            texts = {
-                name: text if isinstance(text, str) else json.dumps(text)
-                for name, text in outputs.items()
-                if text is not None
-            }
-            fake.answer(script=f"for n, t in {texts!r}.items(): open(n, 'w').write(t)")
+            write = _writing(outputs)
+            # As the real tools do: a latch or loop is an error unless the script allows it.
+            structure = json.dumps(files["structure.json"])
+            if tool == "yosys":
+                fake.answer(
+                    "structure.ys", script=_writing({n: files[n] for n in _CLEAN_STRUCTURE})
+                )
+                refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
+                write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
+            elif tool == "nextpnr-ecp5":
+                loops = "$_DLATCH_" in structure or "booley_loop" in structure
+                refused = f"('--ignore-loops' in args) is not {loops}"
+                write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
+            fake.answer(script=write)
         return run_fpga(nextpnr_project)
 
     return build
@@ -1594,6 +1627,16 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
             },
             0.5,
         ),
+        # Two taps of a waived ring oscillator, which one stage enables.
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "clk_pin": "g",
+                "g_pin": "clk",
+                "side": "clk",
+            },
+            -4.0,
+        ),
     ],
     ids=[
         "missed",
@@ -1611,6 +1654,7 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
         "pll-bypass",
         "clock-divider",
         "half-cycle-path",
+        "ring-oscillator",
     ],
 )
 def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, slack) -> None:
@@ -1619,9 +1663,6 @@ def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, sla
     assert outcome.exit_code == (EXIT_FAILURE if slack < 0 else EXIT_SUCCESS)
     assert report["metrics"]["wns_ns"] == slack
     assert ("posedge clk -> " in outcome.report_text) is (slack < 0)
-
-
-_REJECTED = "ERROR: Found 1 problems in 'check -assert'."
 
 
 @pytest.mark.parametrize(
@@ -1664,16 +1705,23 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
         ),
         (
             {},
-            ("yosys", 1, f"Warning: Cell top.q is a latch of type $_DLATCH_P_.\n{_REJECTED}"),
+            ("yosys", 1, "ERROR: Combinational cycle through \\q in top"),
             EXIT_FAILURE,
-            "Cell top.q is a latch",
+            "Combinational cycle through",
         ),
         (
-            {},
-            ("nextpnr-ecp5", 125, "ERROR: Timing analysis failed due to combinational loops."),
+            {"structure.json": None},
+            None,
             EXIT_FAILURE,
-            "combinational loops",
+            "Synth Waiver netlist trace did not complete",
         ),
+        (
+            {"structure.json": '{"modules": {'},
+            None,
+            EXIT_FAILURE,
+            "Synth Waiver netlist trace did not complete",
+        ),
+        ({}, ("nextpnr-ecp5", 125, _LOOPS), EXIT_FAILURE, "combinational loops"),
         (
             {},
             ("yosys", 1, "rtl/top.sv:1: ERROR: 'x.svh': No such file or directory"),
@@ -1701,7 +1749,9 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
         "partial-report",
         "syntax",
         "missing-module",
-        "latch",
+        "cycle-abc9-cannot-break",
+        "no-structure",
+        "partial-structure",
         "loop",
         "missing-include",
         "does-not-fit",
@@ -1718,6 +1768,93 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
     assert outcome.exit_code == code, outcome.report_text
     assert message in outcome.report_text
     assert report["status"]["passed"] is False
+
+
+@pytest.mark.parametrize(
+    ("design", "waivers", "rows"),
+    [
+        (
+            "clock-gate",
+            [_ICG_LATCH, ("absent", "latch", "gone")],
+            [
+                "WAIVED -- latch in icg (u_icg): clock gate",
+                "NOTE -- Synth Waiver absent (latch) is unused",
+            ],
+        ),
+        (
+            "clock-gate",
+            [("icg", "comb_loop", "clock gate feedback")],
+            [
+                "CRITICAL -- latch in icg (u_icg)",
+                '    [[synth_waivers]]\n    module = "icg"\n    kind = "latch"',
+            ],
+        ),
+        ("slang-latch", [("hold", "latch", "hold")], ["WAIVED -- latch in hold (u_hold): hold"]),
+        (
+            "ring",
+            [("ro", "comb_loop", "ring oscillator")],
+            ["WAIVED -- comb_loop in ro (u_ro): ring oscillator"],
+        ),
+        (
+            "loop-of-two",
+            [("stage", "comb_loop", "stage")],
+            [
+                "CRITICAL -- comb_loop in top (top): u_t0 (stage), u_t1 (stage)",
+                "Put an intentional loop in a dedicated wrapper module",
+            ],
+        ),
+        (
+            "two-drivers",
+            [("bus", "latch", "bus latch"), ("bus", "comb_loop", "bus loop")],
+            ["CRITICAL -- multi_driven in bus (u_bus)"],
+        ),
+        ("carry-chain", [], []),
+    ],
+    ids=[
+        "waived-latch",
+        "unwaived-latch",
+        "slang-latch",
+        "waived-loop",
+        "loop-across-instances",
+        "multi-driven-net",
+        "carry-chain",
+    ],
+)
+def test_synth_waivers_judge_each_nextpnr_finding(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper, design, waivers, rows
+) -> None:
+    """Judges what the Sandbox Image's Yosys wrote for *design*."""
+    recorded = _NEXTPNR_STRUCTURES[design]
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, frontend: {recorded['frontend']}")
+    if recorded["frontend"] == "verilog":
+        _edit(nextpnr_project, "systemVerilogSource", "verilogSource")
+    _judge_with(nextpnr_project, *waivers)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, report = build_ecp5({**_ecp5_answer(), **recorded["files"]})
+
+    failing = any("CRITICAL" in row for row in rows)
+    assert outcome.exit_code == (EXIT_FAILURE if failing else EXIT_SUCCESS), outcome.report_text
+    for row in rows:
+        assert row in outcome.report_text
+    assert ("[[synth_waivers]]\n" in outcome.report_text) is (design == "clock-gate" and failing)
+    found = Counter(finding["kind"] for finding in recorded["findings"])
+    assert report["conditions"] == {
+        "has_critical": failing,
+        "latches": found["latch"],
+        "unexpected_latches": found["latch"] * failing,
+        "comb_loops": found["comb_loop"],
+        "unexpected_comb_loops": found["comb_loop"] * failing,
+        "multi_driven": found["multi_driven"],
+        "structural_findings": recorded["findings"],
+        "synth_waivers": [
+            dict(zip(("module", "kind", "reason"), w, strict=True)) for w in waivers
+        ],
+    }
+    work_root = work_root_for(nextpnr_project, "fpga", "fpga")
+    script = (work_root / "synth.ys").read_text(encoding="utf-8")
+    for module, _, _ in waivers:
+        assert re.search(rf"^setattr -mod -set keep_hierarchy 1 .*\b{module}\b", script, re.M)
 
 
 def test_target_without_a_tool_runs_on_vivado(

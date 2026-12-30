@@ -1,0 +1,301 @@
+"""Trace latches, combinational loops and multi-driven nets of a nextpnr build to modules (ADR 0109).
+
+``structure.ys`` runs in a Yosys process of its own, so it cannot change the build. It reads
+two designs ``synth.ys`` saved: the elaborated one, where each cell still names its
+instance, and the mapped one, just before Yosys turns latches into LUT loops. A structure
+counts when the mapped design has it; its net's driver in the elaborated design names its owner.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from booley.flows import synth_waivers, yosys_frontend
+
+_Kind = synth_waivers.StructuralFindingKind
+_Finding = synth_waivers.StructuralFinding
+
+SCRIPT = "structure.ys"
+LOOP_CELLS = "loop_cells.v"
+STRUCTURE = "structure.json"
+_ELABORATED_IL, _MAPPED_IL = "elaborated.il", "mapped.il"
+_ELABORATED, _DRIVERS = "elaborated.json", "drivers.txt"
+OUTPUTS = (STRUCTURE, _ELABORATED_IL, _MAPPED_IL, _ELABORATED, _DRIVERS)
+# nextpnr refuses every loop, and each latch is one by then. Without either it stays strict.
+IGNORE_LOOPS = f"$(grep -q -e booley_loop -e DLATCH {STRUCTURE} && echo --ignore-loops)"
+
+_MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_FLATTEN = "setattr -mod -unset keep_hierarchy; flatten -scopename"
+_GATES = "t:$_*_ t:$_DLATCH* %d t:$_TBUF_ %d"
+# Every cell with a path from an input to an output. Yosys leaves a multiplier's registers out.
+_COMBINATIONAL = (
+    f"{_GATES} t:MULT18X18D r:REG_*=CLK* %d "
+    "t:LUT4 t:PFUMX t:L6MUX21 t:CCU2C t:TRELLIS_DPR16X4 %u %u %u %u %u"
+)
+# The LUT4 of each latch and gate: its INIT, then what its A, B and C inputs are.
+_LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
+_LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
+_LOOP_LUTS |= {"NOR": "1111 A B B", "XOR": "6666 A B B", "XNOR": "9999 A B B"}
+_LOOP_LUTS |= {"ANDNOT": "2222 A B B", "ORNOT": "BBBB A B B"}
+# ``scc`` works on whole cells, so it only narrows the design down for read_findings.
+_STRUCTURE_YS = f"""\
+read_rtlil {_ELABORATED_IL}
+{_FLATTEN}
+simplemap t:$buf
+select A:top
+write_json -selected {_ELABORATED}
+select -clear
+tribuf -logic
+deminout
+tee -q -o {_DRIVERS} check
+design -reset
+read_rtlil {_MAPPED_IL}
+{_FLATTEN}
+select -set combinational {_COMBINATIONAL}
+scc -all_cell_types -set_attr booley_loop 1 @combinational w:* %u
+select -set found a:booley_loop t:$_DLATCH* %u
+delete c:* @found %d
+select A:top
+write_json -selected {STRUCTURE}
+"""
+_CONFLICT_RE = re.compile(
+    r"^Warning: (?:multiple conflicting drivers for (.+?)(?: \[\d+\])?|"
+    r"Drivers conflicting with a constant.*):\n((?:    .*\n)+)",
+    re.MULTILINE,
+)
+_DRIVER_RE = re.compile(r"port \S+ of cell (\S+) ")
+# Cells that only pass a value on: slang builds an incomplete ``always_comb`` as a loop of them.
+_HOLD_CELLS = frozenset({"$mux", "$pmux", "$bwmux", "$pos"})
+
+
+def synth_commands(top: str, *, modules: Sequence[str], frontend: str, netlist: str) -> list[str]:
+    """Synthesis after the RTL is read: save both designs, and keep *modules* as blocks."""
+    if invalid := [module for module in modules if not _MODULE_NAME.fullmatch(module)]:
+        raise ValueError(
+            "fpga: Yosys cannot keep the hierarchy of Synth Waiver module(s) that are "
+            f"not plain identifiers: {', '.join(map(repr, invalid))}"
+        )
+    kept = [
+        pattern
+        for module in sorted(set(modules))
+        for pattern in yosys_frontend.module_patterns(module, frontend=frontend, top=top)
+    ]
+    synth = f"synth_ecp5 -top {top} -latches info -run"
+    return [
+        f"write_rtlil {_ELABORATED_IL}",
+        *([f"setattr -mod -set keep_hierarchy 1 {' '.join(kept)}"] if kept else []),
+        f"{synth} begin:map_luts",
+        f"write_rtlil {_MAPPED_IL}",
+        # abc9 breaks each loop once, so it fails on a latch fed by itself and on crossing loops.
+        # A LUT of its own is no loop to it. Without a latch or loop this maps nothing.
+        f"scc -set_attr booley_loop 1 {_GATES} w:* %u",
+        f"techmap -map {LOOP_CELLS} t:$_DLATCH* a:booley_loop %u",
+        f"{synth} map_luts:json",
+        # Outside the kept blocks again, nextpnr and Booley see each clock's whole path.
+        "setattr -mod -unset keep_hierarchy; flatten",
+        f"write_json {netlist}",
+    ]
+
+
+def write_scripts(work_root: Path) -> None:
+    """Write the check, and the map that gives each latch and loop gate a LUT of its own."""
+    cells = []
+    for gate, row in _LOOP_LUTS.items():
+        init, a, b, c = row.split()
+        output = "Q" if gate.startswith("DLATCH") else "Y"
+        inputs = ", ".join(sorted({a, b, c} - {output}))
+        cells.append(
+            f"module \\$_{gate}_ (input {inputs}, output {output});\n  LUT4 #(.INIT(16'h{init})) "
+            f"_TECHMAP_REPLACE_ (.A({a}), .B({b}), .C({c}), .D(1'b0), .Z({output}));\nendmodule\n"
+        )
+    for name, text in ((SCRIPT, _STRUCTURE_YS), (LOOP_CELLS, "".join(cells))):
+        (work_root / name).write_text(text, encoding="utf-8", newline="\n")
+
+
+def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...] | None:
+    """One finding per latch bit, loop and multi-driven net; None when the check did not finish."""
+    try:  # structure.ys writes this file last, so the other two are complete
+        _, mapped = _read_top(work_root / STRUCTURE)
+    except (OSError, ValueError):
+        return None
+    conflicts = _CONFLICT_RE.findall((work_root / _DRIVERS).read_text(encoding="utf-8"))
+    if not conflicts and not mapped["cells"]:
+        return ()
+    rtl = _Rtl(work_root / _ELABORATED, frontend)
+    nets = {net or drivers: _DRIVER_RE.findall(drivers) for net, drivers in conflicts}
+    findings = [
+        rtl.finding(
+            _Kind.MULTI_DRIVEN, {_scope(rtl.cells[cell]) for cell in cells if cell in rtl.cells}
+        )
+        for cells in nets.values()
+    ]
+    findings += _mapped_findings(mapped, rtl)
+    return tuple(sorted(findings, key=lambda f: (f.kind, f.instance or "", f.instances)))
+
+
+def _read_top(path: Path) -> tuple[str, dict[str, Any]]:
+    ((name, module),) = json.loads(path.read_text(encoding="utf-8"))["modules"].items()
+    return name, module
+
+
+def _scope(cell: Mapping[str, Any]) -> str:
+    """The instance ``flatten`` moved *cell* out of; "" for the top module."""
+    attributes = cell["attributes"]
+    path = attributes.get("scopename") or attributes.get("hdlname", "").rpartition(" ")[0]
+    return ".".join(path.split())
+
+
+def _outputs(cell: Mapping[str, Any]) -> Iterator[tuple[str, list[Any]]]:
+    for port, direction in cell["port_directions"].items():
+        if direction == "output":
+            yield port, cell["connections"][port]
+
+
+class _Rtl:
+    """The elaborated design: the cell that drives each net, and the nets that hold a value."""
+
+    def __init__(self, path: Path, frontend: str | None) -> None:
+        top, module = _read_top(path)
+        self.cells: dict[str, Any] = module["cells"]
+        self._modules = {"": top if frontend else None} | {
+            name: yosys_frontend.definition_name(
+                cell["attributes"]["module"], frontend=frontend, top=top
+            )
+            if frontend
+            else None
+            for name, cell in self.cells.items()
+            if cell["type"] == "$scopeinfo"
+        }
+        self.bits = {
+            (name, index): bit
+            for name, net in module["netnames"].items()
+            for index, bit in enumerate(net["bits"])
+        }
+        self.drivers = _drivers(self.cells.values())
+        holds = _loops(arc for cell in self.cells.values() for arc in _hold_arcs(cell))
+        scopes = [{_scope(self.drivers[bit]) for bit in loop} for loop in holds]
+        # The instance whose latch a net is, by the net; slang only.
+        self.held = {
+            bit: (min(loop), scope)
+            for loop, (scope, *others) in zip(holds, scopes, strict=True)
+            if not others
+            for bit in loop
+        }
+
+    def finding(self, kind: _Kind, owners: Collection[str]) -> _Finding:
+        """*kind* in the deepest instance that holds all *owners*."""
+        path = max(
+            (
+                p
+                for p in self._modules
+                if all(not p or f"{o}.".startswith(f"{p}.") for o in owners)
+            ),
+            key=len,
+        )
+        module = self._modules[path]
+        spans = kind is _Kind.COMB_LOOP and len(owners) > 1
+        return _Finding(
+            kind,
+            module,
+            None if module is None else path,
+            instances=tuple((o, self._modules[o]) for o in sorted(owners)) if spans else (),
+        )
+
+
+def _drivers(cells: Iterable[Mapping[str, Any]]) -> dict[Any, Mapping[str, Any]]:
+    return {bit: cell for cell in cells for _, bits in _outputs(cell) for bit in bits}
+
+
+def _sources(cell: Mapping[str, Any]) -> set[str]:
+    """The RTL locations *cell* comes from; synthesis hands them on."""
+    return set(cell["attributes"].get("src", "").split("|"))
+
+
+def _hold_arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
+    """The data inputs a cell passes on: slang builds an incomplete ``always_comb`` as a loop of them."""
+    if cell["type"] in _HOLD_CELLS:
+        data, sinks = cell["connections"], cell["connections"]["Y"]
+        for index, sink in enumerate(sinks):
+            for source in data["A"][index : index + 1] + data.get("B", [])[index :: len(sinks)]:
+                yield source, sink
+
+
+def _mapped_findings(mapped: Mapping[str, Any], rtl: _Rtl) -> Iterator[_Finding]:
+    """The latches and loops of the *mapped* design."""
+    names: dict[int, set[Any]] = {}  # the elaborated nets each net was
+    for name, net in mapped["netnames"].items():
+        for index, bit in enumerate(net["bits"]):
+            names.setdefault(bit, set()).add(rtl.bits.get((name, index)))
+    drivers = _drivers(mapped["cells"].values())
+
+    def owners(bits: Collection[int]) -> set[str]:
+        """The instances that drive *bits*; a net without an RTL driver counts as its kept block's."""
+        found: dict[str, set[str]] = {}
+        for bit in bits:
+            known = found.setdefault(_scope(drivers[bit]), set())
+            for net in names[bit] & rtl.drivers.keys():
+                # A net may also carry the name of one it feeds unchanged.
+                if _sources(rtl.drivers[net]) & _sources(drivers[bit]):
+                    known.add(_scope(rtl.drivers[net]))
+        return {owner for block, known in found.items() for owner in known or {block}}
+
+    arcs: list[tuple[Any, Any]] = []
+    for cell in mapped["cells"].values():
+        if cell["type"].startswith("$_DLATCH"):
+            yield rtl.finding(_Kind.LATCH, owners(cell["connections"]["Q"]))
+        else:
+            arcs += _arcs(cell)
+    held = {bit: rtl.held[net] for bit in drivers for net in names[bit] & rtl.held.keys()}
+    for _, owner in {held[bit] for loop in _loops(arcs) for bit in loop if bit in held}:
+        yield rtl.finding(_Kind.LATCH, {owner})
+    for loop in _loops(arc for arc in arcs if held.keys().isdisjoint(arc)):
+        yield rtl.finding(_Kind.COMB_LOOP, owners(loop))
+
+
+def _arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
+    """Each input bit of a combinational *cell* with each output bit it reaches."""
+    kind, directions = cell["type"], cell["port_directions"]
+    for sink, sinks in _outputs(cell):
+        for source, sources in cell["connections"].items():
+            if directions[source] != "input":
+                continue
+            if kind == "CCU2C" and sink == "S0" and source.endswith("1"):
+                continue  # the first sum bit comes before the second lane
+            if kind == "TRELLIS_DPR16X4" and source != "RAD":
+                continue  # a write waits for the clock
+            if kind == "MULT18X18D" and source[0] not in "AB":
+                continue
+            yield from ((s, t) for s in sources for t in sinks)
+
+
+def _loops(arcs: Iterable[tuple[Any, Any]]) -> list[list[int]]:
+    """The groups of net bits that reach one another through *arcs*."""
+    after: dict[int, set[int]] = {}
+    before: dict[int, set[int]] = {}
+    for source, sink in arcs:
+        if isinstance(source, int) and isinstance(sink, int):  # not a constant
+            after.setdefault(source, set()).add(sink)
+            before.setdefault(sink, set()).add(source)
+    unseen = set(after)
+    order = [bit for root in after for bit in _walk(root, after, unseen)]
+    unseen = set(order)
+    groups = [_walk(root, before, unseen) for root in reversed(order)]
+    return [group for group in groups if len(group) > 1 or (group and group[0] in after[group[0]])]
+
+
+def _walk(root: int, arcs: Mapping[int, set[int]], unseen: set[int]) -> list[int]:
+    """The *unseen* bits *root* reaches, each after those it reaches; they are seen then."""
+    order: list[int] = []
+    todo = [(root, False)]
+    while todo:
+        bit, done = todo.pop()
+        if done:
+            order.append(bit)
+        elif bit in unseen:
+            unseen.remove(bit)
+            todo += [(bit, True), *((other, False) for other in arcs.get(bit, ()))]
+    return order

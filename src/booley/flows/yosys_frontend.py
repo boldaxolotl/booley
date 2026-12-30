@@ -66,6 +66,12 @@ FRONTEND_CHOICES = ("sv2v", "slang", "verilog")
 
 
 SLANG_KEEP_HIERARCHY = "--keep-hierarchy"
+# read_slang accepts a long option with one dash too.
+_SLANG_KEEPS_HIERARCHY = frozenset({SLANG_KEEP_HIERARCHY, "-keep-hierarchy"})
+_SLANG_HIERARCHY_OPTIONS = _SLANG_KEEPS_HIERARCHY | {
+    "--best-effort-hierarchy",
+    "-best-effort-hierarchy",
+}
 
 
 _SLANG_NO_PROC = frozenset({"--no-proc", "-no-proc"})
@@ -126,6 +132,55 @@ def resolve_slang_options(
     if not is_str_list(slang_options) or not slang_options:
         raise BoundaryError(f"{field} must be a non-empty list of strings, got {slang_options!r}")
     return list(slang_options)
+
+
+def slang_hierarchy_options(slang_options: Sequence[str]) -> list[str]:
+    """The hierarchy options among *slang_options*, values included."""
+    return [o for o in slang_options if o.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS]
+
+
+def slang_keeps_instances(slang_options: Sequence[str]) -> bool:
+    """Whether every instance is a module of its own, once Booley's ``--keep-hierarchy`` is added.
+
+    Any other hierarchy option lets slang flatten cells without a prefix.
+    """
+    return _SLANG_KEEPS_HIERARCHY.issuperset(slang_hierarchy_options(slang_options))
+
+
+_SV2V_SPECIALIZATION_RE = re.compile(r"(?P<name>.+)_[0-9A-F]{5}")
+_PARAMOD_RE = re.compile(r"\$paramod(?:\$[0-9a-f]+)?\\(?P<name>[^\\]+)")
+
+
+def definition_name(module: str, *, frontend: str, top: str) -> str | None:
+    """The definition Yosys module *module* elaborates; None if unknown.
+
+    read_verilog: ``$paramod\\<def>\\...``; sv2v's type specialization (stripped
+    only for ``sv2v``): ``<def>_<5 hex digits>``; slang:
+    ``<def>$<top>.<instance path>``.
+    """
+    if frontend == "slang":
+        if module == top:
+            return module
+        definition, marker, _path = module.partition(f"${top}.")
+        return definition if marker and definition else None
+    paramod = _PARAMOD_RE.match(module)
+    if paramod:
+        module = paramod.group("name")
+    elif module.startswith("$"):
+        return None
+    specialization = _SV2V_SPECIALIZATION_RE.fullmatch(module) if frontend == "sv2v" else None
+    return specialization.group("name") if specialization else module
+
+
+def module_patterns(module: str, *, frontend: str, top: str) -> tuple[str, ...]:
+    """Yosys selections of every module that :func:`definition_name` calls *module*."""
+    if frontend == "slang":
+        return (f"{module}${top}.*",)
+    names = [module]
+    if frontend == "sv2v":
+        names.append(module + "_" + "[0-9A-F]" * 5)
+    # read_verilog keeps the name of a ``$paramod`` copy in its ``hdlname``.
+    return tuple(p for name in names for p in (name, f"A:hdlname={name}"))
 
 
 def _string_parameter(value: str | ParameterValue, encode: Callable[[str], str]) -> str:
