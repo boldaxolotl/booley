@@ -27,6 +27,7 @@ from typing import Any, ClassVar
 from fusesoc.vlnv import Vlnv
 
 from booley.config import synth_waivers as waiver_config
+from booley.config.feature_flags import readable_features
 from booley.core.boundary import require_bool
 from booley.core.build_paths import work_root_for
 from booley.core.timefmt import format_duration
@@ -145,10 +146,14 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
     announce_success_report: bool = True
     conventional_families: ClassVar[frozenset[str]] = frozenset({"fpga_impl_ok"})
 
+    def _features(self) -> frozenset[str]:
+        """The Feature Flags of the checkout that runs the Flow, for its baseline too."""
+        return readable_features(getattr(self, "_project_root", None) or Path(self.args.work_dir))
+
     def _tool_set(self, target: str) -> FpgaToolSet:
         """The tool set the Target's ``flow_options.tool`` selects."""
         handle = self._target_handle(target)
-        return select_tool_set(handle.flow_options_tool, target=target)
+        return select_tool_set(handle.flow_options_tool, self._features(), target=target)
 
     def _licensed_tools(self) -> tuple[str, ...]:
         """One Job runs its work units in series: one seat per licensed tool.
@@ -162,22 +167,24 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         selection = getattr(self, "_prepared_target_selection", None)
         if selection is None:
             return DEFAULT_TOOL_SET.licensed_tools
-        handles = selection.handles
-        if not all(is_supported(handle.flow_options_tool) for handle in handles):
+        handles, features = selection.handles, self._features()
+        if not all(is_supported(handle.flow_options_tool, features) for handle in handles):
             return ()
         tool_sets = (
-            select_tool_set(handle.flow_options_tool, target=handle.selector) for handle in handles
+            select_tool_set(handle.flow_options_tool, features, target=handle.selector)
+            for handle in handles
         )
         return tuple(dict.fromkeys(tool for item in tool_sets for tool in item.licensed_tools))
 
     def _baseline_reuse_tools(self) -> frozenset[str]:
         """Tools whose versions a stored baseline of the selected Targets must match."""
+        features = self._features()
         return frozenset(
             tool
             for handle in getattr(self, "_target_handles", {}).values()
-            if is_supported(handle.flow_options_tool)
+            if is_supported(handle.flow_options_tool, features)
             for tool in select_tool_set(
-                handle.flow_options_tool, target=handle.selector
+                handle.flow_options_tool, features, target=handle.selector
             ).reuse_tools
         )
 
@@ -314,7 +321,8 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             return False
         options = snapshot.get("flow_options")
         # A stored build of a tool that planning now refuses is not reused.
-        return is_supported(options.get("tool") if isinstance(options, Mapping) else None)
+        tool = options.get("tool") if isinstance(options, Mapping) else None
+        return is_supported(tool, self._features())
 
     def _run_policy_error(self) -> str | None:
         """Refuse an invalid Synth Waiver list, or a retired count."""
@@ -371,7 +379,11 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         # Before FuseSoC setup, whose own error would not name the accepted values.
         tool_set = self._tool_set(target)
-        resolved = self._resolve_fpga_target(target, build_root=build_root)
+        if self.args.baseline and not tool_set.supports_baseline:
+            raise ValueError(f"fpga: --baseline is not available for {tool_set.name}")
+        resolved = self._resolve_fpga_target(
+            target, build_root=build_root, setup_options=tool_set.setup_options
+        )
         validate_top_parameter_intent(resolved, flow="fpga")
         part, constraints = tool_set.device_inputs(resolved, target=target)
         top = str(resolved.toplevel or "")
@@ -432,7 +444,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         }
         return tuple(sorted(folders))
 
-    def _resolve_fpga_target(self, target: str, *, build_root: Path | None) -> Any:
+    def _resolve_fpga_target(
+        self, target: str, *, build_root: Path | None, setup_options: Mapping[str, str]
+    ) -> Any:
         """Resolve one Target at the selected candidate or baseline revision."""
         work_dir = Path(self.args.work_dir)
         selected_root = build_root or work_root_for(work_dir, self.name, target, variant="fusesoc")
@@ -447,10 +461,14 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         with unjudged_commands():
             if ref is not None:
                 return resolve_target_execution_ref(
-                    handle, ref, build_root=selected_root, runner=runner
+                    handle,
+                    ref,
+                    build_root=selected_root,
+                    runner=runner,
+                    setup_options=setup_options,
                 )
             return target_setup.resolve_target_handle(
-                handle, build_root=selected_root, runner=runner
+                handle, build_root=selected_root, runner=runner, setup_options=setup_options
             )
 
     def _prepare_fpga_command(self, target: str) -> _PreparedFpgaCommand:

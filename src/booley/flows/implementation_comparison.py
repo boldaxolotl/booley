@@ -153,6 +153,7 @@ def resolve_target_execution_ref(
     *,
     build_root: Path | str,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    setup_options: Mapping[str, str] | None = None,
 ) -> target_setup.ResolvedTarget:
     """Resolve the plan's exact callable selector after handle verification."""
     if handle.identity != ref.identity or handle.vlnv != ref.vlnv:
@@ -160,4 +161,6 @@ def resolve_target_execution_ref(
             f"Target execution reference {ref.identity!r} does not match "
             f"selected handle {handle.identity!r}"
         )
-    return target_setup.resolve_target_handle(handle, build_root=build_root, runner=runner)
+    return target_setup.resolve_target_handle(
+        handle, build_root=build_root, runner=runner, setup_options=setup_options
+    )

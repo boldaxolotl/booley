@@ -12,6 +12,7 @@ from booley.core.boundary import as_str
 from booley.evidence.recipe import constraint_recipe_entry, jsonable, recipe_snapshot_fingerprint
 
 from ..edam import EdamFile
+from ..implementation_profiles import DEFAULT_PPA_PROFILE, validate_ppa_profile
 from ..run_evidence import FlowSourceEvidence
 
 
@@ -63,6 +64,16 @@ def require_part(flow_options: Mapping[str, Any]) -> str:
             "fpga: FPGA part must be a non-empty string (set flow_options.part on the Target)"
         )
     return part
+
+
+def requested_ppa_profile(flow_options: Mapping[str, Any], *, override: Any, target: str) -> str:
+    """Resolve call override, Target setting, then the portable default."""
+    configured = flow_options.get("ppa_profile", DEFAULT_PPA_PROFILE)
+    value = override if override is not None else configured
+    field = (
+        "ppa_profile" if override is not None else f"Target {target!r} flow_options.ppa_profile"
+    )
+    return validate_ppa_profile(value, field=field)
 
 
 def fpga_recipe_snapshot(

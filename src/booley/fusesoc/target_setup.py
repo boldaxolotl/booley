@@ -419,12 +419,14 @@ def setup_command_for_handle(
     build_root: Path | str,
     fusesoc_cmd: Sequence[str] | None = None,
     backend_arguments: Sequence[str] = (),
+    setup_options: Mapping[str, str] | None = None,
     export: bool = True,
     option_patch: OptionPatch | None = None,
     ignored_dirs_file: Path | None = None,
 ) -> list[str]:
     """Build FuseSoC setup argv from catalog-authorized Target facts.
 
+    *setup_options* are ``flow_options`` that override what the Target writes.
     ``export=False`` adds ``--no-export``: the EDAM then
     names each file at its original place instead of a copy under the work root.
     An *option_patch* runs FuseSoC through the launcher, which applies it.
@@ -442,6 +444,7 @@ def setup_command_for_handle(
         build_root=Path(build_root),
         fusesoc_cmd=fusesoc_cmd,
         backend_arguments=backend_arguments,
+        setup_options=setup_options,
         export=export,
         option_patch=option_patch,
         ignored_dirs_file=ignored_dirs_file,
@@ -499,6 +502,7 @@ def _setup_argv(
     build_root: Path,
     fusesoc_cmd: Sequence[str] | None,
     backend_arguments: Sequence[str] = (),
+    setup_options: Mapping[str, str] | None = None,
     export: bool = True,
     option_patch: OptionPatch | None = None,
     ignored_dirs_file: Path | None = None,
@@ -524,6 +528,7 @@ def _setup_argv(
         target_name,
         vlnv,
         *backend_args,
+        *(f"--{name}={value}" for name, value in (setup_options or {}).items()),
     ]
 
 
@@ -590,6 +595,7 @@ def resolve_target_handle(
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     backend_arguments: Sequence[str] = (),
+    setup_options: Mapping[str, str] | None = None,
     export: bool = True,
     option_patch: OptionPatch | None = None,
 ) -> ResolvedTarget:
@@ -606,6 +612,7 @@ def resolve_target_handle(
             build_root=build_root,
             fusesoc_cmd=fusesoc_cmd,
             backend_arguments=backend_arguments,
+            setup_options=setup_options,
             export=export,
             option_patch=option_patch,
             ignored_dirs_file=ignored_dirs_file,
