@@ -635,6 +635,7 @@ def _source_ref(handle: TargetHandle) -> TargetRef:
         doctor_flows=handle.doctor_flows,
         doctor_selftest=handle.doctor_private,
         lint_flow_eda_tool_missing=handle.lint_flow_eda_tool_missing,
+        flow_options_tool=handle.flow_options_tool,
     )
 
 

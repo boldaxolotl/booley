@@ -5,7 +5,7 @@ from __future__ import annotations
 import pytest
 
 from booley.core.boundary import BoundaryError
-from booley.flows.fpga.profiles import (
+from booley.flows.fpga.backends.vivado.profiles import (
     VIVADO_PROFILES,
     VivadoProfile,
     resolve_fpga_profile,

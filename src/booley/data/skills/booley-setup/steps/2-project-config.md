@@ -145,9 +145,10 @@ Authoring rules:
   author a `default` target unless another `.core` `depend:`s on this one: it is
   FuseSoC's dependency-build fallback, never a selectable config.
 - **Per-Target Flow families:** the `fpga` name axis is authoritative:
-  `fpga_*` ⇒ `FPGA:{target}`, regardless of the resolution tool. The
-  FPGA Flow rebuilds those resolved inputs for its fixed Vivado backend, so an
-  FPGA-axis Target does not also carry sim/lint/synth inputs. Unprefixed
+  `fpga_*` ⇒ `FPGA:{target}`. Its `flow_options.tool` selects the FPGA tool
+  set: `vivado` or a missing `tool` means Vivado, and any other value is an
+  `ERROR`, so an FPGA-axis Target does not also carry sim/lint/synth inputs.
+  Unprefixed
   vendored Targets retain `tool: vivado` as a compatibility fallback. Other
   families follow their declared flow/tool: Verilator or Icarus simulation ⇒
   `SIM:{target}`; Verilator or Verible lint ⇒ `LINT:{target}`; Yosys synthesis ⇒

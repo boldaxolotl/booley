@@ -1,9 +1,7 @@
-"""FPGA implementation metrics dataclass + display / source-splitting helpers.
+"""Normalized FPGA metrics and their declarations, shared by the Flow and its tool sets.
 
-Leaf utilities extracted from :mod:`booley.flows.fpga.flow` (SRP, principle 8):
-the normalized :class:`FpgaMetrics` record plus the metric-detail, delta,
-display, source-split, and CSV helpers it depends on. No behavior
-change — a pure move + re-export.
+Also the metric-detail, delta, display, source-split, and CSV helpers the
+:class:`FpgaMetrics` record depends on.
 """
 
 from __future__ import annotations

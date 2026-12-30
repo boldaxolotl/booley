@@ -171,7 +171,8 @@ def input_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
-def _fresh(path: Path, min_mtime: float | None) -> bool:
+def is_fresh(path: Path, min_mtime: float | None) -> bool:
+    """True unless *path* predates the dispatched command (or cannot be read)."""
     if min_mtime is None:
         return True
     try:
@@ -186,7 +187,7 @@ def _artifact_paths(
     traces = sorted(
         path
         for path in work_root.glob(f"*.runs/synth_1/{FINDINGS_FILE}")
-        if path.is_file() and _fresh(path, min_mtime)
+        if path.is_file() and is_fresh(path, min_mtime)
     )
     if not traces:
         return None
@@ -196,7 +197,7 @@ def _artifact_paths(
         return None
     for pattern in _REPORT_PATTERNS:
         matches = sorted(
-            path for impl in impl_dirs for path in impl.glob(pattern) if _fresh(path, min_mtime)
+            path for impl in impl_dirs for path in impl.glob(pattern) if is_fresh(path, min_mtime)
         )
         if not matches:
             return None
@@ -204,13 +205,13 @@ def _artifact_paths(
     runlogs = [
         impl / "runme.log"
         for impl in impl_dirs
-        if (impl / "runme.log").is_file() and _fresh(impl / "runme.log", min_mtime)
+        if (impl / "runme.log").is_file() and is_fresh(impl / "runme.log", min_mtime)
     ]
     if not runlogs:
         return None
     artifacts.extend(runlogs)
     bitstreams = sorted(
-        path for impl in impl_dirs for path in impl.glob("*.bit") if _fresh(path, min_mtime)
+        path for impl in impl_dirs for path in impl.glob("*.bit") if is_fresh(path, min_mtime)
     )
     if require_bitstream and not bitstreams:
         return None

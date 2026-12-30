@@ -212,7 +212,10 @@ from an FPGA Target (CAPI2 has no synth flow). Vendored upstream cores keep
 their own names. Add a `default:` Target only to a core another core `depend:`s
 on.
 
-For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines drivability. The declared tool still controls FuseSoC resolution conditions; the FPGA Flow always rebuilds those resolved inputs into a Vivado EDAM. Unprefixed vendored Targets retain a `tool: vivado` fallback.
+For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines
+drivability. A Target's `flow_options.tool` selects the FPGA tool set: `vivado`
+or a missing `tool` means Vivado, and any other value is an `ERROR`. Unprefixed
+vendored Targets retain a `tool: vivado` fallback.
 
 ### Project Files
 

@@ -12,8 +12,8 @@ from booley.config.synth_waivers import SynthWaiver, SynthWaiverKind
 from booley.evidence.timing import ClockTiming, make_clock_timing
 from booley.flows import implementation_report as impl_report
 from booley.flows.fpga import implementation_report as fpga_impl_report
-from booley.flows.fpga.backends.vivado.metrics import FpgaMetrics
 from booley.flows.fpga.implementation_report import build_fpga_implementation_report
+from booley.flows.fpga.metrics import FpgaMetrics
 from booley.flows.implementation_publication import (
     ImplementationProgress,
     ImplementationProgressRun,
