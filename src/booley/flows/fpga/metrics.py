@@ -116,7 +116,8 @@ class FpgaMetrics:
     # Per-clock timing keyed by clock name (Fmax/critical-path are inherently
     # per-clock; the old single scalars were removed). Aggregate wns_ns/whs_ns
     # above stay as honest whole-design worst-case. Empty when Vivado reported no
-    # constrained clock (e.g. a purely combinational impl).
+    # constrained clock, or nextpnr no clock with a path (nextpnr lists unconstrained
+    # clocks too, without a period or slack).
     per_clock: dict[str, ClockTiming] = field(default_factory=dict)
     elapsed_s: float = 0.0
     cached: bool = False

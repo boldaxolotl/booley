@@ -38,6 +38,14 @@ _FAMILY_OPTIONS = {"U": "--", "UM": "--um-", "UM5G": "--um5g-"}
 _PACKAGE_OPTIONS = {"BG": "CABGA", "MG": "CSFBGA", "TG": "TQFP"}
 _PLACER_SEED = 1
 _SCRIPT = "build.sh"
+# A clock constraint nextpnr applies: ASCII spaces only, and nothing after the unit.
+_FREQUENCY_RE = re.compile(
+    r'\s*FREQUENCY\s+(?:PORT|NET)\s+(?:"[^"\s]+"|[^"\s]+)\s+[0-9.]+\s+(?i:[KM]?HZ)\s*', re.ASCII
+)
+# A command that asks for a clock, also one glued to a command without a semicolon.
+_CLOCK_COMMAND_RE = re.compile(
+    r"^\W*(?:FREQUENCY|PERIOD)|(?:FREQUENCY|PERIOD)\s+(?:PORT|NET)\b", re.IGNORECASE
+)
 # So a source may instantiate an ECP5 primitive, such as the EHXPLLL PLL.
 _READ_CELLS = "read_verilog -lib -specify +/ecp5/cells_sim.v +/ecp5/cells_bb.v"
 
@@ -66,14 +74,12 @@ def _frontend(resolved: target_setup.ResolvedTarget, *, target: str) -> tuple[st
 def _check_clock_constraints(lpf: Path, *, target: str) -> None:
     """Refuse a clock constraint in a form nextpnr skips, for most without a word."""
     # As nextpnr reads the file: it drops comments, then joins the lines.
-    text = re.sub(r"(?:#|//).*", "", lpf.read_text(encoding="utf-8")).replace("\n", "")
-    for command in map(str.strip, text.split(";")):
-        if re.match("FREQUENCY|PERIOD", command, re.IGNORECASE) and not re.match(
-            r"FREQUENCY\s+(PORT|NET)\s", command
-        ):
+    text = lpf.read_bytes().decode("utf-8", errors="replace")
+    for command in re.sub(r"(?:#|//).*", "", text).replace("\n", "").split(";"):
+        if _CLOCK_COMMAND_RE.search(command) and not _FREQUENCY_RE.fullmatch(command):
             raise ValueError(
-                f"fpga: Target {target!r}: nextpnr ignores the clock constraint {command!r}; "
-                "write FREQUENCY PORT or FREQUENCY NET, in capitals"
+                f"fpga: Target {target!r}: nextpnr ignores the clock constraint {command.strip()!r}; "
+                "write FREQUENCY PORT or FREQUENCY NET, in capitals, with a unit and a semicolon"
             )
 
 

@@ -1340,6 +1340,11 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         (_LPF, "FREQUENCY 100 MHZ;", [], "ignores the clock constraint 'FREQUENCY 100 MHZ'"),
         (_LPF, 'PERIOD PORT "clk" 10 NS;', [], "ignores the clock constraint 'PERIOD PORT"),
         (_LPF, 'frequency port "clk" 9 mhz;', [], "ignores the clock constraint 'frequency port"),
+        # Swallowed by the command before it, not ASCII, or followed by more words.
+        (_LPF, f"BLOCK RESETPATHS\n{_LPF}", [], "ignores the clock constraint 'BLOCK"),
+        (_LPF, f"\ufeff{_LPF}", [], "ignores the clock constraint"),
+        (_LPF, _LPF.replace(" ", "\u00a0", 1), [], "ignores the clock constraint"),
+        (_LPF, _LPF.replace(";", f" {_LPF}"), [], "ignores the clock constraint"),
     ],
     ids=[
         "compact",
@@ -1356,6 +1361,10 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "frequency-of-nothing",
         "period",
         "lower-case-frequency",
+        "no-semicolon",
+        "byte-order-mark",
+        "no-break-space",
+        "two-in-one",
     ],
 )
 def test_nextpnr_run_is_refused(
@@ -1384,8 +1393,9 @@ def _ecp5_answer(
     rows = {"$glbnet$clk$TRELLIS_IO_IN": clk, "$glbnet$g[1]": g}
     bels = {"TRELLIS_COMB": 75, "TRELLIS_FF": 96, "DP16KD": 2, "MULT18X18D": 1}
     ends = answer.get("crossing", ("posedge", "posedge", 4.0))
-    nets = {"a": [2], "b": [3], "enable": [4], "clk": [5], "g": ["0", 6]}
-    constrained = ["a", "b", *(["clk"] if clk != 12 else []), *(["g[1]"] if g != 12 else [])]
+    nets = {"a": [2], "b": [3], "enable": [4], "clk": [5], "g": ["0", 6], "half": [7]}
+    constrained = [*answer.get("roots", ("a", "b"))]
+    constrained += [*(["clk"] if clk != 12 else []), *(["g[1]"] if g != 12 else [])]
     targets = {"clk": clk or 200, "g[1]": g or 200}
     log = [
         f"Info: constraining clock net '{net}' to {targets.get(net, 200):.2f} MHz"
@@ -1395,12 +1405,20 @@ def _ecp5_answer(
         str(output): {
             "type": cell,
             "port_directions": {clock: "input", "B": "input", "C": "input", out: "output"},
-            "connections": {clock: nets[pin], "B": nets["enable"], "C": ["1"], out: [output]},
+            "connections": {clock: nets[pin], "B": nets[side], "C": ["1"], out: [output]},
+            "parameters": answer.get("parameters", {}) if output == 6 else {},
         }
-        for pin, output, (cell, clock, out) in (
-            ("a", 5, ("LUT4", "A", "Z")),
-            (g_pin, 6, answer.get("gate", ("LUT4", "A", "Z"))),
+        for pin, side, output, (cell, clock, out) in (
+            ("a", "enable", 5, ("LUT4", "A", "Z")),
+            (g_pin, answer.get("side", "enable"), 6, answer.get("gate", ("LUT4", "A", "Z"))),
         )
+    }
+    # ``half`` is ``a`` a half turn late, from a PLL of its own.
+    gates["7"] = {
+        "type": "EHXPLLL",
+        "port_directions": {"CLKI": "input", "CLKOS": "output"},
+        "connections": {"CLKI": nets["a"], "CLKOS": nets["half"]},
+        "parameters": {"CLKOP_DIV": "110", "CLKOS_DIV": "110", "CLKOS_CPHASE": "11"},
     }
     return {
         "report": {
@@ -1417,6 +1435,7 @@ def _ecp5_answer(
                     "to": f"{ends[1]} $glbnet$g[1]",
                     "path": [{"delay": 1.0}, {"delay": ends[2] - 1.0}],
                 },
+                *answer.get("paths", ()),
             ],
         },
         "log": "\n".join([*log, str(answer.get("log", ""))]) + "\n",
@@ -1465,6 +1484,12 @@ def build_ecp5(
     return build
 
 
+def _pll(output: str, **dividers: int) -> dict:
+    """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
+    parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}
+    return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
+
+
 def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
     outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
 
@@ -1501,13 +1526,56 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
         ({"crossing": ("posedge", "posedge", 9.0)}, -4.0),
         ({"crossing": ("posedge", "negedge", 3.0)}, -0.5),
         ({"crossing": ("posedge", "posedge", 9.0), "clk": None, "g": None}, -4.0),
-        ({"crossing": ("posedge", "posedge", 5.0), "clk": 100, "g": 150}, -1.667),
+        (
+            {
+                "crossing": ("posedge", "posedge", 5.0),
+                "clk": 100,
+                "g": 150,
+                **_pll("CLKOS", CLKOP=6, CLKOS=4),
+            },
+            -1.667,
+        ),
         ({"crossing": ("posedge", "posedge", 81.02), "clk": 12.344, "g": 12.344}, -0.009),
         (
             {"crossing": ("posedge", "posedge", 9.0), "gate": ("ECLKBRIDGECS", "CLK0", "ECSOUT")},
             -4.0,
         ),
         ({"crossing": ("posedge", "posedge", 9.0), "g_pin": "b"}, 1.0),
+        ({"crossing": ("posedge", "posedge", 9.0), "gate": ("PFUMX", "ALUT", "Z")}, -4.0),
+        # One side mixes a constrained clock in; the unconstrained one they share still counts.
+        ({"crossing": ("posedge", "posedge", 9.0), "roots": ("b",), "side": "b"}, -4.0),
+        ({"g_pin": "half", **_pll("CLKOP", CLKOP=6)}, -1.5),
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "clk": 100,
+                "g": None,
+                "log": "Info: Derived frequency constraint of 25.0 MHz for net g[1]",
+                **_pll("CLKOS", CLKOP=6, CLKOS=24),
+            },
+            0.98,
+        ),
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "gate": ("EHXPLLL", "CLKI", "CLKOS"),
+                "parameters": {"OUTDIVIDER_MUXB": "REFCLK", "CLKOS_DIV": "100"},
+            },
+            -4.0,
+        ),
+        ({"g": 100, "gate": ("CLKDIVF", "CLKI", "CDIVX"), "parameters": {"DIV": "2.0"}}, 1.0),
+        (
+            {
+                "paths": [
+                    {
+                        "from": "negedge $glbnet$clk$TRELLIS_IO_IN",
+                        "to": "posedge $glbnet$clk$TRELLIS_IO_IN",
+                        "path": [{"delay": 2.0}],
+                    }
+                ]
+            },
+            0.5,
+        ),
     ],
     ids=[
         "missed",
@@ -1517,6 +1585,13 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
         "rounded-log",
         "clock-bridge",
         "unrelated",
+        "wide-gate",
+        "unconstrained-source",
+        "cascaded-pll",
+        "derived-rounding",
+        "pll-bypass",
+        "clock-divider",
+        "half-cycle-path",
     ],
 )
 def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, slack) -> None:
@@ -1538,6 +1613,15 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
             None,
             EXIT_ERROR,
             "constraint on 'h'",
+        ),
+        (
+            {
+                "log": "Info: constraining clock net 'clk' to 400.00 MHz\n"
+                "Info: constraining clock net 'clk' to 50.00 MHz\n"
+            },
+            None,
+            EXIT_ERROR,
+            "400.00 MHz on 'clk' and 50.00 MHz on 'clk'",
         ),
         ({"report": None}, None, EXIT_ERROR, "report.json is missing or unreadable"),
         ({"report": "{"}, None, EXIT_ERROR, "report.json is missing or unreadable"),
@@ -1592,6 +1676,7 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
     ],
     ids=[
         "dropped-clock",
+        "overwritten-clock",
         "no-report",
         "broken-report",
         "partial-report",

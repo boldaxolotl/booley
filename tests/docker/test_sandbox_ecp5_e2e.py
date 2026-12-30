@@ -66,6 +66,13 @@ _PLL = (
     "wire f, g; EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6), .CLKOS_DIV(6), .CLKOS_CPHASE(3))"
     " pll (.CLKI(clk), .CLKFB(f), .CLKOP(f), .CLKOS(g));"
 )
+# Two PLLs in a row, the first a half turn late.
+_PLLS = (
+    "wire m, fb, g; wire f = clk;"
+    " EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6), .CLKOS_DIV(6), .CLKOS_CPHASE(3))"
+    " first (.CLKI(clk), .CLKFB(fb), .CLKOP(fb), .CLKOS(m));"
+    " EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) second (.CLKI(m), .CLKFB(g), .CLKOP(g));"
+)
 _CLK_100 = 'FREQUENCY PORT "clk" 100 MHZ;\n'
 
 
@@ -147,8 +154,14 @@ def test_unreachable_clock_constraint_fails(tmp_path: Path) -> None:
             "negedge",
             _CLK_100 + 'FREQUENCY NET "g" 100 MHZ;\n',
         ),
+        (
+            "(* keep *) wire f = clk & en; (* keep *) wire g = clk & en2 & (&a[3:0]);",
+            "posedge",
+            'FREQUENCY NET "f" 200 MHZ;\nFREQUENCY NET "g" 200 MHZ;\n',
+        ),
+        (_PLLS, "posedge", _CLK_100),
     ],
-    ids=["same-gate-delay", "pll-phase", "opposite-edges"],
+    ids=["same-gate-delay", "pll-phase", "opposite-edges", "wide-gate", "cascaded-plls"],
 )
 def test_missed_path_between_related_clocks_fails(
     tmp_path: Path, clocks: str, edge: str, lpf: str
