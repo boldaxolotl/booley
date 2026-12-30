@@ -21,6 +21,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
+from typing import TYPE_CHECKING
 from unittest.mock import patch
 
 import pytest
@@ -32,10 +33,7 @@ from booley.flows import edam as edam_layer
 from booley.flows import run_evidence
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.backends.vivado import edam as fpga_edam
-from booley.flows.fpga.backends.vivado import outcome as fpga_outcome
-from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
 from booley.flows.fpga.flow import FpgaImplFlow
-from booley.flows.fpga.metrics import FpgaMetrics
 from booley.flows.job_estimates import JobRequest
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.source_paths import ProjectSourcePaths
@@ -65,6 +63,11 @@ from tests.git_support import repository
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
+
+# Modules the seam added or moved are imported where used, so this file collects on the
+# base commit, where the red evidence runs it.
+if TYPE_CHECKING:
+    from booley.flows.fpga.metrics import FpgaMetrics
 
 _REAL_CATALOG_BUILD = TargetCatalog.build
 # Captured before the autouse fixtures patch them, so the real-fusesoc run can
@@ -649,6 +652,8 @@ def test_dry_run_reports_no_target_metadata_when_later_target_setup_fails(
 
 def test_profile_patch_precedes_out_of_context_and_is_idempotent(tmp_path: Path) -> None:
     """Each Tcl patch lands once however often it is applied, the profile first."""
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
     tcl = tmp_path / "fpga_t.tcl"
     tcl.write_text("create_project fpga_t -force\n", encoding="utf-8")
 
@@ -668,6 +673,8 @@ def test_profile_patch_precedes_out_of_context_and_is_idempotent(tmp_path: Path)
 
 
 def test_balanced_profile_leaves_generated_tcl_byte_identical(tmp_path: Path) -> None:
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
     tcl = tmp_path / "fpga_t.tcl"
     original = b"create_project fpga_t -force\n"
     tcl.write_bytes(original)
@@ -677,16 +684,17 @@ def test_balanced_profile_leaves_generated_tcl_byte_identical(tmp_path: Path) ->
     assert tcl.read_bytes() == original
 
 
+def _apply_compact_to_missing_project(root: Path) -> None:
+    from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
+
+    fpga_edam.apply_ppa_profile(root, "fpga_missing", VIVADO_PROFILES["compact"])
+
+
 @pytest.mark.parametrize(
     ("patch_tcl", "message"),
     [
         (lambda root: fpga_edam.enable_out_of_context(root, "fpga_missing"), "out_of_context"),
-        (
-            lambda root: fpga_edam.apply_ppa_profile(
-                root, "fpga_missing", VIVADO_PROFILES["compact"]
-            ),
-            r"ppa_profile 'compact'.*not found",
-        ),
+        (_apply_compact_to_missing_project, r"ppa_profile 'compact'.*not found"),
     ],
     ids=["out-of-context", "profile"],
 )
@@ -1916,6 +1924,9 @@ def test_planning_error_lists_each_target_error(
     ],
 )
 def test_route_fact_yields_only_to_abnormal_termination(process, expected) -> None:
+    from booley.flows.fpga.backends.vivado import outcome as fpga_outcome
+    from booley.flows.fpga.metrics import FpgaMetrics
+
     metrics = FpgaMetrics(route_completed=True, returncode=0)
 
     # Below the Flow: a signal, a timeout and the cgroup OOM counters reach Vivado's
@@ -1998,6 +2009,8 @@ _DIM = "\x1b[2m"
 
 
 def _passing_fpga(**overrides) -> FpgaMetrics:
+    from booley.flows.fpga.metrics import FpgaMetrics
+
     fields = {
         "lut_count": 12034,
         "ff_count": 8100,
