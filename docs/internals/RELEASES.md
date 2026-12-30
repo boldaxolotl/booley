@@ -311,9 +311,15 @@ when ready, and cut `X.Y.(Z+1)`.
 
 ## Demo pins
 
-Releases no longer touch the PicoRV32 demo: `booley-prj-picorv32` retired its
-hosted Fly and Codespaces demo, so no demo image is left to repin (#7864).
-When the demo moves, run `update-demo-pins --commit <demo_commit>` on an
+The release workflow doesn't touch the PicoRV32 demo. Two pins move by hand.
+
+The hosted demo's image names the Sandbox Image it is built on in
+`booley-prj-picorv32`'s `fly/Dockerfile`. After a release, change that line to
+the new version's tag and digest, then deploy and live-check the slots as that
+repository's `fly/README.md` says. Until then the demo runs the previous
+release.
+
+When the demo Project moves, run `update-demo-pins --commit <demo_commit>` on an
 ordinary branch; it rewrites `.github/contracts/picorv32-demo.toml` and
 `qa/missions/picorv32/MISSION.md`.
 

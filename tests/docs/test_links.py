@@ -348,10 +348,11 @@ def test_skill_local_markdown_references_resolve() -> None:
 
 # The site moved from GitHub's project-site host to its own domain. GitHub
 # redirects the old URLs, but new text must name SITE_URL so that links do not
-# depend on that redirect. The Codespaces demo and the site's demo pages are
-# removed (#4776), so no file links them. These files keep such links on purpose.
+# depend on that redirect. The Codespaces demo and the site's page listing demos
+# are removed (#4776), so no file links them; the hosted demo's page is
+# booley.dev/demo/. These files keep retired links on purpose.
 _RETIRED_SITE_LINKS = (
-    r"boldaxolotl\.github\.io|codespaces\.new|booley\.dev/demo|demos?\.md|\.\./demos?/"
+    r"boldaxolotl\.github\.io|codespaces\.new|booley\.dev/demos|demos\.md|\.\./demos/"
 )
 _RETIRED_LINKS_ALLOWED = {
     "CHANGELOG.md",  # release history
@@ -361,7 +362,7 @@ _RETIRED_LINKS_ALLOWED = {
 
 
 def test_tracked_files_link_no_retired_site_location() -> None:
-    """Old-host and demo links pass the link check above (another host), so catch them here."""
+    """Old-host and Codespaces demo links pass the link check above (another host), so catch them here."""
     # Exit 1 means no match, checked below.
     result = run_bounded_child(["git", "grep", "-l", "-E", _RETIRED_SITE_LINKS], cwd=REPO_ROOT)
     assert result.returncode in (0, 1), result.stderr
@@ -371,7 +372,7 @@ def test_tracked_files_link_no_retired_site_location() -> None:
         if not path.startswith("changelog.d/")  # entries become CHANGELOG.md text
     )
     assert not stale, (
-        f"retired site links (use {SITE_URL} for the old host; drop demo links) in: {stale}"
+        f"retired site links (use {SITE_URL} for the old host; drop Codespaces demo links) in: {stale}"
     )
 
 

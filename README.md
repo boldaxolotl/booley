@@ -6,6 +6,7 @@
 [![PyPI](https://img.shields.io/pypi/v/booley-rtl)](https://pypi.org/project/booley-rtl/)
 [![License](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](https://opensource.org/licenses/Apache-2.0)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11+-blue.svg)](https://www.python.org/downloads/)
+[![Try the demo](https://img.shields.io/badge/demo-try_in_your_browser-0b5a43)](https://gw.booley.dev/demo)
 
 Booley combines the speed of agentic workflows with strict, deterministic EDA
 checks and thorough reviews by engineers and LLMs. Agents get every tool
@@ -57,15 +58,20 @@ and blog.
 
 Two ways in, ordered by how much you want to invest:
 
-1. **[Demo](#demo).** Clone a demo project already set up for Booley, then type
-   your first request to the agent.
+1. **[Demo](#demo).** Try Booley on a small RISC-V CPU in your browser, with
+   nothing to install.
 2. **[Your own project](#your-own-project).** Full integration on your own RTL.
 
 ### Demo
 
-The PicoRV32 demo is a small RISC-V CPU already set up for Booley. After you
-[install Booley](#installation), follow
-[its README](https://github.com/boldaxolotl/booley-prj-picorv32#readme).
+**[Open the demo](https://gw.booley.dev/demo)** and sign in with GitHub. You get
+a machine of your own for up to 90 minutes, with Booley UI open on the PicoRV32
+RISC-V core and an agent on a sponsored model. [About the
+demo](https://booley.dev/demo/) has the limits, how to use your own API key, and
+what is shared.
+
+To run the same project on your machine, [install Booley](#installation), then
+follow [its README](https://github.com/boldaxolotl/booley-prj-picorv32#readme).
 
 ### Your own project
 

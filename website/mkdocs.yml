@@ -72,6 +72,7 @@ markdown_extensions:
 
 nav:
   - Home: index.md
+  - Demo: demo.md
   - Docs: docs/index.md
   - Blog: blog/index.md
   - GitHub: https://github.com/boldaxolotl/booley

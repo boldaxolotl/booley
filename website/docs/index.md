@@ -27,7 +27,9 @@ document: Booley product datasheet
 <span class="p">$ </span>cd your-rtl-project
 <span class="p">$ </span>booley init</code></pre>
       <div class="order__f">Then follow the
-      <a href="docs/setup/">setup guide</a>.</div>
+      <a href="docs/setup/">setup guide</a>. Or
+      <a href="demo/">try the demo in your browser</a>, with nothing to
+      install.</div>
     </div>
   </div>
 
