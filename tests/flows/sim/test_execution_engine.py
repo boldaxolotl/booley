@@ -1737,9 +1737,9 @@ _DISK_ABORT = RunTermination(
     ("case", "expected"),
     [
         pytest.param("pass", ("exit_zero", 0), id="pass"),
-        pytest.param("simulator-exit", ("exit_nonzero", 0), id="simulator-exit"),
-        pytest.param("sva-error", ("exit_nonzero", 0), id="sva-error"),
-        pytest.param("aborted", ("exit_nonzero", 0), id="aborted"),
+        pytest.param("simulator-exit", ("exit_nonzero", 1), id="simulator-exit"),
+        pytest.param("sva-error", ("exit_nonzero", 1), id="sva-error"),
+        pytest.param("aborted", ("exit_nonzero", 1), id="aborted"),
         pytest.param("missing-waveform", ("exit_nonzero", 0), id="missing-waveform"),
         pytest.param("cocotb-batch-abort", ("exit_zero", 1), id="cocotb-batch-abort"),
     ],

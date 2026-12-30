@@ -164,11 +164,11 @@ def _write_failed_result(
 
 
 def _simulator_killed(
-    work: PreparedSimulationWork, signal_number: int, adapter_status: int = 1
+    work: PreparedSimulationWork, signal_number: int
 ) -> subprocess.CompletedProcess[str]:
     """What an adapter leaves when its simulator was killed: its authenticated result."""
     _write_failed_result(work, -signal_number)
-    return _fake_proc(adapter_status, "ordinary failure output")
+    return _fake_proc(1, "ordinary failure output")
 
 
 def test_sweep_builds_one_exact_replacement_at_a_time(
@@ -623,12 +623,6 @@ def _run_signal_case(
         pytest.param(lambda _work: _fake_proc(-9), "SIGKILL", id="adapter-killed"),
         pytest.param(lambda _work: _fake_proc(-99), "99", id="adapter-unnamed-signal"),
         pytest.param(lambda work: _simulator_killed(work, 9), "SIGKILL", id="simulator-killed"),
-        # The adapter reports the pass its sentinel printed (exit 0), whatever killed the simulator.
-        pytest.param(
-            lambda work: _simulator_killed(work, 9, adapter_status=0),
-            "SIGKILL",
-            id="simulator-killed-after-pass",
-        ),
         # A shell reports a child's death by a signal as 128 + n; the adapter's own handler too.
         pytest.param(lambda _work: _fake_proc(137), "SIGKILL", id="exit-137"),
         pytest.param(lambda _work: _fake_proc(143), "SIGTERM", id="exit-143"),

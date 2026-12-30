@@ -79,7 +79,7 @@ def test_traced_document_with_trace_args_starts(tmp_path: Path, monkeypatch, too
         pass_sentinels=("ALL TESTS PASSED.",),
     )
 
-    assert ir.main([encode_simulation_work(work)]) == 0
+    assert ir.main([encode_simulation_work(work)]) == 1
     assert "+test_id=2" in marker.read_text(encoding="utf-8")
 
 

@@ -2,22 +2,28 @@
 
 from __future__ import annotations
 
+import io
 import json
+import math
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from tests.conftest import MINIMAL_FST_BYTES
-from tests.time_budget import hang_guard_s
+from tests.flows.terminal_screen_support import TerminalScreen
+from tests.time_budget import hang_guard_s, scaled
 
-from booley.flows.sim.adapter_contract import PreparedSimulationWork
+from booley.flows.observed_process import communicate_observed
+from booley.flows.sim.adapter_contract import PreparedSimulationWork, encode_simulation_work
 from booley.flows.sim.adapter_transport import AdapterTransportIdentity, read_adapter_result
 from booley.flows.sim.backends import shared as backend_shared
 from booley.flows.sim.backends import verilator as vr
 from booley.flows.sim.backends.supervision import SimulatorLaunch
 from booley.flows.sim.result import SIM_INFRA_ERROR_PREFIX
 from booley.flows.sim.trace_session import TraceSession
+from booley.flows.terminal_progress import TerminalProgress
 
 
 def _build_dir(tmp_path: Path) -> Path:
@@ -236,12 +242,14 @@ def test_document_fields_reach_run_verilated_binary(tmp_path: Path, monkeypatch)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX V<top> stub")
-def test_document_launch_exits_with_the_sentinel_verdict(tmp_path: Path, monkeypatch, capsys):
-    for printed, expected_exit in (("ALL TESTS PASSED.", 0), ("ERROR!", 1)):
-        _launch_prints(tmp_path / str(expected_exit), monkeypatch, capsys, printed, expected_exit)
-
-
-def _launch_prints(tmp_path: Path, monkeypatch, capsys, printed: str, expected_exit: int):
+@pytest.mark.parametrize(
+    ("printed", "simulator_exit", "expected_exit"),
+    [("ALL TESTS PASSED.", 0, 0), ("ALL TESTS PASSED.", 3, 1), ("ERROR!", 0, 1)],
+    ids=["pass", "pass-exit-3", "fail"],
+)
+def test_document_launch_exits_zero_only_for_a_passed_run(
+    tmp_path: Path, monkeypatch, capsys, printed: str, simulator_exit: int, expected_exit: int
+):
     from booley.flows.sim import run_guard
     from booley.flows.sim.adapter_contract import encode_simulation_work
 
@@ -249,8 +257,7 @@ def _launch_prints(tmp_path: Path, monkeypatch, capsys, printed: str, expected_e
     build = tmp_path / "build"
     build.mkdir(parents=True)
     exe = build / "Vtb_top"
-    # The simulator's own exit code (3) must not decide the verdict.
-    exe.write_bytes(f"#!/bin/sh\necho '{printed}'\nexit 3\n".encode())
+    exe.write_bytes(f"#!/bin/sh\necho '{printed}'\nexit {simulator_exit}\n".encode())
     exe.chmod(0o755)
     work = _verilator_work(
         tmp_path,
@@ -312,6 +319,7 @@ def test_run_verilated_binary_writes_run_log_end_to_end(tmp_path: Path, capsys):
 @pytest.mark.parametrize(
     ("kind", "failure_kind", "missing_path"),
     [
+        ("timeout", "timeout", ""),
         ("trace_stall", "infrastructure", ""),
         ("disk_budget", "infrastructure", ""),
         ("fatal_init", "missing_input", "memory.hex"),
@@ -323,19 +331,46 @@ def test_guard_termination_is_published_to_adapter_transport(
     fake_launch.termination = vr.RunTermination(
         kind, f"{kind} stopped the simulator", failure_kind, missing_path
     )
-    fake_launch.returncode = 9
-    fake_launch.output = ["guard fired\n"]
+    fake_launch.output = ["[SIM_RESULT] PASSED\n", "guard fired\n"]
     identity = AdapterTransportIdentity(
         "verilator", "attempt", "acme:lib:dut:1#sim", ("smoke",), tmp_path / "adapter.json"
     )
 
-    vr.run_verilated_binary(top_module="tb_top", bin_dir=_build_dir(tmp_path), transport=identity)
+    run = vr.run_verilated_binary(
+        top_module="tb_top", bin_dir=_build_dir(tmp_path), transport=identity
+    )
 
+    assert run.exit_code == 1
     result = read_adapter_result(identity)
-    assert result.simulator_returncode == 9
     assert result.termination == kind
     assert result.failure_kind == failure_kind
     assert result.missing_input_path == missing_path
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX V<top> stub")
+def test_pass_then_timeout_shows_its_diagnostic_on_the_terminal(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("TERM", "xterm")
+    exe = _build_dir(tmp_path) / "Vtb_top"
+    exe.write_bytes(b"#!/bin/sh\necho '[SIM_RESULT] PASSED'\nexec sleep 60\n")
+    exe.chmod(0o755)
+    work = _verilator_work(tmp_path, timeout_s=math.ceil(scaled(2)))
+    screen = io.StringIO()
+    screen.isatty = lambda: True
+    sink = TerminalProgress("sim", "sim_demo", tmp_path, stream=screen)
+    with sink.installed():
+        sink.begin_command()
+        with subprocess.Popen(
+            [sys.executable, "-m", vr.__name__, encode_simulation_work(work)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        ) as adapter:
+            stdout, _, _ = communicate_observed(adapter, sink, timeout=hang_guard_s())
+
+    assert "[SIM_RESULT] PASSED" in stdout  # else the deadline beat the stub's first line
+    status, *tail = TerminalScreen().feed(screen.getvalue()).lines()
+    assert status.startswith("exit 1 ")
+    assert any(f"timed out ({work.timeout_s}s)" in line for line in tail)
 
 
 @pytest.fixture
