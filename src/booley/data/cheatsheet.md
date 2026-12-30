@@ -214,8 +214,9 @@ on.
 
 For FPGA Targets the `fpga` axis, not `flow_options.tool`, determines
 drivability. A Target's `flow_options.tool` selects the FPGA tool set: `vivado`
-or a missing `tool` means Vivado, and any other value is an `ERROR`. Unprefixed
-vendored Targets retain a `tool: vivado` fallback.
+or a missing `tool` means Vivado, and any other value is an `ERROR`
+(`flow: generic` still requires `tool`). Unprefixed vendored Targets retain a
+`tool: vivado` fallback.
 
 ### Project Files
 

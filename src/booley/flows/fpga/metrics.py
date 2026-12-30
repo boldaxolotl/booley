@@ -274,9 +274,9 @@ def first_valid_display(configs: list[str], results: dict[str, FpgaMetrics]) -> 
 
 
 def resolved_sources(resolved: Any) -> tuple[list[EdamFile], list[Path]]:
-    """Return a resolved Target's HDL sources and include dirs for Vivado.
+    """Return a resolved Target's HDL sources and include dirs.
 
-    Shared by the real Vivado run and the dry-run preview. Sources keep the
+    Shared by the real run and the dry-run preview. Sources keep the
     Target's order and the ``file_type`` its ``.core`` declares, whatever the
     file name; each path is absolute under the FuseSoC build root.
     """

@@ -147,7 +147,8 @@ Authoring rules:
 - **Per-Target Flow families:** the `fpga` name axis is authoritative:
   `fpga_*` ⇒ `FPGA:{target}`. Its `flow_options.tool` selects the FPGA tool
   set: `vivado` or a missing `tool` means Vivado, and any other value is an
-  `ERROR`, so an FPGA-axis Target does not also carry sim/lint/synth inputs.
+  `ERROR` (`flow: generic` still requires `tool`). An FPGA-axis Target builds
+  only with that tool set, so it does not also carry sim/lint/synth inputs.
   Unprefixed
   vendored Targets retain `tool: vivado` as a compatibility fallback. Other
   families follow their declared flow/tool: Verilator or Icarus simulation ⇒

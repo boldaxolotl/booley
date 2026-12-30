@@ -38,7 +38,7 @@ def enumerated_ref(doc: Mapping[str, Any], name: str, vlnv: str, core_file: Path
         doctor_flows=core_discovery.core_target_doctor_flows(doc, name),
         doctor_selftest=core_discovery.core_target_is_doctor_selftest(doc, name),
         lint_flow_eda_tool_missing=flow == "lint" and not tool,
-        flow_options_tool=str(tool) if tool else None,
+        flow_options_tool=None if tool is None or tool == "" else str(tool),
     )
 
 

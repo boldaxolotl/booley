@@ -76,6 +76,11 @@ _REAL_RESOLVE_HANDLE = target_setup.resolve_target_handle
 _REAL_SETUP_HANDLE = target_setup.setup_command_for_handle
 
 
+def _use_real_selection_and_setup(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
+    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+
+
 def _layer_target_handle(project_root: Path | str, selector: str) -> TargetHandle:
     return make_target_handle(
         project_root, selector, flow="generic", eda_tool="vivado", drivable_by=("fpga",)
@@ -1193,15 +1198,14 @@ def test_invalid_target_recipe_fails_before_vivado(
 
 @pytest.mark.parametrize(
     ("tool", "mixed"),
-    [("bogus", False), ("verilator", False), ("bogus", True)],
-    ids=["bogus", "verilator", "mixed"],
+    [("bogus", False), ("verilator", False), ("bogus", True), ("False", False), ("0", False)],
+    ids=["bogus", "verilator", "mixed", "false", "zero"],
 )
 def test_unsupported_tool_is_an_error_naming_the_accepted_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution, tool, mixed
 ) -> None:
     """Selection precedes FuseSoC setup and Seat admission: neither hides the ``ERROR``."""
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
         handle, fusesoc_cmd=launcher_command(), **kwargs
     )
@@ -1225,8 +1229,7 @@ def test_target_without_a_tool_runs_on_vivado(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution
 ) -> None:
     """``default_tool`` does not select the tool set; only a written ``tool`` does."""
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
         handle, fusesoc_cmd=launcher_command(), **kwargs
     )
@@ -1337,8 +1340,7 @@ def _real_fusesoc_fpga_outcome(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run the Flow on a project whose Target a real `fusesoc run --setup` resolves."""
     pytest.importorskip("fusesoc")
 
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     sources = {
@@ -1435,8 +1437,7 @@ def test_failed_fusesoc_setup_is_recorded_as_fpga_prepare(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, vivado: FakeVivado
 ) -> None:
     """The FPGA Flow's own setup runner measures the setup, whatever its outcome."""
-    monkeypatch.setattr(TargetCatalog, "build", _REAL_CATALOG_BUILD)
-    monkeypatch.setattr(target_setup, "setup_command_for_handle", _REAL_SETUP_HANDLE)
+    _use_real_selection_and_setup(monkeypatch)
     project = tmp_path / "proj"
     monkeypatch.setenv("BOOLEY_DIR", str(project / ".booley"))
     for name, text in {
@@ -1952,7 +1953,8 @@ def test_vivado_run_logs_are_the_commands_kill_logs(
         seen.append(label.kill_logs)
         return execute(flow, command, **kwargs)
 
-    monkeypatch.setattr(FpgaImplFlow, "_execute_boundary", spy)  # observes, then runs
+    # boundary: runs the command; its Job label is visible only while it runs
+    monkeypatch.setattr(FpgaImplFlow, "_execute_boundary", spy)
 
     outcome, _ = _run_fpga(tmp_path)
 

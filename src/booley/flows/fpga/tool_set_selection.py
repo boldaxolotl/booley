@@ -11,7 +11,7 @@ _TOOL_SETS: dict[str, FpgaToolSet] = {VIVADO.name: VIVADO}
 
 def is_supported(tool: object) -> bool:
     """Whether :func:`select_tool_set` accepts *tool*; a missing one is the default."""
-    return not tool or (isinstance(tool, str) and tool in _TOOL_SETS)
+    return tool is None or tool == "" or (isinstance(tool, str) and tool in _TOOL_SETS)
 
 
 def select_tool_set(tool: str | None, *, target: str) -> FpgaToolSet:
