@@ -4,6 +4,11 @@
 # required checks on a draft-PR compatibility canary and disable strict
 # up-to-date branch checks while retaining required checks and
 # Mergify-exclusive merges.
+#
+# The queue is serial on purpose: each candidate includes everything queued
+# ahead of it. Mergify keeps it serial because this file declares no
+# `scopes.source`. Adding one can switch the queue to parallel or isolated
+# mode, where PRs may be validated without the ones queued ahead of them.
 merge_queue:
   mode: serial
   # Keep queue progress in Mergify's dashboard and checks instead of posting
