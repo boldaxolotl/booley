@@ -36,3 +36,10 @@ Project-specific overlays may be supplied by the caller or change-request contex
 | Rule | Severity |
 |------|----------|
 | No `/`, `%`, or `*` with a non-constant operand unless a real divider/multiplier is intended — these infer dividers/multipliers on the critical path and cost area. When an operand is a power of two or compile-time constant, use a shift / mask / shift-add instead (`x >> k`, `x & (2**k-1)`, `(x<<k) ± x`). DSP-mapped multiply is only for deliberate multiplier datapaths (e.g. modular-mul), never index/offset/counter math | MAJOR |
+
+## 5. Port Connections & Empty Lines
+
+| Rule | Severity |
+|------|----------|
+| Connect every instance port to a named signal, not to an expression. Allowed: a named signal, an unconnected port, a literal, a parameter, a struct or interface member, and a select whose index is constant or a genvar (`data[i*8 +: 8]` with genvar `i` is constant at elaboration). Flag operators, conditionals, concatenations (even of plain named signals), replications, function calls, and selects with a runtime index. Instead, assign the value to a named signal and connect that signal | MINOR |
+| Put an empty line before and after every always block (`always`, `always_ff`, `always_comb`, `always_latch`), module instance, and generate block (`for`, `if`, or `case`, with or without the `generate` keyword). A comment directly above a block belongs to it, so the empty line goes above the comment. None is needed between a block and the boundary that encloses it (`begin`/`end`, `module`/`endmodule`, or `generate`/`endgenerate`), or next to a conditional-compilation directive such as `ifdef`. The branches of one `if`/`else` or `case` generate construct count as one block | MINOR |

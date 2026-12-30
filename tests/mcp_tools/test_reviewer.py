@@ -717,10 +717,22 @@ def test_rtl_optimization_prompt_checks_functionally_dead_rtl(agent: ScriptedAge
         assert removed not in system, removed
 
 
-def test_rtl_style_guide_has_no_bit_range_order_rule(agent: ScriptedAgent) -> None:
+def test_rtl_code_style_prompt_carries_the_style_rules(agent: ScriptedAgent) -> None:
     system, _ = prompts(agent, _argv("rtl", "code_style"))
 
     assert "ascending bit ranges" not in system.lower()
+    (ports,) = re.findall(r"^\| Connect every instance port .* \| MINOR \|$", system, re.MULTILINE)
+    assert "a select whose index is constant" in ports
+    assert "concatenations (even of plain named signals)" in ports
+    assert "assign the value to a named signal" in ports
+    (lines,) = re.findall(r"^\| Put an empty line .* \| MINOR \|$", system, re.MULTILINE)
+    assert "always block" in lines
+    assert "module instance" in lines
+    assert "generate block" in lines
+    assert "the empty line goes above the comment" in lines
+    assert "the boundary that encloses it" in lines
+    assert "all violations of the empty-line rule in a file as one finding" in squash(system)
+    assert "list every location in `summary`" in squash(system)
 
 
 def test_rtl_user_prompt_includes_scope(agent: ScriptedAgent) -> None:
