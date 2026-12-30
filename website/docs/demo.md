@@ -8,32 +8,14 @@ description: Try Booley in your browser - a session of your own on the PicoRV32 
 
 # Try Booley in your browser
 
-The demo gives you a machine of your own with Booley UI open on a small RISC-V
-CPU, PicoRV32. You talk to the agent, it changes the RTL, and Booley simulates,
-synthesizes and measures the result. There is nothing to install and no model
-account to set up. To work on your own RTL,
-[install Booley](https://booley.dev/docs/install/) instead.
+You get Booley UI on a small RISC-V CPU, with an agent that changes the RTL
+while Booley simulates, synthesizes and measures the result. A walkthrough opens
+with your session.
 
 <p class="demo__go"><a class="demo__btn" href="https://gw.booley.dev/demo">
-Sign in with GitHub and start</a></p>
+Open the demo</a></p>
 
-Your machine takes 10 to 30 seconds to start. If every machine is busy, you
-wait in line and get the next free one.
-
-## What to do in it
-
-The page you land on after sign-in is the guide. It has the commands and
-prompts to paste, in this order:
-
-1. Run a simulation and a synthesis yourself, one command each.
-2. Ask the agent to do the same and to show you signals in a waveform.
-3. Hand the agent a real change: add the RISC-V Zbb bit-manipulation extension,
-   18 instructions, within a fixed area and timing budget. It works on its own
-   for about 30 minutes.
-4. Read the Measurement Report, which checks the finished commit against that
-   budget.
-
-Then build whatever you want on the core.
+If every machine is busy, you wait in line and get the next free one.
 
 ## Limits
 
@@ -46,13 +28,7 @@ Then build whatever you want on the core.
 | GitHub account | At least 30 days old |
 
 **Session clock**, at the top of a thread, shows the time left and warns you
-before the end. When the session ends, the machine is wiped with everything in
-it, so copy out what you want to keep.
-
-## The model
-
-The agent is Codex on GPT-6-Luna, which Booley pays for. It is a basic model:
-fine for trying the demo, but don't use it for real chip design.
+before the end. Copy out what you want to keep before then.
 
 ## Bring your own key
 
@@ -73,15 +49,11 @@ Before you do, know that:
 - Only API keys work. To use a Claude plan or a ChatGPT sign-in,
   [run the demo on your own machine](#on-your-own-machine).
 
-## Privacy
+## What Booley keeps
 
-- **GitHub sign-in** shares only your public profile. Booley checks your account
-  id and age, then revokes the sign-in token right away.
-- **Prompts** on the sponsored model go to OpenAI through Booley's demo gateway.
-  With your own key, they go straight to the vendor.
-- **The gateway keeps** your GitHub id and usage counts, to apply the limits. It
-  doesn't log prompts or answers.
-- **Your files** stay on the machine and are wiped with it.
+Your GitHub id and usage counts, to apply the limits. Prompts and answers aren't
+logged. With your own key, prompts skip Booley's gateway and go straight to the
+vendor.
 
 ## On your own machine
 

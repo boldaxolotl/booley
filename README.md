@@ -68,7 +68,7 @@ Two ways in, ordered by how much you want to invest:
 a machine of your own for up to 90 minutes, with Booley UI open on the PicoRV32
 RISC-V core and an agent on a sponsored model. [About the
 demo](https://booley.dev/demo/) has the limits, how to use your own API key, and
-what is shared.
+what Booley keeps.
 
 To run the same project on your machine, [install Booley](#installation), then
 follow [its README](https://github.com/boldaxolotl/booley-prj-picorv32#readme).
