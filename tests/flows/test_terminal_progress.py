@@ -661,7 +661,9 @@ def prepare_synth_unit(flow, tmp_path, monkeypatch, *argv):
 
 def prepare_fpga_unit(flow, tmp_path, monkeypatch, *argv):
     # Private seam: same as prepare_synth_unit, for Vivado.
+    from booley.flows.fpga.backends.vivado.tool_set import VIVADO
     from booley.flows.fpga.flow import _PreparedFpgaCommand
+    from booley.flows.fpga.tool_set import FpgaBuild
 
     adapter_call(flow).parse_args(["--work-dir", str(tmp_path), "--target", "demo", *argv])
     log = tmp_path / "demo.runs" / "impl_1" / "runme.log"
@@ -669,14 +671,10 @@ def prepare_fpga_unit(flow, tmp_path, monkeypatch, *argv):
         f"import pathlib; p=pathlib.Path({str(log)!r}); p.parent.mkdir(parents=True);"
         " p.write_text('src/c/top.v:3: fresh implementation line\\n')"
     )
+    command = (sys.executable, "-c", script)
+    build = FpgaBuild(tmp_path, tmp_path, command, console_logs=(tmp_path / "vivado.log", log))
     prepared = _PreparedFpgaCommand(
-        [sys.executable, "-c", script],
-        tmp_path,
-        "",
-        False,
-        None,
-        console_logs=(tmp_path / "vivado.log", log),
-        project_paths=ProjectSourcePaths(BUILD_NAMES),
+        VIVADO, build, None, project_paths=ProjectSourcePaths(BUILD_NAMES)
     )
     monkeypatch.setattr(flow, "_prepare_fpga_command", lambda _: prepared)
     return flow._execute_target, log, "src/c/top.v:3: fresh implementation line"

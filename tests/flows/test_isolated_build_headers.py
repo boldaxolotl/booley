@@ -19,6 +19,7 @@ import yaml
 from booley.core.build_paths import work_root_for
 from booley.flows import edam as edam_layer
 from booley.flows.fpga.backends.vivado import cache as fpga_cache
+from booley.flows.fpga.backends.vivado.tool_set import materialize_project
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.flows.implementation_comparison import TargetExecutionRef, resolve_target_execution_ref
 from booley.flows.lint.flow import LintFlow
@@ -128,7 +129,7 @@ def _fpga_dirs(flow: FpgaImplFlow) -> list[Path]:
 # Private seam: a public run needs Vivado or Yosys, so only the preparation half shows this.
 def _fpga_fingerprint(flow: FpgaImplFlow) -> str:
     with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
-        return flow._prepare_fpga_command("fpga").fingerprint
+        return flow._prepare_fpga_command("fpga").build.fingerprint
 
 
 def _fpga_fusesoc_root(root: Path) -> Path:
@@ -351,9 +352,9 @@ def test_builds_keep_their_roots_and_keys(tmp_path: Path) -> None:
     recipe = flow._resolve_fpga_recipe("fpga")
     assert [Path(d).resolve() for d in recipe.include_dirs] == [_export_inc(fpga_root, "fpga")]
     with patch.object(edam_layer, "configure", side_effect=_fake_vivado_tcl):
-        edam = flow._materialize_fpga_project(recipe, work_root_for(root, "fpga", "fpga"), ())
+        edam = materialize_project(recipe, work_root_for(root, "fpga", "fpga"), (), work_dir=root)
         prepared = flow._prepare_fpga_command("fpga")
-    assert prepared.fingerprint == fpga_cache.input_fingerprint(
+    assert prepared.build.fingerprint == fpga_cache.input_fingerprint(
         recipe.resolved,
         edam,
         out_of_context=recipe.out_of_context,

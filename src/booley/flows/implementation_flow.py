@@ -17,7 +17,7 @@ import sys
 import tempfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
-from typing import Any, ClassVar, Generic, Protocol, TypeVar, cast
+from typing import Any, Generic, Protocol, TypeVar, cast
 
 from booley.core.build_paths import prepare_work_roots, work_root_for
 from booley.core.directories import make_directories
@@ -87,7 +87,6 @@ def _ignore_publish(metrics: object) -> None:
 class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
     """Target lookup, report publication and checkpoints for an implementation Flow."""
 
-    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset()
     _reused_baseline: ReusedBaseline[MetricsT] | None = None
     _implementation_reports: dict[str, ImplementationReport]
     _baseline_full_sha: str | None
@@ -221,6 +220,10 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
         """Reconstruct Flow metrics from a stored baseline payload, or ``None``."""
         return None
 
+    def _baseline_reuse_tools(self) -> frozenset[str]:
+        """Tools whose versions a stored baseline must match."""
+        return frozenset()
+
     def _baseline_payload_matches(
         self, _payload: Mapping[str, Any], _plan: TargetPairPlan, /
     ) -> bool:
@@ -247,7 +250,7 @@ class ImplementationFlow(BuiltinFlow[RequestT], Generic[RequestT, MetricsT]):
             request=self.args,
             request_type=self.request_type,
             pairs=self._target_pairs,
-            flow_tools=self._baseline_reuse_tools,
+            flow_tools=self._baseline_reuse_tools(),
             reconstruct_metrics=self._reconstruct_baseline_metrics,
             payload_matches=self._baseline_payload_matches,
         )

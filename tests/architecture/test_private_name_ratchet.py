@@ -168,7 +168,7 @@ def test_private_names_across_modules_stay_at_the_ceiling() -> None:
     [
         ("booley.flows.endpoint_reporting", None),
         ("booley.flows.endpoint_session", None),
-        ("booley.flows.fpga.backends.vivado.metrics", None),
+        ("booley.flows.fpga.metrics", None),
         ("booley.flows.sim.coverage_record", None),
         ("booley.flows.sim.record.model", None),
         ("booley.flows.sim.record.pre_sim_evidence", None),

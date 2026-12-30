@@ -456,9 +456,22 @@ DIRECTION_RULES = (
         _D12_REASON,
     ),
     DirectionRule("D13", (prefix("booley.fusesoc"),), _FLOW_PREFIXES, _D13_REASON),
+    DirectionRule(
+        "D44",
+        (package_files("booley.flows.fpga"),),
+        (prefix("booley.flows.fpga.backends"),),
+        "The fpga Flow reaches a tool's backend only through the FpgaToolSet seam",
+    ),
 )
 
 COMPOSITION_PERMISSIONS = (
+    CompositionPermission(
+        "C11",
+        "D44",
+        "booley.flows.fpga.tool_set_selection",
+        "booley.flows.fpga.backends.vivado.tool_set",
+        "Tool-set selection is where the fpga Flow picks an implementation.",
+    ),
     CompositionPermission(
         "C10",
         "D31",
