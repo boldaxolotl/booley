@@ -386,6 +386,7 @@ def detail_payload(
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     synth_tools: SynthToolsResolver,
+    setup_options: Mapping[str, str] | None = None,
 ) -> TargetDetailPayload:
     """Everything ``booley targets <name>`` shows for one Target.
 
@@ -414,7 +415,12 @@ def detail_payload(
     try:
         with shared_work_root_lease(build_root, timeout_s=_INSPECTION_LEASE_WAIT_S):
             resolved = target_setup.resolve_target_handle(
-                handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
+                handle,
+                build_root=build_root,
+                fusesoc_cmd=fusesoc_cmd,
+                env=env,
+                runner=runner,
+                setup_options=setup_options,
             )
     except BuildTreeLeaseError as exc:
         payload["resolved_error"] = str(exc)

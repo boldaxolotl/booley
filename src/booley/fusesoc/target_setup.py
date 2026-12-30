@@ -413,6 +413,23 @@ def _find_edam(expected_edam: Path, *, build_root: Path, target: str, vlnv: str)
     )
 
 
+def generic_nextpnr_setup_options(
+    handle: TargetHandle, flow_options: Mapping[str, object]
+) -> dict[str, str]:
+    """``arch`` for Edalize's generic nextpnr flow when the Target wrote none.
+
+    A written ``arch``, such as ``ice40``, is left alone. ``trellis`` fixes the
+    architecture itself and refuses ``--arch``.
+    """
+    tool = handle.flow_options_tool or handle.eda_tool
+    if handle.flow != "generic" or tool != "nextpnr":
+        return {}
+    written = flow_options.get("arch")
+    if isinstance(written, str) and written.strip():
+        return {}
+    return {"arch": "ecp5"}
+
+
 def setup_command_for_handle(
     handle: TargetHandle,
     *,

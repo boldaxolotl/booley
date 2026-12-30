@@ -22,8 +22,17 @@ def _target_detail_payload(
     from booley.targets import target_surface
 
     inside_runtime = runtime_context.inside_session_runtime()
+    setup_options = None
+    if inside_runtime:
+        from booley.runtime.core_resolution import inspection_setup_options
+
+        setup_options = inspection_setup_options(project_root, selector)
     payload = target_surface.detail_payload(
-        project_root, selector, resolve=inside_runtime, synth_tools=synth_target_tools
+        project_root,
+        selector,
+        resolve=inside_runtime,
+        synth_tools=synth_target_tools,
+        setup_options=setup_options,
     )
     if inside_runtime:
         return payload

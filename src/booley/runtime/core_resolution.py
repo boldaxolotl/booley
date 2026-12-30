@@ -195,6 +195,7 @@ _CORE_RESOLVE_RELATIVE = DOCTOR_CORE_RESOLVE.under(PurePosixPath()).as_posix()
 _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
     "from pathlib import Path\n"
+    "from booley.config.feature_flags import readable_features\n"
     "from booley.core.booley_dir import BooleyPaths\n"
     "from booley.fusesoc import target_setup\n"
     "from booley.targets.catalog import TargetCatalog\n"
@@ -202,6 +203,7 @@ _CORE_RESOLVE_SNIPPET = (
     "root = os.getcwd()\n"
     "catalog = TargetCatalog.build(root)\n"
     "targets = json.loads(sys.argv[1])\n"
+    "flag_on = 'fpga-nextpnr' in readable_features(Path(root))\n"
     "out = []\n"
     "for target in targets:\n"
     "    selector = target['selector']\n"
@@ -209,12 +211,36 @@ _CORE_RESOLVE_SNIPPET = (
     + repr(_CORE_RESOLVE_RELATIVE)
     + " / target['build_key']\n"
     "    try:\n"
-    "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br)\n"
+    "        handle = catalog.select(selector)\n"
+    "        options = None\n"
+    "        if flag_on:\n"
+    "            options = target_setup.generic_nextpnr_setup_options(\n"
+    "                handle, catalog.declared_flow_options(handle))\n"
+    "        target_setup.resolve_target_handle(handle, build_root=br, setup_options=options)\n"
     "        out.append({'selector': selector, 'ok': True})\n"
     "    except FuseSocError as exc:\n"
     "        out.append({'selector': selector, 'ok': False, 'err': str(exc)})\n"
     "print('[[CORE_RESOLVE_JSON]]' + json.dumps(out))\n"
 )
+
+
+def inspection_setup_options(project_root: Path, selector: str) -> dict[str, str] | None:
+    """FuseSoC setup options ``booley targets`` supplies for one Target.
+
+    With the ``fpga-nextpnr`` flag on, a generic nextpnr Target that writes no
+    ``arch`` gets ``arch: ecp5``. A written ``arch`` and a ``trellis`` Target stay
+    as written. ``booley.fusesoc`` does not read Feature Flags.
+    """
+    from booley.config.feature_flags import readable_features
+    from booley.fusesoc import target_setup
+
+    if "fpga-nextpnr" not in readable_features(project_root):
+        return None
+    catalog = TargetCatalog.build(project_root)
+    handle = catalog.select(selector)
+    return target_setup.generic_nextpnr_setup_options(
+        handle, catalog.declared_flow_options(handle)
+    )
 
 
 def _payload(refs: Mapping[str, TargetHandle]) -> list[dict[str, str]]:
