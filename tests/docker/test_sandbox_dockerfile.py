@@ -1048,6 +1048,9 @@ def test_verible_install_ships_only_lint_and_format(tmp_path: Path) -> None:
     [
         pytest.param("base", "Building Yosys", "cmake", "--parallel ", "YOSYS_REF", id="yosys"),
         pytest.param("base", "Building Icarus", "make", "-j", "ICARUS_REF", id="icarus"),
+        pytest.param(
+            "base", "${NEXTPNR_VERSION}", "cmake", "--parallel ", "NEXTPNR_REF", id="nextpnr"
+        ),
         pytest.param("riscv", "Building Spike", "make", "-j", "SPIKE_REF", id="spike"),
         pytest.param("wheel", "cargo build", "cargo", "--jobs ", None, id="bwave"),
     ],
@@ -1089,11 +1092,16 @@ def test_source_compiles_bound_jobs_by_cpus_and_memory(
         stubs,
         "git",
         'case "$1" in init) mkdir -p "$2"; : > "$2/autoconf.sh"; '
-        'echo "#!/bin/sh" > "$2/configure"; chmod +x "$2/configure";; '
+        'echo "#!/bin/sh" > "$2/configure"; chmod +x "$2/configure"; '
+        'mkdir -p "$2/.github/workflows" "$2/libtrellis"; : > "$2/libtrellis/CMakeLists.txt"; '
+        'echo "  TRELLIS_REVISION: $REF" > "$2/.github/workflows/arch_ci.yml";; '
         'rev-parse) echo "$REF";; esac',
     )
     build = PathToolFake(stubs, tool)
     if tool == "cmake":
+        build.answer("--target")  # nextpnr's databases, built one at a time
+        if ref_name == "NEXTPNR_REF":
+            build.answer("--build")  # Project Trellis, compiled first
         build.answer("--build", returncode=97)  # configure succeeds, the compile stops
         build.answer()
     else:
@@ -1106,7 +1114,11 @@ def test_source_compiles_bound_jobs_by_cpus_and_memory(
     result = run_bounded_child(["sh", "-c", script], env=env, check=False)
 
     assert result.returncode == 97, result.stderr
-    assert f" {job_flag}{jobs} " in f" {' '.join(build.calls()[-1].args)} "
+    compiles = [c.args for c in build.calls() if tool != "cmake" or "--build" in c.args]
+    for args in compiles:
+        assert "--target" in args or f" {job_flag}{jobs} " in f" {' '.join(args)} "
+    if ref_name == "NEXTPNR_REF":  # about 4 GiB each: serial, before the compile
+        assert compiles[-2] == ["--build", "build", "--target", "nextpnr-ecp5-bba"]
     assert f"Using {jobs} compiler jobs" in result.stdout
 
 
