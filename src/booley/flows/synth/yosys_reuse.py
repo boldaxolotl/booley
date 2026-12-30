@@ -26,7 +26,7 @@ in order:
    ``ABC``, ``OMP_`` (the image installs libgomp) and ``PYTHON``. A set
    ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
-Declined: another frontend (slang reads the sources in place), an expert
+Declined: another frontend (it reads the sources in place), an expert
 ``abc_script`` (ABC commands can read files the key does not cover) and an
 ``sv2v_converted.v`` with ``$readmem`` (a memory file Yosys would read). sv2v
 expands includes before it writes its output, so no ``include`` scan is needed.

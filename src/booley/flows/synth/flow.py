@@ -1697,7 +1697,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 if command.tool == "yosys" and not (progress.yosys and progress.yosys.producer):
                     self._record_structure(target, plan, progress)
                 if all(later.tool in planned for later in stages[position + 1 :]):
-                    # Yosys also ends a planned sv2v that its slang frontend skips.
+                    # Yosys also ends a planned sv2v that another frontend skips.
                     skipped = ("sv2v",) if command.tool == "yosys" else ()
                     self._end_phases(target, *skipped, command.tool)
             return progress.finish(stages[-1].tool)

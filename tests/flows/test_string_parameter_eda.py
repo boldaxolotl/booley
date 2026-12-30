@@ -51,9 +51,10 @@ def _ok_bit(path, module):
 
 
 @pytest.mark.parametrize("value", ["MAC", "", '  a" b\\c; d  ', '"MAC"', "é漢\t"])
-@pytest.mark.parametrize("frontend", ["slang", "sv2v"])
+@pytest.mark.parametrize("frontend", ["slang", "sv2v", "verilog"])
 def test_real_typed_receiver(tmp_path, value, frontend):
-    header = 'module top #(parameter string NAME="X") (output ok);'
+    kind = "" if frontend == "verilog" else "string "  # Verilog has no string type
+    header = f'module top #(parameter {kind}NAME="X") (output ok);'
     (tmp_path / "top.sv").write_text(f"{header} assign ok=(NAME=={_sv_literal(value)}); endmodule")
     if frontend == "sv2v":
         (tmp_path / core.SV2V_OUTPUT_NAME).write_text(_run(["sv2v", "top.sv"], tmp_path).stdout)

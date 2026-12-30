@@ -7,6 +7,8 @@ under two parameter values and two type parameters, the latches Verilator
 misses, a latch and a multi-driven net that ``synth`` removes, two multi-driven
 nets in one module, a tristate bus, a short across two instances, and an
 inverter loop. The loops capture has its own RTL, and a ``named`` one for named cells.
+The ``verilog`` cases judge the sv2v captures: a plain-Verilog Target whose source is
+sv2v's output gives the same report, with sv2v's specialized modules as definitions.
 """
 
 from __future__ import annotations
@@ -48,6 +50,10 @@ _MULTI_DRIVEN = {
 }
 
 
+#: Whose captured report a frontend's Yosys prints.
+_READER = {"sv2v": "sv2v", "verilog": "sv2v", "slang": "slang"}
+
+
 def _spec(frontend: str, build: Path, **overrides) -> SynthSpec:
     fields = {
         "design_name": "dut",
@@ -70,7 +76,7 @@ def _parse(frontend: str, *, flatten: bool, text: str | None = None, **options: 
     from booley.flows.synth.backends.yosys.structure import parse_structure_report
 
     if text is None:
-        text = load_capture(f"structure_{frontend}_yosys_0_71.txt")["structure_dut.txt"]
+        text = load_capture(f"structure_{_READER[frontend]}_yosys_0_71.txt")["structure_dut.txt"]
     return parse_structure_report(text, frontend=frontend, top="dut", flatten=flatten, **options)
 
 
@@ -80,6 +86,19 @@ def _rows(findings) -> Counter[tuple[str, str | None, str | None]]:
 
 def _loops(findings) -> Counter[tuple[str | None, str | None, tuple]]:
     return Counter((f.module, f.instance, f.instances) for f in findings if f.kind == "comb_loop")
+
+
+def test_verilog_defines_keep_spaces_in_both_scripts(tmp_path):
+    build = tmp_path / "build"
+
+    configure_synthesis(_spec("verilog", build, defines=('MSG="a; b"', "FLAG")), build)
+
+    header = (build / "booley_defines.vh").read_text(encoding="utf-8")
+    assert header == '`define MSG "a; b"\n`define FLAG\n'
+    for script in ("synth.ys", "structure.ys"):
+        lines = (build / script).read_text(encoding="utf-8").splitlines()
+        [read] = [line for line in lines if line.startswith("read_verilog")]
+        assert read.split()[1] == "booley_defines.vh"
 
 
 @pytest.mark.parametrize("frontend", ["sv2v", "slang"])
@@ -146,6 +165,8 @@ _LOOPS = [
     [
         pytest.param("sv2v", True, {}, id="sv2v-flat"),
         pytest.param("sv2v", False, {}, id="sv2v-hier"),
+        pytest.param("verilog", True, {}, id="verilog-flat"),
+        pytest.param("verilog", False, {}, id="verilog-hier"),
         pytest.param("slang", True, {}, id="slang-flat"),
         pytest.param("slang", False, {}, id="slang-hier"),
         pytest.param("slang", True, {"traced": False}, id="slang-untraced"),
@@ -156,7 +177,7 @@ def test_captured_loops(frontend, flatten, options):
     # ring through two instances of one definition, kept by keep_hierarchy, and
     # one through two definitions: the top module. A constant-gated loop
     # stays; a feed-forward chain is none; a 4-bit ring is one loop, not four.
-    text = load_capture("structure_loops_yosys_0_71.txt")[f"{frontend}/structure_dut.txt"]
+    text = load_capture("structure_loops_yosys_0_71.txt")[f"{_READER[frontend]}/structure_dut.txt"]
 
     findings = _parse(frontend, flatten=flatten, text=text, **options)
 
@@ -174,6 +195,8 @@ def test_captured_loops(frontend, flatten, options):
     [
         pytest.param("sv2v", True, id="sv2v-flat"),
         pytest.param("sv2v", False, id="sv2v-hier"),
+        pytest.param("verilog", True, id="verilog-flat"),
+        pytest.param("verilog", False, id="verilog-hier"),
         pytest.param("slang", True, id="slang-flat"),
         pytest.param("slang", False, id="slang-hier"),
     ],
@@ -182,7 +205,9 @@ def test_captured_ring_of_instances(frontend, flatten):
     # A wrapper whose ring runs through a nand2 and two inv instances, one in a
     # generate block: the loop belongs to the wrapper. A stage whose definition
     # Yosys cannot name leaves the loop unattributed.
-    text = load_capture("structure_loops_yosys_0_71.txt")[f"ring/{frontend}/structure_dut.txt"]
+    text = load_capture("structure_loops_yosys_0_71.txt")[
+        f"ring/{_READER[frontend]}/structure_dut.txt"
+    ]
     stages = (("u_ring.g[0].u_inv", "inv"), ("u_ring.u_inv0", "inv"), ("u_ring.u_nand", "nand2"))
 
     findings = _parse(frontend, flatten=flatten, text=text)
@@ -190,7 +215,7 @@ def test_captured_ring_of_instances(frontend, flatten):
     assert findings is not None
     assert _loops(findings) == Counter([("ring_ro", "u_ring", stages)])
 
-    unknown = {"sv2v": "$abstract\\nand2", "slang": "nand2$other.x"}[frontend]
+    unknown = {"sv2v": "$abstract\\nand2", "slang": "nand2$other.x"}[_READER[frontend]]
     renamed = re.sub(
         r'(u_ring\.u_nand\n(?:  .*\n)*?  \(\* module=")[^"]+',
         lambda match: match.group(1) + unknown,
@@ -204,11 +229,13 @@ def test_captured_ring_of_instances(frontend, flatten):
     assert _loops(findings) == Counter([(None, None, (*stages[:2], ("u_ring.u_nand", None)))])
 
 
-@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+@pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_captured_named_cells(frontend):
     # An instance named like a report header keeps its scope; slang names gate
     # primitive cells without $flatten, so each sits in its instance, or the top.
-    text = load_capture("structure_loops_yosys_0_71.txt")[f"named/{frontend}/structure_dut.txt"]
+    text = load_capture("structure_loops_yosys_0_71.txt")[
+        f"named/{_READER[frontend]}/structure_dut.txt"
+    ]
 
     findings = _parse(frontend, flatten=True, text=text)
 
@@ -223,6 +250,8 @@ def test_captured_named_cells(frontend):
     [
         pytest.param("sv2v", True, id="sv2v-flat"),
         pytest.param("sv2v", False, id="sv2v-hier"),
+        pytest.param("verilog", True, id="verilog-flat"),
+        pytest.param("verilog", False, id="verilog-hier"),
         pytest.param("slang", True, id="slang-flat"),
         pytest.param("slang", False, id="slang-hier"),
     ],
@@ -239,7 +268,12 @@ def test_captured_findings_name_each_definition_once(frontend, flatten):
     assert findings is not None
     bus = [] if flatten else [("multi_driven", "dut", "bus")]
     loop = [("comb_loop", "osc", None)]
-    assert _rows(findings) == Counter(_LATCHES + _MULTI_DRIVEN[frontend] + bus + loop)
+    latches = _LATCHES
+    if frontend == "verilog":  # each sv2v specialization is a definition of its own
+        types = [("latch", name, "q") for name in ("tlat_BDC73", "tlat_731D2")]
+        latches = [row for row in _LATCHES if row[1] != "tlat"] + types
+    multi_driven = _MULTI_DRIVEN[_READER[frontend]]
+    assert _rows(findings) == Counter(latches + multi_driven + bus + loop)
     assert {f.instance for f in findings if f.kind != "comb_loop"} == {None}
     assert _loops(findings) == Counter([("osc", "u_o", (("u_o", "osc"),))])
 
@@ -253,6 +287,8 @@ def test_captured_findings_name_each_definition_once(frontend, flatten):
         ("$paramod\\tvlat_901D0\\W=s32'00000000000000000000000000000010", "sv2v", "tvlat"),
         ("icg_wrap", "sv2v", "icg_wrap"),
         ("$abstract\\plat", "sv2v", None),
+        ("crc_00010", "verilog", "crc_00010"),
+        ("$paramod\\crc_00010\\W=s32'00000000000000000000000000000100", "verilog", "crc_00010"),
         ("plat$dut.u_p4", "slang", "plat"),
         ("leaf$dut.u_a.u_b", "slang", "leaf"),
         ("dut", "slang", "dut"),
@@ -286,22 +322,25 @@ def test_captured_removed_structures_are_recorded():
     assert _parse("sv2v", flatten=True, text=truncated) is None
 
 
-@pytest.mark.parametrize("frontend", ["sv2v", "slang"])
+@pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_captured_edges(frontend):
     # A latch on each of two block-local variables (slang names neither), a
     # type and a value parameter together, a tristate port shorted to a module
     # input, and a loop through a mux select, which is no latch.
     from booley.flows.synth.backends.yosys.structure import parse_structure_report
 
-    report = load_capture("structure_edges_yosys_0_71.txt")[f"{frontend}/structure_rev.txt"]
+    report = load_capture("structure_edges_yosys_0_71.txt")[
+        f"{_READER[frontend]}/structure_rev.txt"
+    ]
 
     findings = parse_structure_report(report, frontend=frontend, top="rev", flatten=True)
 
     assert findings is not None
     locals_ = {"sv2v": ["sv2v_autoblock_1.t", "sv2v_autoblock_2.u"], "slang": [None, None]}
+    typed = "tvlat_901D0" if frontend == "verilog" else "tvlat"
     assert _rows(findings) == Counter(
-        [("latch", "tvlat", "q"), ("multi_driven", "rev", "mix"), ("comb_loop", "selloop", None)]
-        + [("latch", "locals", signal) for signal in locals_[frontend]]
+        [("latch", typed, "q"), ("multi_driven", "rev", "mix"), ("comb_loop", "selloop", None)]
+        + [("latch", "locals", signal) for signal in locals_[_READER[frontend]]]
     )
     assert _loops(findings) == Counter([("selloop", "u_s", (("u_s", "selloop"),))])
 
