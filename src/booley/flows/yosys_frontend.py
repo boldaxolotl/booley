@@ -56,7 +56,7 @@ def sv2v_argv(
     return argv
 
 
-def quote_yosys_path(path) -> str:
+def quote_yosys_path(path: Path | str) -> str:
     """Quote a path for Yosys script (handles spaces in Windows paths)."""
     s = str(path).replace("\\", "/")
     return f'"{s}"' if " " in s else s

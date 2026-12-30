@@ -291,7 +291,7 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
 
 
 def _spec_inputs(spec: SynthSpec, build_dir: Path) -> tuple[list[Path], list[Path]]:
-    """The Yosys inputs of *spec*."""
+    """The Yosys inputs of *spec*; ``verilog`` defines also write a header into *build_dir*."""
     return yosys_frontend.yosys_inputs(
         build_dir,
         frontend=spec.frontend,
