@@ -318,22 +318,37 @@ def test_native_adapter_publishes_authenticated_terminal_evidence(tmp_path) -> N
     )
 
 
-def test_native_run_exit_code_is_the_sentinel_verdict(tmp_path) -> None:
+def test_native_run_exits_zero_exactly_when_its_published_result_passed(tmp_path) -> None:
     identity = _identity(tmp_path)
+    passed = "[SIM_RESULT] PASSED\n"
     cases = [
-        ("[SIM_RESULT] PASSED\n", 0, 0),
-        ("[SIM_RESULT] FAILED\n", 0, 1),
-        ("no sentinel\n", 0, 1),
-        # The sentinel verdict alone decides, as the output re-read it did before.
-        ("[SIM_RESULT] PASSED\nERROR: assertion\n", 0, 0),
-        ("[SIM_RESULT] PASSED\n", 3, 0),
+        (passed, 0, {}, 0),
+        (
+            passed,
+            0,
+            {"trace_required": True, "trace": AdapterTraceResult("ok", path="wave.fst")},
+            0,
+        ),
+        ("[SIM_RESULT] FAILED\n", 0, {}, 1),
+        ("no sentinel\n", 0, {}, 1),
+        (passed + "ERROR: assertion\n", 0, {}, 1),
+        (passed, 3, {}, 1),
+        (
+            passed,
+            0,
+            {"trace_required": True, "trace": AdapterTraceResult("incident", detail="x")},
+            1,
+        ),
+        (passed, 0, {"termination": RunTermination("timeout", "deadline", "timeout")}, 1),
     ]
-    for transport in (None, identity):
-        for output, returncode, exit_code in cases:
-            run = publish_native_adapter_result(transport, output, returncode)
+    for output, returncode, evidence, exit_code in cases:
+        unpublished = publish_native_adapter_result(None, output, returncode, **evidence)
+        assert not identity.result_path.exists()
+        published = publish_native_adapter_result(identity, output, returncode, **evidence)
 
-            assert (run.output, run.exit_code) == (output, exit_code)
-        assert identity.result_path.exists() is (transport is not None)
+        assert (unpublished.exit_code, published.exit_code) == (exit_code, exit_code)
+        assert read_adapter_result(identity).passed is (exit_code == 0)
+        identity.result_path.unlink()
 
 
 def test_trace_request_requires_positive_waveform_evidence(tmp_path) -> None:
