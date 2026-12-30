@@ -469,6 +469,13 @@ COMPOSITION_PERMISSIONS = (
         "C11",
         "D44",
         "booley.flows.fpga.tool_set_selection",
+        "booley.flows.fpga.backends.nextpnr.tool_set",
+        "Tool-set selection is where the fpga Flow picks an implementation.",
+    ),
+    CompositionPermission(
+        "C11",
+        "D44",
+        "booley.flows.fpga.tool_set_selection",
         "booley.flows.fpga.backends.vivado.tool_set",
         "Tool-set selection is where the fpga Flow picks an implementation.",
     ),

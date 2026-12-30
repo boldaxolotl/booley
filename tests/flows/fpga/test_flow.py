@@ -50,7 +50,7 @@ from booley.targets.domain import FuseSocError, TargetHandle, TargetResolutionEr
 from tests.adapter_call_support import adapter_call
 from tests.booley_checkouts_support import assert_booley_dir_classified
 from tests.canned_process_support import canned_command
-from tests.conftest import TtyOut
+from tests.conftest import FeatureFlagHelper, TtyOut
 from tests.flows.fpga.vivado_fake import (
     EDALIZE_LEAKS_HANDLE,
     FakeVivado,
@@ -59,7 +59,7 @@ from tests.flows.fpga.vivado_fake import (
 )
 from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
-from tests.git_support import repository
+from tests.git_support import git, repository
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -1197,12 +1197,26 @@ def test_invalid_target_recipe_fails_before_vivado(
 
 
 @pytest.mark.parametrize(
-    ("tool", "mixed"),
-    [("bogus", False), ("verilator", False), ("bogus", True), ("False", False), ("0", False)],
-    ids=["bogus", "verilator", "mixed", "false", "zero"],
+    ("tool", "mixed", "accepted"),
+    [
+        ("bogus", False, "vivado"),
+        ("verilator", False, "vivado"),
+        ("bogus", True, "vivado"),
+        ("False", False, "vivado"),
+        ("0", False, "vivado"),
+        ("nextpnr", False, "vivado"),
+        ("bogus", False, "vivado, nextpnr"),
+    ],
+    ids=["bogus", "verilator", "mixed", "false", "zero", "nextpnr-flag-off", "nextpnr-flag-on"],
 )
 def test_unsupported_tool_is_an_error_naming_the_accepted_values(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution, tool, mixed
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    resolution: _Resolution,
+    feature_flags: FeatureFlagHelper,
+    tool,
+    mixed,
+    accepted,
 ) -> None:
     """Selection precedes FuseSoC setup and Seat admission: neither hides the ``ERROR``."""
     _use_real_selection_and_setup(monkeypatch)
@@ -1216,13 +1230,126 @@ def test_unsupported_tool_is_an_error_naming_the_accepted_values(
         edited = core + edited[edited.index("  fpga:") :].replace("fpga:", "fpga_b:", 1)
     (project / "demo.core").write_bytes(edited.encode())
     (project / ".booley/config/booley.toml").write_bytes(b"[flows.fpga]\n")  # no Seat Cap
+    if "nextpnr" in accepted:
+        feature_flags.enable(project / ".booley", "fpga-nextpnr")
     vivado = FakeVivado.install(monkeypatch, project)
 
     outcome, _ = run_fpga(project, *(["--target", "fpga_b"] if mixed else []))
 
     assert outcome.exit_code == EXIT_ERROR
-    assert f"'{tool}' is not supported; accepted values: vivado" in outcome.report_text
+    assert (
+        f"'{tool}' is not supported; accepted values: {accepted}\n" in f"{outcome.report_text}\n"
+    )
     assert vivado.calls() == []
+
+
+_ECP5 = "tool: nextpnr, part: LFE5U-25F-6BG381C"
+
+
+@pytest.fixture
+def nextpnr_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resolution: _Resolution
+) -> Path:
+    """A committed Project whose ``fpga`` Target real FuseSoC resolves for nextpnr.
+
+    It enables no Feature Flag and gives no Seat Cap. The constraints file's name does
+    not tell its format: only ``file_type`` does.
+    """
+    _use_real_selection_and_setup(monkeypatch)
+    resolution.resolve = lambda handle, **kwargs: _REAL_RESOLVE_HANDLE(
+        handle, fusesoc_cmd=launcher_command(), **kwargs
+    )
+    project = write_fpga_project(tmp_path / "project")
+    _edit(project, "tool: vivado, part: xc7a35tcpg236-1", _ECP5)
+    _edit(project, "file_type: xdc", "file_type: LPF")
+    (project / ".booley/config/booley.toml").write_bytes(b"[flows.fpga]\n")
+    git(project, "init", "-q")
+    git(project, "add", "-A")
+    git(project, "commit", "-qm", "project")
+    FakeVivado.install(monkeypatch, project)
+    return project
+
+
+def _edit(project: Path, old: str, new: str) -> None:
+    core = (project / "demo.core").read_text(encoding="utf-8")
+    assert old in core
+    (project / "demo.core").write_bytes(core.replace(old, new).encode())
+
+
+def test_nextpnr_dry_run_plans_an_ecp5_target(
+    nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = run_fpga(nextpnr_project, "--dry-run")
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    (unit,) = outcome.detail["work_units"]
+    assert unit["eda_tool"] == "nextpnr"
+    assert [Path(path).name for path in unit["constraints"]] == ["timing.xdc"]
+    # ADR 0115 has Booley fix and record the placer seed.
+    assert unit["recipe"]["ppa_profile"] == {
+        "name": "balanced",
+        "adapter": "nextpnr",
+        "mapping": {"placer_seed": 1},
+    }
+    # Booley sets the ``arch`` Edalize requires, so a written one changes nothing.
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, arch: ice40")
+    written, _ = run_fpga(nextpnr_project, "--dry-run")
+    assert written.detail["work_units"] == [unit]
+
+
+def test_nextpnr_trellis_target_is_set_up_as_written(
+    nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    """``trellis`` fixes ``arch`` itself and refuses it as an argument."""
+    _edit(nextpnr_project, "flow: generic", "flow: trellis")
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = run_fpga(nextpnr_project, "--dry-run")
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "args", "message"),
+    [
+        (_ECP5, f"{_ECP5}, ppa_profile: compact", [], "'compact' is not yet characterized"),
+        ("", "", ["--ppa-profile", "max_frequency"], "'max_frequency' is not yet characterized"),
+        # The extension does not make a constraints file: an XDC is no LPF.
+        ("file_type: LPF", "file_type: xdc", [], "Add a `file_type: LPF` fileset"),
+        ("LFE5U-25F-6BG381C", "xc7a35tcpg236-1", [], "families: Lattice ECP5"),
+        ("LFE5U-25F-6BG381C", "LFE5U-45F-6BG756C", [], "families: Lattice ECP5"),
+        ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
+        (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
+        ("", "", ["--baseline", "HEAD"], "--baseline is not available for nextpnr"),
+        # Every check passed, without a Seat Cap.
+        ("", "", [], "building with nextpnr is not available yet"),
+    ],
+    ids=[
+        "compact",
+        "max-frequency",
+        "no-lpf",
+        "other-family",
+        "package-the-device-lacks",
+        "speed-grade-5g-lacks",
+        "out-of-context",
+        "baseline",
+        "real-run",
+    ],
+)
+def test_nextpnr_run_is_refused(
+    nextpnr_project: Path, feature_flags: FeatureFlagHelper, old, new, args, message
+) -> None:
+    _edit(nextpnr_project, old, new)
+    # After the commit: a baseline export carries no flag, so it reads this checkout's.
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = run_fpga(nextpnr_project, *args)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert message in outcome.report_text
+    assert "is not supported" not in outcome.report_text
 
 
 def test_target_without_a_tool_runs_on_vivado(
