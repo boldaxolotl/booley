@@ -1258,7 +1258,6 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     request_type = SynthRequest
     argument_adapter = SynthArguments
-    _baseline_reuse_tools: ClassVar[frozenset[str]] = frozenset({"yosys"})
 
     name: str = "synth"
     description: str = (
@@ -2560,6 +2559,9 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     def _reconstruct_baseline_metrics(self, payload: Mapping[str, Any], /) -> SynthMetrics | None:
         return synth_metrics_from_baseline_payload(payload)
+
+    def _baseline_reuse_tools(self) -> frozenset[str]:
+        return frozenset({"yosys"})
 
     def _baseline_payload_matches(
         self, payload: Mapping[str, Any], _plan: TargetPairPlan, /

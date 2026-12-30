@@ -3,16 +3,25 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
+from booley.core.boundary import as_str
 from booley.evidence.recipe import constraint_recipe_entry, jsonable, recipe_snapshot_fingerprint
 
 from ..edam import EdamFile
 from ..run_evidence import FlowSourceEvidence
-from .profiles import VivadoProfile, resolve_fpga_profile
+
+
+class PpaProfile(Protocol):
+    """One tool's mapping of a portable ``ppa_profile``."""
+
+    @property
+    def name(self) -> str: ...
+
+    def as_dict(self) -> dict[str, Any]: ...
 
 
 @dataclass(frozen=True)
@@ -23,18 +32,18 @@ class ResolvedFpgaRecipe:
     resolved: Any
     part: str
     top: str
-    xdc_files: tuple[Path, ...]
+    constraint_files: tuple[Path, ...]
     # HDL sources in Target order, each with the file_type its .core declares.
     sources: tuple[EdamFile, ...]
     include_dirs: tuple[Path, ...]
     defines: tuple[str, ...]
     vlogparams: dict[str, Any]
     out_of_context: bool
-    ppa_profile: VivadoProfile
+    ppa_profile: PpaProfile
     recipe_snapshot: dict[str, Any]
     recipe_fingerprint: str
     source_evidence: FlowSourceEvidence
-    # Folders Vivado resolves relative includes in; they widen the cache key
+    # Folders the tool resolves relative includes in; they widen the cache key
     # (see cache.input_fingerprint).
     reachable_dirs: tuple[Path, ...] = ()
 
@@ -46,22 +55,31 @@ def normalized_fpga_flow_options(flow_options: Mapping[str, Any]) -> dict[str, A
     return normalized
 
 
+def require_part(flow_options: Mapping[str, Any]) -> str:
+    """Return the FPGA part a Target's ``flow_options`` must name."""
+    part = as_str(flow_options.get("part"))
+    if not part:
+        raise ValueError(
+            "fpga: FPGA part must be a non-empty string (set flow_options.part on the Target)"
+        )
+    return part
+
+
 def fpga_recipe_snapshot(
-    resolved: Any, *, target: str, profile: VivadoProfile | None = None
+    resolved: Any, *, target: str, profile: PpaProfile, constraints: Sequence[Any]
 ) -> dict[str, Any]:
     """Return normalized FPGA implementation intent and design constraints."""
-    constraints = []
-    for xdc_file in resolved.xdc_files:
-        path = xdc_file.absolute(resolved.build_root)
+    entries = []
+    for constraint in constraints:
+        path = constraint.absolute(resolved.build_root)
         try:
             digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
         except OSError:
             digest = None
-        constraints.append(
-            constraint_recipe_entry(xdc_file.core, digest, fallback_vlnv=resolved.vlnv)
+        entries.append(
+            constraint_recipe_entry(constraint.core, digest, fallback_vlnv=resolved.vlnv)
         )
 
-    selected_profile = profile or resolve_fpga_profile(resolved.flow_options, target=target)
     # Store the effective profile exactly once so omitted-default and explicit
     # ``balanced`` Targets have the same semantic recipe identity.
     flow_options = normalized_fpga_flow_options(resolved.flow_options)
@@ -73,9 +91,9 @@ def fpga_recipe_snapshot(
         "toplevel": resolved.toplevel,
         "eda_tool": resolved.eda_tool,
         "flow_options": jsonable(flow_options),
-        "ppa_profile": selected_profile.as_dict(),
+        "ppa_profile": profile.as_dict(),
         "parameters": jsonable(resolved.parameters),
-        "constraints": constraints,
+        "constraints": entries,
     }
 
 

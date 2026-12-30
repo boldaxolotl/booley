@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from booley.evidence.timing import CLOCK_TIMING_FIELDS, make_clock_timing
-from booley.flows.fpga.profiles import VivadoProfile, validate_vivado_profile
+from booley.flows.fpga.backends.vivado.profiles import VivadoProfile, validate_vivado_profile
 from booley.flows.fpga.recipe import ResolvedFpgaRecipe
 from booley.flows.target_parameters import ParameterValue
 
@@ -65,7 +65,7 @@ def build_fpga_edam(
 
     ``recipe.part`` is the only edalize ``vivado`` flow option Booley forwards by
     default (it is in the :mod:`edam` whitelist and unambiguously safe). The XDC
-    constraint files (``recipe.xdc_files``, per-target and sourced from the Target's
+    constraint files (``recipe.constraint_files``, per-target and sourced from the Target's
     ``file_type: xdc`` fileset) are each carried as a typed
     constraint file (``file_type: xdc``), the sources keep their declared types,
     ``recipe.defines`` become
@@ -91,7 +91,10 @@ def build_fpga_edam(
         name=name,
         flow="vivado",
         eda_tool="vivado",
-        files=[*recipe.sources, *(edam_layer.EdamFile(path, "xdc") for path in recipe.xdc_files)],
+        files=[
+            *recipe.sources,
+            *(edam_layer.EdamFile(path, "xdc") for path in recipe.constraint_files),
+        ],
         include_dirs=list(recipe.include_dirs),
         toplevel=recipe.top,
         defines=list(recipe.defines),
@@ -429,7 +432,7 @@ def parse_fpga_reports(text: str) -> dict[str, Any]:
     ``result_extraction`` block — it observes the *raw* Vivado output (run log
     plus any ``report_utilization`` / ``report_timing_summary`` report files,
     concatenated by the caller) and returns the metric dict
-    ``fpga_impl._metrics_from_parsed_reports`` already consumes, so the metric
+    ``outcome.metrics_from_reports`` already consumes, so the metric
     normalization downstream is unchanged.
 
     Returns a dict with ``lut_count``/``ff_count``/``bram_count``/``dsp_count``

@@ -23,7 +23,7 @@ import pytest
 
 from booley.flows.edam import EdamFile
 from booley.flows.fpga.backends.vivado.edam import build_fpga_edam
-from booley.flows.fpga.profiles import VIVADO_PROFILES
+from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
 from booley.flows.run_evidence import FlowSourceEvidence
 from tests.golden.conftest import assert_matches_golden
 
@@ -42,7 +42,7 @@ def _build(extra_eda_tool_options: dict | None = None) -> str:
         resolved=None,
         part="xc7a100tcsg324-1",
         top="dut_top",
-        xdc_files=(_WS / "constraints" / "board.xdc",),
+        constraint_files=(_WS / "constraints" / "board.xdc",),
         sources=(
             EdamFile(_WS / "rtl" / "pkg.sv", "systemVerilogSource"),
             EdamFile(_WS / "rtl" / "dut.sv", "systemVerilogSource"),

@@ -16,7 +16,7 @@ import pytest
 from booley.flows import edam as edam_layer
 from booley.flows.edam import EdamFile
 from booley.flows.fpga.backends.vivado import edam as fpga_edam
-from booley.flows.fpga.profiles import VIVADO_PROFILES
+from booley.flows.fpga.backends.vivado.profiles import VIVADO_PROFILES
 from booley.flows.run_evidence import FlowSourceEvidence
 
 if TYPE_CHECKING:
@@ -34,7 +34,7 @@ def _recipe(**overrides) -> ResolvedFpgaRecipe:
         "resolved": None,
         "part": "xc7a35tcpg236-1",
         "top": "dut_top",
-        "xdc_files": (),
+        "constraint_files": (),
         "sources": (),
         "include_dirs": (),
         "defines": (),
@@ -179,7 +179,7 @@ def _build_edam(root: Path, **recipe_overrides) -> dict:
             EdamFile(root / "rtl" / "legacy.v", "systemVerilogSource"),
         ),
         "include_dirs": (root / "rtl" / "include",),
-        "xdc_files": (root / "constr" / "pins.xdc",),
+        "constraint_files": (root / "constr" / "pins.xdc",),
         "defines": ("SYNTH", "WIDTH=32"),
         "vlogparams": {"DEPTH": 16},
     }
@@ -260,7 +260,7 @@ def test_configure_writes_project_files(tmp_path: Path):
             top="dut_top",
             part="xcvu9p-flga2104-2-i",
             sources=(EdamFile(root / "rtl" / "a.sv", "systemVerilogSource"),),
-            xdc_files=(root / "constr" / "pins.xdc",),
+            constraint_files=(root / "constr" / "pins.xdc",),
             defines=("SYNTH",),
             vlogparams={"WIDTH": 8, "FLAG": True},
         ),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Mapping
@@ -214,6 +215,9 @@ def seed_fallback_case(
     elif reason != "stealth_mode":
         if reason in UNJUDGEABLE:
             payload = unjudgeable_payload(dict(payload), reason)
+        elif reason == "unsupported_tool":
+            payload = json.loads(json.dumps(payload))
+            payload["recipe"]["snapshot"]["flow_options"]["tool"] = "verilator"
         stored = write_stored_baseline_run(
             project,
             commit,

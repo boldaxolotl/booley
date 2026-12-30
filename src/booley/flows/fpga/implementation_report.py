@@ -16,7 +16,7 @@ from booley.flows.implementation_report import (
     validate_implementation_baseline,
 )
 
-from .backends.vivado.metrics import FpgaMetrics
+from .metrics import FpgaMetrics
 
 _FPGA_DELTA_METRICS = ("lut_count", "ff_count", "bram_count", "dsp_count", "wns_ns", "whs_ns")
 
