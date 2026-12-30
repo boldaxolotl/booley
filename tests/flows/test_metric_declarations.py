@@ -361,7 +361,7 @@ _NO_TERMINATION = _synth_entry()
         pytest.param(
             "fpga",
             _fpga_incomplete(route_completed=False),
-            "Vivado did not complete route_design",
+            "the FPGA implementation did not complete routing",
             id="fpga-route-incomplete",
         ),
     ],

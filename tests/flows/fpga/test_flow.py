@@ -34,6 +34,7 @@ from booley.flows import run_evidence
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.backends.vivado import edam as fpga_edam
 from booley.flows.fpga.flow import FpgaImplFlow
+from booley.flows.implementation_report_blocks import implementation_report_blocks
 from booley.flows.job_estimates import JobRequest
 from booley.flows.progress_lifecycle import abort_open_progress
 from booley.flows.source_paths import ProjectSourcePaths
@@ -60,6 +61,7 @@ from tests.flows.fpga.vivado_fake import (
 from tests.flows.test_terminal_progress import observer, shown_steps
 from tests.flows.work_root_lease_support import is_work_root_leased
 from tests.git_support import git, repository
+from tests.path_tool_fake import PathToolFake
 from tests.subprocess_budget import run_bounded_child
 from tests.target_test_support import install_lenient_target_catalog, make_target_handle
 from tests.time_budget import hang_guard_s, scaled
@@ -1244,6 +1246,7 @@ def test_unsupported_tool_is_an_error_naming_the_accepted_values(
 
 
 _ECP5 = "tool: nextpnr, part: LFE5U-25F-6BG381C"
+_LPF = 'FREQUENCY PORT "clk" 200 MHZ;  # not PERIOD;'
 
 
 @pytest.fixture
@@ -1262,6 +1265,7 @@ def nextpnr_project(
     project = write_fpga_project(tmp_path / "project")
     _edit(project, "tool: vivado, part: xc7a35tcpg236-1", _ECP5)
     _edit(project, "file_type: xdc", "file_type: LPF")
+    (project / "timing.xdc").write_bytes(f"{_LPF}\n".encode())
     (project / ".booley/config/booley.toml").write_bytes(b"[flows.fpga]\n")
     git(project, "init", "-q")
     git(project, "add", "-A")
@@ -1271,9 +1275,10 @@ def nextpnr_project(
 
 
 def _edit(project: Path, old: str, new: str) -> None:
-    core = (project / "demo.core").read_text(encoding="utf-8")
-    assert old in core
-    (project / "demo.core").write_bytes(core.replace(old, new).encode())
+    path = project / ("timing.xdc" if old == _LPF else "demo.core")
+    text = path.read_text(encoding="utf-8")
+    assert old in text
+    path.write_bytes(text.replace(old, new).encode())
 
 
 def test_nextpnr_dry_run_plans_an_ecp5_target(
@@ -1323,8 +1328,23 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
         (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
         ("", "", ["--baseline", "HEAD"], "--baseline is not available for nextpnr"),
-        # Every check passed, without a Seat Cap.
-        ("", "", [], "building with nextpnr is not available yet"),
+        (_ECP5, f"{_ECP5}, frontend: yosys", [], "frontend must be one of sv2v, slang, verilog"),
+        (
+            _ECP5,
+            f"{_ECP5}, frontend: verilog",
+            [],
+            "but frontend 'verilog' reads only plain Verilog",
+        ),
+        (_ECP5, f"{_ECP5}, slang_options: []", [], "slang_options must be a non-empty list"),
+        # nextpnr skips the last two without a word.
+        (_LPF, "FREQUENCY 100 MHZ;", [], "ignores the clock constraint 'FREQUENCY 100 MHZ'"),
+        (_LPF, 'PERIOD PORT "clk" 10 NS;', [], "ignores the clock constraint 'PERIOD PORT"),
+        (_LPF, 'frequency port "clk" 9 mhz;', [], "ignores the clock constraint 'frequency port"),
+        # Swallowed by the command before it, not ASCII, or followed by more words.
+        (_LPF, f"BLOCK RESETPATHS\n{_LPF}", [], "ignores the clock constraint 'BLOCK"),
+        (_LPF, f"\ufeff{_LPF}", [], "ignores the clock constraint"),
+        (_LPF, _LPF.replace(" ", "\u00a0", 1), [], "ignores the clock constraint"),
+        (_LPF, _LPF.replace(";", f" {_LPF}"), [], "ignores the clock constraint"),
     ],
     ids=[
         "compact",
@@ -1335,7 +1355,16 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "speed-grade-5g-lacks",
         "out-of-context",
         "baseline",
-        "real-run",
+        "frontend",
+        "verilog-frontend",
+        "slang-options",
+        "frequency-of-nothing",
+        "period",
+        "lower-case-frequency",
+        "no-semicolon",
+        "byte-order-mark",
+        "no-break-space",
+        "two-in-one",
     ],
 )
 def test_nextpnr_run_is_refused(
@@ -1350,6 +1379,345 @@ def test_nextpnr_run_is_refused(
     assert outcome.exit_code == EXIT_ERROR
     assert message in outcome.report_text
     assert "is not supported" not in outcome.report_text
+
+
+def _ecp5_answer(
+    *, clk: float | None = 200, g: float | None = 200, g_pin: str = "a", **answer: object
+) -> dict:
+    """nextpnr's answer for clocks ``clk``, from pin ``a``, and ``g[1]``, from *g_pin*.
+
+    One enable gates both. A target of 12 MHz is nextpnr's default for a clock without a
+    constraint; ``None`` is a constrained clock with no path of its own, which
+    ``report.json`` leaves out.
+    """
+    rows = {"$glbnet$clk$TRELLIS_IO_IN": clk, "$glbnet$g[1]": g}
+    bels = {"TRELLIS_COMB": 75, "TRELLIS_FF": 96, "DP16KD": 2, "MULT18X18D": 1}
+    ends = answer.get("crossing", ("posedge", "posedge", 4.0))
+    nets = {"a": [2], "b": [3], "enable": [4], "clk": [5], "g": ["0", 6], "half": [7]}
+    constrained = [*answer.get("roots", ("a", "b"))]
+    constrained += [*(["clk"] if clk != 12 else []), *(["g[1]"] if g != 12 else [])]
+    targets = {"clk": clk or 200, "g[1]": g or 200}
+    log = [
+        f"Info: constraining clock net '{net}' to {targets.get(net, 200):.2f} MHz"
+        for net in constrained
+    ]
+    gates = {
+        str(output): {
+            "type": cell,
+            "port_directions": {clock: "input", "B": "input", "C": "input", out: "output"},
+            "connections": {clock: nets[pin], "B": nets[side], "C": ["1"], out: [output]},
+            "parameters": answer.get("parameters", {}) if output == 6 else {},
+        }
+        for pin, side, output, (cell, clock, out) in (
+            ("a", "enable", 5, ("LUT4", "A", "Z")),
+            (g_pin, answer.get("side", "enable"), 6, answer.get("gate", ("LUT4", "A", "Z"))),
+        )
+    }
+    # ``half`` is ``a`` a half turn late, from a PLL of its own.
+    gates["7"] = {
+        "type": "EHXPLLL",
+        "port_directions": {"CLKI": "input", "CLKOS": "output"},
+        "connections": {"CLKI": nets["a"], "CLKOS": nets["half"]},
+        "parameters": {"CLKOP_DIV": "110", "CLKOS_DIV": "110", "CLKOS_CPHASE": "11"},
+    }
+    return {
+        "report": {
+            "utilization": {bel: {"used": used, "available": 999} for bel, used in bels.items()},
+            "fmax": {
+                net: {"achieved": 250.0, "constraint": target}
+                for net, target in rows.items()
+                if target is not None
+            },
+            "critical_paths": [
+                {"from": "<async>", "to": "posedge $glbnet$g[1]", "path": [{"delay": 99.0}]},
+                {
+                    "from": f"{ends[0]} $glbnet$clk$TRELLIS_IO_IN",
+                    "to": f"{ends[1]} $glbnet$g[1]",
+                    "path": [{"delay": 1.0}, {"delay": ends[2] - 1.0}],
+                },
+                *answer.get("paths", ()),
+            ],
+        },
+        "log": "\n".join([*log, str(answer.get("log", ""))]) + "\n",
+        "netlist": {
+            "modules": {
+                "LUT4": {"attributes": {}},
+                "top": {
+                    "attributes": {"top": "1"},
+                    "netnames": {name: {"bits": bits} for name, bits in nets.items()},
+                    "cells": gates,
+                },
+            }
+        },
+    }
+
+
+@pytest.fixture
+def build_ecp5(
+    nextpnr_project: Path, monkeypatch: pytest.MonkeyPatch, feature_flags: FeatureFlagHelper
+) -> Callable[..., tuple[EndpointOutcome, dict]]:
+    """Run the Flow with sv2v, Yosys and nextpnr answering from *files*; *failed* names a
+    step that prints a message and exits with a code instead."""
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    def build(files: dict, failed: tuple[str, int, str] | None = None):
+        writes = {
+            "sv2v": {},
+            "yosys": {"netlist.json": json.dumps(files["netlist"])},
+            "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
+        }
+        for tool, outputs in writes.items():
+            fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
+            fake.answer("-V", stdout="Yosys 0.71+\n")
+            fake.answer("--version", stderr="nextpnr-0.11.1\n")
+            if failed and failed[0] == tool:
+                fake.answer(returncode=failed[1], stderr=f"{failed[2]}\n")
+                continue
+            texts = {
+                name: text if isinstance(text, str) else json.dumps(text)
+                for name, text in outputs.items()
+                if text is not None
+            }
+            fake.answer(script=f"for n, t in {texts!r}.items(): open(n, 'w').write(t)")
+        return run_fpga(nextpnr_project)
+
+    return build
+
+
+def _pll(output: str, **dividers: int) -> dict:
+    """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
+    parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}
+    return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
+
+
+def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
+    outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
+    assert re.split(r"\s{2,}", row.strip())[1:7] == [
+        "75",
+        "96",
+        "2",
+        "1",
+        "1.000 ns",
+        "not reported",
+    ]
+    assert "clock g[1] is unconstrained" in outcome.report_text
+    metrics = report["metrics"]
+    assert (metrics["whs_ns"], metrics["hold_slack"]) == (None, "not reported")
+    clocks = {
+        name: (c["period_ns"], c["wns_ns"], c["fmax_mhz"])
+        for name, c in metrics["per_clock"].items()
+    }
+    assert clocks == {"clk": (5.0, 1.0, 250.0), "g[1]": (None, None, 250.0)}
+    assert report["recipe"]["snapshot"]["ppa_profile"]["mapping"] == {"placer_seed": 1}
+    versions = report["provenance"]["producer"]["tool_versions"]
+    assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
+    blocks = implementation_report_blocks("fpga", outcome.detail["implementation"])
+    page = dict(blocks.sections)
+    assert page["Timing"][0].rows == (("fpga", "1.0 ns", "not reported"),)
+    assert [cells[-1] for cells in page["Per-Clock Timing"][0].rows] == ["met", "unconstrained"]
+
+
+@pytest.mark.parametrize(
+    ("answer", "slack"),
+    [
+        ({"crossing": ("posedge", "posedge", 9.0)}, -4.0),
+        ({"crossing": ("posedge", "negedge", 3.0)}, -0.5),
+        ({"crossing": ("posedge", "posedge", 9.0), "clk": None, "g": None}, -4.0),
+        (
+            {
+                "crossing": ("posedge", "posedge", 5.0),
+                "clk": 100,
+                "g": 150,
+                **_pll("CLKOS", CLKOP=6, CLKOS=4),
+            },
+            -1.667,
+        ),
+        ({"crossing": ("posedge", "posedge", 81.02), "clk": 12.344, "g": 12.344}, -0.009),
+        (
+            {"crossing": ("posedge", "posedge", 9.0), "gate": ("ECLKBRIDGECS", "CLK0", "ECSOUT")},
+            -4.0,
+        ),
+        ({"crossing": ("posedge", "posedge", 9.0), "g_pin": "b"}, 1.0),
+        ({"crossing": ("posedge", "posedge", 9.0), "gate": ("PFUMX", "ALUT", "Z")}, -4.0),
+        # One side mixes a constrained clock in; the unconstrained one they share still counts.
+        ({"crossing": ("posedge", "posedge", 9.0), "roots": ("b",), "side": "b"}, -4.0),
+        ({"g_pin": "half", **_pll("CLKOP", CLKOP=6)}, -1.5),
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "clk": 100,
+                "g": None,
+                "log": "Info: Derived frequency constraint of 25.0 MHz for net g[1]",
+                # From the slow clock to the fast one, where the rounding broke the ratio.
+                "paths": [
+                    {
+                        "from": "posedge $glbnet$g[1]",
+                        "to": "posedge $glbnet$clk$TRELLIS_IO_IN",
+                        "path": [{"delay": 9.0}],
+                    }
+                ],
+                **_pll("CLKOS", CLKOP=6, CLKOS=24),
+            },
+            0.98,
+        ),
+        # An output at 7/192 of the input, a ratio beyond any one divider.
+        (
+            {
+                "crossing": ("posedge", "posedge", 3.0),
+                "clk": 100,
+                "g": 3.645833,
+                **_pll("CLKOS", CLKI=3, CLKFB=2, CLKOP=7, CLKOS=128),
+            },
+            -1.571,
+        ),
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "gate": ("EHXPLLL", "CLKI", "CLKOS"),
+                "parameters": {"OUTDIVIDER_MUXB": "REFCLK", "CLKOS_DIV": "100"},
+            },
+            -4.0,
+        ),
+        ({"g": 100, "gate": ("CLKDIVF", "CLKI", "CDIVX"), "parameters": {"DIV": "2.0"}}, 1.0),
+        (
+            {
+                "paths": [
+                    {
+                        "from": "negedge $glbnet$clk$TRELLIS_IO_IN",
+                        "to": "posedge $glbnet$clk$TRELLIS_IO_IN",
+                        "path": [{"delay": 2.0}],
+                    }
+                ]
+            },
+            0.5,
+        ),
+    ],
+    ids=[
+        "missed",
+        "half-a-period",
+        "clocks-without-own-paths",
+        "two-rates",
+        "rounded-log",
+        "clock-bridge",
+        "unrelated",
+        "wide-gate",
+        "unconstrained-source",
+        "cascaded-pll",
+        "derived-rounding",
+        "large-ratio",
+        "pll-bypass",
+        "clock-divider",
+        "half-cycle-path",
+    ],
+)
+def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, slack) -> None:
+    outcome, report = build_ecp5(_ecp5_answer(**answer))
+
+    assert outcome.exit_code == (EXIT_FAILURE if slack < 0 else EXIT_SUCCESS)
+    assert report["metrics"]["wns_ns"] == slack
+    assert ("posedge clk -> " in outcome.report_text) is (slack < 0)
+
+
+_REJECTED = "ERROR: Found 1 problems in 'check -assert'."
+
+
+@pytest.mark.parametrize(
+    ("change", "failed", "code", "message"),
+    [
+        (
+            {"log": "Warning: net 'h' does not exist in design, ignoring clock constraint\n"},
+            None,
+            EXIT_ERROR,
+            "constraint on 'h'",
+        ),
+        (
+            {
+                "log": "Info: constraining clock net 'clk' to 400.00 MHz\n"
+                "Info: constraining clock net 'clk' to 50.00 MHz\n"
+            },
+            None,
+            EXIT_ERROR,
+            "400.00 MHz on 'clk' and 50.00 MHz on 'clk'",
+        ),
+        ({"report": None}, None, EXIT_ERROR, "report.json is missing or unreadable"),
+        ({"report": "{"}, None, EXIT_ERROR, "report.json is missing or unreadable"),
+        (
+            {"report": {"utilization": {}, "fmax": {}}},
+            None,
+            EXIT_ERROR,
+            "report.json is missing or unreadable",
+        ),
+        (
+            {},
+            ("sv2v", 1, "rtl/top.sv:2:33: Parse error: unexpected token ';'"),
+            EXIT_FAILURE,
+            "2:33: Parse error",
+        ),
+        (
+            {},
+            ("yosys", 1, "rtl/top.sv:2: ERROR:unknown module 'sub'"),
+            EXIT_FAILURE,
+            "unknown module 'sub'",
+        ),
+        (
+            {},
+            ("yosys", 1, f"Warning: Cell top.q is a latch of type $_DLATCH_P_.\n{_REJECTED}"),
+            EXIT_FAILURE,
+            "Cell top.q is a latch",
+        ),
+        (
+            {},
+            ("nextpnr-ecp5", 125, "ERROR: Timing analysis failed due to combinational loops."),
+            EXIT_FAILURE,
+            "combinational loops",
+        ),
+        (
+            {},
+            ("yosys", 1, "rtl/top.sv:1: ERROR: 'x.svh': No such file or directory"),
+            EXIT_ERROR,
+            "'x.svh': No such file",
+        ),
+        (
+            {},
+            ("nextpnr-ecp5", 125, "ERROR: Unable to place cell 'r'"),
+            EXIT_ERROR,
+            "ERROR: Unable to place",
+        ),
+        (
+            {},
+            ("nextpnr-ecp5", 127, "build.sh: 6: nextpnr-ecp5: not found"),
+            EXIT_ERROR,
+            "missing tool: nextpnr-ecp5",
+        ),
+    ],
+    ids=[
+        "dropped-clock",
+        "overwritten-clock",
+        "no-report",
+        "broken-report",
+        "partial-report",
+        "syntax",
+        "missing-module",
+        "latch",
+        "loop",
+        "missing-include",
+        "does-not-fit",
+        "missing-tool",
+    ],
+)
+def test_nextpnr_run_that_measured_nothing_is_classified(
+    build_ecp5, change, failed, code, message
+) -> None:
+    build_ecp5(_ecp5_answer())  # leaves a passing report behind
+
+    outcome, report = build_ecp5({**_ecp5_answer(), **change}, failed)
+
+    assert outcome.exit_code == code, outcome.report_text
+    assert message in outcome.report_text
+    assert report["status"]["passed"] is False
 
 
 def test_target_without_a_tool_runs_on_vivado(

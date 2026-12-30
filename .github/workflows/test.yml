@@ -1666,7 +1666,7 @@ jobs:
       - name: Prepare isolated validation temp directories
         shell: bash
         run: |
-          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible chrome isolation fifo native-fst simulator cocotb ccache; do
+          for validation in agent-policy t3code t3code-policy t3code-tools claude-headers openroad verible ecp5 chrome isolation fifo native-fst simulator cocotb ccache; do
             install -d -m 0777 "${RUNNER_TEMP}/bwave-smoke/${validation}"
           done
 
@@ -1766,6 +1766,18 @@ jobs:
               .github/scripts/run_with_container_cleanup.sh
               "${BOOLEY_DOCKER_NAME_PREFIX}"
               pytest tests/docker/test_sandbox_verible_e2e.py
+              -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
+
+          - name: Run ECP5 production-image builds
+            env:
+              VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/ecp5
+              TMPDIR: ${{ runner.temp }}/bwave-smoke/ecp5
+              BOOLEY_DOCKER_NAME_PREFIX: booley-ci-${{ github.run_id }}-${{ github.run_attempt }}-ecp5
+              BOOLEY_ECP5_E2E_IMAGE: booley-sandbox # named, so a missing image fails
+            run: >-
+              .github/scripts/run_with_container_cleanup.sh
+              "${BOOLEY_DOCKER_NAME_PREFIX}"
+              pytest tests/docker/test_sandbox_ecp5_e2e.py
               -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
 
           - name: Run headless Chrome production-image test

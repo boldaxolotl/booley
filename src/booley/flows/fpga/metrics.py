@@ -63,7 +63,7 @@ def _incomplete_reason(entry: object) -> str | None:
     if reason:
         return reason
     if (as_dict(status.get("completion")) or {}).get("route") is not True:
-        return "Vivado did not complete route_design"
+        return "the FPGA implementation did not complete routing"
     return None
 
 
@@ -111,10 +111,13 @@ class FpgaMetrics:
     dsp_count: int | None = None
     wns_ns: float | None = None
     whs_ns: float | None = None
+    #: "not reported" for a tool that gives no hold slack: its runs pass on setup alone.
+    hold_slack: str = ""
     # Per-clock timing keyed by clock name (Fmax/critical-path are inherently
     # per-clock; the old single scalars were removed). Aggregate wns_ns/whs_ns
     # above stay as honest whole-design worst-case. Empty when Vivado reported no
-    # constrained clock (e.g. a purely combinational impl).
+    # constrained clock, or nextpnr no clock with a path (nextpnr lists unconstrained
+    # clocks too, without a period or slack).
     per_clock: dict[str, ClockTiming] = field(default_factory=dict)
     elapsed_s: float = 0.0
     cached: bool = False
@@ -173,13 +176,15 @@ class FpgaMetrics:
         return self.lut_count is not None and self.ff_count is not None
 
     @property
+    def timing_known(self) -> bool:
+        if self.hold_slack:  # a routed design may have no constrained path
+            return self.route_completed
+        return self.wns_ns is not None and self.whs_ns is not None
+
+    @property
     def timing_met(self) -> bool:
-        return (
-            self.wns_ns is not None
-            and self.whs_ns is not None
-            and self.wns_ns >= 0.0
-            and self.whs_ns >= 0.0
-        )
+        slacks = [slack for slack in (self.wns_ns, self.whs_ns) if slack is not None]
+        return self.timing_known and min(slacks, default=0.0) >= 0.0
 
     @property
     def unexpected_latches(self) -> int:

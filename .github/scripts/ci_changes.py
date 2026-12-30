@@ -165,6 +165,7 @@ _RELEASE_SENSITIVE_PREFIXES = (
     "demo/",
     "src/booley/data/scaffold/",
     "src/booley/eda/provisioning/",
+    "src/booley/flows/fpga/",
     "src/booley/flows/sim/",
     "src/booley/flows/synth/",
     "src/booley/harness/",
