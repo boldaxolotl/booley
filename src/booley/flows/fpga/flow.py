@@ -89,7 +89,7 @@ from .implementation_report import (
 from .metrics import FpgaMetrics, delta_pct, first_valid_display, resolved_sources, unique_strings
 from .recipe import ResolvedFpgaRecipe, fpga_recipe_snapshot, fpga_recipe_snapshot_fingerprint
 from .tool_set import FpgaBuild, FpgaToolSet
-from .tool_set_selection import DEFAULT_TOOL_SET, is_supported, select_tool_set
+from .tool_set_selection import DEFAULT_TOOL_SET, is_supported, same_tool_set, select_tool_set
 
 logger = logging.getLogger(__name__)
 
@@ -314,15 +314,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         return fpga_metrics_from_baseline_payload(payload)
 
     def _baseline_payload_matches(
-        self, payload: Mapping[str, Any], _plan: TargetPairPlan, /
+        self, payload: Mapping[str, Any], plan: TargetPairPlan, /
     ) -> bool:
         snapshot = payload.get("recipe", {}).get("snapshot")
-        if not isinstance(snapshot, Mapping):
+        # Without a build-reuse key, an input of the stored build was unknown.
+        if not isinstance(snapshot, Mapping) or not payload["cache"].get("fingerprint"):
             return False
         options = snapshot.get("flow_options")
-        # A stored build of a tool that planning now refuses is not reused.
+        # A stored build of another tool set, or of one planning now refuses, is not reused.
         tool = options.get("tool") if isinstance(options, Mapping) else None
-        return is_supported(tool, self._features())
+        candidate = self._target_handle(plan.candidate.selector).flow_options_tool
+        return is_supported(tool, self._features()) and same_tool_set(tool, candidate)
 
     def _run_policy_error(self) -> str | None:
         """Refuse an invalid Synth Waiver list, or a retired count."""
@@ -356,6 +358,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 for pair in self._target_pairs:
                     target = pair.baseline.selector
                     try:
+                        self._refuse_other_tool_set(
+                            target, candidate_handles[pair.candidate.selector].flow_options_tool
+                        )
                         recipe = self._resolve_fpga_recipe(target)
                         units.append(
                             self._fpga_work_unit(
@@ -372,6 +377,17 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
             self._target_execution_refs = candidate_refs
         return units, errors
 
+    def _refuse_other_tool_set(self, target: str, candidate_tool: str | None) -> None:
+        """Refuse a baseline revision whose Target another tool set builds (ADR 0115)."""
+        baseline_tool = self._target_handle(target).flow_options_tool
+        if not same_tool_set(baseline_tool, candidate_tool):
+            names = [tool or DEFAULT_TOOL_SET.name for tool in (baseline_tool, candidate_tool)]
+            raise ValueError(
+                f"fpga: the baseline builds with {names[0]} and the current Target with "
+                f"{names[1]}; their numbers are not comparable, so choose a --baseline "
+                f"revision that builds with {names[1]}"
+            )
+
     def _resolve_fpga_recipe(
         self, target: str, *, build_root: Path | None = None
     ) -> ResolvedFpgaRecipe:
@@ -379,8 +395,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         # Before FuseSoC setup, whose own error would not name the accepted values.
         tool_set = self._tool_set(target)
-        if self.args.baseline and not tool_set.supports_baseline:
-            raise ValueError(f"fpga: --baseline is not available for {tool_set.name}")
         resolved = self._resolve_fpga_target(
             target, build_root=build_root, setup_options=tool_set.setup_options
         )

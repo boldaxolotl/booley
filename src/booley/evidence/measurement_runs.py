@@ -37,6 +37,7 @@ UNKNOWN_VERSION = "unknown"
 _TOOL_PROBES: tuple[tuple[str, tuple[str, ...], int], ...] = (
     ("verilator", ("--version",), 10),
     ("yosys", ("-V",), 10),
+    ("nextpnr-ecp5", ("--version",), 10),
     ("iverilog", ("-V",), 10),
     ("sv2v", ("--version",), 10),
     ("verible-verilog-lint", ("--version",), 10),
@@ -130,8 +131,16 @@ def _probe(executable: str, arguments: tuple[str, ...], timeout_s: int) -> str:
         )
     except (OSError, subprocess.TimeoutExpired):
         return UNKNOWN_VERSION
-    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    text = result.stdout.strip() or result.stderr  # nextpnr prints its version to stderr
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     return lines[0] if result.returncode == 0 and lines else UNKNOWN_VERSION
+
+
+def probe_tool_version(name: str) -> str:
+    """The version line of one probed tool, or :data:`UNKNOWN_VERSION`."""
+    path = shutil.which(name)
+    arguments, timeout_s = next(probe[1:] for probe in _TOOL_PROBES if probe[0] == name)
+    return UNKNOWN_VERSION if path is None else _probe(path, arguments, timeout_s)
 
 
 def collect_toolchain_fingerprint(environ: Mapping[str, str] = os.environ) -> ToolchainFingerprint:

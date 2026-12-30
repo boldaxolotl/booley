@@ -13,6 +13,7 @@ from pathlib import Path
 
 import pytest
 from tests.docker.isolation.container_names import next_ci_container_name
+from tests.git_support import git
 from tests.subprocess_budget import run_bounded_child
 
 _IMAGE_VARIABLE = "BOOLEY_ECP5_E2E_IMAGE"
@@ -76,14 +77,8 @@ _PLLS = (
 _CLK_100 = 'FREQUENCY PORT "clk" 100 MHZ;\n'
 
 
-def _build(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> tuple[dict, str]:
-    """Build *rtl* in the image; return its JSON report and the Flow's text."""
-    docker = shutil.which("docker") or "docker"
-    if _IMAGE_VARIABLE not in os.environ and (
-        shutil.which(docker) is None
-        or run_bounded_child([docker, "image", "inspect", _IMAGE]).returncode != 0
-    ):
-        pytest.skip(f"docker or the {_IMAGE} image is missing")
+def _write(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> None:
+    """Write the Project that builds *rtl*."""
     file_type = "verilogSource" if frontend == "verilog" else "systemVerilogSource"
     files = {
         "ecp5.core": _CORE.replace("FILE_TYPE", file_type).replace("FRONTEND", frontend),
@@ -96,11 +91,27 @@ def _build(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> tupl
         (project / name).write_bytes(text.encode())
     for directory in (project, project / ".booley", project / ".booley" / "config"):
         directory.chmod(0o777)  # the image runs as another user than CI's pytest
+
+
+def _build(
+    project: Path, rtl: str, lpf: str, *args: str, frontend: str = "sv2v"
+) -> tuple[dict, str]:
+    """Build *rtl* in the image; return its JSON report and the Flow's text."""
+    docker = shutil.which("docker") or "docker"
+    if _IMAGE_VARIABLE not in os.environ and (
+        shutil.which(docker) is None
+        or run_bounded_child([docker, "image", "inspect", _IMAGE]).returncode != 0
+    ):
+        pytest.skip(f"docker or the {_IMAGE} image is missing")
+    _write(project, rtl, lpf, frontend=frontend)
     name = next_ci_container_name()
     command = [docker, "run", "--rm", "--network", "none", *(["--name", name] if name else [])]
     command += ["-v", f"{project}:/work", "-v", f"{_SOURCE}:/bsrc:ro", "-e", "PYTHONPATH=/bsrc"]
+    command += ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory"]  # CI's user
+    command += ["-e", "GIT_CONFIG_VALUE_0=/work"]
     command += [_IMAGE, "python3", "-m", "booley.flows.fpga", "--target", "fpga"]
-    run = run_bounded_child([*command, "--project", "/work", "--report-dir", "/work/reports"])
+    command += ["--project", "/work", "--report-dir", "/work/reports", *args]
+    run = run_bounded_child(command)
     text = run.stdout + run.stderr
     report = json.loads((project / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
     return report["implementation"], text
@@ -127,12 +138,34 @@ def test_flip_flop_chain(tmp_path: Path, constrained: bool) -> None:
 @pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_multiplier_and_ram_repeat_under_each_frontend(tmp_path: Path, frontend: str) -> None:
     report, text = _build(tmp_path, _MULTIPLIER_AND_RAM, _CLK_100, frontend=frontend)
-    again, _ = _build(tmp_path, _MULTIPLIER_AND_RAM, _CLK_100, frontend=frontend)
+    again, _ = _build(tmp_path, _MULTIPLIER_AND_RAM, _CLK_100, "--no-cache", frontend=frontend)
+    cached, _ = _build(tmp_path, _MULTIPLIER_AND_RAM, _CLK_100, frontend=frontend)
 
     assert report["status"]["grade"] == "pass", text
     assert (report["metrics"]["bram_count"], report["metrics"]["dsp_count"]) == (1, 1)
-    assert again["metrics"] == report["metrics"]
+    assert again["metrics"] == cached["metrics"] == report["metrics"]
+    assert [run["cache"]["cached"] for run in (report, again, cached)] == [False, False, True]
     assert set(report["provenance"]["producer"]["tool_versions"]) == {"yosys", "nextpnr"}
+
+
+@pytest.mark.slow()
+def test_baseline_builds_the_old_revision(tmp_path: Path) -> None:
+    _write(tmp_path, _CHAIN, _CLK_100)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-qm", "20 flip-flops")
+    longer = _CHAIN.replace("[19:0]", "[29:0]").replace("[18:0]", "[28:0]")
+    longer = longer.replace("chain[19]", "chain[29]")
+
+    report, text = _build(tmp_path, longer, _CLK_100, "--baseline", "HEAD")
+
+    assert report["status"]["grade"] == "pass", text
+    assert report["comparison"]["deltas"]["ff_count"] == {
+        "current": 30,
+        "baseline": 20,
+        "delta_pct": 50.0,
+        "unavailable_reason": None,
+    }
 
 
 @pytest.mark.slow()

@@ -9,6 +9,7 @@ from pathlib import Path
 import pytest
 
 from booley.core.build_paths import work_root_for
+from booley.flows.fpga import build_cache
 from booley.flows.fpga.backends.vivado import cache as fpga_cache
 from booley.flows.fpga.flow import FpgaImplFlow
 from booley.fusesoc.target_setup import ResolvedFile, ResolvedTarget
@@ -127,7 +128,7 @@ def test_cache_hit_requires_exact_artifact_bytes(tmp_path: Path) -> None:
 
 def test_cache_rejects_non_mapping_metadata_and_boolean_producer_version(tmp_path: Path) -> None:
     _artifacts(tmp_path)
-    (tmp_path / fpga_cache.CACHE_FILE).write_text("[]", encoding="utf-8")
+    (tmp_path / build_cache.CACHE_FILE).write_text("[]", encoding="utf-8")
     assert fpga_cache.load(tmp_path, "a" * 64, require_bitstream=True) is None
     boolean_version = {**_run_evidence(), "version": True}
     assert not fpga_cache.store(
@@ -202,7 +203,7 @@ def test_cached_reports_cannot_replace_missing_route_witness(
     impl = work_root / "top.runs" / "impl_1"
     (impl / "runme.log").write_bytes(b"no route occurred\n")
     (impl / "top_drc_routed.rpt").write_bytes(b"route_design completed successfully\n")
-    stored = json.loads((work_root / fpga_cache.CACHE_FILE).read_text(encoding="utf-8"))
+    stored = json.loads((work_root / build_cache.CACHE_FILE).read_text(encoding="utf-8"))
     assert fpga_cache.store(
         work_root,
         stored["fingerprint"],
@@ -234,7 +235,7 @@ def test_post_route_completion_gates_success_and_cache(
     outcome, _ = run_fpga(project, "--ppa-profile", "max_frequency")
 
     assert outcome.exit_code == (EXIT_SUCCESS if passes else EXIT_ERROR)
-    cache_file = work_root_for(project, "fpga", "fpga") / fpga_cache.CACHE_FILE
+    cache_file = work_root_for(project, "fpga", "fpga") / build_cache.CACHE_FILE
     assert cache_file.exists() is passes
     assert ("post-route" in outcome.report_text.lower()) is not passes
 
@@ -303,7 +304,7 @@ def test_default_payload_has_no_reachable_files(
     with monkeypatch.context() as guard:
         # Private: the hashed payload is not observable, so only the walk's absence
         # shows that a Project without reachable folders keeps its earlier cache key.
-        guard.setattr(fpga_cache, "_reachable_file_evidence", _forbidden_walk)
+        guard.setattr(build_cache, "_reachable_file_evidence", _forbidden_walk)
         plain = fpga_cache.input_fingerprint(
             resolved, {}, out_of_context=False, synth_waiver_modules=()
         )
@@ -379,14 +380,14 @@ def test_reachable_file_unreadable_is_keyed_as_missing(
     )
     # No portable file is listed as a regular file yet fails to open
     # (root and Windows ignore a chmod 000), so the one hashing call is replaced.
-    real_hash = fpga_cache.file_sha256_and_size
+    real_hash = build_cache.file_sha256_and_size
 
     def _locked_only(path: Path) -> tuple[str, int]:
         if path.name == "locked.vh":
             raise OSError("permission denied")
         return real_hash(path)
 
-    monkeypatch.setattr(fpga_cache, "file_sha256_and_size", _locked_only)
+    monkeypatch.setattr(build_cache, "file_sha256_and_size", _locked_only)
     with_locked = fpga_cache.input_fingerprint(
         resolved, {}, out_of_context=False, reachable_dirs=(user,), synth_waiver_modules=()
     )

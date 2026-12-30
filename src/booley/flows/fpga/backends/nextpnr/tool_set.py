@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 import shlex
 from collections.abc import Callable, Mapping
@@ -11,16 +12,20 @@ from typing import Any
 
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
+from booley.evidence.measurement_runs import UNKNOWN_VERSION, probe_tool_version
 from booley.flows import yosys_frontend
 from booley.flows.base import SubprocessResult
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.fusesoc import target_setup
 
+from ... import build_cache
 from ...metrics import FpgaMetrics
 from ...recipe import ResolvedFpgaRecipe, requested_ppa_profile, require_part
 from ...tool_set import FpgaBuild
 from . import outcome
+
+logger = logging.getLogger(__name__)
 
 # LFE5UM-45F-7BG381C: device, speed grade, package, temperature grade.
 _PART_RE = re.compile(
@@ -36,7 +41,6 @@ _PACKAGES = {
 }
 _FAMILY_OPTIONS = {"U": "--", "UM": "--um-", "UM5G": "--um5g-"}
 _PACKAGE_OPTIONS = {"BG": "CABGA", "MG": "CSFBGA", "TG": "TQFP"}
-_PLACER_SEED = 1
 _SCRIPT = "build.sh"
 # A clock constraint nextpnr applies: ASCII spaces only, and nothing after the unit.
 _FREQUENCY_RE = re.compile(
@@ -83,14 +87,48 @@ def _check_clock_constraints(lpf: Path, *, target: str) -> None:
             )
 
 
+def _may_read_a_memory_file(recipe: ResolvedFpgaRecipe) -> bool:
+    """Whether a source has a ``$readmem``, or cannot be read to tell."""
+    files = build_cache.reachable_files(recipe.resolved, recipe.reachable_dirs)
+    try:
+        return any(b"$readmem" in path.read_bytes() for path in files)
+    except OSError:
+        return True
+
+
+def _reuse_key(
+    recipe: ResolvedFpgaRecipe, scripts: Mapping[str, str], *, tools: tuple[str, ...]
+) -> str:
+    """The build-reuse key, or "" when an input of the build cannot be known."""
+    versions = {tool: probe_tool_version(tool) for tool in tools}
+    if UNKNOWN_VERSION in versions.values():
+        reason = f"unknown tool version in {versions}"
+    elif _may_read_a_memory_file(recipe):
+        reason = "the design may read a memory file outside the hashed folders"
+    else:
+        return build_cache.input_fingerprint(
+            recipe.resolved,
+            scripts,
+            tool={"name": "nextpnr", **versions},
+            out_of_context=recipe.out_of_context,
+            recipe_sha256=recipe.recipe_fingerprint,
+            reachable_dirs=recipe.reachable_dirs,
+            synth_waiver_modules=(),
+        )
+    logger.info("fpga build reuse declined for %s: %s", recipe.target, reason)
+    return ""
+
+
 @dataclass(frozen=True)
 class NextpnrProfile:
     """The tools' defaults with a fixed placer seed."""
 
     name: str
+    placer_seed: int = 1
 
     def as_dict(self) -> dict[str, Any]:
-        return {"name": self.name, "adapter": "nextpnr", "mapping": {"placer_seed": _PLACER_SEED}}
+        mapping = {"placer_seed": self.placer_seed}
+        return {"name": self.name, "adapter": "nextpnr", "mapping": mapping}
 
 
 class NextpnrToolSet:
@@ -99,8 +137,7 @@ class NextpnrToolSet:
     name = "nextpnr"
     display_name = "Yosys and nextpnr"
     licensed_tools: tuple[str, ...] = ()
-    reuse_tools: frozenset[str] = frozenset()
-    supports_baseline = False
+    reuse_tools: frozenset[str] = frozenset({"yosys", "nextpnr-ecp5"})
     setup_options: Mapping[str, str] = {"arch": "ecp5"}  # Edalize requires it
     top_comb_loop_note = ""
 
@@ -148,8 +185,6 @@ class NextpnrToolSet:
         synth_waiver_modules: tuple[str, ...],  # noqa: ARG002 -- FpgaToolSet parameter
     ) -> FpgaBuild:
         make_directories(work_root)
-        for name in outcome.OUTPUTS:  # so whatever is there after the run is this run's
-            (work_root / name).unlink(missing_ok=True)
         frontend, slang_options = _frontend(recipe.resolved, target=recipe.target)
         sources = [source.path for source in recipe.sources]
         inputs, inc_dirs = yosys_frontend.yosys_inputs(
@@ -170,15 +205,16 @@ class NextpnrToolSet:
             keep_hierarchy=False,
         )
         synth = f"synth_ecp5 -top {recipe.top} -json {outcome.NETLIST}"
-        script = "\n".join([_READ_CELLS, read_rtl, synth, ""])
-        (work_root / "synth.ys").write_text(script, encoding="utf-8", newline="\n")
+        yosys_script = "\n".join([_READ_CELLS, read_rtl, synth, ""])
+        (work_root / "synth.ys").write_text(yosys_script, encoding="utf-8", newline="\n")
+        seed = recipe.ppa_profile.as_dict()["mapping"]["placer_seed"]
         commands = [
             ["yosys", "-l", outcome.YOSYS_LOG, "-s", "synth.ys"],
             [
                 "nextpnr-ecp5",
                 *_device_options(recipe.part),
                 *("--json", outcome.NETLIST, "--report", outcome.REPORT),
-                *("--log", outcome.NEXTPNR_LOG, "--seed", str(_PLACER_SEED)),
+                *("--log", outcome.NEXTPNR_LOG, "--seed", str(seed)),
                 *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
                 "--lpf-allow-unconstrained",
                 "--timing-allow-fail",  # Booley judges the reported timing
@@ -198,16 +234,27 @@ class NextpnrToolSet:
             f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
             *map(shlex.join, commands),
         ]
-        (work_root / _SCRIPT).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
+        build_script = "\n".join(lines) + "\n"
+        (work_root / _SCRIPT).write_text(build_script, encoding="utf-8", newline="\n")
         command = self.planned_command(str(work_root))
         logs = (work_root / outcome.YOSYS_LOG, work_root / outcome.NEXTPNR_LOG)
         return FpgaBuild(
-            work_dir=work_dir, work_root=work_root, command=command, console_logs=logs
+            work_dir=work_dir,
+            work_root=work_root,
+            command=command,
+            fingerprint=_reuse_key(
+                recipe,
+                {"synth.ys": yosys_script, _SCRIPT: build_script},
+                tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
+            ),
+            console_logs=logs,
         )
 
     def run(
         self, build: FpgaBuild, execute: Callable[[list[str]], SubprocessResult]
     ) -> SubprocessResult:
+        for path in outcome.artifact_paths(build):  # what the run leaves is then its own
+            path.unlink(missing_ok=True)
         with yosys_frontend.yosys_tmpdir() as directory:
             return execute(["env", f"TMPDIR={directory}", *build.command])
 
@@ -220,10 +267,22 @@ class NextpnrToolSet:
         """None: the tools refuse a latch, a combinational loop and a net with two drivers."""
         return ()
 
-    def load_stored(self, *_args: Any, **_kwargs: Any) -> None:
-        """Nothing: an empty fingerprint turns build reuse off."""
+    def load_stored(self, build: FpgaBuild) -> FpgaMetrics | None:
+        return outcome.load_stored(build)
 
-    store = load_stored
+    def store(
+        self,
+        build: FpgaBuild,
+        *,
+        min_mtime: float | None,  # noqa: ARG002 -- run() deletes every older output
+        producer_evidence: dict[str, Any],
+    ) -> None:
+        build_cache.store(
+            build.work_root,
+            build.fingerprint,
+            outcome.artifact_paths(build),
+            producer_evidence=producer_evidence,
+        )
 
 
 NEXTPNR = NextpnrToolSet()

@@ -38,7 +38,6 @@ class FpgaToolSet(Protocol):
     display_name: str  # progress text
     licensed_tools: tuple[str, ...]  # seats one Job counts
     reuse_tools: frozenset[str]  # tools whose versions gate --baseline reuse
-    supports_baseline: bool
     setup_options: Mapping[str, str]  # flow_options Booley sets for FuseSoC setup
     top_comb_loop_note: str
 

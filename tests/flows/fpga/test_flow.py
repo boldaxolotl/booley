@@ -1327,7 +1327,12 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         ("LFE5U-25F-6BG381C", "LFE5U-45F-6BG756C", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
         (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
-        ("", "", ["--baseline", "HEAD"], "--baseline is not available for nextpnr"),
+        (
+            _ECP5,
+            "tool: vivado, part: xc7a35tcpg236-1",
+            ["--dry-run", "--baseline", "HEAD"],
+            "the baseline builds with nextpnr and the current Target with vivado",
+        ),
         (_ECP5, f"{_ECP5}, frontend: yosys", [], "frontend must be one of sv2v, slang, verilog"),
         (
             _ECP5,
@@ -1354,7 +1359,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "package-the-device-lacks",
         "speed-grade-5g-lacks",
         "out-of-context",
-        "baseline",
+        "baseline-of-another-tool-set",
         "frontend",
         "verilog-frontend",
         "slang-options",
@@ -1457,29 +1462,45 @@ def build_ecp5(
     nextpnr_project: Path, monkeypatch: pytest.MonkeyPatch, feature_flags: FeatureFlagHelper
 ) -> Callable[..., tuple[EndpointOutcome, dict]]:
     """Run the Flow with sv2v, Yosys and nextpnr answering from *files*; *failed* names a
-    step that prints a message and exits with a code instead."""
+    step that prints a message and exits with a code instead. *baseline* is nextpnr's report
+    in the first of two runs, and *versions* what a tool prints as its version."""
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
 
-    def build(files: dict, failed: tuple[str, int, str] | None = None):
+    def build(
+        files: dict,
+        failed: tuple[str, int, str] | None = None,
+        *args: str,
+        baseline: dict | None = None,
+        versions: dict[str, str] | None = None,
+    ):
+        shown = {"yosys": "Yosys 0.71+", "nextpnr-ecp5": "nextpnr-0.11.1", "sv2v": "v0.0.13"}
+        shown |= versions or {}
         writes = {
             "sv2v": {},
-            "yosys": {"netlist.json": json.dumps(files["netlist"])},
+            "yosys": {"netlist.json": json.dumps(files["netlist"]), "yosys.log": ""},
             "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
         }
         for tool, outputs in writes.items():
             fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
-            fake.answer("-V", stdout="Yosys 0.71+\n")
-            fake.answer("--version", stderr="nextpnr-0.11.1\n")
+            fake.log_file.unlink(missing_ok=True)
+            fake.answer("-V", stdout=f"{shown[tool]}\n")
+            fake.answer("--version", stderr=f"{shown[tool]}\n")
             if failed and failed[0] == tool:
                 fake.answer(returncode=failed[1], stderr=f"{failed[2]}\n")
                 continue
-            texts = {
-                name: text if isinstance(text, str) else json.dumps(text)
-                for name, text in outputs.items()
-                if text is not None
-            }
-            fake.answer(script=f"for n, t in {texts!r}.items(): open(n, 'w').write(t)")
-        return run_fpga(nextpnr_project)
+            runs = (
+                [{**outputs, "report.json": baseline}]
+                if baseline and "report.json" in outputs
+                else []
+            )
+            for run in (*runs, outputs):
+                texts = {
+                    name: text if isinstance(text, str) else json.dumps(text)
+                    for name, text in run.items()
+                    if text is not None
+                }
+                fake.answer(script=f"for n, t in {texts!r}.items(): open(n, 'w').write(t)")
+        return run_fpga(nextpnr_project, *args)
 
     return build
 
@@ -1713,11 +1734,166 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
 ) -> None:
     build_ecp5(_ecp5_answer())  # leaves a passing report behind
 
-    outcome, report = build_ecp5({**_ecp5_answer(), **change}, failed)
+    outcome, report = build_ecp5({**_ecp5_answer(), **change}, failed, "--no-cache")
 
     assert outcome.exit_code == code, outcome.report_text
     assert message in outcome.report_text
     assert report["status"]["passed"] is False
+
+
+def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
+    answer = _ecp5_answer(g=12)
+    _, first = build_ecp5(answer)
+
+    outcome, second = build_ecp5(answer)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
+    assert re.split(r"\s{2,}", row.strip())[-2:] == ["cached", "PASS"]
+    assert second["cache"]["cached"] is True
+    assert second["metrics"] == first["metrics"]
+    assert second["provenance"]["producer"] == first["provenance"]["producer"]
+    _, forced = build_ecp5(answer, None, "--no-cache")
+    assert forced["cache"]["cached"] is False
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "versions"),
+    [
+        ("", "", {"yosys": "Yosys 0.72"}),
+        ("", "", {"nextpnr-ecp5": "nextpnr-0.12"}),
+        ("", "", {"sv2v": "v0.0.14"}),
+        (_ECP5, f"{_ECP5}, frontend: slang", {}),
+        ("LFE5U-25F", "LFE5U-45F", {}),
+        (_LPF, _LPF.replace("200", "100"), {}),
+    ],
+    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints"],
+)
+def test_nextpnr_changed_input_forces_a_fresh_build(
+    nextpnr_project: Path, build_ecp5, old, new, versions
+) -> None:
+    build_ecp5(_ecp5_answer())
+    _, again = build_ecp5(_ecp5_answer())
+    _edit(nextpnr_project, old, new)
+
+    outcome, changed = build_ecp5(_ecp5_answer(), versions=versions)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert (again["cache"]["cached"], changed["cache"]["cached"]) == (True, False)
+
+
+@pytest.mark.parametrize("profile", [("compact", 1), ("balanced", 2)], ids=["profile", "seed"])
+def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
+    tmp_path: Path, build_ecp5, profile: tuple[str, int]
+) -> None:
+    """The Flow accepts one profile with one seed, so only the tool set shows these two."""
+    from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR, NextpnrProfile
+    from booley.flows.fpga.recipe import (
+        ResolvedFpgaRecipe,
+        fpga_recipe_snapshot,
+        fpga_recipe_snapshot_fingerprint,
+    )
+
+    build_ecp5(_ecp5_answer())  # puts the tools on PATH
+    resolved = dataclasses.replace(
+        _fake_fpga_resolved(tmp_path / "root"), files=(), flow_options={"tool": "nextpnr"}
+    )
+
+    def key(name: str, seed: int) -> str:
+        chosen = NextpnrProfile(name, seed)
+        snapshot = fpga_recipe_snapshot(resolved, target="t", profile=chosen, constraints=())
+        recipe = ResolvedFpgaRecipe(
+            target="t",
+            resolved=resolved,
+            part="LFE5U-25F-6BG381C",
+            top="top",
+            constraint_files=(),
+            sources=(),
+            include_dirs=(),
+            defines=(),
+            vlogparams={},
+            out_of_context=False,
+            ppa_profile=chosen,
+            recipe_snapshot=snapshot,
+            recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
+            source_evidence=None,
+        )
+        return NEXTPNR.prepare(
+            recipe, work_dir=tmp_path, work_root=tmp_path / "work", synth_waiver_modules=()
+        ).fingerprint
+
+    assert "" != key(*profile) != key("balanced", 1) != ""
+
+
+def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
+    """Commit RTL that reads a file outside the Project, or return versions that lack one."""
+    if unknown == "memory-file":
+        rtl = b'module top; initial $readmemh("/rom.hex", rom); endmodule\n'
+        (project / "rtl" / "top.sv").write_bytes(rtl)
+        git(project, "commit", "-qam", "rom")
+    return {"sv2v": ""} if unknown == "version" else {}
+
+
+@pytest.mark.parametrize("unknown", ["version", "memory-file"])
+def test_nextpnr_build_with_an_unknown_input_is_not_reused(
+    nextpnr_project: Path, build_ecp5, unknown: str
+) -> None:
+    versions = _hide_an_input(nextpnr_project, unknown)
+    for _ in range(2):
+        outcome, report = build_ecp5(_ecp5_answer(), versions=versions)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert report["cache"]["cached"] is False
+
+
+@pytest.mark.parametrize("stored", ["nextpnr", "vivado", "version", "memory-file"])
+def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
+    nextpnr_project: Path, build_ecp5, stored: str
+) -> None:
+    """*stored* is the tool set of the stored run, or the input of it that is unknown."""
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    answer = _ecp5_answer(clk=12, g=12)  # so there is no setup slack to store either
+    old = copy.deepcopy(answer["report"])
+    old["utilization"] |= {
+        "TRELLIS_COMB": {"used": 60},
+        "TRELLIS_FF": {"used": 64},
+        "DP16KD": {"used": 1},
+        "MULT18X18D": {"used": 2},
+    }
+    versions = _hide_an_input(nextpnr_project, stored)
+
+    def compare(*args: str):
+        return build_ecp5(
+            answer, None, "--baseline", "HEAD", *args, baseline=old, versions=versions
+        )
+
+    fresh, report = compare("--no-cache")
+
+    assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
+    assert re.search(r"Δ \+25.0% +Δ \+50.0% +Δ \+100.0% +Δ -50.0%", fresh.report_text)
+    revision = git(nextpnr_project, "rev-parse", "HEAD").strip()
+    payload = reuse.baseline_payload_from_report(report, flow="fpga")
+    payload["recipe"]["snapshot"]["flow_options"]["tool"] = (
+        "vivado" if stored == "vivado" else "nextpnr"
+    )
+    reuse.write_stored_baseline_run(
+        nextpnr_project,
+        revision,
+        flow="fpga",
+        target="fpga",
+        identity=report["comparison"]["baseline_target_identity"],
+        payload=payload,
+        run_id="stored",
+    )
+
+    outcome, again = compare()
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    comparison = again["comparison"]
+    assert comparison["baseline_reused"] is (stored == "nextpnr")
+    assert comparison["deltas"] == report["comparison"]["deltas"]
+    assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
 
 
 def test_target_without_a_tool_runs_on_vivado(
