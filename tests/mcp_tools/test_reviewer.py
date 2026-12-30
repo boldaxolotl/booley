@@ -732,6 +732,7 @@ def test_rtl_code_style_prompt_carries_the_style_rules(agent: ScriptedAgent) -> 
     assert "the empty line goes above the comment" in lines
     assert "the boundary that encloses it" in lines
     assert "all violations of the empty-line rule in a file as one finding" in squash(system)
+    assert "list every location in `summary`" in squash(system)
 
 
 def test_rtl_user_prompt_includes_scope(agent: ScriptedAgent) -> None:
