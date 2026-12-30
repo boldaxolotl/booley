@@ -1508,8 +1508,7 @@ def build_ecp5(
                 refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
                 write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
             elif tool == "nextpnr-ecp5":
-                loops = "$_DLATCH_" in structure or "booley_loop" in structure
-                refused = f"('--ignore-loops' in args) is not {loops}"
+                refused = f"('--ignore-loops' in args) is not {files.get('loops', False)}"
                 write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
             fake.answer(script=write)
         return run_fpga(nextpnr_project)
@@ -1809,6 +1808,24 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
             ["CRITICAL -- multi_driven in bus (u_bus)"],
         ),
         ("carry-chain", [], []),
+        ("ram-feedback", [], []),
+        ("multiplier-loop", [], ["CRITICAL -- comb_loop in top (top)"]),
+        ("constant-driver", [], ["CRITICAL -- multi_driven in bus (u_bus)"]),
+        (
+            "child-const-mux",
+            [("w", "comb_loop", "wrapper")],
+            ["CRITICAL -- comb_loop in hold (u_w.u_hold)"],
+        ),
+        (
+            "dotted-names",
+            [("solo", "comb_loop", "solo")],
+            ["CRITICAL -- comb_loop in top (top): u.a (stage), u.b (stage)"],
+        ),
+        (
+            "clock-buffer-ring",
+            [("hold", "latch", "hold")],
+            ["WAIVED -- latch in hold (u_hold): hold", "CRITICAL -- comb_loop in top (top)"],
+        ),
     ],
     ids=[
         "waived-latch",
@@ -1818,6 +1835,12 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
         "loop-across-instances",
         "multi-driven-net",
         "carry-chain",
+        "ram-feedback",
+        "multiplier-loop",
+        "constant-driver",
+        "waived-wrapper-of-a-removed-driver",
+        "dotted-instance-names",
+        "loop-through-a-clock-buffer",
     ],
 )
 def test_synth_waivers_judge_each_nextpnr_finding(
@@ -1831,20 +1854,28 @@ def test_synth_waivers_judge_each_nextpnr_finding(
     _judge_with(nextpnr_project, *waivers)
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
 
-    outcome, report = build_ecp5({**_ecp5_answer(), **recorded["files"]})
+    loops = any(finding["kind"] != "multi_driven" for finding in recorded["findings"])
+    outcome, report = build_ecp5({**_ecp5_answer(), **recorded["files"], "loops": loops})
 
     failing = any("CRITICAL" in row for row in rows)
     assert outcome.exit_code == (EXIT_FAILURE if failing else EXIT_SUCCESS), outcome.report_text
     for row in rows:
         assert row in outcome.report_text
-    assert ("[[synth_waivers]]\n" in outcome.report_text) is (design == "clock-gate" and failing)
+    # A loop of one instance is pasteable too, also in the top module.
+    single = ("clock-gate", "child-const-mux", "multiplier-loop", "clock-buffer-ring")
+    pasted = design in single and failing
+    assert ("[[synth_waivers]]\n" in outcome.report_text) is pasted
     found = Counter(finding["kind"] for finding in recorded["findings"])
+    waived = {(module, kind) for module, kind, _ in waivers}
+    unexpected = Counter(
+        f["kind"] for f in recorded["findings"] if (f["module"], f["kind"]) not in waived
+    )
     assert report["conditions"] == {
         "has_critical": failing,
         "latches": found["latch"],
-        "unexpected_latches": found["latch"] * failing,
+        "unexpected_latches": unexpected["latch"],
         "comb_loops": found["comb_loop"],
-        "unexpected_comb_loops": found["comb_loop"] * failing,
+        "unexpected_comb_loops": unexpected["comb_loop"],
         "multi_driven": found["multi_driven"],
         "structural_findings": recorded["findings"],
         "synth_waivers": [
@@ -1853,8 +1884,39 @@ def test_synth_waivers_judge_each_nextpnr_finding(
     }
     work_root = work_root_for(nextpnr_project, "fpga", "fpga")
     script = (work_root / "synth.ys").read_text(encoding="utf-8")
+    assert ("--keep-hierarchy" in script) is (recorded["frontend"] == "slang")
     for module, _, _ in waivers:
         assert re.search(rf"^setattr -mod -set keep_hierarchy 1 .*\b{module}\b", script, re.M)
+
+
+def test_nextpnr_slang_hierarchy_of_the_target_leaves_findings_unattributed(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    options = "frontend: slang, slang_options: [--best-effort-hierarchy]"
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, {options}")
+    _judge_with(nextpnr_project, ("hold", "latch", "hold"))
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    files = _NEXTPNR_STRUCTURES["slang-latch"]["files"]
+
+    outcome, report = build_ecp5({**_ecp5_answer(), **files, "loops": True})
+
+    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    (finding,) = report["conditions"]["structural_findings"]
+    assert (finding["kind"], finding["module"]) == ("latch", None)
+    script = work_root_for(nextpnr_project, "fpga", "fpga") / "synth.ys"
+    assert "--keep-hierarchy" not in script.read_text(encoding="utf-8")
+
+
+def test_nextpnr_refuses_a_waiver_module_it_cannot_select(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    _judge_with(nextpnr_project, ("a b", "latch", "x"))
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = build_ecp5(_ecp5_answer())
+
+    assert outcome.exit_code == EXIT_ERROR, outcome.report_text
+    assert "not plain identifiers: 'a b'" in outcome.report_text
 
 
 def test_target_without_a_tool_runs_on_vivado(

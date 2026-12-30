@@ -203,7 +203,7 @@ class NextpnrToolSet:
             # A missing tool fails its own step below.
             f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
             *map(shlex.join, commands[:-1]),
-            f"{shlex.join(commands[-1])} {structural.IGNORE_LOOPS}",
+            f"{shlex.join(commands[-1])} {structural.ignore_loops()}",
         ]
         (work_root / _SCRIPT).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         command = self.planned_command(str(work_root))

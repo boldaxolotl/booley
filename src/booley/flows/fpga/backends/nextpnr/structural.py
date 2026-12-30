@@ -2,22 +2,27 @@
 
 ``structure.ys`` runs in a Yosys process of its own, so it cannot change the build. It reads
 two designs ``synth.ys`` saved: the elaborated one, where each cell still names its
-instance, and the mapped one, just before Yosys turns latches into LUT loops. A structure
-counts when the mapped design has it; its net's driver in the elaborated design names its owner.
+instance, and the mapped one, just before Yosys turns latches into LUT loops. A
+latch or loop counts when the mapped design has it, a multi-driven net when the elaborated one
+does; the driver in the elaborated design names the owner.
 """
 
 from __future__ import annotations
 
 import json
 import re
+import shlex
+import sys
 from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import booley
 from booley.flows import synth_waivers, yosys_frontend
 
 _Kind = synth_waivers.StructuralFindingKind
 _Finding = synth_waivers.StructuralFinding
+_Scope = tuple[str, ...]  # instance names from the top module down; a name may hold dots
 
 SCRIPT = "structure.ys"
 LOOP_CELLS = "loop_cells.v"
@@ -25,8 +30,6 @@ STRUCTURE = "structure.json"
 _ELABORATED_IL, _MAPPED_IL = "elaborated.il", "mapped.il"
 _ELABORATED, _DRIVERS = "elaborated.json", "drivers.txt"
 OUTPUTS = (STRUCTURE, _ELABORATED_IL, _MAPPED_IL, _ELABORATED, _DRIVERS)
-# nextpnr refuses every loop, and each latch is one by then. Without either it stays strict.
-IGNORE_LOOPS = f"$(grep -q -e booley_loop -e DLATCH {STRUCTURE} && echo --ignore-loops)"
 
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _FLATTEN = "setattr -mod -unset keep_hierarchy; flatten -scopename"
@@ -34,8 +37,10 @@ _GATES = "t:$_*_ t:$_DLATCH* %d t:$_TBUF_ %d"
 # Every cell with a path from an input to an output. Yosys leaves a multiplier's registers out.
 _COMBINATIONAL = (
     f"{_GATES} t:MULT18X18D r:REG_*=CLK* %d "
-    "t:LUT4 t:PFUMX t:L6MUX21 t:CCU2C t:TRELLIS_DPR16X4 %u %u %u %u %u"
+    "t:LUT4 t:PFUMX t:L6MUX21 t:CCU2C t:TRELLIS_DPR16X4 t:DCCA t:DCSC %u %u %u %u %u %u %u"
 )
+# The only inputs of these cells with a path to an output: a memory write waits for the clock.
+_ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
 # The LUT4 of each latch and gate: its INIT, then what its A, B and C inputs are.
 _LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
 _LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
@@ -116,6 +121,23 @@ def write_scripts(work_root: Path) -> None:
         (work_root / name).write_text(text, encoding="utf-8", newline="\n")
 
 
+def ignore_loops() -> str:
+    """Shell text that gives nextpnr ``--ignore-loops`` when Booley's own trace says so."""
+    program = (
+        "import sys; sys.path.insert(0, sys.argv[1]); "
+        f"from {__package__} import structural; structural.print_ignore_loops()"
+    )
+    source = Path(booley.__file__).parents[1].as_posix()
+    return f"$({shlex.join([Path(sys.executable).as_posix(), '-c', program, source])})"
+
+
+def print_ignore_loops() -> None:
+    """In the build directory: nextpnr refuses every loop, and each latch is one by then."""
+    findings = read_findings(Path(), None) or ()
+    if any(finding.kind in (_Kind.LATCH, _Kind.COMB_LOOP) for finding in findings):
+        print("--ignore-loops")
+
+
 def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...] | None:
     """One finding per latch bit, loop and multi-driven net; None when the check did not finish."""
     try:  # structure.ys writes this file last, so the other two are complete
@@ -142,11 +164,11 @@ def _read_top(path: Path) -> tuple[str, dict[str, Any]]:
     return name, module
 
 
-def _scope(cell: Mapping[str, Any]) -> str:
-    """The instance ``flatten`` moved *cell* out of; "" for the top module."""
+def _scope(cell: Mapping[str, Any]) -> _Scope:
+    """The instance ``flatten`` moved *cell* out of; empty for the top module."""
     attributes = cell["attributes"]
     path = attributes.get("scopename") or attributes.get("hdlname", "").rpartition(" ")[0]
-    return ".".join(path.split())
+    return tuple(path.split())
 
 
 def _outputs(cell: Mapping[str, Any]) -> Iterator[tuple[str, list[Any]]]:
@@ -161,8 +183,8 @@ class _Rtl:
     def __init__(self, path: Path, frontend: str | None) -> None:
         top, module = _read_top(path)
         self.cells: dict[str, Any] = module["cells"]
-        self._modules = {"": top if frontend else None} | {
-            name: yosys_frontend.definition_name(
+        self._modules: dict[_Scope, str | None] = {(): top if frontend else None} | {
+            tuple(cell["attributes"].get("hdlname", name).split()): yosys_frontend.definition_name(
                 cell["attributes"]["module"], frontend=frontend, top=top
             )
             if frontend
@@ -186,23 +208,21 @@ class _Rtl:
             for bit in loop
         }
 
-    def finding(self, kind: _Kind, owners: Collection[str]) -> _Finding:
-        """*kind* in the deepest instance that holds all *owners*."""
-        path = max(
-            (
-                p
-                for p in self._modules
-                if all(not p or f"{o}.".startswith(f"{p}.") for o in owners)
-            ),
-            key=len,
-        )
+    def finding(self, kind: _Kind, owners: Collection[_Scope | None]) -> _Finding:
+        """*kind* in the deepest instance that holds all *owners*; None is an unknown one."""
+        known = [owner for owner in owners if owner is not None]
+        if len(known) < len(owners):
+            return _Finding(kind, None, None)
+        path = max((p for p in self._modules if all(o[: len(p)] == p for o in known)), key=len)
         module = self._modules[path]
-        spans = kind is _Kind.COMB_LOOP and len(owners) > 1
+        spans = kind is _Kind.COMB_LOOP and len(known) > 1
         return _Finding(
             kind,
             module,
-            None if module is None else path,
-            instances=tuple((o, self._modules[o]) for o in sorted(owners)) if spans else (),
+            None if module is None else ".".join(path),
+            instances=tuple((".".join(o), self._modules[o]) for o in sorted(known))
+            if spans
+            else (),
         )
 
 
@@ -232,16 +252,23 @@ def _mapped_findings(mapped: Mapping[str, Any], rtl: _Rtl) -> Iterator[_Finding]
             names.setdefault(bit, set()).add(rtl.bits.get((name, index)))
     drivers = _drivers(mapped["cells"].values())
 
-    def owners(bits: Collection[int]) -> set[str]:
+    def owners(bits: Collection[int]) -> set[_Scope | None]:
         """The instances that drive *bits*; a net without an RTL driver counts as its kept block's."""
-        found: dict[str, set[str]] = {}
+        found: dict[_Scope, tuple[set[_Scope], set[_Scope]]] = {}
         for bit in bits:
-            known = found.setdefault(_scope(drivers[bit]), set())
+            matched, named = found.setdefault(_scope(drivers[bit]), (set(), set()))
             for net in names[bit] & rtl.drivers.keys():
+                named.add(_scope(rtl.drivers[net]))
                 # A net may also carry the name of one it feeds unchanged.
                 if _sources(rtl.drivers[net]) & _sources(drivers[bit]):
-                    known.add(_scope(rtl.drivers[net]))
-        return {owner for block, known in found.items() for owner in known or {block}}
+                    matched.add(_scope(rtl.drivers[net]))
+        # Optimization may remove the driver a net had. Then its one instance owns it,
+        # and with more than one no waiver may.
+        return {
+            owner
+            for block, (matched, named) in found.items()
+            for owner in matched or (named if len(named) < 2 else {None}) or {block}
+        }
 
     arcs: list[tuple[Any, Any]] = []
     for cell in mapped["cells"].values():
@@ -265,8 +292,8 @@ def _arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
                 continue
             if kind == "CCU2C" and sink == "S0" and source.endswith("1"):
                 continue  # the first sum bit comes before the second lane
-            if kind == "TRELLIS_DPR16X4" and source != "RAD":
-                continue  # a write waits for the clock
+            if kind in _ARC_INPUTS and source not in _ARC_INPUTS[kind]:
+                continue
             if kind == "MULT18X18D" and source[0] not in "AB":
                 continue
             yield from ((s, t) for s in sources for t in sinks)
