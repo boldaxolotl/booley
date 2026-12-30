@@ -1551,6 +1551,14 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
                 "clk": 100,
                 "g": None,
                 "log": "Info: Derived frequency constraint of 25.0 MHz for net g[1]",
+                # From the slow clock to the fast one, where the rounding broke the ratio.
+                "paths": [
+                    {
+                        "from": "posedge $glbnet$g[1]",
+                        "to": "posedge $glbnet$clk$TRELLIS_IO_IN",
+                        "path": [{"delay": 9.0}],
+                    }
+                ],
                 **_pll("CLKOS", CLKOP=6, CLKOS=24),
             },
             0.98,
