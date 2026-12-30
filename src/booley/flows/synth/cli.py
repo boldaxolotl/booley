@@ -30,8 +30,9 @@ class SynthArguments(BuiltinArguments):
                 HelpOption(
                     "frontend",
                     "When omitted, use Target flow_options.frontend, else sv2v.",
-                    "RTL frontend: 'sv2v' (transpile + read_verilog) or 'slang' "
-                    "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image); "
+                    "RTL frontend: 'sv2v' (transpile + read_verilog), 'slang' "
+                    "(native Yosys read_slang, requires the Yosys>=0.67 sandbox image) or "
+                    "'verilog' (Yosys read_verilog, plain Verilog sources only); "
                     "overrides the selected Target's flow_options.frontend",
                 ),
                 HelpOption("synth_mode", "When omitted, use Target flow_options.synth_mode."),
@@ -133,8 +134,7 @@ class SynthArguments(BuiltinArguments):
             default=None,
             help="Preserve hierarchy through synthesis (overrides the selected Target).",
         )
-        # RTL frontend A/B toggle (like --flatten): sv2v transpile vs Yosys
-        # 0.67 native read_slang. Tri-state — unset (None) uses the selected
+        # RTL frontend toggle (like --flatten). Unset (None) uses the selected
         # Target's flow_options.frontend (else sv2v).
         parser.add_argument(
             "--frontend",

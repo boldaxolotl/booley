@@ -89,11 +89,28 @@ def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> No
     ).read_text()
 
 
+def test_verilog_frontend_reports_the_sv2v_metric_set(bench: Bench) -> None:
+    _, converted = bench.run_fresh()
+    bench.frontend = "verilog"
+    bench.commands.clear()
+
+    outcome, direct = bench.run("--no-cache")
+
+    assert outcome.exit_code == EXIT_SUCCESS
+    assert [command[0] for command in bench.commands] == ["yosys", "yosys", "openroad"]
+    reported, expected = (
+        {name for name, value in report["metrics"].items() if value is not None}
+        for report in (direct, converted)
+    )
+    assert reported == expected
+
+
 def _append(path: Path, text: str) -> None:
     path.write_text(path.read_text() + text)
 
 
 _KEYED_CHANGES: dict[str, Callable[[Bench, pytest.MonkeyPatch], None]] = {
+    "frontend": lambda b, _: setattr(b, "frontend", "verilog"),
     "netlist": lambda b, _: setattr(b, "netlist", NETLIST.replace("v0", "v1")),
     "script": lambda b, _: b.argv.extend(["--utilization-pct", "33"]),
     "tech_lef": lambda b, _: _append(b.lib / "nangate45/Nangate45_tech.lef", "#"),

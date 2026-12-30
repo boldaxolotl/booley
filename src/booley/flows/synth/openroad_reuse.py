@@ -34,9 +34,12 @@ Keyed, in order:
     OpenMP read. ``PYTHON*`` is keyed although the shipped build is
     ``-Python``. A set ``LD_PRELOAD``/``LD_AUDIT`` declines (unhashed code).
 
+11. ``frontend``: what read the RTL. Two frontends can write the same netlist,
+    but a result is never reused across them.
+
 Records 6-9 identify the stage's tool and are computed once per run
 (:func:`sandbox_identity`); 1-5 and 10 are re-read after OpenROAD so a change
-during the run stores nothing.
+during the run stores nothing. Record 11 comes from the spec.
 
 Not keyed: thread count (spike #2467: same output at 1-16 threads, no seed;
 the Flow inserts it into the command it runs, so neither the keyed invocation
@@ -176,6 +179,7 @@ def collect_openroad_inputs(
         ("invocation", "\0".join(pipeline.OPENROAD_ARGV)),
         *identity,
         ("environment", environment),
+        ("frontend", spec.frontend),
     )
     return OpenRoadInputs(files=files, texts=texts)
 

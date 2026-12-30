@@ -273,7 +273,7 @@ def _rel(path: Path, build_dir: Path) -> str:
 def tool_source_names(source: Path, build_dir: Path) -> tuple[str, str]:
     """The two names synthesis output gives the staged *source*.
 
-    sv2v and the slang frontend print the build-dir-relative path their command
+    sv2v and the other frontends print the build-dir-relative path their command
     hands them; the source-provenance text prints the absolute path.
     """
     return _rel(source, build_dir), str(source)
@@ -286,8 +286,9 @@ def _write_yosys_script(spec: SynthSpec, build_dir: Path) -> None:
     path is build-dir-relative too.
     """
     yosys_sources, inc_dirs = _yosys_inputs(spec, build_dir)
-    # The builder reads ``spec.defines`` in both branches. sv2v has already
-    # consumed them, so read_verilog ignores them; the post-frontend parameter
+    # The builder reads ``spec.defines`` for every frontend. sv2v has already
+    # consumed them and ``verilog`` reads them from a header, so read_verilog
+    # takes no ``-D``; the post-frontend parameter
     # guard still needs the original list to detect an enabled macro that left
     # a same-named top parameter at zero.
     script = syn_core.build_yosys_script(
@@ -312,10 +313,17 @@ def _write_structure_script(spec: SynthSpec, build_dir: Path) -> None:
 
 
 def _yosys_inputs(spec: SynthSpec, build_dir: Path) -> tuple[list[Path], list[Path]]:
-    """Build-dir-relative Yosys inputs: sv2v's output, or slang's raw sources."""
+    """Build-dir-relative Yosys inputs: sv2v's output, or the raw sources.
+
+    For ``verilog`` this also writes the defines header the sources are read after.
+    """
     if spec.frontend == "sv2v":
         return [Path(syn_core.SV2V_OUTPUT_NAME)], []
     sources = [Path(_rel(f, build_dir)) for f in spec.sources]
+    if spec.frontend == "verilog" and spec.defines:
+        header = "".join(f"`define {d.replace('=', ' ', 1)}\n" for d in spec.defines)
+        (build_dir / "booley_defines.vh").write_text(header, encoding="utf-8", newline="\n")
+        sources.insert(0, Path("booley_defines.vh"))
     return sources, [Path(_rel(d, build_dir)) for d in spec.inc_dirs]
 
 

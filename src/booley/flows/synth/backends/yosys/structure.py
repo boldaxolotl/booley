@@ -67,8 +67,9 @@ _Found = tuple[str | None, _Kind, str, str | None]
 def definition_name(module: str, *, frontend: str, top: str) -> str | None:
     """The definition Yosys module *module* elaborates; None if unknown.
 
-    read_verilog: ``$paramod\\<def>\\...``; sv2v's type specialization:
-    ``<def>_<5 hex digits>``; slang: ``<def>$<top>.<instance path>``.
+    read_verilog: ``$paramod\\<def>\\...``; sv2v's type specialization (stripped
+    only for ``sv2v``): ``<def>_<5 hex digits>``; slang:
+    ``<def>$<top>.<instance path>``.
     """
     if frontend == "slang":
         if module == top:
@@ -80,7 +81,7 @@ def definition_name(module: str, *, frontend: str, top: str) -> str | None:
         module = paramod.group("name")
     elif module.startswith("$"):
         return None
-    specialization = _SV2V_SPECIALIZATION_RE.fullmatch(module)
+    specialization = _SV2V_SPECIALIZATION_RE.fullmatch(module) if frontend == "sv2v" else None
     return specialization.group("name") if specialization else module
 
 
