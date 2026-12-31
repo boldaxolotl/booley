@@ -1782,7 +1782,7 @@ def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, sla
     ],
 )
 def test_nextpnr_run_that_measured_nothing_is_classified(
-    build_ecp5, change, failed, code, message
+    nextpnr_project: Path, build_ecp5, change, failed, code, message
 ) -> None:
     build_ecp5(_ecp5_answer())  # leaves a passing report behind
 
@@ -1791,6 +1791,10 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
     assert outcome.exit_code == code, outcome.report_text
     assert message in outcome.report_text
     assert report["status"]["passed"] is False
+    log = (nextpnr_project / report["artifacts"]["log"]).read_text(encoding="utf-8")
+    steps = re.findall(r"^BOOLEY_STAGE: (\S+)$", log, re.MULTILINE)
+    assert steps[:2] == ["yosys", "nextpnr-ecp5"]  # the version probes, which may hang too
+    assert steps[-1] == (failed[0] if failed else "nextpnr-ecp5")
 
 
 def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:

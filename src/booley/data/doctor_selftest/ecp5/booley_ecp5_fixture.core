@@ -1,0 +1,14 @@
+CAPI=2:
+name: booley:doctor:ecp5_fixture:0
+description: Known-answer ECP5 design for deep Doctor's nextpnr check
+filesets:
+  rtl:
+    files:
+      - ecp5_chain.v: {file_type: verilogSource-2001}
+      - ecp5_chain.lpf: {file_type: LPF}
+targets:
+  fpga_booley_ecp5:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C}
+    filesets: [rtl]
+    toplevel: booley_ecp5_chain
