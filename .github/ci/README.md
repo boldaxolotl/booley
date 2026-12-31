@@ -392,9 +392,9 @@ versions must equal the golden's.
 A mismatch prints a diff of the tool versions, resource counts and clocks; when
 a build fails, the diff ends in `no report` and the build's last output lines
 follow. The job's `ecp5-corpus-evidence` artifact holds the reports and, as
-`report.diff`, the diff of the whole reports. After a Yosys or nextpnr update, or a renamed
-Target or core, refresh the goldens with an image of this checkout and commit
-them:
+`report.diff`, the diff of the whole reports. After a Yosys or nextpnr update,
+or a renamed Target or core, refresh the goldens with an image of this checkout
+and commit them:
 
 ```console
 python3 .github/scripts/ecp5_corpus.py --image booley-sandbox:latest --refresh
