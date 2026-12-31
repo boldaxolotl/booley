@@ -56,6 +56,12 @@ module top(input clk, input we, input [9:0] wa, input [9:0] ra, input [17:0] a, 
   end
 endmodule
 """
+_WIDE_MUX = """\
+module top(input clk, input [15:0] d, input [3:0] s, output reg [7:0] q);
+  reg [15:0] r;
+  always @(posedge clk) begin r <= d ^ {r[14:0], r[15]}; q <= {q[6:0], r[s] ^ (&r[7:0])}; end
+endmodule
+"""
 # A 9 ns path from clock ``f`` to clock ``g``. nextpnr's own verdict passes all three.
 _CROSSING = """\
 module top(input clk, input en, input en2, input [15:0] a, input [15:0] b, output reg [31:0] q);
@@ -196,6 +202,7 @@ def test_deep_doctor_design_gives_its_known_answer(tmp_path: Path, broken: str) 
             text = _run_flow(tmp_path, doctor_ecp5.TARGET, *args)
             implementation = json.loads(report.read_text(encoding="utf-8"))["implementation"]
             assert implementation["cache"]["cached"] is cached, text
+            assert implementation["recipe"]["snapshot"]["ppa_profile"]["name"] == "balanced"
 
 
 @pytest.mark.slow()
@@ -250,6 +257,20 @@ def test_multiplier_and_ram_repeat_under_each_frontend(tmp_path: Path, frontend:
     assert again["metrics"] == cached["metrics"] == report["metrics"]
     assert [run["cache"]["cached"] for run in (report, again, cached)] == [False, False, True]
     assert set(report["provenance"]["producer"]["tool_versions"]) == {"yosys", "nextpnr"}
+
+
+@pytest.mark.slow()
+def test_compact_profile_saves_luts_and_repeats(tmp_path: Path) -> None:
+    compact = ("--ppa-profile", "compact")
+    balanced, text = _build(tmp_path, _WIDE_MUX, _CLK_100)
+    small, small_text = _build(tmp_path, _WIDE_MUX, _CLK_100, *compact)
+    again, _ = _build(tmp_path, _WIDE_MUX, _CLK_100, *compact, "--no-cache")
+
+    assert balanced["status"]["grade"] == small["status"]["grade"] == "pass", text + small_text
+    assert small["cache"]["cached"] is False
+    assert small["metrics"]["lut_count"] < balanced["metrics"]["lut_count"]
+    assert small["metrics"]["ff_count"] == balanced["metrics"]["ff_count"]
+    assert again["metrics"] == small["metrics"]
 
 
 @pytest.mark.slow()

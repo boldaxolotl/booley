@@ -26,10 +26,13 @@ different constraints, report less, and offer fewer settings than Vivado.
 - **PASS means setup timing is met.** nextpnr reports no hold slack, so the
   result says it is not reported, never zero, and hold does not decide the
   verdict.
-- **Profiles.** `balanced` runs the tools' defaults. `compact` and
-  `max_frequency` are refused for `nextpnr` until flag sets have been measured
-  to move area or Fmax
-  ([#8306](https://github.com/boldaxolotl/booley/issues/8306)).
+- **Profiles.** `balanced` runs the tools' defaults. A profile gets other
+  options only when they reach its goal on most projects of the ECP5 parity
+  corpus (see Verification; rule and results in
+  [#8306](https://github.com/boldaxolotl/booley/issues/8306)). `compact`
+  keeps Yosys from building LUTs wider than four inputs, which costs some
+  Fmax. `max_frequency` is refused for `nextpnr`: no measured option raised
+  Fmax by 3 % or more on most projects.
 - **Out-of-context builds** run on ECP5 with nextpnr's experimental
   out-of-context mode. iCE40 has none, so they are refused there.
 - **Repeatable runs.** Booley fixes and records the placer seed, and pins the

@@ -78,7 +78,9 @@ _DRIVER_RE = re.compile(r"port \S+ of cell (\S+) ")
 _HOLD_CELLS = frozenset({"$mux", "$pmux", "$bwmux", "$pos"})
 
 
-def synth_commands(top: str, *, modules: Sequence[str], frontend: str, netlist: str) -> list[str]:
+def synth_commands(
+    top: str, *, modules: Sequence[str], frontend: str, netlist: str, options: Sequence[str]
+) -> list[str]:
     """Synthesis after the RTL is read: save both designs, and keep *modules* as blocks."""
     if invalid := [module for module in modules if not _MODULE_NAME.fullmatch(module)]:
         raise ValueError(
@@ -90,7 +92,7 @@ def synth_commands(top: str, *, modules: Sequence[str], frontend: str, netlist: 
         for module in sorted(set(modules))
         for pattern in yosys_frontend.module_patterns(module, frontend=frontend, top=top)
     ]
-    synth = f"synth_ecp5 -top {top} -latches info -run"
+    synth = " ".join(["synth_ecp5 -top", top, "-latches info", *options, "-run"])
     return [
         f"write_rtlil {_ELABORATED_IL}",
         *([f"setattr -mod -set keep_hierarchy 1 {' '.join(kept)}"] if kept else []),
