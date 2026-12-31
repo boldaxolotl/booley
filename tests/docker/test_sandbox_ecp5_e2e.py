@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -143,6 +144,17 @@ def _build(
 
 def _run_flow(project: Path, target: str, *args: str, docker_options: tuple[str, ...] = ()) -> str:
     """Run this checkout's ``fpga`` Flow on *project* in the image; return its text."""
+    command = ["-m", "booley.flows.fpga", "--target", target, "--project", "/work"]
+    run = _run_python(
+        project, *command, "--report-dir", "/work/reports", *args, docker_options=docker_options
+    )
+    return run.stdout + run.stderr
+
+
+def _run_python(
+    project: Path, *args: str, docker_options: tuple[str, ...] = ()
+) -> subprocess.CompletedProcess[str]:
+    """Run the image's Python on this checkout, with *project* at ``/work``."""
     docker = shutil.which("docker") or "docker"
     if _IMAGE_VARIABLE not in os.environ and (
         shutil.which(docker) is None
@@ -156,11 +168,7 @@ def _run_flow(project: Path, target: str, *args: str, docker_options: tuple[str,
     command += ["-v", f"{project}:/work", "-v", f"{_SOURCE}:/bsrc:ro", "-e", "PYTHONPATH=/bsrc"]
     command += ["-e", "GIT_CONFIG_COUNT=1", "-e", "GIT_CONFIG_KEY_0=safe.directory"]  # CI's user
     command += ["-e", "GIT_CONFIG_VALUE_0=/work"]
-    command += [*docker_options, _IMAGE, "python3", "-m", "booley.flows.fpga", "--target", target]
-    run = run_bounded_child(
-        [*command, "--project", "/work", "--report-dir", "/work/reports", *args]
-    )
-    return run.stdout + run.stderr
+    return run_bounded_child([*command, *docker_options, _IMAGE, "python3", *args])
 
 
 @pytest.mark.slow()
@@ -171,7 +179,14 @@ def test_deep_doctor_design_gives_its_known_answer(tmp_path: Path, broken: str) 
 
     text = _run_flow(tmp_path, doctor_ecp5.TARGET, docker_options=hide)
 
-    reason = doctor_ecp5.failure(tmp_path, tmp_path / "reports")
+    # Judged in the image: CI's pytest lacks Booley's dependencies.
+    judge = (
+        "from pathlib import Path; from booley.harness import doctor_ecp5; "
+        "print(doctor_ecp5.failure(Path('/work'), Path('/work/reports')))"
+    )
+    judged = _run_python(tmp_path, "-c", judge)
+    assert judged.returncode == 0, judged.stderr
+    reason = judged.stdout.strip()
     assert reason.startswith(f"failed in {broken}: ") if broken else reason == "", text
     if not broken:
         # The check's --no-cache builds over a stored build; the time limit is not in its key.
