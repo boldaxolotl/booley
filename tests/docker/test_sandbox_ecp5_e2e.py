@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 from pathlib import Path
 
@@ -176,9 +177,9 @@ def test_flip_flop_chain(
         (10.0, False) if constrained else (None, True)
     )
     assert ("clock clk is unconstrained" in text) is not constrained
-    (nextpnr_report,) = tmp_path.glob(".booley/build/**/report.json")
-    used = json.loads(nextpnr_report.read_text(encoding="utf-8"))["utilization"]
-    assert used["TRELLIS_IO"]["used"] == io_buffers
+    # The published log: CI's user cannot enter the image user's private build directory.
+    (log,) = tmp_path.glob("reports/fpga/*/artifacts/fpga_fpga/run.log")
+    assert re.findall(r"TRELLIS_IO: +(\d+)/", log.read_text(encoding="utf-8")) == [str(io_buffers)]
 
 
 @pytest.mark.slow()
