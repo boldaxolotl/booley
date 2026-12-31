@@ -14,7 +14,7 @@ from typing import Any
 
 from booley.core.boundary import as_dict
 from booley.evidence.timing import ClockTiming
-from booley.flows import artifacts
+from booley.flows import artifacts, synth_waivers
 from booley.flows.base import SubprocessResult
 from booley.flows.eda_failures import (
     classify_eda_failure,
@@ -25,6 +25,7 @@ from booley.flows.source_paths import ProjectSourcePaths
 
 from ...metrics import FpgaMetrics
 from ...tool_set import FpgaBuild
+from . import structural
 
 NETLIST = "netlist.json"
 REPORT = "report.json"
@@ -57,9 +58,9 @@ _Source = tuple[object, Fraction, Fraction]
 # RTL that sv2v, Yosys or nextpnr rejects. A named file that cannot be opened is not RTL.
 _REJECTED_RE = re.compile(
     r"^(?:\S+:\d+(?::\d+)?: (?:ERROR|Parse error|Lexical error): ?(?!.*(?:open|No such|not find) file)"
-    r"|ERROR: (?:Module .* referenced in module |Latch inferred for signal |Found \d+ problems in "
-    r"|Timing analysis failed due to combinational loops|Net '.*' is multiply driven )"
-    r"|Warning: Cell .* is a latch of type ).*$",
+    r"|ERROR: (?:Module .* referenced in module |Combinational cycle through "
+    r"|FF .* cannot be legalized: initialized D latches "
+    r"|Timing analysis failed due to combinational loops|Net '.*' is multiply driven )).*$",
     re.MULTILINE,
 )
 
@@ -79,6 +80,11 @@ def read_run(
         dirs=as_dict(dirs) or {},
         run_evidence={"tool_versions": dict(zip(("yosys", "nextpnr"), lines, strict=False))},
     )
+    kind = synth_waivers.StructuralFindingKind
+    kinds = [f.kind for f in structural.read_findings(build.work_root, build.rtl_frontend) or ()]
+    metrics.latches = kinds.count(kind.LATCH)
+    metrics.comb_loops = kinds.count(kind.COMB_LOOP)
+    metrics.multi_driven = kinds.count(kind.MULTI_DRIVEN)
     if result.returncode == 0 and not result.timed_out:
         try:
             _read_reports(metrics, build.work_root)
@@ -179,7 +185,6 @@ def _crossing_slacks(
     }
     exact = {bits.get(_rtl_name(net)): row["constraint"] for net, row in report["fmax"].items()}
     targets |= {bit: mhz for bit, mhz in exact.items() if bit in targets}
-    memo: dict[object, set[_Source]] = {}
     for path in report["critical_paths"]:
         ends = f"{path['from']} {path['to']}".split()
         # An asynchronous end has no edge. nextpnr judges a clock's own paths itself.
@@ -188,7 +193,7 @@ def _crossing_slacks(
         clocks = [bits.get(_rtl_name(net)) for net in (ends[1], ends[3])]
         if not targets.keys() >= set(clocks):
             continue
-        sources = [_clock_sources(clock, drivers, memo) for clock in clocks]
+        sources = [_clock_sources(clock, drivers, {}) for clock in clocks]
         roots = [{root for root, _, _ in found} for found in sources]
         common = roots[0] & roots[1]
         # Two clocks may share an enable; the constrained sources are the clocks among them.

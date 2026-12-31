@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import re
 from collections import Counter
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 import pytest
@@ -297,9 +298,14 @@ def test_captured_findings_name_each_definition_once(frontend, flatten):
     ],
 )
 def test_definition_name(module, frontend, expected):
-    from booley.flows.synth.backends.yosys.structure import definition_name
+    from booley.flows.yosys_frontend import definition_name, module_patterns
 
     assert definition_name(module, frontend=frontend, top="dut") == expected
+    if expected not in (None, "dut"):
+        # What Yosys matches: the module's name, and the ``hdlname`` of a ``$paramod`` copy.
+        names = {module, f"A:hdlname={module.split(chr(92))[1]}" if "\\" in module else module}
+        patterns = module_patterns(expected, frontend=frontend, top="dut")
+        assert any(fnmatchcase(name, pattern) for name in names for pattern in patterns)
 
 
 def test_captured_removed_structures_are_recorded():

@@ -565,7 +565,7 @@ def _area_by_definition(
         name = (
             module.name
             if module.name == spec.design_name
-            else structure.definition_name(
+            else yosys_frontend.definition_name(
                 module.name, frontend=spec.frontend, top=spec.design_name
             )
             or module.name
