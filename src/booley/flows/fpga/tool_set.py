@@ -29,6 +29,7 @@ class FpgaBuild:
     out_of_context: bool = False
     console_logs: tuple[Path, ...] = ()
     kill_logs: tuple[Path, ...] = ()  # logs that alone name a killed step
+    rtl_frontend: str | None = None  # how Yosys named the RTL's modules; None when unknown
 
 
 class FpgaToolSet(Protocol):
