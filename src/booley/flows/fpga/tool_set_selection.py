@@ -27,6 +27,11 @@ def is_supported(tool: object, features: frozenset[str]) -> bool:
     return tool is None or tool == "" or (isinstance(tool, str) and tool in _available(features))
 
 
+def same_tool_set(tool: str | None, other: str | None) -> bool:
+    """Whether two written ``flow_options.tool`` values name one tool set."""
+    return (tool or DEFAULT_TOOL_SET.name) == (other or DEFAULT_TOOL_SET.name)
+
+
 def select_tool_set(tool: str | None, features: frozenset[str], *, target: str) -> FpgaToolSet:
     """Return the tool set of a Target's written ``flow_options.tool``."""
     if not is_supported(tool, features):

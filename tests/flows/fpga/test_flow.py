@@ -1328,7 +1328,12 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         ("LFE5U-25F-6BG381C", "LFE5U-45F-6BG756C", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
         (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
-        ("", "", ["--baseline", "HEAD"], "--baseline is not available for nextpnr"),
+        (
+            _ECP5,
+            "tool: vivado, part: xc7a35tcpg236-1",
+            ["--dry-run", "--baseline", "HEAD"],
+            "the baseline builds with nextpnr and the current Target with vivado",
+        ),
         (_ECP5, f"{_ECP5}, frontend: yosys", [], "frontend must be one of sv2v, slang, verilog"),
         (
             _ECP5,
@@ -1355,7 +1360,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "package-the-device-lacks",
         "speed-grade-5g-lacks",
         "out-of-context",
-        "baseline",
+        "baseline-of-another-tool-set",
         "frontend",
         "verilog-frontend",
         "slang-options",
@@ -1482,36 +1487,53 @@ def build_ecp5(
     nextpnr_project: Path, monkeypatch: pytest.MonkeyPatch, feature_flags: FeatureFlagHelper
 ) -> Callable[..., tuple[EndpointOutcome, dict]]:
     """Run the Flow with sv2v, Yosys and nextpnr answering from *files*; *failed* names a
-    step that prints a message and exits with a code instead."""
+    step that prints a message and exits with a code instead. *baseline* is nextpnr's report
+    in the first of two runs, and *versions* what a tool prints as its version."""
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
 
-    def build(files: dict, failed: tuple[str, int, str] | None = None):
+    def build(
+        files: dict,
+        failed: tuple[str, int, str] | None = None,
+        *args: str,
+        baseline: dict | None = None,
+        versions: dict[str, str] | None = None,
+    ):
+        shown = {"yosys": "Yosys 0.71+", "nextpnr-ecp5": "nextpnr-0.11.1", "sv2v": "v0.0.13"}
+        shown |= versions or {}
         writes = {
             "sv2v": {},
-            "yosys": {"netlist.json": files["netlist"]},
+            "yosys": {"netlist.json": files["netlist"], "yosys.log": ""},
             "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
         }
         for tool, outputs in writes.items():
             fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
-            fake.answer("-V", stdout="Yosys 0.71+\n")
-            fake.answer("--version", stderr="nextpnr-0.11.1\n")
+            fake.log_file.unlink(missing_ok=True)
+            fake.answer("-V", stdout=f"{shown[tool]}\n")
+            fake.answer("--version", stderr=f"{shown[tool]}\n")
             if failed and failed[0] == tool:
                 fake.answer(returncode=failed[1], stderr=f"{failed[2]}\n")
                 continue
-            write = _writing(outputs)
+            runs = (
+                [{**outputs, "report.json": baseline}]
+                if baseline and "report.json" in outputs
+                else []
+            )
             # As the real tools do: a latch or loop is an error unless the script allows it.
             structure = json.dumps(files["structure.json"])
             if tool == "yosys":
                 fake.answer(
                     "structure.ys", script=_writing({n: files[n] for n in _CLEAN_STRUCTURE})
                 )
-                refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
-                write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
-            elif tool == "nextpnr-ecp5":
-                refused = f"('--ignore-loops' in args) is not {files.get('loops', False)}"
-                write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
-            fake.answer(script=write)
-        return run_fpga(nextpnr_project)
+            for run in (*runs, outputs):
+                write = _writing(run)
+                if tool == "yosys":
+                    refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
+                    write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
+                elif tool == "nextpnr-ecp5":
+                    refused = f"('--ignore-loops' in args) is not {files.get('loops', False)}"
+                    write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
+                fake.answer(script=write)
+        return run_fpga(nextpnr_project, *args)
 
     return build
 
@@ -1522,10 +1544,12 @@ def _pll(output: str, **dividers: int) -> dict:
     return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
 
 
-def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
+def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project: Path) -> None:
     outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    build_sh = work_root_for(nextpnr_project, "fpga", "fpga") / "build.sh"
+    assert "-p 'script synth.ys'\n" in build_sh.read_text(encoding="utf-8")
     row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
     assert re.split(r"\s{2,}", row.strip())[1:7] == [
         "75",
@@ -1762,7 +1786,7 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
 ) -> None:
     build_ecp5(_ecp5_answer())  # leaves a passing report behind
 
-    outcome, report = build_ecp5({**_ecp5_answer(), **change}, failed)
+    outcome, report = build_ecp5({**_ecp5_answer(), **change}, failed, "--no-cache")
 
     assert outcome.exit_code == code, outcome.report_text
     assert message in outcome.report_text
@@ -1771,6 +1795,200 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
     steps = re.findall(r"^BOOLEY_STAGE: (\S+)$", log, re.MULTILINE)
     assert steps[:2] == ["yosys", "nextpnr-ecp5"]  # the version probes, which may hang too
     assert steps[-1] == (failed[0] if failed else "nextpnr-ecp5")
+
+
+def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
+    answer = _ecp5_answer(g=12)
+    _, first = build_ecp5(answer)
+
+    outcome, second = build_ecp5(answer)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
+    assert re.split(r"\s{2,}", row.strip())[-2:] == ["cached", "PASS"]
+    assert second["cache"]["cached"] is True
+    assert second["metrics"] == first["metrics"]
+    assert second["provenance"]["producer"] == first["provenance"]["producer"]
+    _, forced = build_ecp5(answer, None, "--no-cache")
+    assert forced["cache"]["cached"] is False
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "versions"),
+    [
+        ("", "", {"yosys": "Yosys 0.72"}),
+        ("", "", {"nextpnr-ecp5": "nextpnr-0.12"}),
+        ("", "", {"sv2v": "v0.0.14"}),
+        (_ECP5, f"{_ECP5}, frontend: slang", {}),
+        ("LFE5U-25F", "LFE5U-45F", {}),
+        (_LPF, _LPF.replace("200", "100"), {}),
+    ],
+    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints"],
+)
+def test_nextpnr_changed_input_forces_a_fresh_build(
+    nextpnr_project: Path, build_ecp5, old, new, versions
+) -> None:
+    build_ecp5(_ecp5_answer())
+    _, again = build_ecp5(_ecp5_answer())
+    _edit(nextpnr_project, old, new)
+
+    outcome, changed = build_ecp5(_ecp5_answer(), versions=versions)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert (again["cache"]["cached"], changed["cache"]["cached"]) == (True, False)
+
+
+@pytest.mark.parametrize("profile", [("compact", 1), ("balanced", 2)], ids=["profile", "seed"])
+def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
+    tmp_path: Path, build_ecp5, profile: tuple[str, int]
+) -> None:
+    """The Flow accepts one profile with one seed, so only the tool set shows these two."""
+    from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR, NextpnrProfile
+    from booley.flows.fpga.recipe import (
+        ResolvedFpgaRecipe,
+        fpga_recipe_snapshot,
+        fpga_recipe_snapshot_fingerprint,
+    )
+
+    build_ecp5(_ecp5_answer())  # puts the tools on PATH
+    resolved = dataclasses.replace(
+        _fake_fpga_resolved(tmp_path / "root"), files=(), flow_options={"tool": "nextpnr"}
+    )
+
+    def key(name: str, seed: int, waived: tuple[str, ...] = ()) -> str:
+        chosen = NextpnrProfile(name, seed)
+        # Imported here: a base without them then fails on the profile's seed above.
+        from booley.evidence.measurement_runs import probe_tool_version
+        from booley.flows.fpga import build_cache
+
+        snapshot = fpga_recipe_snapshot(resolved, target="t", profile=chosen, constraints=())
+        recipe = ResolvedFpgaRecipe(
+            target="t",
+            resolved=resolved,
+            part="LFE5U-25F-6BG381C",
+            top="top",
+            constraint_files=(),
+            sources=(),
+            include_dirs=(),
+            defines=(),
+            vlogparams={},
+            out_of_context=False,
+            ppa_profile=chosen,
+            recipe_snapshot=snapshot,
+            recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
+            source_evidence=None,
+        )
+        work_root = tmp_path / "work"
+        built = NEXTPNR.prepare(
+            recipe, work_dir=tmp_path, work_root=work_root, synth_waiver_modules=waived
+        ).fingerprint
+        scripts = ("synth.ys", "build.sh", "structure.ys", "loop_cells.v")
+        tools = ("yosys", "nextpnr-ecp5", "sv2v")
+        assert built == build_cache.input_fingerprint(
+            resolved,
+            {script: (work_root / script).read_text(encoding="utf-8") for script in scripts},
+            tool={"name": "nextpnr", **{tool: probe_tool_version(tool) for tool in tools}},
+            out_of_context=False,
+            recipe_sha256=recipe.recipe_fingerprint,
+            synth_waiver_modules=waived,
+        )
+        return built
+
+    assert "" != key(*profile) != key("balanced", 1) != ""
+    assert key("balanced", 1, ("icg",)) != key("balanced", 1)
+
+
+def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
+    """Commit RTL or options that may read outside the Project, or versions that lack one."""
+    if unknown == "slang-options":
+        _edit(project, _ECP5, f"{_ECP5}, frontend: slang, slang_options: [-I, /headers]")
+        git(project, "commit", "-qam", "headers")
+    if unknown == "memory-file":
+        rtl = b'module top; initial $readmemh("/rom.hex", rom); endmodule\n'
+        (project / "rtl" / "top.sv").write_bytes(rtl)
+        git(project, "commit", "-qam", "rom")
+    return {"sv2v": ""} if unknown == "version" else {}
+
+
+@pytest.mark.parametrize("unknown", ["version", "memory-file", "slang-options"])
+def test_nextpnr_build_with_an_unknown_input_is_not_reused(
+    nextpnr_project: Path, build_ecp5, unknown: str
+) -> None:
+    versions = _hide_an_input(nextpnr_project, unknown)
+    for _ in range(2):
+        outcome, report = build_ecp5(_ecp5_answer(), versions=versions)
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert report["cache"]["cached"] is False
+
+
+def test_nextpnr_design_the_tools_refuse_is_never_reused(
+    nextpnr_project: Path, build_ecp5
+) -> None:
+    build_ecp5(_ecp5_answer())  # leaves a passing build in the same work root
+    rtl = nextpnr_project / "rtl" / "top.sv"
+    rtl.write_bytes(rtl.read_bytes() + b"// now instantiates a missing module\n")
+    refused = ("yosys", 1, "ERROR: Module `\\rom' referenced in module `top' is not part of it.")
+
+    for _ in range(2):
+        outcome, report = build_ecp5(_ecp5_answer(), refused)
+
+        assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+        assert report["cache"]["cached"] is False
+
+
+@pytest.mark.parametrize(
+    "stored", ["nextpnr", "vivado", "version", "memory-file", "no-slack-keys"]
+)
+def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
+    nextpnr_project: Path, build_ecp5, stored: str
+) -> None:
+    """*stored* is the tool set of the stored run, or the input of it that is unknown."""
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    answer = _ecp5_answer(clk=12, g=12)  # so there is no setup slack to store either
+    old = copy.deepcopy(answer["report"])
+    old["utilization"] |= {
+        "TRELLIS_COMB": {"used": 60},
+        "TRELLIS_FF": {"used": 64},
+        "DP16KD": {"used": 1},
+        "MULT18X18D": {"used": 2},
+    }
+    versions = _hide_an_input(nextpnr_project, stored)
+
+    def compare(*args: str):
+        return build_ecp5(
+            answer, None, "--baseline", "HEAD", *args, baseline=old, versions=versions
+        )
+
+    fresh, report = compare("--no-cache")
+
+    assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
+    assert re.search(r"Δ \+25.0% +Δ \+50.0% +Δ \+100.0% +Δ -50.0%", fresh.report_text)
+    revision = git(nextpnr_project, "rev-parse", "HEAD").strip()
+    payload = copy.deepcopy(reuse.baseline_payload_from_report(report, flow="fpga"))
+    payload["recipe"]["snapshot"]["flow_options"]["tool"] = (
+        "vivado" if stored == "vivado" else "nextpnr"
+    )
+    if stored == "no-slack-keys":
+        del payload["metrics"]["wns_ns"], payload["metrics"]["whs_ns"]
+    reuse.write_stored_baseline_run(
+        nextpnr_project,
+        revision,
+        flow="fpga",
+        target="fpga",
+        identity=report["comparison"]["baseline_target_identity"],
+        payload=payload,
+        run_id="stored",
+    )
+
+    outcome, again = compare()
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    comparison = again["comparison"]
+    assert comparison["baseline_reused"] is (stored in {"nextpnr", "no-slack-keys"})
+    assert comparison["deltas"] == report["comparison"]["deltas"]
+    assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
 
 
 @pytest.mark.parametrize(
@@ -1921,6 +2139,91 @@ def test_nextpnr_refuses_a_waiver_module_it_cannot_select(
 
     assert outcome.exit_code == EXIT_ERROR, outcome.report_text
     assert "not plain identifiers: 'a b'" in outcome.report_text
+
+
+def _waived_clock_gate(project: Path, *waivers: tuple[str, str, str]) -> dict:
+    """Commit the Synth Waivers and return the tools' answer for a design with one latch."""
+    _judge_with(project, *waivers)
+    git(project, "commit", "-qam", "waivers", "--allow-empty")
+    files = _NEXTPNR_STRUCTURES["clock-gate"]["files"]
+    return {**_ecp5_answer(), **files, "loops": True}
+
+
+def _rows(outcome: EndpointOutcome) -> list[str]:
+    return [line for line in outcome.report_text.splitlines() if "WAIVED" in line]
+
+
+@pytest.mark.parametrize(
+    ("later", "passes"),
+    [
+        ([], False),
+        ([("icg", "comb_loop", "gate")], False),
+        ([("absent", "latch", "gate")], False),
+        ([_ICG_LATCH, ("absent", "latch", "gate")], True),  # only the key sees this change
+    ],
+    ids=["removed", "other-kind", "other-module", "one-more-module"],
+)
+def test_nextpnr_reused_build_is_judged_as_the_fresh_one(
+    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper, later, passes
+) -> None:
+    answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    fresh, first = build_ecp5(answer)
+
+    reused, second = build_ecp5(answer)
+
+    assert fresh.exit_code == reused.exit_code == EXIT_SUCCESS, reused.report_text
+    assert second["cache"]["cached"] is True
+    assert second["conditions"] == first["conditions"]
+    assert second["conditions"]["latches"] == 1
+    assert second["metrics"] == first["metrics"]
+    assert _rows(reused) == _rows(fresh) != []
+    work_root = work_root_for(nextpnr_project, "fpga", "fpga")
+    for name in ("structure.json", "elaborated.json", "drivers.txt"):
+        assert (work_root / name).is_file()
+
+    _judge_with(nextpnr_project, *later)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    outcome, changed = build_ecp5(answer)
+
+    assert outcome.exit_code == (EXIT_SUCCESS if passes else EXIT_FAILURE), outcome.report_text
+    assert changed["cache"]["cached"] is False
+
+
+def test_nextpnr_baseline_keeps_the_structural_judgement(
+    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper
+) -> None:
+    """A baseline built afresh, then the same run stored from a reused build."""
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    git(nextpnr_project, "commit", "-qam", "flag", "--allow-empty")
+    build_ecp5(answer)
+
+    fresh, report = build_ecp5(answer, None, "--baseline", "HEAD")
+
+    assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
+    assert report["cache"]["cached"] is True
+    baseline = report["comparison"]["baseline"]
+    assert baseline["conditions"] == report["conditions"]
+    assert baseline["conditions"]["structural_findings"]
+    revision = git(nextpnr_project, "rev-parse", "HEAD").strip()
+    reuse.write_stored_baseline_run(
+        nextpnr_project,
+        revision,
+        flow="fpga",
+        target="fpga",
+        identity=report["comparison"]["baseline_target_identity"],
+        payload=reuse.baseline_payload_from_report(report, flow="fpga"),
+        run_id="stored",
+    )
+
+    outcome, again = build_ecp5(answer, None, "--baseline", "HEAD")
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert again["comparison"]["baseline_reused"] is True
+    assert again["comparison"]["baseline"]["conditions"] == baseline["conditions"]
 
 
 def test_target_without_a_tool_runs_on_vivado(

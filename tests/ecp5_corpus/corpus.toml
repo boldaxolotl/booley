@@ -1,0 +1,196 @@
+# The ECP5 parity corpus: see .github/ci/README.md#ecp5-parity-corpus.
+
+[[project]]
+name = "blink"
+target = "fpga_blink"
+comparison = "exact"
+
+[[project.upstream]]
+repository = "https://github.com/orangecrab-fpga/orangecrab-examples"
+ref = "eefbafa8729e7807fb64357c306a635a40fa8b34"
+license = "MIT"
+license_file = "LICENCE.md"
+into = "."
+paths = [
+    "verilog/blink/blink.v",
+    "verilog/orangecrab_r0.2.1.pcf",
+]
+
+[[project]]
+name = "usb_acm_device"
+target = "fpga_usb_acm_device"
+comparison = "exact"
+
+[[project.upstream]]
+repository = "https://github.com/orangecrab-fpga/orangecrab-examples"
+ref = "eefbafa8729e7807fb64357c306a635a40fa8b34"
+license = "MIT"
+license_file = "LICENCE.md"
+into = "."
+paths = [
+    "verilog/usb_acm_device/usb_acm_device.v",
+    "verilog/orangecrab_r0.2.1.pcf",
+]
+
+[[project.upstream]]
+repository = "https://github.com/davidthings/tinyfpga_bx_usbserial"
+ref = "00608c23488a3e79325df997cc50148b94961861"
+license = "Apache-2.0"
+license_file = "LICENSE"
+into = "verilog/usb_acm_device/blocks/usbserial"
+paths = [
+    "usb/edge_detect.v",
+    "usb/serial.v",
+    "usb/usb_fs_in_arb.v",
+    "usb/usb_fs_in_pe.v",
+    "usb/usb_fs_out_arb.v",
+    "usb/usb_fs_out_pe.v",
+    "usb/usb_fs_pe.v",
+    "usb/usb_fs_rx.v",
+    "usb/usb_fs_tx_mux.v",
+    "usb/usb_fs_tx.v",
+    "usb/usb_reset_det.v",
+    "usb/usb_serial_ctrl_ep.v",
+    "usb/usb_uart_bridge_ep.v",
+    "usb/usb_uart_core.v",
+]
+
+[[project]]
+name = "soc_ecp5_evn"
+target = "fpga_soc_ecp5_evn"
+comparison = "exact"
+
+[[project.upstream]]
+repository = "https://github.com/YosysHQ/prjtrellis"
+ref = "8e1feb3a8f8740962c409f85dc2e90bc2b178306"
+license = "ISC"
+license_file = "COPYING"
+into = "."
+paths = [
+    "examples/soc_ecp5_evn/top.v",
+    "examples/soc_ecp5_evn/pll.v",
+    "examples/soc_ecp5_evn/attosoc.v",
+    "examples/soc_ecp5_evn/picorv32.v",
+    "examples/soc_ecp5_evn/simpleuart.v",
+    "examples/soc_ecp5_evn/ecp5evn.lpf",
+]
+
+[[project.committed]]
+path = "firmware.hex"
+origin = "prjtrellis 8e1feb3a8f8740962c409f85dc2e90bc2b178306 examples/soc_ecp5_evn firmware.c and start.s, built with its Makefile and GCC 15.2.0"
+license = "ISC"
+license_file = "tests/ecp5_corpus/soc_ecp5_evn/COPYING"
+
+[[project.committed]]
+path = "ecp5evn_50mhz.lpf"
+origin = "prjtrellis 8e1feb3a8f8740962c409f85dc2e90bc2b178306 examples/soc_ecp5_evn/ecp5evn.lpf plus a 50 MHz constraint on clkout"
+license = "ISC"
+license_file = "tests/ecp5_corpus/soc_ecp5_evn/COPYING"
+
+[[project]]
+name = "servant"
+target = "fpga_servant"
+comparison = "band"
+why = "the native build passes Yosys -defer, which Booley does not"
+
+[[project.upstream]]
+repository = "https://github.com/olofk/serv"
+ref = "f200eb2ed7b69ac1c6b8eddd47654522aeee5ce8"
+license = "ISC"
+license_file = "LICENSE"
+into = "."
+paths = [
+    "rtl/serv_bufreg.v",
+    "rtl/serv_bufreg2.v",
+    "rtl/serv_alu.v",
+    "rtl/serv_csr.v",
+    "rtl/serv_ctrl.v",
+    "rtl/serv_decode.v",
+    "rtl/serv_immdec.v",
+    "rtl/serv_mem_if.v",
+    "rtl/serv_rf_if.v",
+    "rtl/serv_rf_ram_if.v",
+    "rtl/serv_rf_ram.v",
+    "rtl/serv_state.v",
+    "rtl/serv_debug.v",
+    "rtl/serv_top.v",
+    "rtl/serv_rf_top.v",
+    "rtl/serv_aligner.v",
+    "rtl/serv_compdec.v",
+    "servile/servile_rf_mem_if.v",
+    "servile/servile_mux.v",
+    "servile/servile_arbiter.v",
+    "servile/servile.v",
+    "servant/servant_timer.v",
+    "servant/servant_gpio.v",
+    "servant/servant_mux.v",
+    "servant/servant_ram.v",
+    "servant/servant.v",
+    "servant/servant_orangecrab.v",
+    "sw/zephyr_hello.hex",
+    "data/orangecrab_r02.lpf",
+]
+
+[[project]]
+name = "litex_ecp5_evn"
+target = "fpga_litex_ecp5_evn"
+comparison = "band"
+why = "the native build passes Yosys -defer and attrmap, which Booley does not"
+
+[[project.upstream]]
+repository = "https://github.com/litex-hub/pythondata-cpu-vexriscv"
+ref = "642ecfed1c84460555d6d803d660cc60cfc1ecb6"
+license = "MIT"
+license_file = "LICENSE"
+into = "."
+paths = [
+    "pythondata_cpu_vexriscv/verilog/VexRiscv.v",
+]
+
+[[project.committed]]
+path = "lattice_ecp5_evn.v"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
+
+[[project.committed]]
+path = "lattice_ecp5_evn.v"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE.litex-boards"
+
+[[project.committed]]
+path = "lattice_ecp5_evn.v"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE.migen"
+
+[[project.committed]]
+path = "lattice_ecp5_evn.lpf"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE.litex-boards"
+
+[[project.committed]]
+path = "lattice_ecp5_evn_rom.init"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a; the ROM holds the soc_ecp5_evn firmware (ISC)"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
+
+[[project.committed]]
+path = "lattice_ecp5_evn_rom.init"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a; the ROM holds the soc_ecp5_evn firmware (ISC)"
+license = "ISC"
+license_file = "tests/ecp5_corpus/soc_ecp5_evn/COPYING"
+
+[[project.committed]]
+path = "lattice_ecp5_evn_sram.init"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
+
+[[project.committed]]
+path = "lattice_ecp5_evn_mem.init"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
