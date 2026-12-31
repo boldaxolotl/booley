@@ -1327,7 +1327,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         ("LFE5U-25F-6BG381C", "xc7a35tcpg236-1", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5U-45F-6BG756C", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
-        (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
+        ("LFE5U-25F-6BG381C", "iCE40HX8K, out_of_context: true", [], "no out-of-context mode"),
         (
             _ECP5,
             "tool: vivado, part: xc7a35tcpg236-1",
@@ -1359,7 +1359,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "other-family",
         "package-the-device-lacks",
         "speed-grade-5g-lacks",
-        "out-of-context",
+        "out-of-context-on-another-family",
         "baseline-of-another-tool-set",
         "frontend",
         "verilog-frontend",
@@ -1538,13 +1538,34 @@ def build_ecp5(
     return build
 
 
+@pytest.mark.parametrize("out_of_context", [False, True], ids=["whole-chip", "out-of-context"])
+def test_nextpnr_constraint_behind_the_designs_own_buffer(
+    nextpnr_project: Path, build_ecp5, out_of_context: bool
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {str(out_of_context).lower()}")
+    answer = _ecp5_answer()
+    buffer = {"type": "TRELLIS_IO", "parameters": {"DIR": "INPUT"}, "port_directions": {}}
+    cells = answer["netlist"]["modules"]["top"]["cells"]
+    cells["buffer"] = {**buffer, "connections": {"B": [5]}}  # the pad of ``clk``
+
+    outcome, _ = build_ecp5(answer)
+
+    assert outcome.exit_code == (EXIT_ERROR if out_of_context else EXIT_SUCCESS)
+    assert ("use FREQUENCY NET" in outcome.report_text) is out_of_context
+
+
 def _pll(output: str, **dividers: int) -> dict:
     """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
     parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}
     return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
 
 
-def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project: Path) -> None:
+@pytest.mark.parametrize("out_of_context", [False, True], ids=["whole-chip", "out-of-context"])
+def test_nextpnr_run_reports_utilization_and_timing(
+    nextpnr_project: Path, build_ecp5, out_of_context: bool
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {str(out_of_context).lower()}")
+
     outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
@@ -1568,6 +1589,9 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project:
     }
     assert clocks == {"clk": (5.0, 1.0, 250.0), "g[1]": (None, None, 250.0)}
     assert report["recipe"]["snapshot"]["ppa_profile"]["mapping"] == {"placer_seed": 1}
+    assert report["recipe"]["snapshot"]["flow_options"]["out_of_context"] is out_of_context
+    *_, build = PathToolFake(nextpnr_project.parent / "tools", "nextpnr-ecp5").calls()
+    assert ("--out-of-context" in build.args) is out_of_context
     versions = report["provenance"]["producer"]["tool_versions"]
     assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
     blocks = implementation_report_blocks("fpga", outcome.detail["implementation"])
@@ -1821,9 +1845,10 @@ def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
         ("", "", {"sv2v": "v0.0.14"}),
         (_ECP5, f"{_ECP5}, frontend: slang", {}),
         ("LFE5U-25F", "LFE5U-45F", {}),
+        (_ECP5, f"{_ECP5}, out_of_context: true", {}),
         (_LPF, _LPF.replace("200", "100"), {}),
     ],
-    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints"],
+    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "out-of-context", "constraints"],
 )
 def test_nextpnr_changed_input_forces_a_fresh_build(
     nextpnr_project: Path, build_ecp5, old, new, versions

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from pathlib import Path
@@ -198,10 +199,16 @@ def test_deep_doctor_design_gives_its_known_answer(tmp_path: Path, broken: str) 
 
 
 @pytest.mark.slow()
-@pytest.mark.parametrize("constrained", [True, False], ids=["constrained", "unconstrained-clock"])
-def test_flip_flop_chain(tmp_path: Path, constrained: bool) -> None:
+@pytest.mark.parametrize(
+    ("constrained", "flow_options", "io_buffers"),
+    [(True, "sv2v", 3), (False, "sv2v", 3), (True, "sv2v, out_of_context: true", 0)],
+    ids=["constrained", "unconstrained-clock", "out-of-context"],
+)
+def test_flip_flop_chain(
+    tmp_path: Path, constrained: bool, flow_options: str, io_buffers: int
+) -> None:
     lpf = _CLK_100 if constrained else 'IOBUF PORT "clk" IO_TYPE=LVCMOS33;\n'
-    report, text = _build(tmp_path, _CHAIN, lpf)
+    report, text = _build(tmp_path, _CHAIN, lpf, frontend=flow_options)
 
     assert report["status"]["grade"] == "pass", text
     metrics = report["metrics"]
@@ -212,6 +219,23 @@ def test_flip_flop_chain(tmp_path: Path, constrained: bool) -> None:
         (10.0, False) if constrained else (None, True)
     )
     assert ("clock clk is unconstrained" in text) is not constrained
+    # The published log: CI's user cannot enter the image user's private build directory.
+    (log,) = tmp_path.glob("reports/fpga/*/artifacts/fpga_fpga/run.log")
+    assert re.findall(r"TRELLIS_IO: +(\d+)/", log.read_text(encoding="utf-8")) == [str(io_buffers)]
+
+
+@pytest.mark.slow()
+def test_out_of_context_clock_behind_the_designs_own_buffer(tmp_path: Path) -> None:
+    rtl = "module top(input clk, input d, output reg q); wire ck; IB b(.I(clk), .O(ck)); "
+    rtl += "always @(posedge ck) q <= d; endmodule\n"
+    options = "sv2v, out_of_context: true"
+
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend=options)
+    assert report["status"]["grade"] == "error", text
+    assert "use FREQUENCY NET" in text
+
+    report, text = _build(tmp_path, rtl, 'FREQUENCY NET "ck" 100 MHZ;\n', frontend=options)
+    assert report["status"]["grade"] == "pass", text
 
 
 @pytest.mark.slow()
