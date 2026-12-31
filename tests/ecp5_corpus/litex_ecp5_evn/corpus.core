@@ -1,0 +1,17 @@
+CAPI=2:
+name: ::litex_ecp5_evn:0
+filesets:
+  rtl:
+    files:
+      - pythondata_cpu_vexriscv/verilog/VexRiscv.v: {file_type: verilogSource}
+      - lattice_ecp5_evn.v: {file_type: verilogSource}
+      - lattice_ecp5_evn_rom.init: {file_type: user}
+      - lattice_ecp5_evn_sram.init: {file_type: user}
+      - lattice_ecp5_evn_mem.init: {file_type: user}
+      - lattice_ecp5_evn.lpf: {file_type: LPF}
+targets:
+  fpga_litex_ecp5_evn:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5UM5G-85F-8BG381C, frontend: verilog}
+    filesets: [rtl]
+    toplevel: lattice_ecp5_evn

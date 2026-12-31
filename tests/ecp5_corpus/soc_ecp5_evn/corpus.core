@@ -1,0 +1,18 @@
+CAPI=2:
+name: ::soc_ecp5_evn:0
+filesets:
+  rtl:
+    files:
+      - examples/soc_ecp5_evn/top.v: {file_type: verilogSource}
+      - examples/soc_ecp5_evn/pll.v: {file_type: verilogSource}
+      - examples/soc_ecp5_evn/attosoc.v: {file_type: verilogSource}
+      - examples/soc_ecp5_evn/picorv32.v: {file_type: verilogSource}
+      - examples/soc_ecp5_evn/simpleuart.v: {file_type: verilogSource}
+      - firmware.hex: {file_type: user, copyto: src/soc_ecp5_evn_0/examples/soc_ecp5_evn/firmware.hex}
+      - ecp5evn_50mhz.lpf: {file_type: LPF}
+targets:
+  fpga_soc_ecp5_evn:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5UM5G-85F-8BG381C, frontend: verilog}
+    filesets: [rtl]
+    toplevel: top
