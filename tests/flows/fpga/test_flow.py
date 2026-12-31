@@ -1332,7 +1332,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         ("LFE5U-25F-6BG381C", "xc7a35tcpg236-1", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5U-45F-6BG756C", [], "families: Lattice ECP5"),
         ("LFE5U-25F-6BG381C", "LFE5UM5G-45F-7BG381C", [], "families: Lattice ECP5"),
-        (_ECP5, f"{_ECP5}, out_of_context: true", [], "out_of_context is not available"),
+        ("LFE5U-25F-6BG381C", "iCE40HX8K, out_of_context: true", [], "no out-of-context mode"),
         (
             _ECP5,
             "tool: vivado, part: xc7a35tcpg236-1",
@@ -1363,7 +1363,7 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         "other-family",
         "package-the-device-lacks",
         "speed-grade-5g-lacks",
-        "out-of-context",
+        "out-of-context-on-another-family",
         "baseline-of-another-tool-set",
         "frontend",
         "verilog-frontend",
@@ -1542,6 +1542,22 @@ def build_ecp5(
     return build
 
 
+@pytest.mark.parametrize("out_of_context", [False, True], ids=["whole-chip", "out-of-context"])
+def test_nextpnr_constraint_behind_the_designs_own_buffer(
+    nextpnr_project: Path, build_ecp5, out_of_context: bool
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {str(out_of_context).lower()}")
+    answer = _ecp5_answer()
+    buffer = {"type": "TRELLIS_IO", "parameters": {"DIR": "INPUT"}, "port_directions": {}}
+    cells = answer["netlist"]["modules"]["top"]["cells"]
+    cells["buffer"] = {**buffer, "connections": {"B": [5]}}  # the pad of ``clk``
+
+    outcome, _ = build_ecp5(answer)
+
+    assert outcome.exit_code == (EXIT_ERROR if out_of_context else EXIT_SUCCESS)
+    assert ("use FREQUENCY NET" in outcome.report_text) is out_of_context
+
+
 def _pll(output: str, **dividers: int) -> dict:
     """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
     parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}
@@ -1549,16 +1565,15 @@ def _pll(output: str, **dividers: int) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("profile", "options", "synth_run"),
-    [
-        ("balanced", [], "-latches info -run"),
-        ("compact", ["-nowidelut"], "-latches info -nowidelut -run"),
-    ],
-    ids=["balanced", "compact"],
+    ("profile", "out_of_context"),
+    [("balanced", False), ("compact", False), ("balanced", True), ("compact", True)],
+    ids=["balanced", "compact", "balanced-out-of-context", "compact-out-of-context"],
 )
 def test_nextpnr_run_reports_utilization_and_timing(
-    build_ecp5, nextpnr_project: Path, profile: str, options: list[str], synth_run: str
+    nextpnr_project: Path, build_ecp5, profile: str, out_of_context: bool
 ) -> None:
+    options = ["-nowidelut"] if profile == "compact" else []
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {str(out_of_context).lower()}")
     answer = _ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0))
     outcome, report = build_ecp5(answer, None, "--ppa-profile", profile)
 
@@ -1566,7 +1581,7 @@ def test_nextpnr_run_reports_utilization_and_timing(
     work_root = work_root_for(nextpnr_project, "fpga", "fpga")
     assert "-p 'script synth.ys'\n" in (work_root / "build.sh").read_text(encoding="utf-8")
     synth_ys = (work_root / "synth.ys").read_text(encoding="utf-8")
-    assert synth_ys.count(synth_run) == 2
+    assert synth_ys.count(" ".join(["-latches info", *options, "-run"])) == 2
     row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
     assert re.split(r"\s{2,}", row.strip())[1:7] == [
         "75",
@@ -1589,6 +1604,9 @@ def test_nextpnr_run_reports_utilization_and_timing(
         "adapter": "nextpnr",
         "mapping": {"placer_seed": 1, "synth_options": options},
     }
+    assert report["recipe"]["snapshot"]["flow_options"]["out_of_context"] is out_of_context
+    *_, build = PathToolFake(nextpnr_project.parent / "tools", "nextpnr-ecp5").calls()
+    assert ("--out-of-context" in build.args) is out_of_context
     versions = report["provenance"]["producer"]["tool_versions"]
     assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
     blocks = implementation_report_blocks("fpga", outcome.detail["implementation"])
@@ -1803,7 +1821,7 @@ def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, sla
     ],
 )
 def test_nextpnr_run_that_measured_nothing_is_classified(
-    build_ecp5, change, failed, code, message
+    nextpnr_project: Path, build_ecp5, change, failed, code, message
 ) -> None:
     build_ecp5(_ecp5_answer())  # leaves a passing report behind
 
@@ -1812,6 +1830,10 @@ def test_nextpnr_run_that_measured_nothing_is_classified(
     assert outcome.exit_code == code, outcome.report_text
     assert message in outcome.report_text
     assert report["status"]["passed"] is False
+    log = (nextpnr_project / report["artifacts"]["log"]).read_text(encoding="utf-8")
+    steps = re.findall(r"^BOOLEY_STAGE: (\S+)$", log, re.MULTILINE)
+    assert steps[:2] == ["yosys", "nextpnr-ecp5"]  # the version probes, which may hang too
+    assert steps[-1] == (failed[0] if failed else "nextpnr-ecp5")
 
 
 def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
@@ -1838,10 +1860,14 @@ def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
         ("", "", {"sv2v": "v0.0.14"}),
         (_ECP5, f"{_ECP5}, frontend: slang", {}),
         ("LFE5U-25F", "LFE5U-45F", {}),
+        (_ECP5, f"{_ECP5}, out_of_context: true", {}),
         (_LPF, _LPF.replace("200", "100"), {}),
         (_ECP5, f"{_ECP5}, ppa_profile: compact", {}),
     ],
-    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints", "profile"],
+    ids=[
+        *("yosys", "nextpnr", "sv2v", "frontend", "part"),
+        *("out-of-context", "constraints", "profile"),
+    ],
 )
 def test_nextpnr_changed_input_forces_a_fresh_build(
     nextpnr_project: Path, build_ecp5, old, new, versions
@@ -1854,6 +1880,24 @@ def test_nextpnr_changed_input_forces_a_fresh_build(
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
     assert (again["cache"]["cached"], changed["cache"]["cached"]) == (True, False)
+
+
+def test_nextpnr_profile_and_out_of_context_never_share_a_build(
+    nextpnr_project: Path, build_ecp5
+) -> None:
+    """Each step changes one of the two, for the current build and the ``--baseline`` one."""
+    options, ooc = _ECP5, ", out_of_context: true"
+    for step in ("compact", f"compact{ooc}", f"balanced{ooc}", "balanced"):
+        new = f"{_ECP5}, ppa_profile: {step}"
+        _edit(nextpnr_project, options, new)
+        options = new
+        git(nextpnr_project, "commit", "-qam", step)
+
+        outcome, report = build_ecp5(_ecp5_answer(), None, "--baseline", "HEAD")
+
+        assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+        sides = (report, report["comparison"]["baseline"])
+        assert [side["cache"]["cached"] for side in sides] == [False, False], new
 
 
 def test_nextpnr_reuse_key_covers_the_seed(tmp_path: Path, build_ecp5) -> None:

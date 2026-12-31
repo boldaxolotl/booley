@@ -162,15 +162,17 @@ class NextpnrToolSet:
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str
     ) -> tuple[str, tuple[target_setup.ResolvedFile, ...]]:
-        """Check the part, the RTL frontend, the build mode, then the mandatory LPF fileset."""
+        """Check the build mode, the part, the RTL frontend, then the mandatory LPF fileset."""
         part = require_part(resolved.flow_options)
+        ecp5 = part.upper().startswith("LFE5")
+        if resolved.flow_options.get("out_of_context") is True and not ecp5:
+            raise ValueError(
+                f"fpga: Target {target!r}: the family of part {part!r} has no out-of-context mode "
+                "in nextpnr; only Lattice ECP5 (LFE5U, LFE5UM, LFE5UM5G) has one"
+            )
         _device_options(part)
         if _frontend(resolved, target=target)[0] == "verilog":
             yosys_frontend.refuse_systemverilog(resolved, target=target)
-        if resolved.flow_options.get("out_of_context") is True:
-            raise ValueError(
-                f"fpga: Target {target!r}: out_of_context is not available for nextpnr"
-            )
         if lpf_files := tuple(f for f in resolved.rtl_files if f.file_type.upper() == "LPF"):
             for lpf in lpf_files:
                 _check_clock_constraints(lpf.absolute(resolved.build_root), target=target)
@@ -248,6 +250,7 @@ class NextpnrToolSet:
                 *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
                 "--lpf-allow-unconstrained",
                 "--timing-allow-fail",  # Booley judges the reported timing
+                *(["--out-of-context"] if recipe.out_of_context else []),
             ],
         ]
         if frontend == "sv2v":
@@ -258,12 +261,17 @@ class NextpnrToolSet:
                 yosys_frontend.SV2V_OUTPUT_NAME,
             )
             commands.insert(0, transpile)
+        # A missing tool fails its own step below.
+        probes = [
+            ("yosys", f"yosys -V > {outcome.VERSIONS} 2>&1 || true"),
+            ("nextpnr-ecp5", f"nextpnr-ecp5 --version >> {outcome.VERSIONS} 2>&1 || true"),
+        ]
+        steps = [*probes, *((command[0], shlex.join(command)) for command in commands)]
+        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops()}")
         lines = [
             'set -e\ncd "$(dirname "$0")"',
-            # A missing tool fails its own step below.
-            f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
-            *map(shlex.join, commands[:-1]),
-            f"{shlex.join(commands[-1])} {structural.ignore_loops()}",
+            # The last marker names the step a failed run stopped in.
+            *(f"echo 'BOOLEY_STAGE: {name}'\n{line}" for name, line in steps),
         ]
         build_script = "\n".join(lines) + "\n"
         (work_root / _SCRIPT).write_text(build_script, encoding="utf-8", newline="\n")
@@ -280,6 +288,7 @@ class NextpnrToolSet:
                 tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
                 slang_options=slang_options if frontend == "slang" else [],
             ),
+            out_of_context=recipe.out_of_context,
             console_logs=logs,
             rtl_frontend=(
                 frontend
