@@ -1549,12 +1549,15 @@ def _pll(output: str, **dividers: int) -> dict:
 
 
 @pytest.mark.parametrize(
-    ("profile", "options"),
-    [("balanced", []), ("compact", ["-nowidelut"])],
+    ("profile", "options", "synth_run"),
+    [
+        ("balanced", [], "-latches info -run"),
+        ("compact", ["-nowidelut"], "-latches info -nowidelut -run"),
+    ],
     ids=["balanced", "compact"],
 )
 def test_nextpnr_run_reports_utilization_and_timing(
-    build_ecp5, nextpnr_project: Path, profile: str, options: list[str]
+    build_ecp5, nextpnr_project: Path, profile: str, options: list[str], synth_run: str
 ) -> None:
     answer = _ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0))
     outcome, report = build_ecp5(answer, None, "--ppa-profile", profile)
@@ -1563,7 +1566,7 @@ def test_nextpnr_run_reports_utilization_and_timing(
     work_root = work_root_for(nextpnr_project, "fpga", "fpga")
     assert "-p 'script synth.ys'\n" in (work_root / "build.sh").read_text(encoding="utf-8")
     synth_ys = (work_root / "synth.ys").read_text(encoding="utf-8")
-    assert synth_ys.count(" ".join(["-latches info", *options, "-run"])) == 2
+    assert synth_ys.count(synth_run) == 2
     row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
     assert re.split(r"\s{2,}", row.strip())[1:7] == [
         "75",
