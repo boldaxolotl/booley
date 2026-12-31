@@ -153,15 +153,17 @@ class NextpnrToolSet:
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str
     ) -> tuple[str, tuple[target_setup.ResolvedFile, ...]]:
-        """Check the part, the RTL frontend, the build mode, then the mandatory LPF fileset."""
+        """Check the build mode, the part, the RTL frontend, then the mandatory LPF fileset."""
         part = require_part(resolved.flow_options)
+        ecp5 = part.upper().startswith("LFE5")
+        if resolved.flow_options.get("out_of_context") is True and not ecp5:
+            raise ValueError(
+                f"fpga: Target {target!r}: the family of part {part!r} has no out-of-context mode "
+                "in nextpnr; only Lattice ECP5 (LFE5U, LFE5UM, LFE5UM5G) has one"
+            )
         _device_options(part)
         if _frontend(resolved, target=target)[0] == "verilog":
             yosys_frontend.refuse_systemverilog(resolved, target=target)
-        if resolved.flow_options.get("out_of_context") is True:
-            raise ValueError(
-                f"fpga: Target {target!r}: out_of_context is not available for nextpnr"
-            )
         if lpf_files := tuple(f for f in resolved.rtl_files if f.file_type.upper() == "LPF"):
             for lpf in lpf_files:
                 _check_clock_constraints(lpf.absolute(resolved.build_root), target=target)
@@ -234,6 +236,7 @@ class NextpnrToolSet:
                 *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
                 "--lpf-allow-unconstrained",
                 "--timing-allow-fail",  # Booley judges the reported timing
+                *(["--out-of-context"] if recipe.out_of_context else []),
             ],
         ]
         if frontend == "sv2v":
