@@ -1,7 +1,7 @@
 schema = 1
 
 # Exact-byte ceilings retain roughly 10% headroom above the clean runtime
-# candidates, measured 2026-12-31 with nextpnr-ecp5 and nextpnr-ice40 with
+# candidates, measured 2026-12-31 including nextpnr-ecp5, nextpnr-ice40 and
 # their device databases (the standard image's EDA tools, agent CLIs, T3 Code
 # and headless Chrome, plus the RISC-V tooling in the riscv image): each is the
 # measurement times 1.10, rounded up to the next 10 MB. docker_local_size_bytes

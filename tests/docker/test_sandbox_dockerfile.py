@@ -1119,7 +1119,7 @@ def test_source_compiles_bound_jobs_by_cpus_and_memory(
     compiles = [c.args for c in build.calls() if tool != "cmake" or "--build" in c.args]
     for args in compiles:
         assert "--target" in args or f" {job_flag}{jobs} " in f" {' '.join(args)} "
-    if ref_name == "NEXTPNR_REF":  # about 4 GiB each: serial, before the compile
+    if ref_name == "NEXTPNR_REF":  # up to about 4 GiB: serial, before the compile
         databases = ["nextpnr-ecp5-bba", "nextpnr-ice40-bba"]
         assert compiles[-2] == ["--build", "build", "--target", *databases]
     assert f"Using {jobs} compiler jobs" in result.stdout
