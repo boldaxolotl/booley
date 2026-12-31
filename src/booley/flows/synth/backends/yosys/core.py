@@ -134,14 +134,6 @@ def _parameter_guard_commands(design_name: str, work_dir: Path, defines: list[st
     return "; ".join(commands)
 
 
-# read_slang accepts a long option with one dash too.
-_SLANG_KEEPS_HIERARCHY = frozenset({yosys_frontend.SLANG_KEEP_HIERARCHY, "-keep-hierarchy"})
-_SLANG_HIERARCHY_OPTIONS = _SLANG_KEEPS_HIERARCHY | {
-    "--best-effort-hierarchy",
-    "-best-effort-hierarchy",
-}
-
-
 def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
     """Whether Booley adds ``--keep-hierarchy`` to *spec*'s ``read_slang``.
 
@@ -154,12 +146,9 @@ def adds_slang_keep_hierarchy(spec: SynthSpec) -> bool:
 
 def _slang_hierarchy_unset(spec: SynthSpec) -> bool:
     """Whether *spec* reads with slang and its Target sets no hierarchy option."""
-    return spec.frontend == "slang" and not _slang_hierarchy_options(spec)
-
-
-def _slang_hierarchy_options(spec: SynthSpec) -> list[str]:
-    """The hierarchy options among the Target's ``slang_options``, values included."""
-    return [o for o in spec.slang_options if o.split("=", 1)[0] in _SLANG_HIERARCHY_OPTIONS]
+    return spec.frontend == "slang" and not yosys_frontend.slang_hierarchy_options(
+        spec.slang_options
+    )
 
 
 def structure_traces_instances(spec: SynthSpec) -> bool:
@@ -168,9 +157,7 @@ def structure_traces_instances(spec: SynthSpec) -> bool:
     slang keeps instances only under a bare ``--keep-hierarchy``, Booley's or the
     Target's; any other hierarchy option lets it flatten cells without a prefix.
     """
-    return spec.frontend != "slang" or all(
-        option in _SLANG_KEEPS_HIERARCHY for option in _slang_hierarchy_options(spec)
-    )
+    return spec.frontend != "slang" or yosys_frontend.slang_keeps_instances(spec.slang_options)
 
 
 def _yosys_synth_commands(spec: SynthSpec, out_dir: str) -> tuple[str, str]:

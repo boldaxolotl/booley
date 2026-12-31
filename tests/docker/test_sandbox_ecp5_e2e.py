@@ -74,10 +74,18 @@ _PLLS = (
     " EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) second (.CLKI(m), .CLKFB(g), .CLKOP(g));"
 )
 _CLK_100 = 'FREQUENCY PORT "clk" 100 MHZ;\n'
+_RECORDED = Path(__file__).resolve().parents[1] / "fixtures/nextpnr_structural/recorded.json"
 
 
-def _build(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> tuple[dict, str]:
-    """Build *rtl* in the image; return its JSON report and the Flow's text."""
+def _build(
+    project: Path,
+    rtl: str,
+    lpf: str,
+    *,
+    frontend: str = "sv2v",
+    waiver: tuple[str, str] = ("", ""),
+) -> tuple[dict, str]:
+    """Build *rtl* in the image, waiving a ``(module, kind)``; return its report and the Flow's text."""
     docker = shutil.which("docker") or "docker"
     if _IMAGE_VARIABLE not in os.environ and (
         shutil.which(docker) is None
@@ -85,11 +93,16 @@ def _build(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> tupl
     ):
         pytest.skip(f"docker or the {_IMAGE} image is missing")
     file_type = "verilogSource" if frontend == "verilog" else "systemVerilogSource"
+    toml = '[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n'
+    if waiver[0]:
+        toml += '\n[[synth_waivers]]\nmodule = "{}"\nkind = "{}"\nreason = "test"\n'.format(
+            *waiver
+        )
     files = {
         "ecp5.core": _CORE.replace("FILE_TYPE", file_type).replace("FRONTEND", frontend),
         "top.v": rtl,
         "top.lpf": lpf,
-        ".booley/config/booley.toml": '[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n',
+        ".booley/config/booley.toml": toml,
     }
     for name, text in files.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -172,3 +185,54 @@ def test_missed_path_between_related_clocks_fails(
     assert report["status"]["grade"] == "fail", text
     assert min(clock["wns_ns"] for clock in report["metrics"]["per_clock"].values()) >= 0
     assert report["metrics"]["wns_ns"] < 0
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize("case", json.loads(_RECORDED.read_text(encoding="utf-8")))
+def test_recorded_design_still_has_its_findings(tmp_path: Path, case: str) -> None:
+    """``tests/flows/fpga/test_flow.py`` judges the files recorded for the same design."""
+    recorded = json.loads(_RECORDED.read_text(encoding="utf-8"))[case]
+    report, text = _build(tmp_path, recorded["rtl"], _CLK_100, frontend=recorded["frontend"])
+
+    assert report["conditions"]["structural_findings"] == recorded["findings"], text
+    assert report["status"]["grade"] == ("fail" if recorded["findings"] else "pass"), text
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        (
+            "reg m, s; always @* if (!a) m = ~s; always @* if (a) s = m; assign y = {m, s};",
+            "latch",
+        ),
+        (
+            "assign y[0] = a ? y[1] ^ b : y[0] & c; assign y[1] = b ? y[0] | c : ~y[1] & a;",
+            "comb_loop",
+        ),
+    ],
+    ids=["latches-in-a-loop", "crossing-loops"],
+)
+def test_waived_structure_abc9_cannot_break_passes(tmp_path: Path, body: str, kind: str) -> None:
+    rtl = f"""\
+module held(input a, input b, input c, output [1:0] y); {body} endmodule
+module top(input clk, input a, input b, input c, output [1:0] y); held u(a, b, c, y); endmodule
+"""
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend="verilog", waiver=("held", kind))
+
+    assert report["status"]["grade"] == "pass", text
+    assert f"WAIVED -- {kind} in held (u): test" in text
+
+
+@pytest.mark.slow()
+def test_missed_path_through_a_waived_clock_gate_fails(tmp_path: Path) -> None:
+    gate = "wire f = clk; wire g; icg u_icg(clk, en, g);"
+    rtl = _CROSSING.replace("CLOCKS", gate).replace("EDGE", "posedge") + (
+        "module icg(input clk, input en, output g); reg l; always @* if (!clk) l = en;"
+        " assign g = clk & l; endmodule\n"
+    )
+    lpf = 'FREQUENCY PORT "clk" 200 MHZ;\nFREQUENCY NET "g" 200 MHZ;\n'
+    report, text = _build(tmp_path, rtl, lpf, waiver=("icg", "latch"))
+
+    assert "WAIVED -- latch in icg (u_icg): test" in text
+    assert report["metrics"]["wns_ns"] < 0, text

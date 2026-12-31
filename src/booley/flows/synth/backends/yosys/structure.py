@@ -13,7 +13,7 @@ import re
 from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping, Sequence
 
-from booley.flows import synth_waivers
+from booley.flows import synth_waivers, yosys_frontend
 
 _Finding = synth_waivers.StructuralFinding
 _Kind = synth_waivers.StructuralFindingKind
@@ -51,8 +51,6 @@ _BIT_RE = re.compile(r" \[\d+\]$")
 # value: slang builds an incomplete ``always_comb`` this way instead of a latch.
 _HOLD_CELLS = frozenset({"$mux", "$pmux", "$bwmux", "$buf", "$pos"})
 _HOLD_PORTS = frozenset({"A", "B"})
-_PARAMOD_RE = re.compile(r"\$paramod(?:\$[0-9a-f]+)?\\(?P<name>[^\\]+)")
-_SV2V_SPECIALIZATION_RE = re.compile(r"(?P<name>.+)_[0-9A-F]{5}")
 _SCOPE_MODULE_RE = re.compile(r'^\s+\(\* module="(?P<module>.+)" \*\)$')
 _FLATTENED = "$flatten\\"
 
@@ -62,27 +60,6 @@ _Origin = tuple[str | None, str | None]
 _UNTRACED: frozenset[_Origin] = frozenset({(None, None)})
 # (module, kind, what Yosys identifies it by, signal): one finding per identity.
 _Found = tuple[str | None, _Kind, str, str | None]
-
-
-def definition_name(module: str, *, frontend: str, top: str) -> str | None:
-    """The definition Yosys module *module* elaborates; None if unknown.
-
-    read_verilog: ``$paramod\\<def>\\...``; sv2v's type specialization (stripped
-    only for ``sv2v``): ``<def>_<5 hex digits>``; slang:
-    ``<def>$<top>.<instance path>``.
-    """
-    if frontend == "slang":
-        if module == top:
-            return module
-        definition, marker, _path = module.partition(f"${top}.")
-        return definition if marker and definition else None
-    paramod = _PARAMOD_RE.match(module)
-    if paramod:
-        module = paramod.group("name")
-    elif module.startswith("$"):
-        return None
-    specialization = _SV2V_SPECIALIZATION_RE.fullmatch(module) if frontend == "sv2v" else None
-    return specialization.group("name") if specialization else module
 
 
 def parse_structure_report(
@@ -222,7 +199,9 @@ def _scopes(lines: Sequence[str], *, frontend: str, top: str) -> dict[str, str |
 
     The top instance is ``""``.
     """
-    scopes: dict[str, str | None] = {"": definition_name(top, frontend=frontend, top=top)}
+    scopes: dict[str, str | None] = {
+        "": yosys_frontend.definition_name(top, frontend=frontend, top=top)
+    }
     path: str | None = None
     for line in lines:
         if not line.startswith(" "):
@@ -230,7 +209,9 @@ def _scopes(lines: Sequence[str], *, frontend: str, top: str) -> dict[str, str |
             continue
         module = _SCOPE_MODULE_RE.match(line)
         if module is not None and path is not None:
-            scopes[path] = definition_name(module.group("module"), frontend=frontend, top=top)
+            scopes[path] = yosys_frontend.definition_name(
+                module.group("module"), frontend=frontend, top=top
+            )
     return scopes
 
 
@@ -330,7 +311,9 @@ def _definition_findings(
     counts: Counter[tuple[_Kind, str | None, str | None]] = Counter()
     for module, found in copies.items():
         definition = (
-            None if module is None else definition_name(module, frontend=frontend, top=top)
+            None
+            if module is None
+            else yosys_frontend.definition_name(module, frontend=frontend, top=top)
         )
         for (kind, signal), count in found.items():
             key = (kind, definition, signal)
