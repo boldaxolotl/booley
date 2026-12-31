@@ -1400,7 +1400,12 @@ def _run_ecp5_check(
             subject="fpga:ecp5",
             workspace=design,
         )
-        reason = "" if result is None else doctor_ecp5.failure(root, reports.root)
+        reason = ""
+        if result is not None:
+            exited = f"gave the known answer, but the Flow exited {result.returncode}"
+            reason = doctor_ecp5.failure(root, reports.root) or (
+                exited if result.returncode != _TOOL_EXIT_PASS else ""
+            )
     if result is not None and reason:
         fail = _flow_fail_sink(
             findings, project, reports.root, flow_name="fpga", target="ecp5", dry_run=False

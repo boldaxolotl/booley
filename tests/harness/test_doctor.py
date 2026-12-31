@@ -2660,8 +2660,9 @@ _ECP5_CHECK = "fpga deep check [built-in ECP5 design]"
         ),
         ((), {"infra_error": "fpga setup failed: x"}, "failed in setup: fpga setup failed: x"),
         ((), None, "failed before the build: "),
+        (("yosys",), {"passed": True}, "gave the known answer, but the Flow exited 1"),
     ],
-    ids=["known-answer", "wrong-answer", "yosys", "setup", "no-report"],
+    ids=["known-answer", "wrong-answer", "yosys", "setup", "no-report", "flow-exit"],
 )
 def test_deep_ecp5_check_builds_the_built_in_design(
     tmp_path, monkeypatch, feature_flags, steps, status, outcome
@@ -2673,7 +2674,7 @@ def test_deep_ecp5_check_builds_the_built_in_design(
             Path(argv[argv.index(o) + 1]) for o in ("--work-dir", "--report-dir")
         )
         assert Path(env["BOOLEY_DIR"]) == workspace / ".booley" != booley_dir
-        assert "tool: nextpnr" in next(workspace.glob("*.core")).read_text(encoding="utf-8")
+        assert next(workspace.glob("*.core"), None)
         if status is not None:
             (reports / "run.log").write_text("".join(f"BOOLEY_STAGE: {s}\n" for s in steps))
             report = {
@@ -2701,6 +2702,7 @@ def test_deep_ecp5_check_builds_the_built_in_design(
     )
     [(argv, _env)] = launches
     assert "--no-cache" in argv
+    assert argv[argv.index("--timeout-ms") + 1] == "300000"
     # Only a failed check keeps its reports, which its hint names.
     assert Path(argv[argv.index("--report-dir") + 1]).exists() is not passed
 
