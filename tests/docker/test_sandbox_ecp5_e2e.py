@@ -15,6 +15,8 @@ import pytest
 from tests.docker.isolation.container_names import next_ci_container_name
 from tests.subprocess_budget import run_bounded_child
 
+from booley.harness import doctor_ecp5
+
 _IMAGE_VARIABLE = "BOOLEY_ECP5_E2E_IMAGE"
 _IMAGE = os.environ.get(_IMAGE_VARIABLE, "booley-sandbox")
 _SOURCE = Path(__file__).resolve().parents[2] / "src"
@@ -86,12 +88,6 @@ def _build(
     waiver: tuple[str, str] = ("", ""),
 ) -> tuple[dict, str]:
     """Build *rtl* in the image, waiving a ``(module, kind)``; return its report and the Flow's text."""
-    docker = shutil.which("docker") or "docker"
-    if _IMAGE_VARIABLE not in os.environ and (
-        shutil.which(docker) is None
-        or run_bounded_child([docker, "image", "inspect", _IMAGE]).returncode != 0
-    ):
-        pytest.skip(f"docker or the {_IMAGE} image is missing")
     file_type = "verilogSource" if frontend == "verilog" else "systemVerilogSource"
     toml = '[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n'
     if waiver[0]:
@@ -107,16 +103,39 @@ def _build(
     for name, text in files.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
         (project / name).write_bytes(text.encode())
+    text = _run_flow(project, "fpga")
+    report = json.loads((project / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
+    return report["implementation"], text
+
+
+def _run_flow(project: Path, target: str, *docker_options: str) -> str:
+    """Run this checkout's ``fpga`` Flow on *project* in the image; return its text."""
+    docker = shutil.which("docker") or "docker"
+    if _IMAGE_VARIABLE not in os.environ and (
+        shutil.which(docker) is None
+        or run_bounded_child([docker, "image", "inspect", _IMAGE]).returncode != 0
+    ):
+        pytest.skip(f"docker or the {_IMAGE} image is missing")
     for directory in (project, project / ".booley", project / ".booley" / "config"):
         directory.chmod(0o777)  # the image runs as another user than CI's pytest
     name = next_ci_container_name()
     command = [docker, "run", "--rm", "--network", "none", *(["--name", name] if name else [])]
     command += ["-v", f"{project}:/work", "-v", f"{_SOURCE}:/bsrc:ro", "-e", "PYTHONPATH=/bsrc"]
-    command += [_IMAGE, "python3", "-m", "booley.flows.fpga", "--target", "fpga"]
+    command += [*docker_options, _IMAGE, "python3", "-m", "booley.flows.fpga", "--target", target]
     run = run_bounded_child([*command, "--project", "/work", "--report-dir", "/work/reports"])
-    text = run.stdout + run.stderr
-    report = json.loads((project / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
-    return report["implementation"], text
+    return run.stdout + run.stderr
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize("broken", ["", "yosys", "nextpnr-ecp5"])
+def test_deep_doctor_design_gives_its_known_answer(tmp_path: Path, broken: str) -> None:
+    doctor_ecp5.create_project(tmp_path)
+    hide = ("-v", f"/dev/null:/usr/local/bin/{broken}:ro") if broken else ()
+
+    text = _run_flow(tmp_path, doctor_ecp5.TARGET, *hide)
+
+    reason = doctor_ecp5.failure(tmp_path, tmp_path / "reports")
+    assert reason.startswith(f"failed in {broken}: ") if broken else reason == "", text
 
 
 @pytest.mark.slow()

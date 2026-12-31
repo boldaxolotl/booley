@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import tomllib
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
@@ -35,6 +36,7 @@ from booley.audit.diagnostic_results import DiagnosticReport, Findings, Severity
 from booley.audit.doctor_waivers import warning
 from booley.audit.output_excerpt import output_excerpt_lines
 from booley.config import flow_knobs
+from booley.config.feature_flags import feature_enabled, readable_features
 from booley.config.flow_enablement import flow_enabled_from_config
 from booley.config.gateway import GATEWAY_AUTH
 from booley.config.project_config import lookup_target_section, normalize_tests_toml
@@ -68,6 +70,7 @@ from booley.fusesoc import core_schema
 from booley.harness import (
     doctor_agent_credentials,
     doctor_deep,
+    doctor_ecp5,
     doctor_shared,
     egress_probes,
     host_doctor,
@@ -1354,6 +1357,10 @@ def _run_deep_checks(
             tracker.completed(identifier, outcome.completed)
             if flow_name == "lint" and index == 0 and outcome.process is not None:
                 lint_smoke = (target, outcome)
+    if _flow_enabled(project, "fpga") and feature_enabled(
+        doctor_ecp5.FEATURE, readable_features(project.project_root)
+    ):
+        _diagnostics(_run_ecp5_check(project, folders, tracker))
     _run_selftest_checks(
         project,
         folders,
@@ -1364,6 +1371,47 @@ def _run_deep_checks(
         completeness=tracker,
         lint_smoke=lint_smoke,
     )
+
+
+def _run_ecp5_check(
+    project: ProjectAudit, folders: DoctorReportFolders, tracker: doctor_deep.DeepCheckTracker
+) -> DiagnosticReport:
+    """Build Booley's own ECP5 design, in a throwaway Project."""
+    findings = Findings()
+    identifier, label = "fpga.ecp5", "fpga deep check [built-in ECP5 design]"
+    tracker.require(identifier)
+    _announce_long_check(label, f"real EDA run; timeout {format_duration(doctor_ecp5.TIMEOUT_S)}")
+    reports = folders.begin(check_key("fpga", "ecp5", "builtin"), "fpga")
+    with tempfile.TemporaryDirectory(prefix="booley-doctor-ecp5-") as directory:
+        root = Path(directory)
+        doctor_ecp5.create_project(root)
+        design = replace(project, project_root=root, booley_dir=root / BOOLEY_DIR_NAME)
+        command = _flow_command(
+            design, "fpga", doctor_ecp5.TARGET, dry_run=False, report_rel=reports.root
+        )
+        result = _run_flow_check_subprocess(
+            project,
+            [*command, "--timeout-ms", str(doctor_ecp5.TIMEOUT_S * 1000)],
+            timeout_s=doctor_ecp5.TIMEOUT_S + _IMPLEMENTATION_DEEP_FINALIZE_MARGIN_S,
+            label=label,
+            report_dir=reports.root,
+            findings=findings,
+            check_id=_DEEP_FLOW_CHECK_ID,
+            subject="fpga:ecp5",
+            workspace=design,
+        )
+        reason = "" if result is None else doctor_ecp5.failure(root, reports.root)
+    if result is not None and reason:
+        fail = _flow_fail_sink(
+            findings, project, reports.root, flow_name="fpga", target="ecp5", dry_run=False
+        )
+        fail(f"{label} {reason}")
+        _record_output_excerpt(findings, result, verbose_only=False)
+    elif result is not None:
+        findings.pass_(f"{label} passed")
+    reports.finish(failed=result is None or bool(reason))
+    tracker.completed(identifier, result is not None)
+    return findings.report()
 
 
 @dataclass(frozen=True)
@@ -1967,11 +2015,14 @@ def _run_flow_check_subprocess(
     findings: Findings,
     check_id: str | None = None,
     subject: str | None = None,
+    workspace: ProjectAudit | None = None,
 ) -> subprocess.CompletedProcess[str] | None:
-    """Run *cmd* for a Flow check; ``None`` means a FAIL was already recorded."""
-    env = _doctor_subprocess_env(project)
+    """Run *cmd* for a Flow check, in *workspace* if not in *project*; ``None`` means a FAIL
+    was already recorded."""
+    workspace = workspace or project
+    env = _doctor_subprocess_env(workspace)
     try:
-        return run_captured_bounded(cmd, timeout=timeout_s, cwd=project.project_root, env=env)
+        return run_captured_bounded(cmd, timeout=timeout_s, cwd=workspace.project_root, env=env)
     except subprocess.TimeoutExpired:
         findings.fail(
             f"{label} timed out after {timeout_s}s",

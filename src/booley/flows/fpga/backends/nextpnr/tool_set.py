@@ -198,12 +198,17 @@ class NextpnrToolSet:
                 yosys_frontend.SV2V_OUTPUT_NAME,
             )
             commands.insert(0, transpile)
+        # A missing tool fails its own step below.
+        probes = [
+            ("yosys", f"yosys -V > {outcome.VERSIONS} 2>&1 || true"),
+            ("nextpnr-ecp5", f"nextpnr-ecp5 --version >> {outcome.VERSIONS} 2>&1 || true"),
+        ]
+        steps = [*probes, *((command[0], shlex.join(command)) for command in commands)]
+        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops()}")
         lines = [
             'set -e\ncd "$(dirname "$0")"',
-            # A missing tool fails its own step below.
-            f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
-            *map(shlex.join, commands[:-1]),
-            f"{shlex.join(commands[-1])} {structural.ignore_loops()}",
+            # The last marker names the step a failed run stopped in.
+            *(f"echo 'BOOLEY_STAGE: {name}'\n{line}" for name, line in steps),
         ]
         (work_root / _SCRIPT).write_text("\n".join(lines) + "\n", encoding="utf-8", newline="\n")
         command = self.planned_command(str(work_root))
