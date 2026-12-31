@@ -212,7 +212,7 @@ def test_baseline_builds_the_old_revision(tmp_path: Path) -> None:
     [(_LATCH, "pass"), (_LOOP, "pass"), (_TWO_DRIVERS, "error")],
     ids=["latch", "comb-loop", "two-drivers"],
 )
-def test_refused_structure_fails_again_and_as_a_baseline(
+def test_failing_structure_fails_again_and_as_a_baseline(
     tmp_path: Path, rtl: str, compared: str
 ) -> None:
     """Booley measures a latch or loop build, but nextpnr stops at two drivers."""

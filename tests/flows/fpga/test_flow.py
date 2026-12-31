@@ -1837,6 +1837,8 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
     tmp_path: Path, build_ecp5, profile: tuple[str, int]
 ) -> None:
     """The Flow accepts one profile with one seed, so only the tool set shows these two."""
+    from booley.evidence.measurement_runs import probe_tool_version
+    from booley.flows.fpga import build_cache
     from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR, NextpnrProfile
     from booley.flows.fpga.recipe import (
         ResolvedFpgaRecipe,
@@ -1849,7 +1851,7 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
         _fake_fpga_resolved(tmp_path / "root"), files=(), flow_options={"tool": "nextpnr"}
     )
 
-    def key(name: str, seed: int) -> str:
+    def key(name: str, seed: int, waived: tuple[str, ...] = ()) -> str:
         chosen = NextpnrProfile(name, seed)
         snapshot = fpga_recipe_snapshot(resolved, target="t", profile=chosen, constraints=())
         recipe = ResolvedFpgaRecipe(
@@ -1868,11 +1870,24 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
             recipe_fingerprint=fpga_recipe_snapshot_fingerprint(snapshot),
             source_evidence=None,
         )
-        return NEXTPNR.prepare(
-            recipe, work_dir=tmp_path, work_root=tmp_path / "work", synth_waiver_modules=()
+        work_root = tmp_path / "work"
+        built = NEXTPNR.prepare(
+            recipe, work_dir=tmp_path, work_root=work_root, synth_waiver_modules=waived
         ).fingerprint
+        scripts = ("synth.ys", "build.sh", "structure.ys", "loop_cells.v")
+        tools = ("yosys", "nextpnr-ecp5", "sv2v")
+        assert built == build_cache.input_fingerprint(
+            resolved,
+            {script: (work_root / script).read_text(encoding="utf-8") for script in scripts},
+            tool={"name": "nextpnr", **{tool: probe_tool_version(tool) for tool in tools}},
+            out_of_context=False,
+            recipe_sha256=recipe.recipe_fingerprint,
+            synth_waiver_modules=waived,
+        )
+        return built
 
     assert "" != key(*profile) != key("balanced", 1) != ""
+    assert key("balanced", 1, ("icg",)) != key("balanced", 1)
 
 
 def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
@@ -2131,14 +2146,18 @@ def _rows(outcome: EndpointOutcome) -> list[str]:
 
 
 @pytest.mark.parametrize(
-    "later",
-    [[], [("icg", "comb_loop", "gate")], [("absent", "latch", "gate")]],
-    ids=["removed", "other-kind", "other-module"],
+    ("later", "passes"),
+    [
+        ([], False),
+        ([("icg", "comb_loop", "gate")], False),
+        ([("absent", "latch", "gate")], False),
+        ([_ICG_LATCH, ("absent", "latch", "gate")], True),  # only the key sees this change
+    ],
+    ids=["removed", "other-kind", "other-module", "one-more-module"],
 )
 def test_nextpnr_reused_build_is_judged_as_the_fresh_one(
-    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper, later
+    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper, later, passes
 ) -> None:
-    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
     answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
     fresh, first = build_ecp5(answer)
@@ -2159,7 +2178,7 @@ def test_nextpnr_reused_build_is_judged_as_the_fresh_one(
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
     outcome, changed = build_ecp5(answer)
 
-    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    assert outcome.exit_code == (EXIT_SUCCESS if passes else EXIT_FAILURE), outcome.report_text
     assert changed["cache"]["cached"] is False
 
 
@@ -2169,7 +2188,6 @@ def test_nextpnr_baseline_keeps_the_structural_judgement(
     """A baseline built afresh, then the same run stored from a reused build."""
     from tests.flows import baseline_reuse_helpers as reuse
 
-    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
     answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
     git(nextpnr_project, "commit", "-qam", "flag", "--allow-empty")
