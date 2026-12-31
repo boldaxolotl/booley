@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import Counter
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
@@ -1386,6 +1387,19 @@ def test_nextpnr_run_is_refused(
     assert "is not supported" not in outcome.report_text
 
 
+_NEXTPNR_STRUCTURES = json.loads(
+    (Path(__file__).parents[2] / "fixtures/nextpnr_structural/recorded.json").read_text("utf-8")
+)
+_REJECTED = "ERROR: Found 1 problems in 'check -assert'."
+_LOOPS = "ERROR: Timing analysis failed due to combinational loops."
+_EMPTY_NETLIST = {"modules": {"top": {"cells": {}, "netnames": {}}}}
+_CLEAN_STRUCTURE = {
+    "structure.json": _EMPTY_NETLIST,
+    "elaborated.json": _EMPTY_NETLIST,
+    "drivers.txt": "",
+}
+
+
 def _ecp5_answer(
     *, clk: float | None = 200, g: float | None = 200, g_pin: str = "a", **answer: object
 ) -> dict:
@@ -1410,11 +1424,11 @@ def _ecp5_answer(
         str(output): {
             "type": cell,
             "port_directions": {clock: "input", "B": "input", "C": "input", out: "output"},
-            "connections": {clock: nets[pin], "B": nets[side], "C": ["1"], out: [output]},
+            "connections": {clock: nets[pin][-1:], "B": nets[side], "C": ["1"], out: [output]},
             "parameters": answer.get("parameters", {}) if output == 6 else {},
         }
         for pin, side, output, (cell, clock, out) in (
-            ("a", "enable", 5, ("LUT4", "A", "Z")),
+            (answer.get("clk_pin", "a"), "enable", 5, ("LUT4", "A", "Z")),
             (g_pin, answer.get("side", "enable"), 6, answer.get("gate", ("LUT4", "A", "Z"))),
         )
     }
@@ -1454,7 +1468,18 @@ def _ecp5_answer(
                 },
             }
         },
+        **_CLEAN_STRUCTURE,
     }
+
+
+def _writing(files: dict) -> str:
+    """A fake tool's script that writes *files*, JSON unless text; None is left out."""
+    texts = {
+        name: text if isinstance(text, str) else json.dumps(text)
+        for name, text in files.items()
+        if text is not None
+    }
+    return f"for n, t in {texts!r}.items(): open(n, 'w').write(t)"
 
 
 @pytest.fixture
@@ -1477,7 +1502,7 @@ def build_ecp5(
         shown |= versions or {}
         writes = {
             "sv2v": {},
-            "yosys": {"netlist.json": json.dumps(files["netlist"]), "yosys.log": ""},
+            "yosys": {"netlist.json": files["netlist"], "yosys.log": ""},
             "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
         }
         for tool, outputs in writes.items():
@@ -1493,13 +1518,21 @@ def build_ecp5(
                 if baseline and "report.json" in outputs
                 else []
             )
+            # As the real tools do: a latch or loop is an error unless the script allows it.
+            structure = json.dumps(files["structure.json"])
+            if tool == "yosys":
+                fake.answer(
+                    "structure.ys", script=_writing({n: files[n] for n in _CLEAN_STRUCTURE})
+                )
             for run in (*runs, outputs):
-                texts = {
-                    name: text if isinstance(text, str) else json.dumps(text)
-                    for name, text in run.items()
-                    if text is not None
-                }
-                fake.answer(script=f"for n, t in {texts!r}.items(): open(n, 'w').write(t)")
+                write = _writing(run)
+                if tool == "yosys":
+                    refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
+                    write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
+                elif tool == "nextpnr-ecp5":
+                    refused = f"('--ignore-loops' in args) is not {files.get('loops', False)}"
+                    write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
+                fake.answer(script=write)
         return run_fpga(nextpnr_project, *args)
 
     return build
@@ -1615,6 +1648,16 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
             },
             0.5,
         ),
+        # Two taps of a waived ring oscillator, which one stage enables.
+        (
+            {
+                "crossing": ("posedge", "posedge", 9.0),
+                "clk_pin": "g",
+                "g_pin": "clk",
+                "side": "clk",
+            },
+            -4.0,
+        ),
     ],
     ids=[
         "missed",
@@ -1632,6 +1675,7 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
         "pll-bypass",
         "clock-divider",
         "half-cycle-path",
+        "ring-oscillator",
     ],
 )
 def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, slack) -> None:
@@ -1640,9 +1684,6 @@ def test_nextpnr_run_judges_paths_between_related_clocks(build_ecp5, answer, sla
     assert outcome.exit_code == (EXIT_FAILURE if slack < 0 else EXIT_SUCCESS)
     assert report["metrics"]["wns_ns"] == slack
     assert ("posedge clk -> " in outcome.report_text) is (slack < 0)
-
-
-_REJECTED = "ERROR: Found 1 problems in 'check -assert'."
 
 
 @pytest.mark.parametrize(
@@ -1685,16 +1726,23 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
         ),
         (
             {},
-            ("yosys", 1, f"Warning: Cell top.q is a latch of type $_DLATCH_P_.\n{_REJECTED}"),
+            ("yosys", 1, "ERROR: Combinational cycle through \\q in top"),
             EXIT_FAILURE,
-            "Cell top.q is a latch",
+            "Combinational cycle through",
         ),
         (
-            {},
-            ("nextpnr-ecp5", 125, "ERROR: Timing analysis failed due to combinational loops."),
+            {"structure.json": None},
+            None,
             EXIT_FAILURE,
-            "combinational loops",
+            "Synth Waiver netlist trace did not complete",
         ),
+        (
+            {"structure.json": '{"modules": {'},
+            None,
+            EXIT_FAILURE,
+            "Synth Waiver netlist trace did not complete",
+        ),
+        ({}, ("nextpnr-ecp5", 125, _LOOPS), EXIT_FAILURE, "combinational loops"),
         (
             {},
             ("yosys", 1, "rtl/top.sv:1: ERROR: 'x.svh': No such file or directory"),
@@ -1722,7 +1770,9 @@ _REJECTED = "ERROR: Found 1 problems in 'check -assert'."
         "partial-report",
         "syntax",
         "missing-module",
-        "latch",
+        "cycle-abc9-cannot-break",
+        "no-structure",
+        "partial-structure",
         "loop",
         "missing-include",
         "does-not-fit",
@@ -1854,11 +1904,11 @@ def test_nextpnr_design_the_tools_refuse_is_never_reused(
 ) -> None:
     build_ecp5(_ecp5_answer())  # leaves a passing build in the same work root
     rtl = nextpnr_project / "rtl" / "top.sv"
-    rtl.write_bytes(rtl.read_bytes() + b"// now with a latch\n")
-    latch = ("yosys", 1, "ERROR: Latch inferred for signal `q' from always_comb process.")
+    rtl.write_bytes(rtl.read_bytes() + b"// now instantiates a missing module\n")
+    refused = ("yosys", 1, "ERROR: Module `\\rom' referenced in module `top' is not part of it.")
 
     for _ in range(2):
-        outcome, report = build_ecp5(_ecp5_answer(), latch)
+        outcome, report = build_ecp5(_ecp5_answer(), refused)
 
         assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
         assert report["cache"]["cached"] is False
@@ -1916,6 +1966,238 @@ def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
     assert comparison["baseline_reused"] is (stored in {"nextpnr", "no-slack-keys"})
     assert comparison["deltas"] == report["comparison"]["deltas"]
     assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
+
+
+@pytest.mark.parametrize(
+    ("design", "waivers", "rows"),
+    [
+        (
+            "clock-gate",
+            [_ICG_LATCH, ("absent", "latch", "gone")],
+            [
+                "WAIVED -- latch in icg (u_icg): clock gate",
+                "NOTE -- Synth Waiver absent (latch) is unused",
+            ],
+        ),
+        (
+            "clock-gate",
+            [("icg", "comb_loop", "clock gate feedback")],
+            [
+                "CRITICAL -- latch in icg (u_icg)",
+                '    [[synth_waivers]]\n    module = "icg"\n    kind = "latch"',
+            ],
+        ),
+        ("slang-latch", [("hold", "latch", "hold")], ["WAIVED -- latch in hold (u_hold): hold"]),
+        (
+            "ring",
+            [("ro", "comb_loop", "ring oscillator")],
+            ["WAIVED -- comb_loop in ro (u_ro): ring oscillator"],
+        ),
+        (
+            "loop-of-two",
+            [("stage", "comb_loop", "stage")],
+            [
+                "CRITICAL -- comb_loop in top (top): u_t0 (stage), u_t1 (stage)",
+                "Put an intentional loop in a dedicated wrapper module",
+            ],
+        ),
+        (
+            "two-drivers",
+            [("bus", "latch", "bus latch"), ("bus", "comb_loop", "bus loop")],
+            ["CRITICAL -- multi_driven in bus (u_bus)"],
+        ),
+        ("carry-chain", [], []),
+        ("ram-feedback", [], []),
+        ("multiplier-loop", [], ["CRITICAL -- comb_loop in top (top)"]),
+        ("constant-driver", [], ["CRITICAL -- multi_driven in bus (u_bus)"]),
+        (
+            "child-const-mux",
+            [("w", "comb_loop", "wrapper")],
+            ["CRITICAL -- comb_loop in hold (u_w.u_hold)"],
+        ),
+        (
+            "dotted-names",
+            [("solo", "comb_loop", "solo")],
+            ["CRITICAL -- comb_loop in top (top): u.a (stage), u.b (stage)"],
+        ),
+        (
+            "clock-buffer-ring",
+            [("hold", "latch", "hold")],
+            ["WAIVED -- latch in hold (u_hold): hold", "CRITICAL -- comb_loop in top (top)"],
+        ),
+    ],
+    ids=[
+        "waived-latch",
+        "unwaived-latch",
+        "slang-latch",
+        "waived-loop",
+        "loop-across-instances",
+        "multi-driven-net",
+        "carry-chain",
+        "ram-feedback",
+        "multiplier-loop",
+        "constant-driver",
+        "waived-wrapper-of-a-removed-driver",
+        "dotted-instance-names",
+        "loop-through-a-clock-buffer",
+    ],
+)
+def test_synth_waivers_judge_each_nextpnr_finding(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper, design, waivers, rows
+) -> None:
+    """Judges what the Sandbox Image's Yosys wrote for *design*."""
+    recorded = _NEXTPNR_STRUCTURES[design]
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, frontend: {recorded['frontend']}")
+    if recorded["frontend"] == "verilog":
+        _edit(nextpnr_project, "systemVerilogSource", "verilogSource")
+    _judge_with(nextpnr_project, *waivers)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    loops = any(finding["kind"] != "multi_driven" for finding in recorded["findings"])
+    outcome, report = build_ecp5({**_ecp5_answer(), **recorded["files"], "loops": loops})
+
+    failing = any("CRITICAL" in row for row in rows)
+    assert outcome.exit_code == (EXIT_FAILURE if failing else EXIT_SUCCESS), outcome.report_text
+    for row in rows:
+        assert row in outcome.report_text
+    # A loop of one instance is pasteable too, also in the top module.
+    single = ("clock-gate", "child-const-mux", "multiplier-loop", "clock-buffer-ring")
+    pasted = design in single and failing
+    assert ("[[synth_waivers]]\n" in outcome.report_text) is pasted
+    found = Counter(finding["kind"] for finding in recorded["findings"])
+    waived = {(module, kind) for module, kind, _ in waivers}
+    unexpected = Counter(
+        f["kind"] for f in recorded["findings"] if (f["module"], f["kind"]) not in waived
+    )
+    assert report["conditions"] == {
+        "has_critical": failing,
+        "latches": found["latch"],
+        "unexpected_latches": unexpected["latch"],
+        "comb_loops": found["comb_loop"],
+        "unexpected_comb_loops": unexpected["comb_loop"],
+        "multi_driven": found["multi_driven"],
+        "structural_findings": recorded["findings"],
+        "synth_waivers": [
+            dict(zip(("module", "kind", "reason"), w, strict=True)) for w in waivers
+        ],
+    }
+    work_root = work_root_for(nextpnr_project, "fpga", "fpga")
+    script = (work_root / "synth.ys").read_text(encoding="utf-8")
+    assert ("--keep-hierarchy" in script) is (recorded["frontend"] == "slang")
+    for module, _, _ in waivers:
+        assert re.search(rf"^setattr -mod -set keep_hierarchy 1 .*\b{module}\b", script, re.M)
+
+
+def test_nextpnr_slang_hierarchy_of_the_target_leaves_findings_unattributed(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    options = "frontend: slang, slang_options: [--best-effort-hierarchy]"
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, {options}")
+    _judge_with(nextpnr_project, ("hold", "latch", "hold"))
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    files = _NEXTPNR_STRUCTURES["slang-latch"]["files"]
+
+    outcome, report = build_ecp5({**_ecp5_answer(), **files, "loops": True})
+
+    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    (finding,) = report["conditions"]["structural_findings"]
+    assert (finding["kind"], finding["module"]) == ("latch", None)
+    script = work_root_for(nextpnr_project, "fpga", "fpga") / "synth.ys"
+    assert "--keep-hierarchy" not in script.read_text(encoding="utf-8")
+
+
+def test_nextpnr_refuses_a_waiver_module_it_cannot_select(
+    build_ecp5, nextpnr_project: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    _judge_with(nextpnr_project, ("a b", "latch", "x"))
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = build_ecp5(_ecp5_answer())
+
+    assert outcome.exit_code == EXIT_ERROR, outcome.report_text
+    assert "not plain identifiers: 'a b'" in outcome.report_text
+
+
+def _waived_clock_gate(project: Path, *waivers: tuple[str, str, str]) -> dict:
+    """Commit the Synth Waivers and return the tools' answer for a design with one latch."""
+    _judge_with(project, *waivers)
+    git(project, "commit", "-qam", "waivers", "--allow-empty")
+    files = _NEXTPNR_STRUCTURES["clock-gate"]["files"]
+    return {**_ecp5_answer(), **files, "loops": True}
+
+
+def _rows(outcome: EndpointOutcome) -> list[str]:
+    return [line for line in outcome.report_text.splitlines() if "WAIVED" in line]
+
+
+@pytest.mark.parametrize(
+    "later",
+    [[], [("icg", "comb_loop", "gate")], [("absent", "latch", "gate")]],
+    ids=["removed", "other-kind", "other-module"],
+)
+def test_nextpnr_reused_build_is_judged_as_the_fresh_one(
+    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper, later
+) -> None:
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    fresh, first = build_ecp5(answer)
+
+    reused, second = build_ecp5(answer)
+
+    assert fresh.exit_code == reused.exit_code == EXIT_SUCCESS, reused.report_text
+    assert second["cache"]["cached"] is True
+    assert second["conditions"] == first["conditions"]
+    assert second["conditions"]["latches"] == 1
+    assert second["metrics"] == first["metrics"]
+    assert _rows(reused) == _rows(fresh) != []
+    work_root = work_root_for(nextpnr_project, "fpga", "fpga")
+    for name in ("structure.json", "elaborated.json", "drivers.txt"):
+        assert (work_root / name).is_file()
+
+    _judge_with(nextpnr_project, *later)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    outcome, changed = build_ecp5(answer)
+
+    assert outcome.exit_code == EXIT_FAILURE, outcome.report_text
+    assert changed["cache"]["cached"] is False
+
+
+def test_nextpnr_baseline_keeps_the_structural_judgement(
+    nextpnr_project: Path, build_ecp5, feature_flags: FeatureFlagHelper
+) -> None:
+    """A baseline built afresh, then the same run stored from a reused build."""
+    from tests.flows import baseline_reuse_helpers as reuse
+
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    answer = _waived_clock_gate(nextpnr_project, _ICG_LATCH)
+    feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    git(nextpnr_project, "commit", "-qam", "flag", "--allow-empty")
+    build_ecp5(answer)
+
+    fresh, report = build_ecp5(answer, None, "--baseline", "HEAD")
+
+    assert fresh.exit_code == EXIT_SUCCESS, fresh.report_text
+    assert report["cache"]["cached"] is True
+    baseline = report["comparison"]["baseline"]
+    assert baseline["conditions"] == report["conditions"]
+    assert baseline["conditions"]["structural_findings"]
+    revision = git(nextpnr_project, "rev-parse", "HEAD").strip()
+    reuse.write_stored_baseline_run(
+        nextpnr_project,
+        revision,
+        flow="fpga",
+        target="fpga",
+        identity=report["comparison"]["baseline_target_identity"],
+        payload=reuse.baseline_payload_from_report(report, flow="fpga"),
+        run_id="stored",
+    )
+
+    outcome, again = build_ecp5(answer, None, "--baseline", "HEAD")
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert again["comparison"]["baseline_reused"] is True
+    assert again["comparison"]["baseline"]["conditions"] == baseline["conditions"]
 
 
 def test_target_without_a_tool_runs_on_vivado(

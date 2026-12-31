@@ -821,7 +821,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         if match is None:
             return [self._format_critical_line(cfg, cur)] if cur.has_critical else []
         rows = synth_waivers.report_rows(
-            match, top_comb_loop_note=self._tool_set(cfg).top_comb_loop_note
+            match, top_comb_loop_note=self._tool_set(cfg).top_comb_loop_note or None
         )
         lines = [note_line(cfg, label, text) for label, text in rows]
         if cur.multi_driven and not match.unwaived:

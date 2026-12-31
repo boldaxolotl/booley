@@ -13,7 +13,7 @@ from typing import Any
 from booley.core.boundary import BoundaryError
 from booley.core.directories import make_directories
 from booley.evidence.measurement_runs import UNKNOWN_VERSION, probe_tool_version
-from booley.flows import yosys_frontend
+from booley.flows import synth_waivers, yosys_frontend
 from booley.flows.base import SubprocessResult
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE
 from booley.flows.source_paths import ProjectSourcePaths
@@ -23,7 +23,7 @@ from ... import build_cache
 from ...metrics import FpgaMetrics
 from ...recipe import ResolvedFpgaRecipe, requested_ppa_profile, require_part
 from ...tool_set import FpgaBuild
-from . import outcome
+from . import outcome, structural
 
 logger = logging.getLogger(__name__)
 
@@ -104,6 +104,7 @@ def _reuse_key(
     *,
     tools: tuple[str, ...],
     slang_options: list[str],
+    synth_waiver_modules: tuple[str, ...],
 ) -> str:
     """The build-reuse key, or "" when an input of the build cannot be known."""
     versions = {tool: probe_tool_version(tool) for tool in tools}
@@ -121,7 +122,7 @@ def _reuse_key(
             out_of_context=recipe.out_of_context,
             recipe_sha256=recipe.recipe_fingerprint,
             reachable_dirs=recipe.reachable_dirs,
-            synth_waiver_modules=(),
+            synth_waiver_modules=synth_waiver_modules,
         )
     logger.info("fpga build reuse declined for %s: %s", recipe.target, reason)
     return ""
@@ -190,7 +191,7 @@ class NextpnrToolSet:
         *,
         work_dir: Path,
         work_root: Path,
-        synth_waiver_modules: tuple[str, ...],  # noqa: ARG002 -- FpgaToolSet parameter
+        synth_waiver_modules: tuple[str, ...],
     ) -> FpgaBuild:
         make_directories(work_root)
         frontend, slang_options = _frontend(recipe.resolved, target=recipe.target)
@@ -210,14 +211,19 @@ class NextpnrToolSet:
             defines=list(recipe.defines),
             params=recipe.vlogparams,
             slang_options=slang_options,
-            keep_hierarchy=False,
+            keep_hierarchy=frontend == "slang"
+            and not yosys_frontend.slang_hierarchy_options(slang_options),
         )
-        synth = f"synth_ecp5 -top {recipe.top} -json {outcome.NETLIST}"
-        yosys_script = "\n".join([_READ_CELLS, read_rtl, synth, ""])
+        synth = structural.synth_commands(
+            recipe.top, modules=synth_waiver_modules, frontend=frontend, netlist=outcome.NETLIST
+        )
+        yosys_script = "\n".join([_READ_CELLS, read_rtl, *synth, ""])
         (work_root / "synth.ys").write_text(yosys_script, encoding="utf-8", newline="\n")
+        check_scripts = structural.write_scripts(work_root)
         seed = recipe.ppa_profile.as_dict()["mapping"]["placer_seed"]
         commands = [
             ["yosys", "-l", outcome.YOSYS_LOG, "-s", "synth.ys"],
+            ["yosys", "-q", "-s", structural.SCRIPT],
             [
                 "nextpnr-ecp5",
                 *_device_options(recipe.part),
@@ -240,7 +246,8 @@ class NextpnrToolSet:
             'set -e\ncd "$(dirname "$0")"',
             # A missing tool fails its own step below.
             f"{{ yosys -V; nextpnr-ecp5 --version; }} > {outcome.VERSIONS} 2>&1 || true",
-            *map(shlex.join, commands),
+            *map(shlex.join, commands[:-1]),
+            f"{shlex.join(commands[-1])} {structural.ignore_loops()}",
         ]
         build_script = "\n".join(lines) + "\n"
         (work_root / _SCRIPT).write_text(build_script, encoding="utf-8", newline="\n")
@@ -252,18 +259,25 @@ class NextpnrToolSet:
             command=command,
             fingerprint=_reuse_key(
                 recipe,
-                {"synth.ys": yosys_script, _SCRIPT: build_script},
+                {"synth.ys": yosys_script, _SCRIPT: build_script, **check_scripts},
+                synth_waiver_modules=synth_waiver_modules,
                 tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
                 slang_options=slang_options if frontend == "slang" else [],
             ),
             console_logs=logs,
+            rtl_frontend=(
+                frontend
+                if frontend != "slang" or yosys_frontend.slang_keeps_instances(slang_options)
+                else None
+            ),
         )
 
     def run(
         self, build: FpgaBuild, execute: Callable[[list[str]], SubprocessResult]
     ) -> SubprocessResult:
-        for path in outcome.artifact_paths(build):  # what the run leaves is then its own
-            path.unlink(missing_ok=True)
+        # What the run leaves is then its own, and a reused build keeps the last one's.
+        for name in (*outcome.OUTPUTS, *structural.OUTPUTS):
+            (build.work_root / name).unlink(missing_ok=True)
         with yosys_frontend.yosys_tmpdir() as directory:
             return execute(["env", f"TMPDIR={directory}", *build.command])
 
@@ -272,9 +286,13 @@ class NextpnrToolSet:
     ) -> tuple[FpgaMetrics, str]:
         return outcome.read_run(build, result, project_paths)
 
-    def read_findings(self, *_args: Any, **_kwargs: Any) -> tuple[()]:
-        """None: the tools refuse a latch, a combinational loop and a net with two drivers."""
-        return ()
+    def read_findings(
+        self,
+        build: FpgaBuild,
+        *,
+        min_mtime: float | None,  # noqa: ARG002 -- FpgaToolSet parameter
+    ) -> tuple[synth_waivers.StructuralFinding, ...] | None:
+        return structural.read_findings(build.work_root, build.rtl_frontend)
 
     def load_stored(self, build: FpgaBuild) -> FpgaMetrics | None:
         return outcome.load_stored(build)

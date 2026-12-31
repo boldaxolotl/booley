@@ -75,6 +75,9 @@ _PLLS = (
     " EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) second (.CLKI(m), .CLKFB(g), .CLKOP(g));"
 )
 _CLK_100 = 'FREQUENCY PORT "clk" 100 MHZ;\n'
+_RECORDED = Path(__file__).resolve().parents[1] / "fixtures/nextpnr_structural/recorded.json"
+
+
 _LATCH = """\
 module top(input clk, input d, output reg q);
   always @* if (clk) q = d;
@@ -95,14 +98,26 @@ endmodule
 """
 
 
-def _write(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> None:
-    """Write the Project that builds *rtl*."""
+def _write(
+    project: Path,
+    rtl: str,
+    lpf: str,
+    *,
+    frontend: str = "sv2v",
+    waiver: tuple[str, str] = ("", ""),
+) -> None:
+    """Write the Project that builds *rtl*, waiving a ``(module, kind)``."""
     file_type = "verilogSource" if frontend == "verilog" else "systemVerilogSource"
+    toml = '[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n'
+    if waiver[0]:
+        toml += '\n[[synth_waivers]]\nmodule = "{}"\nkind = "{}"\nreason = "test"\n'.format(
+            *waiver
+        )
     files = {
         "ecp5.core": _CORE.replace("FILE_TYPE", file_type).replace("FRONTEND", frontend),
         "top.v": rtl,
         "top.lpf": lpf,
-        ".booley/config/booley.toml": '[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n',
+        ".booley/config/booley.toml": toml,
     }
     for name, text in files.items():
         (project / name).parent.mkdir(parents=True, exist_ok=True)
@@ -112,16 +127,21 @@ def _write(project: Path, rtl: str, lpf: str, *, frontend: str = "sv2v") -> None
 
 
 def _build(
-    project: Path, rtl: str, lpf: str, *args: str, frontend: str = "sv2v"
+    project: Path,
+    rtl: str,
+    lpf: str,
+    *args: str,
+    frontend: str = "sv2v",
+    waiver: tuple[str, str] = ("", ""),
 ) -> tuple[dict, str]:
-    """Build *rtl* in the image; return its JSON report and the Flow's text."""
+    """Build *rtl* in the image, waiving a ``(module, kind)``; return its report and the Flow's text."""
     docker = shutil.which("docker") or "docker"
     if _IMAGE_VARIABLE not in os.environ and (
         shutil.which(docker) is None
         or run_bounded_child([docker, "image", "inspect", _IMAGE]).returncode != 0
     ):
         pytest.skip(f"docker or the {_IMAGE} image is missing")
-    _write(project, rtl, lpf, frontend=frontend)
+    _write(project, rtl, lpf, frontend=frontend, waiver=waiver)
     name = next_ci_container_name()
     command = [docker, "run", "--rm", "--network", "none", *(["--name", name] if name else [])]
     command += ["-v", f"{project}:/work", "-v", f"{_SOURCE}:/bsrc:ro", "-e", "PYTHONPATH=/bsrc"]
@@ -188,9 +208,14 @@ def test_baseline_builds_the_old_revision(tmp_path: Path) -> None:
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    "rtl", [_LATCH, _LOOP, _TWO_DRIVERS], ids=["latch", "comb-loop", "two-drivers"]
+    ("rtl", "compared"),
+    [(_LATCH, "pass"), (_LOOP, "pass"), (_TWO_DRIVERS, "error")],
+    ids=["latch", "comb-loop", "two-drivers"],
 )
-def test_refused_structure_fails_again_and_as_a_baseline(tmp_path: Path, rtl: str) -> None:
+def test_refused_structure_fails_again_and_as_a_baseline(
+    tmp_path: Path, rtl: str, compared: str
+) -> None:
+    """Booley measures a latch or loop build, but nextpnr stops at two drivers."""
     first, text = _build(tmp_path, rtl, "")
     again, _ = _build(tmp_path, rtl, "")
 
@@ -202,7 +227,7 @@ def test_refused_structure_fails_again_and_as_a_baseline(tmp_path: Path, rtl: st
     git(tmp_path, "commit", "-qm", "refused structure")
     report, text = _build(tmp_path, _CHAIN, _CLK_100, "--baseline", "HEAD")
 
-    assert report["status"]["grade"] == "error", text
+    assert report["status"]["grade"] == compared, text
     assert report["comparison"]["baseline"]["status"]["grade"] == "fail", text
 
 
@@ -243,3 +268,80 @@ def test_missed_path_between_related_clocks_fails(
     assert report["status"]["grade"] == "fail", text
     assert min(clock["wns_ns"] for clock in report["metrics"]["per_clock"].values()) >= 0
     assert report["metrics"]["wns_ns"] < 0
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize("case", json.loads(_RECORDED.read_text(encoding="utf-8")))
+def test_recorded_design_still_has_its_findings(tmp_path: Path, case: str) -> None:
+    """``tests/flows/fpga/test_flow.py`` judges the files recorded for the same design."""
+    recorded = json.loads(_RECORDED.read_text(encoding="utf-8"))[case]
+    report, text = _build(tmp_path, recorded["rtl"], _CLK_100, frontend=recorded["frontend"])
+
+    assert report["conditions"]["structural_findings"] == recorded["findings"], text
+    assert report["status"]["grade"] == ("fail" if recorded["findings"] else "pass"), text
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("body", "kind"),
+    [
+        (
+            "reg m, s; always @* if (!a) m = ~s; always @* if (a) s = m; assign y = {m, s};",
+            "latch",
+        ),
+        (
+            "assign y[0] = a ? y[1] ^ b : y[0] & c; assign y[1] = b ? y[0] | c : ~y[1] & a;",
+            "comb_loop",
+        ),
+    ],
+    ids=["latches-in-a-loop", "crossing-loops"],
+)
+def test_waived_structure_abc9_cannot_break_passes(tmp_path: Path, body: str, kind: str) -> None:
+    rtl = f"""\
+module held(input a, input b, input c, output [1:0] y); {body} endmodule
+module top(input clk, input a, input b, input c, output [1:0] y); held u(a, b, c, y); endmodule
+"""
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend="verilog", waiver=("held", kind))
+
+    assert report["status"]["grade"] == "pass", text
+    assert f"WAIVED -- {kind} in held (u): test" in text
+
+
+@pytest.mark.slow()
+def test_missed_path_through_a_waived_clock_gate_fails(tmp_path: Path) -> None:
+    gate = "wire f = clk; wire g; icg u_icg(clk, en, g);"
+    rtl = _CROSSING.replace("CLOCKS", gate).replace("EDGE", "posedge") + (
+        "module icg(input clk, input en, output g); reg l; always @* if (!clk) l = en;"
+        " assign g = clk & l; endmodule\n"
+    )
+    lpf = 'FREQUENCY PORT "clk" 200 MHZ;\nFREQUENCY NET "g" 200 MHZ;\n'
+    report, text = _build(tmp_path, rtl, lpf, waiver=("icg", "latch"))
+
+    assert "WAIVED -- latch in icg (u_icg): test" in text
+    assert report["metrics"]["wns_ns"] < 0, text
+
+
+@pytest.mark.slow()
+def test_waived_build_is_reused_only_under_the_waiver(tmp_path: Path) -> None:
+    waiver = ("top", "latch")
+    fresh, text = _build(tmp_path, _LATCH, _CLK_100, waiver=waiver)
+    reused, reused_text = _build(tmp_path, _LATCH, _CLK_100, waiver=waiver)
+
+    assert fresh["status"]["grade"] == reused["status"]["grade"] == "pass", reused_text
+    assert reused["cache"]["cached"] is True
+    assert reused["conditions"] == fresh["conditions"]
+    assert reused["conditions"]["structural_findings"], text
+    assert reused["metrics"] == fresh["metrics"]
+
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "top.v", "top.lpf", "ecp5.core", ".booley/config")
+    git(tmp_path, "commit", "-qm", "waived latch")
+    compared, text = _build(tmp_path, _LATCH, _CLK_100, "--baseline", "HEAD", waiver=waiver)
+
+    assert compared["status"]["grade"] == "pass", text
+    assert compared["comparison"]["baseline"]["conditions"] == fresh["conditions"]
+
+    removed, text = _build(tmp_path, _LATCH, _CLK_100)
+
+    assert removed["status"]["grade"] == "fail", text
+    assert removed["cache"]["cached"] is False
