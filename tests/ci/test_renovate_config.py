@@ -18,6 +18,7 @@ from typing import Any
 
 import dockerfile_syntax
 import yaml
+from tests.subprocess_budget import run_bounded_child
 
 _ROOT = Path(__file__).parents[2]
 _CONFIG_PATH = _ROOT / ".github/renovate.json"
@@ -166,9 +167,14 @@ def test_zizmor_updates_wait_for_dashboard_approval() -> None:
 def test_renovate_moves_every_copy_of_the_nextpnr_pin() -> None:
     """A manager whose pattern misses its file never updates that copy, and nothing reports it."""
     base = "src/booley/data/docker/Dockerfile.base"
+    # Tests and changelogs record the version of a past run or release.
+    recorded = (":!tests", ":!changelog.d", ":!CHANGELOG.md")
+    grep = ["git", "grep", "-l", "-E", "nextpnr-[0-9]", "--", ".", *recorded]
+    copies: dict[str, list[str]] = {}
     found: dict[str, list[str]] = {}
-    for file in (base, ".github/contracts/session-runtime.toml"):
+    for file in run_bounded_child(grep, cwd=_ROOT, check=True).stdout.splitlines():
         text = (_ROOT / file).read_text(encoding="utf-8")
+        copies[file] = re.findall(r"nextpnr-\d+(?:\.\d+)*", text)
         for manager in _config()["customManagers"]:
             if not any(re.search(p.strip("/"), file) for p in manager["managerFilePatterns"]):
                 continue
@@ -180,4 +186,6 @@ def test_renovate_moves_every_copy_of_the_nextpnr_pin() -> None:
     pin = dockerfile_syntax.argument_default(
         (_ROOT / base).read_text(encoding="utf-8"), "NEXTPNR_VERSION"
     )
-    assert found == {base: [pin], ".github/contracts/session-runtime.toml": [pin]}
+    assert found == copies
+    # The contract checks the version of nextpnr-ecp5 and of nextpnr-ice40.
+    assert found == {base: [pin], ".github/contracts/session-runtime.toml": [pin, pin]}
