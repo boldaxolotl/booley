@@ -173,6 +173,13 @@ def test_deep_doctor_design_gives_its_known_answer(tmp_path: Path, broken: str) 
 
     reason = doctor_ecp5.failure(tmp_path, tmp_path / "reports")
     assert reason.startswith(f"failed in {broken}: ") if broken else reason == "", text
+    if not broken:
+        # The check's --no-cache builds over a stored build; the time limit is not in its key.
+        report = tmp_path / "reports" / f"fpga_{doctor_ecp5.TARGET}.json"
+        for args, cached in ((("--no-cache", "--timeout", "4m"), False), ((), True)):
+            text = _run_flow(tmp_path, doctor_ecp5.TARGET, *args)
+            implementation = json.loads(report.read_text(encoding="utf-8"))["implementation"]
+            assert implementation["cache"]["cached"] is cached, text
 
 
 @pytest.mark.slow()
