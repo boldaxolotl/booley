@@ -2629,7 +2629,9 @@ def test_deep_fpga_check_absent_when_flow_disabled_or_not_applicable(tmp_path, m
         tmp_path,
         monkeypatch,
         names=("fpga_board",),
-        toml="\n[flows.fpga]\nenabled = false\n" if disabled else "",
+        toml='\n[flows.fpga]\nenabled = false\n[features]\nenable = ["fpga-nextpnr"]\n'
+        if disabled
+        else "",
         marked=disabled,
     )
 
@@ -2637,6 +2639,72 @@ def test_deep_fpga_check_absent_when_flow_disabled_or_not_applicable(tmp_path, m
     assert rows == (["fpga deep check skipped - disabled"] if disabled else [])
     assert launches == []
     assert not any(reason.startswith("fpga.") for reason in reasons)
+
+
+_ECP5_CHECK = "fpga deep check [built-in ECP5 design]"
+
+
+@pytest.mark.parametrize(
+    ("steps", "status", "outcome"),
+    [
+        (("sv2v", "yosys", "nextpnr-ecp5"), {"passed": True}, "passed"),
+        (
+            ("sv2v", "yosys", "nextpnr-ecp5"),
+            {"passed": True, "ffs": 19},
+            "gave 19 flip-flops, not 20",
+        ),
+        (
+            ("sv2v", "yosys"),
+            {"infra_error": "EDA execution timed out"},
+            "failed in yosys: EDA execution timed out",
+        ),
+        ((), {"infra_error": "fpga setup failed: x"}, "failed in setup: fpga setup failed: x"),
+        ((), None, "failed before the build: "),
+        (("yosys",), {"passed": True}, "gave the known answer, but the Flow exited 1"),
+    ],
+    ids=["known-answer", "wrong-answer", "yosys", "setup", "no-report", "flow-exit"],
+)
+def test_deep_ecp5_check_builds_the_built_in_design(
+    tmp_path, monkeypatch, feature_flags, steps, status, outcome
+):
+    """With ``fpga-nextpnr`` on, a Project without an FPGA Target proves Yosys and nextpnr."""
+
+    def answer(argv, env):
+        workspace, reports = (
+            Path(argv[argv.index(o) + 1]) for o in ("--work-dir", "--report-dir")
+        )
+        assert Path(env["BOOLEY_DIR"]) == workspace / ".booley" != booley_dir
+        assert next(workspace.glob("*.core"), None)
+        if status is not None:
+            (reports / "run.log").write_text("".join(f"BOOLEY_STAGE: {s}\n" for s in steps))
+            report = {
+                "status": {"passed": False, "infra_error": None, "failure_reasons": [], **status},
+                "metrics": {"ff_count": status.get("ffs", 20)},
+                "artifacts": {"log": str(reports / "run.log")},
+            }
+            path = reports / "fpga_fpga_booley_ecp5.json"
+            path.write_text(json.dumps({"implementation": report}))
+        return subprocess.CompletedProcess(argv, int(outcome != "passed"), "RESULT", "")
+
+    booley_dir = _core_project(tmp_path, monkeypatch, {})
+    feature_flags.enable(booley_dir, "fpga-nextpnr")
+    _deep_synth_writes_complete_report(monkeypatch, booley_dir)
+    launches = script_flow(monkeypatch, "fpga", answer)
+
+    result = run_doctor(tmp_path, deep=True, record_clean=True)
+
+    [finding] = [f for f in result.findings if f.message.startswith(_ECP5_CHECK)]
+    assert finding.message.startswith(f"{_ECP5_CHECK} {outcome}")
+    passed = outcome == "passed"
+    assert finding.severity is (Severity.PASS if passed else Severity.FAIL)
+    assert (finding.check_id, finding.subject) == (
+        (None, None) if passed else ("flow.deep-check", "fpga:ecp5")
+    )
+    [(argv, _env)] = launches
+    assert "--no-cache" in argv
+    assert argv[argv.index("--timeout-ms") + 1] == "300000"
+    # Only a failed check keeps its reports, which its hint names.
+    assert Path(argv[argv.index("--report-dir") + 1]).exists() is not passed
 
 
 # ---------------------------------------------------------------------------
