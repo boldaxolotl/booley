@@ -1837,8 +1837,6 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
     tmp_path: Path, build_ecp5, profile: tuple[str, int]
 ) -> None:
     """The Flow accepts one profile with one seed, so only the tool set shows these two."""
-    from booley.evidence.measurement_runs import probe_tool_version
-    from booley.flows.fpga import build_cache
     from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR, NextpnrProfile
     from booley.flows.fpga.recipe import (
         ResolvedFpgaRecipe,
@@ -1853,6 +1851,10 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
 
     def key(name: str, seed: int, waived: tuple[str, ...] = ()) -> str:
         chosen = NextpnrProfile(name, seed)
+        # Imported here: a base without them then fails on the profile's seed above.
+        from booley.evidence.measurement_runs import probe_tool_version
+        from booley.flows.fpga import build_cache
+
         snapshot = fpga_recipe_snapshot(resolved, target="t", profile=chosen, constraints=())
         recipe = ResolvedFpgaRecipe(
             target="t",
