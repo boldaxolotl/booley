@@ -30,6 +30,7 @@ STRUCTURE = "structure.json"
 _ELABORATED_IL, _MAPPED_IL = "elaborated.il", "mapped.il"
 _ELABORATED, _DRIVERS = "elaborated.json", "drivers.txt"
 OUTPUTS = (STRUCTURE, _ELABORATED_IL, _MAPPED_IL, _ELABORATED, _DRIVERS)
+READ_OUTPUTS = (STRUCTURE, _ELABORATED, _DRIVERS)  # what read_findings reads
 
 _MODULE_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 _FLATTEN = "setattr -mod -unset keep_hierarchy; flatten -scopename"
@@ -106,8 +107,11 @@ def synth_commands(top: str, *, modules: Sequence[str], frontend: str, netlist: 
     ]
 
 
-def write_scripts(work_root: Path) -> None:
-    """Write the check, and the map that gives each latch and loop gate a LUT of its own."""
+def write_scripts(work_root: Path) -> dict[str, str]:
+    """Write the check, and the map that gives each latch and loop gate a LUT of its own.
+
+    Return their texts by name.
+    """
     cells = []
     for gate, row in _LOOP_LUTS.items():
         init, a, b, c = row.split()
@@ -117,8 +121,10 @@ def write_scripts(work_root: Path) -> None:
             f"module \\$_{gate}_ (input {inputs}, output {output});\n  LUT4 #(.INIT(16'h{init})) "
             f"_TECHMAP_REPLACE_ (.A({a}), .B({b}), .C({c}), .D(1'b0), .Z({output}));\nendmodule\n"
         )
-    for name, text in ((SCRIPT, _STRUCTURE_YS), (LOOP_CELLS, "".join(cells))):
+    scripts = {SCRIPT: _STRUCTURE_YS, LOOP_CELLS: "".join(cells)}
+    for name, text in scripts.items():
         (work_root / name).write_text(text, encoding="utf-8", newline="\n")
+    return scripts
 
 
 def ignore_loops() -> str:

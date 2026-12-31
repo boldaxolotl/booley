@@ -23,6 +23,7 @@ from booley.flows.eda_failures import (
 )
 from booley.flows.source_paths import ProjectSourcePaths
 
+from ... import build_cache
 from ...metrics import FpgaMetrics
 from ...tool_set import FpgaBuild
 from . import structural
@@ -65,26 +66,56 @@ _REJECTED_RE = re.compile(
 )
 
 
+def _metrics_of(build: FpgaBuild) -> FpgaMetrics:
+    """What fresh and stored builds have in common, before any figure is read."""
+    dirs = artifacts.artifacts_block(build.work_dir, dirs={"build": build.work_root}).get("dirs")
+    versions = build.work_root / VERSIONS
+    lines = versions.read_text(encoding="utf-8").splitlines() if versions.is_file() else []
+    return FpgaMetrics(
+        hold_slack="not reported",
+        cache_fingerprint=build.fingerprint,
+        dirs=as_dict(dirs) or {},
+        run_evidence={"tool_versions": dict(zip(("yosys", "nextpnr"), lines, strict=False))},
+    )
+
+
+def load_stored(build: FpgaBuild) -> FpgaMetrics | None:
+    """Read a verified stored build again, so the current verdict logic applies."""
+    producer = build_cache.load(build.work_root, build.fingerprint, artifact_paths(build))
+    if producer is None:
+        return None
+    metrics = _metrics_of(build)
+    _read_reports(metrics, build.work_root)
+    metrics.structural_findings = structural.read_findings(build.work_root, build.rtl_frontend)
+    _count_findings(metrics, metrics.structural_findings)
+    metrics.cached = True
+    metrics.run_evidence |= producer
+    return metrics
+
+
+def artifact_paths(build: FpgaBuild) -> list[Path]:
+    """The files a stored build is read from, the structure check's among them."""
+    return [build.work_root / name for name in (*OUTPUTS, *structural.READ_OUTPUTS)]
+
+
+def _count_findings(
+    metrics: FpgaMetrics, findings: tuple[synth_waivers.StructuralFinding, ...] | None
+) -> None:
+    kind = synth_waivers.StructuralFindingKind
+    kinds = [f.kind for f in findings or ()]
+    metrics.latches = kinds.count(kind.LATCH)
+    metrics.comb_loops = kinds.count(kind.COMB_LOOP)
+    metrics.multi_driven = kinds.count(kind.MULTI_DRIVEN)
+
+
 def read_run(
     build: FpgaBuild, result: SubprocessResult, project_paths: ProjectSourcePaths
 ) -> tuple[FpgaMetrics, str]:
     """Interpret one run; also return the log text to persist."""
-    dirs = artifacts.artifacts_block(build.work_dir, dirs={"build": build.work_root}).get("dirs")
-    versions = build.work_root / VERSIONS
-    lines = versions.read_text(encoding="utf-8").splitlines() if versions.is_file() else []
-    metrics = FpgaMetrics(
-        hold_slack="not reported",
-        elapsed_s=result.duration_s,
-        timed_out=result.timed_out,
-        returncode=result.returncode,
-        dirs=as_dict(dirs) or {},
-        run_evidence={"tool_versions": dict(zip(("yosys", "nextpnr"), lines, strict=False))},
-    )
-    kind = synth_waivers.StructuralFindingKind
-    kinds = [f.kind for f in structural.read_findings(build.work_root, build.rtl_frontend) or ()]
-    metrics.latches = kinds.count(kind.LATCH)
-    metrics.comb_loops = kinds.count(kind.COMB_LOOP)
-    metrics.multi_driven = kinds.count(kind.MULTI_DRIVEN)
+    metrics = _metrics_of(build)
+    metrics.elapsed_s, metrics.timed_out = result.duration_s, result.timed_out
+    metrics.returncode = result.returncode
+    _count_findings(metrics, structural.read_findings(build.work_root, build.rtl_frontend))
     if result.returncode == 0 and not result.timed_out:
         try:
             _read_reports(metrics, build.work_root)
