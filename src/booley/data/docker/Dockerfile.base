@@ -201,9 +201,10 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
         > /usr/local/share/verilator/BOOLEY-SOURCE.txt \
     && rm -rf /tmp/verilator
 
-# nextpnr-ecp5, headless and without Python bindings; the ECP5 device databases
-# are embedded in the binary. Project Trellis only generates them: its revision
-# is the one this nextpnr commit's own CI builds with, so it needs no pin here.
+# nextpnr-ecp5 and nextpnr-ice40, headless and without Python bindings; each
+# embeds the databases of all its devices. Project Trellis (ECP5) and Project
+# IceStorm (iCE40) only generate them: their revisions are the ones this nextpnr
+# commit's own CI builds with, so they need no pin here.
 #
 # The builder's own Boost lacks program_options and its headers shadow Ubuntu's,
 # so this step, the last to compile in this stage, removes it. Boost is linked
@@ -214,7 +215,7 @@ RUN echo ">>> Building Verilator ${VERILATOR_VERSION} (${VERILATOR_REF}) from so
 ARG NEXTPNR_VERSION=nextpnr-0.11.1
 # pin-companion: NEXTPNR_VERSION
 ARG NEXTPNR_REF=62e659ed6748e9f60b2a4aa25dd4fe79a9605881
-RUN echo ">>> Building ${NEXTPNR_VERSION} (${NEXTPNR_REF}) for ECP5 from source (this takes a while)..." \
+RUN echo ">>> Building ${NEXTPNR_VERSION} (${NEXTPNR_REF}) for ECP5 and iCE40 from source (this takes a while)..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         libboost-filesystem-dev libboost-iostreams-dev libboost-program-options-dev \
         libboost-thread-dev libicu-dev libzstd-dev \
@@ -249,18 +250,29 @@ RUN echo ">>> Building ${NEXTPNR_VERSION} (${NEXTPNR_REF}) for ECP5 from source 
         -DBUILD_ECPPLL=OFF -DBUILD_ECPUNPACK=OFF \
     && cmake --build build --parallel "$jobs" \
     && cmake --install build \
+    && ICESTORM_REF="$(sed -n 's/^ *ICESTORM_REVISION: \([0-9a-f]\{40\}\)$/\1/p' /tmp/nextpnr/.github/workflows/arch_ci.yml)" \
+    && git init /tmp/icestorm \
+    && cd /tmp/icestorm \
+    && git remote add origin https://github.com/YosysHQ/icestorm.git \
+    && booley-retry git -c protocol.version=0 fetch --depth 1 origin "${ICESTORM_REF}" \
+    && git checkout --detach FETCH_HEAD \
+    && test "$(git rev-parse HEAD)" = "${ICESTORM_REF}" \
+    && make -C icebox \
+    && cp icefuzz/timings_*.txt icebox/ \
     && cd /tmp/nextpnr \
     && cmake -B build -S . \
         -DCMAKE_BUILD_TYPE=Release \
         -DCMAKE_CXX_COMPILER=g++ \
-        -DARCH=ecp5 -DBUILD_GUI=OFF -DBUILD_PYTHON=OFF -DUSE_IPO=OFF \
+        '-DARCH=ecp5;ice40' -DBUILD_GUI=OFF -DBUILD_PYTHON=OFF -DUSE_IPO=OFF \
         -DBoost_USE_STATIC_LIBS=ON \
         -DTRELLIS_INSTALL_PREFIX=/tmp/trellis \
+        -DICEBOX_DATADIR=/tmp/icestorm/icebox \
         -DCURRENT_GIT_VERSION="${NEXTPNR_VERSION}" \
-    && cmake --build build --target nextpnr-ecp5-bba \
+    && cmake --build build --target nextpnr-ecp5-bba nextpnr-ice40-bba \
     && cmake --build build --parallel "$jobs" \
     && cmake --install build --strip \
     && nextpnr-ecp5 --version 2>&1 | grep -F "(Version ${NEXTPNR_VERSION})" \
+    && nextpnr-ice40 --version 2>&1 | grep -F "(Version ${NEXTPNR_VERSION})" \
     && doc=/usr/local/share/doc/nextpnr-ecp5 \
     && install -D -m 0644 COPYING "$doc/COPYING" \
     && install -m 0644 3rdparty/json11/LICENSE.txt "$doc/json11-LICENSE" \
@@ -270,7 +282,12 @@ RUN echo ">>> Building ${NEXTPNR_VERSION} (${NEXTPNR_REF}) for ECP5 from source 
         "Project Trellis source revision: ${TRELLIS_REF}" \
         'Eigen (MPL-2.0) source: https://gitlab.com/libeigen/eigen' \
         > "$doc/BOOLEY-SOURCE.txt" \
-    && rm -rf /tmp/nextpnr /tmp/prjtrellis /tmp/trellis
+    && ice40_doc=/usr/local/share/doc/nextpnr-ice40 \
+    && cp -r "$doc" "$ice40_doc" \
+    && install -m 0644 /tmp/icestorm/COPYING "$ice40_doc/icestorm-COPYING" \
+    && sed -i "s/^Project Trellis source revision: .*/Project IceStorm source revision: ${ICESTORM_REF}/" \
+        "$ice40_doc/BOOLEY-SOURCE.txt" \
+    && rm -rf /tmp/nextpnr /tmp/prjtrellis /tmp/trellis /tmp/icestorm
 
 # Minimal Sandbox. The immutable upstream development image remains the
 # EDA builder, but none of its compilers, Docker tooling, Pandoc, LLVM, CMake,
@@ -337,8 +354,9 @@ COPY --from=eda-artifacts /usr/local/share/verilator/ /usr/local/share/verilator
 COPY --from=eda-artifacts /usr/local/share/pkgconfig/verilator.pc /usr/local/share/pkgconfig/verilator.pc
 COPY --from=eda-artifacts /usr/local/share/man/man1/iverilog* /usr/local/share/man/man1/vvp.1 /usr/local/share/man/man1/
 COPY --from=eda-artifacts /usr/local/share/man/man1/verilator* /usr/local/share/man/man1/
-COPY --from=eda-artifacts /usr/local/bin/nextpnr-ecp5 /usr/local/bin/nextpnr-ecp5
+COPY --from=eda-artifacts /usr/local/bin/nextpnr-ecp5 /usr/local/bin/nextpnr-ice40 /usr/local/bin/
 COPY --from=eda-artifacts /usr/local/share/doc/nextpnr-ecp5/ /usr/local/share/doc/nextpnr-ecp5/
+COPY --from=eda-artifacts /usr/local/share/doc/nextpnr-ice40/ /usr/local/share/doc/nextpnr-ice40/
 
 # OpenROAD — physical synthesis: placement, buffering/sizing, and estimated
 # wire RC. The binary remains byte-identical to the digest-pinned builder and
@@ -355,7 +373,7 @@ COPY --from=openroad-artifacts /tmp/OpenROAD-${OPENROAD_SOURCE_REF}.tar.xz /usr/
 COPY src/booley/data/docker/openroad-source-manifest.json /usr/local/share/doc/openroad/source-manifest.json
 RUN echo ">>> Verifying OpenROAD ${OPENROAD_VERSION} (${OPENROAD_SOURCE_REF})..." \
     && test ! -e /opt/or-tools \
-    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin /usr/local/bin/nextpnr-ecp5; do \
+    && for bin in /usr/bin/openroad /usr/local/bin/yosys /usr/local/bin/iverilog /usr/local/bin/vvp /usr/local/bin/verilator_bin /usr/local/bin/nextpnr-ecp5 /usr/local/bin/nextpnr-ice40; do \
         out="$(ldd "$bin" 2>&1)" || { printf '%s\n' "$out" >&2; exit 1; }; \
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; \
     done \
@@ -688,6 +706,7 @@ RUN python -c 'import importlib.util; assert importlib.util.find_spec("booley") 
         if printf '%s\n' "$out" | grep -Fq 'not found'; then printf '%s\n' "$out" >&2; exit 1; fi; } \
     && yosys -V \
     && nextpnr-ecp5 --version \
+    && nextpnr-ice40 --version \
     && iverilog -V \
     && verilator --version \
     && verible-verilog-lint --version
