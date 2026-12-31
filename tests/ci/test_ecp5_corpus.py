@@ -27,9 +27,9 @@ def write(prefix, achieved, paths, versions):
               "fmax": {"clk": {"achieved": achieved, "constraint": 50}}, "critical_paths": paths}
     (project / (prefix + "report.json")).write_text(json.dumps(report))
     (project / (prefix + "versions.txt")).write_bytes(versions)
-write("", ACHIEVED, PATHS, b"booley")
+write("", ACHIEVED, PATHS, VERSIONS)
 if args[-1] == "refresh":
-    write("golden-", 100, [], b"native")
+    write("golden-", 100, [], b"tools 2")
 """
 
 
@@ -50,6 +50,8 @@ def _run(
     achieved: float = 100,
     paths: tuple[str, ...] = (),
     failure: str = "",
+    versions: str = "tools 1",
+    stored: float = 100,
 ) -> int:
     """Run the script on a one-project corpus whose upstream is a local repository."""
     upstream, corpus = tmp_path / "upstream", tmp_path / "corpus"
@@ -61,8 +63,8 @@ def _run(
     ref = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
     (corpus / "p" / "golden").mkdir(parents=True)
     (corpus / "p" / "corpus.core").write_bytes(b"verilogSource\n" * sources)
-    (corpus / "p" / "golden" / "report.json").write_text(json.dumps(_golden(100)))
-    (corpus / "p" / "golden" / "versions.txt").write_bytes(b"booley")
+    (corpus / "p" / "golden" / "report.json").write_text(json.dumps(_golden(stored)))
+    (corpus / "p" / "golden" / "versions.txt").write_bytes(b"tools 1")
     (corpus / "corpus.toml").write_text(
         f'[[project]]\nname = "p"\ntarget = "fpga_p"\ncomparison = "{comparison}"\n'
         f"[[project.upstream]]\nrepository = '{upstream.as_uri()}'\nref = '{ref}'\n"
@@ -73,6 +75,7 @@ def _run(
         docker.answer(returncode=1, stdout=failure)
     else:
         script = _DOCKER.replace("ACHIEVED", str(achieved)).replace("PATHS", str(list(paths)))
+        script = script.replace("VERSIONS", repr(versions.encode()))
         docker.answer(script=script)
     work = str(tmp_path / "work")
     main = runpy.run_path(str(_ROOT / ".github/scripts/ecp5_corpus.py"))["main"]
@@ -85,11 +88,24 @@ def _run(
         ({}, 0, "p: OK (exact)"),
         ({"paths": ("lut_a",)}, 1, "the reports differ elsewhere"),
         ({"sources": 1}, 1, "-TRELLIS_COMB 2\n+TRELLIS_COMB 1\n"),
-        ({"failure": "ERROR: no module"}, 1, "no report: the Flow failed (exit 1)\nERROR: no"),
+        ({"failure": "ERROR: no module"}, 1, "+no report: the Flow failed (exit 1)\nERROR: no"),
         ({"comparison": "band", "achieved": 105}, 0, "p: OK (band)"),
         ({"comparison": "band", "achieved": 120}, 1, "+clock clk: 120.000 MHz"),
+        ({"comparison": "band", "versions": "tools 2"}, 1, "refresh the goldens\np: FAIL"),
+        ({"versions": ""}, 1, "nothing to compare"),
+        ({"comparison": "Exact"}, 1, "unknown comparison 'Exact'"),
     ],
-    ids=["equal", "other-path", "dropped-source", "failed-build", "in-band", "out-of-band"],
+    ids=[
+        "equal",
+        "other-path",
+        "dropped-source",
+        "failed-build",
+        "in-band",
+        "out-of-band",
+        "other-tools",
+        "no-versions",
+        "bad-comparison",
+    ],
 )
 def test_run_compares_with_the_golden(
     tmp_path: Path,
@@ -109,11 +125,11 @@ def test_run_compares_with_the_golden(
 
 
 def test_refresh_stores_the_native_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _run(tmp_path, monkeypatch, "--refresh", achieved=120) == 1
+    assert _run(tmp_path, monkeypatch, "--refresh", achieved=120, stored=90) == 1
 
     golden = tmp_path / "corpus" / "p" / "golden"
     assert json.loads((golden / "report.json").read_text(encoding="utf-8")) == _golden(100)
-    assert (golden / "versions.txt").read_bytes() == b"native"
+    assert (golden / "versions.txt").read_bytes() == b"tools 2"
 
 
 def test_a_project_that_cannot_be_built_is_reported(
@@ -137,6 +153,7 @@ def test_every_project_records_licence_and_provenance() -> None:
         for source in (*entry["upstream"], *committed):
             assert source["license"] in {"MIT", "ISC", "Apache-2.0", "BSD-2-Clause"}
             assert source["license_file"]
+        assert all(c["origin"] for c in committed)
         assert all((_ROOT / c["license_file"]).is_file() for c in committed)
         third_party = {
             path.relative_to(project).as_posix()

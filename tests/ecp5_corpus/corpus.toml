@@ -157,6 +157,12 @@ license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
 path = "lattice_ecp5_evn.v"
 origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
 license = "BSD-2-Clause"
+license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE.litex-boards"
+
+[[project.committed]]
+path = "lattice_ecp5_evn.v"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a"
+license = "BSD-2-Clause"
 license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE.migen"
 
 [[project.committed]]
@@ -170,6 +176,12 @@ path = "lattice_ecp5_evn_rom.init"
 origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a; the ROM holds the soc_ecp5_evn firmware (ISC)"
 license = "BSD-2-Clause"
 license_file = "tests/ecp5_corpus/litex_ecp5_evn/LICENSE"
+
+[[project.committed]]
+path = "lattice_ecp5_evn_rom.init"
+origin = "python3 -m litex_boards.targets.lattice_ecp5_evn --build --no-compile --integrated-rom-init firmware.bin, with litex 71ac211488fbd5edb8a544b5992269db70602b90, litex-boards a32bc4da10e4eaf23ca2434d95d466533dfa0131, migen e19524c963a8342952840983047557707fbe0b6a; the ROM holds the soc_ecp5_evn firmware (ISC)"
+license = "ISC"
+license_file = "tests/ecp5_corpus/soc_ecp5_evn/COPYING"
 
 [[project.committed]]
 path = "lattice_ecp5_evn_sram.init"

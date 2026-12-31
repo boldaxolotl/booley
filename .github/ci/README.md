@@ -376,7 +376,7 @@ has drifted from the runtime base: republish it by editing the stage.
 their native builds (`native.sh`) with the stored nextpnr reports. The weekly
 `Scheduled deep tests` workflow builds each project in the Sandbox Image with
 this checkout's `fpga` Flow (`.github/scripts/ecp5_corpus.py`) and compares the
-two reports. `corpus.toml` records each source's commit and licence.
+two reports. `corpus.toml` records each source's commit and license.
 
 A native build differs from the upstream commands in two ways that make it
 comparable. It passes `--seed 1`, the seed Booley fixes (ADR 0115), and it
@@ -386,11 +386,13 @@ depends on those paths.
 An `exact` project's report must equal its golden. A `band` project, whose
 native build passes Yosys options Booley does not pass, may differ by 2 % in
 each resource count and 10 % in each clock's Fmax: changing only the placer
-seed moves the Fmax of the `servant` project by up to 9.7 %.
+seed moves the Fmax of the `servant` project by up to 9.7 %. In both, the tool
+versions must equal the golden's.
 
-A failure prints a diff of the tool versions, resource counts and clocks. The
-job's `ecp5-corpus-evidence` artifact holds the reports and, as `report.diff`,
-the diff of the whole reports. After a Yosys or nextpnr update, or a renamed
+A mismatch prints a diff of the tool versions, resource counts and clocks; when
+a build fails, the diff ends in `no report` and the build's last output lines
+follow. The job's `ecp5-corpus-evidence` artifact holds the reports and, as
+`report.diff`, the diff of the whole reports. After a Yosys or nextpnr update, or a renamed
 Target or core, refresh the goldens with an image of this checkout and commit
 them:
 

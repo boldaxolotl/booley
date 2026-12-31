@@ -26,6 +26,9 @@ _CONFIG = b'[flows.fpga]\n\n[features]\nenable = ["fpga-nextpnr"]\n'
 # How far a ``band`` project may be from its golden, as a share of the golden value.
 _USED_BAND = 0.02
 _FMAX_BAND = 0.10
+# Seconds. The container stops its own build: killing the docker client would leave it running.
+_BUILD_LIMIT = 900
+_FETCH_LIMIT = 600
 # Run in the container. .booley/build is private to the image's user, so copy the results out.
 _BUILD = """\
 set -e
@@ -47,13 +50,16 @@ def _fetch(upstream: dict[str, Any], clone: Path, project: Path) -> None:
     """Copy the listed files of one pinned commit, byte for byte, below *project*."""
     clone.mkdir()
     git = ["git", "-C", str(clone)]
-    subprocess.run([*git, "init", "-q"], check=True)
+    subprocess.run([*git, "init", "-q"], check=True, timeout=_FETCH_LIMIT)
     fetch = [*git, "fetch", "-q", "--depth", "1", upstream["repository"], upstream["ref"]]
-    subprocess.run(["bash", str(_RETRY), *fetch], check=True)
+    subprocess.run(["bash", str(_RETRY), *fetch], check=True, timeout=_FETCH_LIMIT)
     for name in upstream["paths"]:
         # ``show`` reads the commit itself: no checkout, so no symlink or line-end conversion.
         blob = subprocess.run(
-            [*git, "show", f"FETCH_HEAD:{name}"], check=True, capture_output=True
+            [*git, "show", f"FETCH_HEAD:{name}"],
+            check=True,
+            capture_output=True,
+            timeout=_FETCH_LIMIT,
         )
         target = project / upstream["into"] / name
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -78,7 +84,8 @@ def _stage(entry: dict[str, Any], source: Path, work: Path) -> Path:
 def _build(image: str, project: Path, target: str, *, refresh: bool) -> tuple[int, str]:
     command = ["docker", "run", "--rm", "--init", "--network", "none"]
     command += ["-v", f"{project}:/work", "-v", f"{_REPOSITORY / 'src'}:/bsrc:ro"]
-    command += ["-e", "PYTHONPATH=/bsrc", image, "bash", "-c", _BUILD, "build", target]
+    command += ["-e", "PYTHONPATH=/bsrc", image, "timeout", str(_BUILD_LIMIT)]
+    command += ["bash", "-c", _BUILD, "build", target]
     command.append("refresh" if refresh else "compare")
     run = subprocess.run(
         command,
@@ -86,7 +93,7 @@ def _build(image: str, project: Path, target: str, *, refresh: bool) -> tuple[in
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         errors="replace",
-        timeout=900,
+        timeout=_BUILD_LIMIT + 60,
     )
     return run.returncode, run.stdout
 
@@ -98,6 +105,8 @@ def _within(value: float, golden: float, band: float) -> bool:
 def _matches(golden: Report, report: Report, comparison: str) -> bool:
     if comparison == "exact":
         return golden == report
+    if comparison != "band":
+        raise ValueError(f"unknown comparison {comparison!r}: use exact or band")
     bels, clocks = golden["utilization"], golden["fmax"]
     if bels.keys() != report["utilization"].keys() or clocks.keys() != report["fmax"].keys():
         return False
@@ -126,9 +135,12 @@ def _summary(report: Report, versions: str) -> list[str]:
     return lines
 
 
-def _read(report: Path, versions: Path) -> tuple[Report, list[str]]:
+def _read(report: Path, versions: Path) -> tuple[Report, str, list[str]]:
     data: Report = json.loads(report.read_text(encoding="utf-8"))
-    return data, _summary(data, versions.read_text(encoding="utf-8"))
+    tools = versions.read_text(encoding="utf-8").strip()
+    if not (data["utilization"] and data["fmax"] and tools):
+        raise ValueError(f"nothing to compare: empty report or tool versions in {report.parent}")
+    return data, tools, _summary(data, tools)
 
 
 def _diff(golden: list[str], booley: list[str]) -> str:
@@ -138,22 +150,26 @@ def _diff(golden: list[str], booley: list[str]) -> str:
 def _check(entry: dict[str, Any], args: argparse.Namespace, work: Path) -> bool:
     """Build one project; return whether it matches its golden copy."""
     name, source = entry["name"], args.corpus / entry["name"]
+    golden_report = source / "golden" / "report.json"
+    golden_versions = source / "golden" / "versions.txt"
     project = _stage(entry, source, work)
     code, output = _build(args.image, project, entry["target"], refresh=args.refresh)
     if code != 0:
         stage = "native build" if (project / "report.json").is_file() else "Flow"
-        print(f"{name}: FAIL\nno report: the {stage} failed (exit {code})")
+        print(f"{name}: FAIL")
+        golden_lines = _read(golden_report, golden_versions)[2] if golden_report.is_file() else []
+        print(_diff(golden_lines, [f"no report: the {stage} failed (exit {code})"]))
         print("\n".join(output.splitlines()[-30:]))
         return False
-    golden_report = source / "golden" / "report.json"
-    golden_versions = source / "golden" / "versions.txt"
     if args.refresh:
         golden_report.parent.mkdir(exist_ok=True)
         golden_report.write_bytes((project / "golden-report.json").read_bytes())
         golden_versions.write_bytes((project / "golden-versions.txt").read_bytes())
-    golden, golden_lines = _read(golden_report, golden_versions)
-    report, lines = _read(project / "report.json", project / "versions.txt")
-    if _matches(golden, report, entry["comparison"]):
+    golden, golden_tools, golden_lines = _read(golden_report, golden_versions)
+    report, tools, lines = _read(project / "report.json", project / "versions.txt")
+    if golden_tools != tools:
+        print("the tool versions differ from the golden's: refresh the goldens")
+    if _matches(golden, report, entry["comparison"]) and golden_tools == tools:
         print(f"{name}: OK ({entry['comparison']})")
         return True
     print(f"{name}: FAIL ({entry['comparison']})")
