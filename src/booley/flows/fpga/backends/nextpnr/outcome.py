@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Container, Iterator, Mapping
 from dataclasses import replace
 from fractions import Fraction
 from itertools import product
@@ -52,6 +52,13 @@ _CLOCK_PATH = {"LUT4": "A B C D", "DCCA": "CLKI", "CLKDIVF": "CLKI", "EHXPLLL": 
 _CLOCK_PATH |= {"DCSC": "CLK0 CLK1", "ECLKSYNCB": "ECLKI", "ECLKBRIDGECS": "CLK0 CLK1"}
 _CLOCK_PATH |= {"PFUMX": "ALUT BLUT C0", "L6MUX21": "D0 D1 SD", "DELAYG": "A", "DELAYF": "A"}
 _CLOCK_PATH |= {"CCU2C": "A0 B0 C0 D0 A1 B1 C1 D1 CIN"}
+_CLOCK_PATH |= {"SB_LUT4": "I0 I1 I2 I3", "SB_CARRY": "I0 I1 CI"}
+# nextpnr-ice40 copies a constraint from the input of these to their outputs without a word.
+_ICE40_BUFFERS = {"SB_GB": "USER_SIGNAL_TO_GLOBAL_BUFFER"}
+_ICE40_BUFFERS |= {"SB_IO": "PACKAGE_PIN", "SB_GB_IO": "PACKAGE_PIN"}
+_CLOCK_PATH |= _ICE40_BUFFERS
+_CLOCK_PATH |= dict.fromkeys(("SB_PLL40_CORE", "SB_PLL40_2F_CORE"), "REFERENCECLK")
+_CLOCK_PATH |= dict.fromkeys(("SB_PLL40_PAD", "SB_PLL40_2_PAD", "SB_PLL40_2F_PAD"), "PACKAGEPIN")
 # The divider mux of each PLL output, which may pass the input clock instead.
 _PLL_MUXES = {"CLKOP": "A", "CLKOS": "B", "CLKOS2": "C", "CLKOS3": "D"}
 # A source net of a clock, the clock's rate against it, and its delay in turns of the clock.
@@ -60,8 +67,9 @@ _Source = tuple[object, Fraction, Fraction]
 _REJECTED_RE = re.compile(
     r"^(?:\S+:\d+(?::\d+)?: (?:ERROR|Parse error|Lexical error): ?(?!.*(?:open|No such|not find) file)"
     r"|ERROR: (?:Module .* referenced in module |Combinational cycle through "
-    r"|FF .* cannot be legalized: initialized D latches "
-    r"|Timing analysis failed due to combinational loops|Net '.*' is multiply driven )).*$",
+    r"|FF .* cannot be legalized: initialized D latches |Found \d+ problems in 'check -assert'"
+    r"|Timing analysis failed due to combinational loops|Net '.*' is multiply driven )"
+    r"|Warning: Cell \S+ is a latch of type ).*$",
     re.MULTILINE,
 )
 
@@ -136,18 +144,21 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     ends = (f"{path['from']} {path['to']}".split() for path in report["critical_paths"])
     # From one edge of a clock to the other, nextpnr's Fmax counts the path twice.
     halved = {e[1] for e in ends if len(e) == 4 and e[1] == e[3] and e[0] != e[2]}
+    bits, drivers, pads = _read_netlist(work_root / NETLIST)
     for net, row in report["fmax"].items():
-        name, edges = _rtl_name(net), 2 if net in halved else 1
+        name, edges = _rtl_name(net, bits), 2 if net in halved else 1
         metrics.per_clock[name] = _clock_timing(name, row["achieved"], row["constraint"], edges)
     slacks = [row.wns_ns for row in metrics.per_clock.values() if row.wns_ns is not None]
-    bits, drivers, pads = _read_netlist(work_root / NETLIST)
     for crossing, slack in _crossing_slacks(report, log, bits, drivers):
         slacks.append(slack)
         if slack < 0:
             metrics.failure_output += f"{crossing}: setup slack {slack:.3f} ns\n"
     metrics.wns_ns = min(slacks, default=None)
-    metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
-    metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
+    if "ICESTORM_LC" in used:
+        _count_ice40_cells(metrics, used, work_root / NETLIST)
+    else:
+        metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
+        metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
     metrics.route_completed = True
     if dropped := _DROPPED_RE.findall(log):
         metrics.returncode = 2
@@ -156,7 +167,7 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     # nextpnr keeps the last constraint of a net, under any of its names, without a word.
     asked: dict[object, dict[str, str]] = {}
     for match in next(iter(_TARGET_RES)).finditer(log):
-        net = _rtl_name(match["net"])
+        net = _rtl_name(match["net"], bits)
         asked.setdefault(bits.get(net, net), {})[match["mhz"]] = net
     for found in asked.values():
         if len(found) > 1:
@@ -174,9 +185,25 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
         )
 
 
-def _rtl_name(net: str) -> str:
+def _count_ice40_cells(metrics: FpgaMetrics, used: Mapping[str, int], netlist: Path) -> None:
+    """nextpnr reports whole logic cells only, and each may hold a LUT, a flip-flop or both."""
+    kinds = [cell["type"] for cell in _read_top(netlist)["cells"].values()]
+    metrics.lut_count = kinds.count("SB_LUT4")
+    metrics.ff_count = sum(kind.startswith("SB_DFF") for kind in kinds)
+    # A device without multipliers has no row for them.
+    metrics.bram_count, metrics.dsp_count = used["ICESTORM_RAM"], used.get("ICESTORM_DSP", 0)
+    if metrics.dsp_count:
+        metrics.timing_notes.append(
+            "nextpnr has no delays for SB_MAC16, so the slack leaves out the time in a multiplier"
+        )
+
+
+def _rtl_name(net: str, rtl_nets: Container[str]) -> str:
     """The name of a clock net before nextpnr buffered it."""
-    return net.removeprefix("$glbnet$").removesuffix("$TRELLIS_IO_IN")
+    net = net.removeprefix("$glbnet$").removesuffix("$TRELLIS_IO_IN")
+    if net in rtl_nets:  # an RTL name may end like one of nextpnr-ice40's
+        return net
+    return re.sub(r"_\$glb_(?:clk|ce|sr)$", "", net).removesuffix("$SB_IO_IN")
 
 
 def _clock_timing(clock: str, fmax_mhz: float, target_mhz: float, edges: int) -> ClockTiming:
@@ -190,11 +217,15 @@ def _clock_timing(clock: str, fmax_mhz: float, target_mhz: float, edges: int) ->
     return timing
 
 
+def _read_top(path: Path) -> dict[str, Any]:
+    modules = json.loads(path.read_text(encoding="utf-8"))["modules"].values()
+    return next(module for module in modules if "top" in module["attributes"])
+
+
 def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any], set[object]]:
     """The bit of each net name in the top module, the clock cell driving each bit,
     and the pad bits of the design's own input buffers."""
-    modules = json.loads(path.read_text(encoding="utf-8"))["modules"].values()
-    top = next(module for module in modules if "top" in module["attributes"])
+    top = _read_top(path)
     bits: dict[str, object] = {}  # aliases share one
     for name, net in top["netnames"].items():
         order = -1 if net.get("upto") else 1
@@ -206,6 +237,8 @@ def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any], set
         if cell["type"] in _CLOCK_PATH
         for port, direction in cell["port_directions"].items()
         if direction == "output" and cell["connections"][port]
+        # The lock and test outputs of an iCE40 PLL are no clocks.
+        if not cell["type"].startswith("SB_PLL40") or port.startswith("PLLOUT")
     }
     pads = {
         bit
@@ -226,18 +259,32 @@ def _crossing_slacks(
     allows the path a whole period, whatever the edges, rates and phases of the clocks.
     """
     targets = {
-        bits.get(_rtl_name(match["net"])): float(match["mhz"]) + rounding
+        bits.get(_rtl_name(match["net"], bits)): float(match["mhz"]) + rounding
         for pattern, rounding in _TARGET_RES.items()
         for match in pattern.finditer(log)
     }
-    exact = {bits.get(_rtl_name(net)): row["constraint"] for net, row in report["fmax"].items()}
+    exact = {
+        bits.get(_rtl_name(net, bits)): row["constraint"] for net, row in report["fmax"].items()
+    }
     targets |= {bit: mhz for bit, mhz in exact.items() if bit in targets}
+    copies = {
+        bit: cell["connections"][port][0]
+        for bit, (cell, _) in drivers.items()
+        if (port := _ICE40_BUFFERS.get(cell["type"])) and cell["connections"].get(port)
+    }
+    while found := {
+        bit: targets[source]
+        for bit, source in copies.items()
+        if source in targets and bit not in targets
+    }:
+        targets |= found
     for path in report["critical_paths"]:
         ends = f"{path['from']} {path['to']}".split()
         # An asynchronous end has no edge. nextpnr judges a clock's own paths itself.
         if len(ends) != 4 or ends[1] == ends[3]:
             continue
-        clocks = [bits.get(_rtl_name(net)) for net in (ends[1], ends[3])]
+        names = [_rtl_name(net, bits) for net in (ends[1], ends[3])]
+        clocks = [bits.get(name) for name in names]
         if not targets.keys() >= set(clocks):
             continue
         sources = [_clock_sources(clock, drivers, {}) for clock in clocks]
@@ -259,7 +306,7 @@ def _crossing_slacks(
         ]
         if budgets:
             slack = round(min(budgets) - sum(segment["delay"] for segment in path["path"]), 3)
-            yield f"{ends[0]} {_rtl_name(ends[1])} -> {ends[2]} {_rtl_name(ends[3])}", slack
+            yield f"{ends[0]} {names[0]} -> {ends[2]} {names[1]}", slack
 
 
 def _edge(edge: str) -> Fraction:
@@ -314,6 +361,8 @@ def _clock_change(cell: Mapping[str, Any], output: str) -> tuple[Fraction, Fract
     parameters = cell.get("parameters", {})
     if cell["type"] == "CLKDIVF":
         return 1 / Fraction(parameters.get("DIV", "2.0")), Fraction()
+    if cell["type"].startswith("SB_PLL40"):
+        return _ice40_pll(cell["type"], parameters, output)
     if cell["type"] != "EHXPLLL":
         return Fraction(1), Fraction()
     if parameters.get(f"OUTDIVIDER_MUX{_PLL_MUXES.get(output)}") == "REFCLK":
@@ -333,6 +382,33 @@ def _clock_change(cell: Mapping[str, Any], output: str) -> tuple[Fraction, Fract
         for port in (output, feedback)
     ]
     return rate, (vco_turns[0] - vco_turns[1]) / divider
+
+
+def _ice40_pll(kind: str, parameters: Mapping[str, str], output: str) -> tuple[Fraction, Fraction]:
+    """:func:`_clock_change` of an iCE40 PLL, whose edges are taken to follow its input's."""
+    side = output[-1] if output[-1] in "AB" else ""
+    if kind == "SB_PLL40_2_PAD" and side == "A":  # the input clock
+        return Fraction(1), Fraction()
+    select = parameters.get(f"PLLOUT_SELECT{side and f'_PORT{side}'}", "GENCLK")
+    path = parameters.get("FEEDBACK_PATH", "SIMPLE")
+    # nextpnr also takes the number of a path; Yosys writes it in binary.
+    if re.fullmatch("[01]+", path):
+        path = {0: "DELAY", 1: "SIMPLE", 2: "PHASE_AND_DELAY"}.get(int(path, 2), "EXTERNAL")
+
+    def number(name: str) -> int:
+        return int(parameters.get(name, "0"), 2)
+
+    register = {1: 7, 3: 5}.get(number("SHIFTREG_DIV_MODE"), 4)
+    rate = Fraction(number("DIVF") + 1, number("DIVR") + 1)
+    if path == "SIMPLE":  # the feedback comes before the output divider
+        rate /= 2 ** number("DIVQ")
+    elif path == "PHASE_AND_DELAY":  # the feedback comes after the shift register
+        rate *= register
+    if select == "GENCLK_HALF":
+        rate /= 2
+    elif select.startswith("SHIFTREG"):
+        rate /= register
+    return rate, Fraction(select == "SHIFTREG_90deg", 4)
 
 
 def _apply_failure(

@@ -9,6 +9,7 @@ from typing import Any, Protocol
 
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE
 from booley.fusesoc import target_setup
+from booley.targets.domain import TargetHandle
 
 from .. import synth_waivers
 from ..base import SubprocessResult
@@ -39,8 +40,11 @@ class FpgaToolSet(Protocol):
     display_name: str  # progress text
     licensed_tools: tuple[str, ...]  # seats one Job counts
     reuse_tools: frozenset[str]  # tools whose versions gate --baseline reuse
-    setup_options: Mapping[str, str]  # flow_options Booley sets for FuseSoC setup
     top_comb_loop_note: str
+
+    def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:
+        """The ``flow_options`` Booley sets for the Target's FuseSoC setup."""
+        ...
 
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str

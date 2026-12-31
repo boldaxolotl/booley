@@ -40,8 +40,11 @@ _COMBINATIONAL = (
     f"{_GATES} t:MULT18X18D r:REG_*=CLK* %d "
     "t:LUT4 t:PFUMX t:L6MUX21 t:CCU2C t:TRELLIS_DPR16X4 t:DCCA t:DCSC %u %u %u %u %u %u %u"
 )
+_ICE40_COMBINATIONAL = "t:SB_LUT4 t:SB_CARRY t:SB_GB t:SB_MAC16 %u %u %u"
 # The only inputs of these cells with a path to an output: a memory write waits for the clock.
 _ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
+_ARC_INPUTS["SB_MAC16"] = ("A", "B", "C", "D", "CI", "ACCUMCI", "SIGNEXTIN")
+_ARC_INPUTS["SB_MAC16"] += ("ADDSUBTOP", "ADDSUBBOT", "OLOADTOP", "OLOADBOT")
 # The LUT4 of each latch and gate: its INIT, then what its A, B and C inputs are.
 _LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
 _LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
@@ -109,7 +112,18 @@ def synth_commands(
     ]
 
 
-def write_scripts(work_root: Path) -> dict[str, str]:
+def ice40_synth_commands(top: str, *, netlist: str) -> list[str]:
+    """Synthesis after the RTL is read, which refuses most latches; save both designs."""
+    return [
+        f"write_rtlil {_ELABORATED_IL}",
+        f"synth_ice40 -top {top}",
+        "flatten",
+        f"write_rtlil {_MAPPED_IL}",
+        f"write_json {netlist}",
+    ]
+
+
+def write_scripts(work_root: Path, *, ice40: bool) -> dict[str, str]:
     """Write the check, and the map that gives each latch and loop gate a LUT of its own.
 
     Return their texts by name.
@@ -124,6 +138,8 @@ def write_scripts(work_root: Path) -> dict[str, str]:
             f"_TECHMAP_REPLACE_ (.A({a}), .B({b}), .C({c}), .D(1'b0), .Z({output}));\nendmodule\n"
         )
     scripts = {SCRIPT: _STRUCTURE_YS, LOOP_CELLS: "".join(cells)}
+    if ice40:
+        scripts = {SCRIPT: _STRUCTURE_YS.replace(_COMBINATIONAL, _ICE40_COMBINATIONAL)}
     for name, text in scripts.items():
         (work_root / name).write_text(text, encoding="utf-8", newline="\n")
     return scripts
@@ -304,7 +320,24 @@ def _arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
                 continue
             if kind == "MULT18X18D" and source[0] not in "AB":
                 continue
-            yield from ((s, t) for s in sources for t in sinks)
+            reached = sinks
+            if kind == "SB_MAC16":
+                reached = _unregistered(cell["parameters"], source, sink, sinks)
+            yield from ((s, t) for s in sources for t in reached)
+
+
+def _unregistered(
+    parameters: Mapping[str, str], source: str, sink: str, sinks: list[Any]
+) -> list[Any]:
+    """The bits of output *sink* of an ``SB_MAC16`` that *source* reaches without a register."""
+    value = {name: int(bits, 2) for name, bits in parameters.items()}
+    pipelined = source in "AB" and any(on for name, on in value.items() if "MULT_REG" in name)
+    if pipelined or value.get(f"{source}_REG"):
+        return []
+    if sink != "O":
+        return sinks
+    halves = (("BOTOUTPUT_SELECT", sinks[:16]), ("TOPOUTPUT_SELECT", sinks[16:]))
+    return [bit for name, half in halves if value.get(name) != 1 for bit in half]
 
 
 def _loops(arcs: Iterable[tuple[Any, Any]]) -> list[list[int]]:
