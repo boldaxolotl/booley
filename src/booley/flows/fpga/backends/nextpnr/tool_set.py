@@ -130,14 +130,23 @@ def _reuse_key(
 
 @dataclass(frozen=True)
 class NextpnrProfile:
-    """The tools' defaults with a fixed placer seed."""
+    """One portable profile: a fixed placer seed and the options added to the tools' defaults."""
 
     name: str
     placer_seed: int = 1
+    synth_options: tuple[str, ...] = ()  # of ``synth_ecp5``
 
     def as_dict(self) -> dict[str, Any]:
-        mapping = {"placer_seed": self.placer_seed}
+        mapping = {"placer_seed": self.placer_seed, "synth_options": list(self.synth_options)}
         return {"name": self.name, "adapter": "nextpnr", "mapping": mapping}
+
+
+_MEASUREMENTS = "https://github.com/boldaxolotl/booley/issues/8306"
+# The profiles whose options reached their goal on most designs of the ECP5 parity corpus.
+_PROFILES = {
+    "compact": NextpnrProfile("compact", synth_options=("-nowidelut",)),
+    DEFAULT_PPA_PROFILE: NextpnrProfile(DEFAULT_PPA_PROFILE),
+}
 
 
 class NextpnrToolSet:
@@ -177,12 +186,13 @@ class NextpnrToolSet:
         self, flow_options: Mapping[str, Any], *, override: Any, target: str
     ) -> NextpnrProfile:
         name = requested_ppa_profile(flow_options, override=override, target=target)
-        if name != DEFAULT_PPA_PROFILE:
+        if name not in _PROFILES:
             raise BoundaryError(
-                f"fpga: Target {target!r}: ppa_profile {name!r} is not yet characterized for "
-                f"nextpnr; use {DEFAULT_PPA_PROFILE!r}"
+                f"fpga: Target {target!r}: ppa_profile {name!r} is not available for nextpnr: no "
+                f"measured setting reached its goal on most designs ({_MEASUREMENTS}); use "
+                f"{' or '.join(map(repr, _PROFILES))}"
             )
-        return NextpnrProfile(name)
+        return _PROFILES[name]
 
     def planned_command(self, work_root: str) -> tuple[str, ...]:
         return ("sh", f"{work_root}/{_SCRIPT}")
@@ -216,13 +226,17 @@ class NextpnrToolSet:
             keep_hierarchy=frontend == "slang"
             and not yosys_frontend.slang_hierarchy_options(slang_options),
         )
+        mapping = recipe.ppa_profile.as_dict()["mapping"]
         synth = structural.synth_commands(
-            recipe.top, modules=synth_waiver_modules, frontend=frontend, netlist=outcome.NETLIST
+            recipe.top,
+            modules=synth_waiver_modules,
+            frontend=frontend,
+            netlist=outcome.NETLIST,
+            options=mapping["synth_options"],
         )
         yosys_script = "\n".join([_READ_CELLS, read_rtl, *synth, ""])
         (work_root / "synth.ys").write_text(yosys_script, encoding="utf-8", newline="\n")
         check_scripts = structural.write_scripts(work_root)
-        seed = recipe.ppa_profile.as_dict()["mapping"]["placer_seed"]
         commands = [
             # One command, not `-s`: between top-level commands Yosys collects unused names,
             # so the split synthesis script would change nextpnr's results.
@@ -232,7 +246,7 @@ class NextpnrToolSet:
                 "nextpnr-ecp5",
                 *_device_options(recipe.part),
                 *("--json", outcome.NETLIST, "--report", outcome.REPORT),
-                *("--log", outcome.NEXTPNR_LOG, "--seed", str(seed)),
+                *("--log", outcome.NEXTPNR_LOG, "--seed", str(mapping["placer_seed"])),
                 *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
                 "--lpf-allow-unconstrained",
                 "--timing-allow-fail",  # Booley judges the reported timing
