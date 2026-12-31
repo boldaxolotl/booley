@@ -98,6 +98,7 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for path in (
         "/usr/local/bin/iverilog",
         "/usr/local/bin/nextpnr-ecp5",
+        "/usr/local/bin/nextpnr-ice40",
         "/usr/local/bin/verilator_bin",
         "/usr/local/bin/verilator_coverage_bin",
         "/usr/local/bin/verible-verilog-lint",
@@ -125,6 +126,7 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     # The image carries no activity hook, and no agent policy runs one (ADR 0093).
     retired_hook = "session_activity_hook"
     for contract in (standard, riscv):
+        assert {"nextpnr-ecp5", "nextpnr-ice40"} <= set(contract["required_commands"])
         assert f"/usr/local/libexec/booley/{retired_hook}.py" in contract["absent_paths"]
         assert f"/usr/local/libexec/booley/{retired_hook}.py" not in contract["required_paths"]
         for pruned in (
@@ -754,6 +756,7 @@ _RUNTIME_LOADER_BINARIES = (
     "/usr/local/bin/vvp",
     "/usr/local/bin/verilator_bin",
     "/usr/local/bin/nextpnr-ecp5",
+    "/usr/local/bin/nextpnr-ice40",
     "/opt/chrome-headless-shell/chrome-headless-shell",
 )
 _REQUIRED_RUNTIME_PACKAGES = (

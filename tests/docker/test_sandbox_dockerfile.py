@@ -1093,10 +1093,12 @@ def test_source_compiles_bound_jobs_by_cpus_and_memory(
         "git",
         'case "$1" in init) mkdir -p "$2"; : > "$2/autoconf.sh"; '
         'echo "#!/bin/sh" > "$2/configure"; chmod +x "$2/configure"; '
-        'mkdir -p "$2/.github/workflows" "$2/libtrellis"; : > "$2/libtrellis/CMakeLists.txt"; '
-        'echo "  TRELLIS_REVISION: $REF" > "$2/.github/workflows/arch_ci.yml";; '
+        'mkdir -p "$2/.github/workflows" "$2/libtrellis" "$2/icebox" "$2/icefuzz"; '
+        ': > "$2/libtrellis/CMakeLists.txt"; : > "$2/icefuzz/timings_hx1k.txt"; '
+        'printf "  %s_REVISION: $REF\\n" ICESTORM TRELLIS > "$2/.github/workflows/arch_ci.yml";; '
         'rev-parse) echo "$REF";; esac',
     )
+    _write_stub(stubs, "make", "exit 0")  # IceStorm's database texts, unless make is the tool
     build = PathToolFake(stubs, tool)
     if tool == "cmake":
         build.answer("--target")  # nextpnr's databases, built one at a time
@@ -1118,7 +1120,8 @@ def test_source_compiles_bound_jobs_by_cpus_and_memory(
     for args in compiles:
         assert "--target" in args or f" {job_flag}{jobs} " in f" {' '.join(args)} "
     if ref_name == "NEXTPNR_REF":  # about 4 GiB each: serial, before the compile
-        assert compiles[-2] == ["--build", "build", "--target", "nextpnr-ecp5-bba"]
+        databases = ["nextpnr-ecp5-bba", "nextpnr-ice40-bba"]
+        assert compiles[-2] == ["--build", "build", "--target", *databases]
     assert f"Using {jobs} compiler jobs" in result.stdout
 
 
