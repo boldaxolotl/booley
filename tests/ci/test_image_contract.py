@@ -98,6 +98,7 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     for path in (
         "/usr/local/bin/iverilog",
         "/usr/local/bin/nextpnr-ecp5",
+        "/usr/local/bin/nextpnr-ice40",
         "/usr/local/bin/verilator_bin",
         "/usr/local/bin/verilator_coverage_bin",
         "/usr/local/bin/verible-verilog-lint",
@@ -122,6 +123,8 @@ def test_repository_contract_preserves_slimmed_image_payload() -> None:
     assert "SPIKE_EXTLIB_MARKER" in spike_probe["command"]
     assert "--extlib=" in spike_probe["command"]
     assert "li t1, 61" in spike_probe["command"]
+    for contract in (standard, riscv):
+        assert {"nextpnr-ecp5", "nextpnr-ice40"} <= set(contract["required_commands"])
     # The image carries no activity hook, and no agent policy runs one (ADR 0093).
     retired_hook = "session_activity_hook"
     for contract in (standard, riscv):
@@ -754,6 +757,7 @@ _RUNTIME_LOADER_BINARIES = (
     "/usr/local/bin/vvp",
     "/usr/local/bin/verilator_bin",
     "/usr/local/bin/nextpnr-ecp5",
+    "/usr/local/bin/nextpnr-ice40",
     "/opt/chrome-headless-shell/chrome-headless-shell",
 )
 _REQUIRED_RUNTIME_PACKAGES = (
