@@ -1,23 +1,24 @@
 schema = 1
 
 # Exact-byte ceilings retain roughly 10% headroom above the clean runtime
-# candidates, measured 2026-12-30 with nextpnr-ecp5 and its ECP5 device
-# databases (the standard image's EDA tools, agent CLIs, T3 Code and headless
-# Chrome, plus the RISC-V tooling in the riscv image): each is the measurement
-# times 1.10, rounded up to the next 10 MB. docker_local_size_bytes and
-# registry_compressed_layer_bytes both come from the compressed content size,
-# which CI's Docker reports as `.Size`; Docker 29.8.0 and later add the unpacked
-# layers to `.Size` and so exceed the former. Every ceiling remains below the committed 0.2.10
-# control, so accidental restoration of the OpenROAD development tree, Rust
-# toolchain, duplicate CLIs, or unstripped artifacts fails before promotion.
+# candidates, measured 2026-12-31 with nextpnr-ecp5 and nextpnr-ice40 with
+# their device databases (the standard image's EDA tools, agent CLIs, T3 Code
+# and headless Chrome, plus the RISC-V tooling in the riscv image): each is the
+# measurement times 1.10, rounded up to the next 10 MB. docker_local_size_bytes
+# and registry_compressed_layer_bytes both come from the compressed content
+# size, which CI's Docker reports as `.Size`; Docker 29.8.0 and later add the
+# unpacked layers to `.Size` and so exceed the former. Every ceiling remains
+# below the committed 0.2.10 control, so accidental restoration of the OpenROAD
+# development tree, Rust toolchain, duplicate CLIs, or unstripped artifacts
+# fails before promotion.
 [images.sandbox]
-registry_compressed_layer_bytes = 1_530_000_000
-docker_local_size_bytes = 1_530_000_000
-unpacked_layer_history_bytes = 3_840_000_000
-merged_visible_filesystem_bytes = 3_790_000_000
+registry_compressed_layer_bytes = 1_620_000_000
+docker_local_size_bytes = 1_620_000_000
+unpacked_layer_history_bytes = 4_100_000_000
+merged_visible_filesystem_bytes = 4_050_000_000
 
 [images.riscv]
-registry_compressed_layer_bytes = 1_860_000_000
-docker_local_size_bytes = 1_860_000_000
-unpacked_layer_history_bytes = 5_120_000_000
-merged_visible_filesystem_bytes = 5_070_000_000
+registry_compressed_layer_bytes = 1_950_000_000
+docker_local_size_bytes = 1_950_000_000
+unpacked_layer_history_bytes = 5_380_000_000
+merged_visible_filesystem_bytes = 5_320_000_000
