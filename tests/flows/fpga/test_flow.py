@@ -1297,7 +1297,7 @@ def test_nextpnr_dry_run_plans_an_ecp5_target(
     assert unit["recipe"]["ppa_profile"] == {
         "name": "balanced",
         "adapter": "nextpnr",
-        "mapping": {"placer_seed": 1},
+        "mapping": {"placer_seed": 1, "synth_options": []},
     }
     # Booley sets the ``arch`` Edalize requires, so a written one changes nothing.
     _edit(nextpnr_project, _ECP5, f"{_ECP5}, arch: ice40")
@@ -1320,8 +1320,13 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
 @pytest.mark.parametrize(
     ("old", "new", "args", "message"),
     [
-        (_ECP5, f"{_ECP5}, ppa_profile: compact", [], "'compact' is not yet characterized"),
-        ("", "", ["--ppa-profile", "max_frequency"], "'max_frequency' is not yet characterized"),
+        (
+            "",
+            "",
+            ["--ppa-profile", "max_frequency"],
+            "no measured setting reached its goal on most designs "
+            "(https://github.com/boldaxolotl/booley/issues/8306); use 'compact' or 'balanced'",
+        ),
         # The extension does not make a constraints file: an XDC is no LPF.
         ("file_type: LPF", "file_type: xdc", [], "Add a `file_type: LPF` fileset"),
         ("LFE5U-25F-6BG381C", "xc7a35tcpg236-1", [], "families: Lattice ECP5"),
@@ -1353,7 +1358,6 @@ def test_nextpnr_trellis_target_is_set_up_as_written(
         (_LPF, _LPF.replace(";", f" {_LPF}"), [], "ignores the clock constraint"),
     ],
     ids=[
-        "compact",
         "max-frequency",
         "no-lpf",
         "other-family",
@@ -1544,12 +1548,22 @@ def _pll(output: str, **dividers: int) -> dict:
     return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
 
 
-def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project: Path) -> None:
-    outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
+@pytest.mark.parametrize(
+    ("profile", "options"),
+    [("balanced", []), ("compact", ["-nowidelut"])],
+    ids=["balanced", "compact"],
+)
+def test_nextpnr_run_reports_utilization_and_timing(
+    build_ecp5, nextpnr_project: Path, profile: str, options: list[str]
+) -> None:
+    answer = _ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0))
+    outcome, report = build_ecp5(answer, None, "--ppa-profile", profile)
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
-    build_sh = work_root_for(nextpnr_project, "fpga", "fpga") / "build.sh"
-    assert "-p 'script synth.ys'\n" in build_sh.read_text(encoding="utf-8")
+    work_root = work_root_for(nextpnr_project, "fpga", "fpga")
+    assert "-p 'script synth.ys'\n" in (work_root / "build.sh").read_text(encoding="utf-8")
+    synth_ys = (work_root / "synth.ys").read_text(encoding="utf-8")
+    assert synth_ys.count(" ".join(["-latches info", *options, "-run"])) == 2
     row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
     assert re.split(r"\s{2,}", row.strip())[1:7] == [
         "75",
@@ -1567,7 +1581,11 @@ def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project:
         for name, c in metrics["per_clock"].items()
     }
     assert clocks == {"clk": (5.0, 1.0, 250.0), "g[1]": (None, None, 250.0)}
-    assert report["recipe"]["snapshot"]["ppa_profile"]["mapping"] == {"placer_seed": 1}
+    assert report["recipe"]["snapshot"]["ppa_profile"] == {
+        "name": profile,
+        "adapter": "nextpnr",
+        "mapping": {"placer_seed": 1, "synth_options": options},
+    }
     versions = report["provenance"]["producer"]["tool_versions"]
     assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
     blocks = implementation_report_blocks("fpga", outcome.detail["implementation"])
@@ -1818,8 +1836,9 @@ def test_nextpnr_second_run_reuses_the_build(build_ecp5) -> None:
         (_ECP5, f"{_ECP5}, frontend: slang", {}),
         ("LFE5U-25F", "LFE5U-45F", {}),
         (_LPF, _LPF.replace("200", "100"), {}),
+        (_ECP5, f"{_ECP5}, ppa_profile: compact", {}),
     ],
-    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints"],
+    ids=["yosys", "nextpnr", "sv2v", "frontend", "part", "constraints", "profile"],
 )
 def test_nextpnr_changed_input_forces_a_fresh_build(
     nextpnr_project: Path, build_ecp5, old, new, versions
@@ -1834,11 +1853,8 @@ def test_nextpnr_changed_input_forces_a_fresh_build(
     assert (again["cache"]["cached"], changed["cache"]["cached"]) == (True, False)
 
 
-@pytest.mark.parametrize("profile", [("compact", 1), ("balanced", 2)], ids=["profile", "seed"])
-def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
-    tmp_path: Path, build_ecp5, profile: tuple[str, int]
-) -> None:
-    """The Flow accepts one profile with one seed, so only the tool set shows these two."""
+def test_nextpnr_reuse_key_covers_the_seed(tmp_path: Path, build_ecp5) -> None:
+    """The Flow gives every profile the same seed, so only the tool set shows it."""
     from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR, NextpnrProfile
     from booley.flows.fpga.recipe import (
         ResolvedFpgaRecipe,
@@ -1851,8 +1867,8 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
         _fake_fpga_resolved(tmp_path / "root"), files=(), flow_options={"tool": "nextpnr"}
     )
 
-    def key(name: str, seed: int, waived: tuple[str, ...] = ()) -> str:
-        chosen = NextpnrProfile(name, seed)
+    def key(seed: int, waived: tuple[str, ...] = ()) -> str:
+        chosen = NextpnrProfile("balanced", seed)
         # Imported here: a base without them then fails on the profile's seed above.
         from booley.evidence.measurement_runs import probe_tool_version
         from booley.flows.fpga import build_cache
@@ -1890,8 +1906,8 @@ def test_nextpnr_reuse_key_covers_the_profile_and_the_seed(
         )
         return built
 
-    assert "" != key(*profile) != key("balanced", 1) != ""
-    assert key("balanced", 1, ("icg",)) != key("balanced", 1)
+    assert "" != key(2) != key(1) != ""
+    assert key(1, ("icg",)) != key(1)
 
 
 def _hide_an_input(project: Path, unknown: str) -> dict[str, str]:
