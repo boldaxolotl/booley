@@ -1522,10 +1522,12 @@ def _pll(output: str, **dividers: int) -> dict:
     return {"gate": ("EHXPLLL", "CLKI", output), "parameters": parameters}
 
 
-def test_nextpnr_run_reports_utilization_and_timing(build_ecp5) -> None:
+def test_nextpnr_run_reports_utilization_and_timing(build_ecp5, nextpnr_project: Path) -> None:
     outcome, report = build_ecp5(_ecp5_answer(g=12, crossing=("posedge", "posedge", 9.0)))
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    build_sh = work_root_for(nextpnr_project, "fpga", "fpga") / "build.sh"
+    assert "-p 'script synth.ys'\n" in build_sh.read_text(encoding="utf-8")
     row = next(line for line in outcome.report_text.splitlines() if line.startswith("  fpga "))
     assert re.split(r"\s{2,}", row.strip())[1:7] == [
         "75",

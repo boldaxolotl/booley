@@ -178,7 +178,9 @@ class NextpnrToolSet:
         (work_root / "synth.ys").write_text(script, encoding="utf-8", newline="\n")
         structural.write_scripts(work_root)
         commands = [
-            ["yosys", "-l", outcome.YOSYS_LOG, "-s", "synth.ys"],
+            # One command, not `-s`: between top-level commands Yosys collects unused names,
+            # so the split synthesis script would change nextpnr's results.
+            ["yosys", "-l", outcome.YOSYS_LOG, "-p", "script synth.ys"],
             ["yosys", "-q", "-s", structural.SCRIPT],
             [
                 "nextpnr-ecp5",

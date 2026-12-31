@@ -1,0 +1,40 @@
+CAPI=2:
+name: ::servant:0
+filesets:
+  rtl:
+    files:
+      - rtl/serv_bufreg.v: {file_type: verilogSource}
+      - rtl/serv_bufreg2.v: {file_type: verilogSource}
+      - rtl/serv_alu.v: {file_type: verilogSource}
+      - rtl/serv_csr.v: {file_type: verilogSource}
+      - rtl/serv_ctrl.v: {file_type: verilogSource}
+      - rtl/serv_decode.v: {file_type: verilogSource}
+      - rtl/serv_immdec.v: {file_type: verilogSource}
+      - rtl/serv_mem_if.v: {file_type: verilogSource}
+      - rtl/serv_rf_if.v: {file_type: verilogSource}
+      - rtl/serv_rf_ram_if.v: {file_type: verilogSource}
+      - rtl/serv_rf_ram.v: {file_type: verilogSource}
+      - rtl/serv_state.v: {file_type: verilogSource}
+      - rtl/serv_debug.v: {file_type: verilogSource}
+      - rtl/serv_top.v: {file_type: verilogSource}
+      - rtl/serv_rf_top.v: {file_type: verilogSource}
+      - rtl/serv_aligner.v: {file_type: verilogSource}
+      - rtl/serv_compdec.v: {file_type: verilogSource}
+      - servile/servile_rf_mem_if.v: {file_type: verilogSource}
+      - servile/servile_mux.v: {file_type: verilogSource}
+      - servile/servile_arbiter.v: {file_type: verilogSource}
+      - servile/servile.v: {file_type: verilogSource}
+      - servant/servant_timer.v: {file_type: verilogSource}
+      - servant/servant_gpio.v: {file_type: verilogSource}
+      - servant/servant_mux.v: {file_type: verilogSource}
+      - servant/servant_ram.v: {file_type: verilogSource}
+      - servant/servant.v: {file_type: verilogSource}
+      - servant/servant_orangecrab.v: {file_type: verilogSource}
+      - sw/zephyr_hello.hex: {file_type: user, copyto: src/servant_0/servant/zephyr_hello.hex}
+      - data/orangecrab_r02.lpf: {file_type: LPF}
+targets:
+  fpga_servant:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6MG285C, frontend: verilog}
+    filesets: [rtl]
+    toplevel: servant_orangecrab

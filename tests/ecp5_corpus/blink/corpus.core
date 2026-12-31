@@ -1,0 +1,13 @@
+CAPI=2:
+name: ::blink:0
+filesets:
+  rtl:
+    files:
+      - verilog/blink/blink.v: {file_type: verilogSource}
+      - verilog/orangecrab_r0.2.1.pcf: {file_type: LPF}
+targets:
+  fpga_blink:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6MG285C, frontend: verilog}
+    filesets: [rtl]
+    toplevel: top

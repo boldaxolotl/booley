@@ -1,0 +1,27 @@
+CAPI=2:
+name: ::usb_acm_device:0
+filesets:
+  rtl:
+    files:
+      - verilog/usb_acm_device/blocks/usbserial/usb/edge_detect.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/serial.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_in_arb.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_in_pe.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_out_arb.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_out_pe.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_pe.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_rx.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_tx_mux.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_fs_tx.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_reset_det.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_serial_ctrl_ep.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_uart_bridge_ep.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/blocks/usbserial/usb/usb_uart_core.v: {file_type: verilogSource}
+      - verilog/usb_acm_device/usb_acm_device.v: {file_type: verilogSource}
+      - verilog/orangecrab_r0.2.1.pcf: {file_type: LPF}
+targets:
+  fpga_usb_acm_device:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6MG285C, frontend: verilog}
+    filesets: [rtl]
+    toplevel: usb_acm_device
