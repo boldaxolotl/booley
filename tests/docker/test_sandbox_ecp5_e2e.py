@@ -1,4 +1,4 @@
-"""Sandbox e2e for ECP5 builds: this checkout's ``fpga`` Flow with the image's Yosys and nextpnr.
+"""Sandbox e2e for ECP5 and iCE40 builds: this checkout's ``fpga`` Flow with the image's Yosys and nextpnr.
 
 Small designs with known answers. ``BOOLEY_ECP5_E2E_IMAGE`` names the image, which must then
 exist; without it the tests use ``booley-sandbox`` and skip when Docker or that image is missing.
@@ -465,17 +465,23 @@ endmodule
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    ("part", "rtl", "mhz", "grade", "counts"),
+    ("part", "rtl", "mhz", "period", "grade", "counts"),
     [
-        (_HX8K, _CHAIN, 100, "pass", (0, 20, 0, 0)),
-        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 100, "pass", (16, 16, 0, 0)),
-        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 900, "fail", (16, 16, 0, 0)),
-        (_HX8K, _ICE40_RAM, 100, "pass", (None, None, 1, 0)),
+        (_HX8K, _CHAIN, 100, 10.0, "pass", (0, 20, 0, 0)),
+        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 100, 10.0, "pass", (16, 16, 0, 0)),
+        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 900, 1.111, "fail", (16, 16, 0, 0)),
+        (_HX8K, _ICE40_RAM, 100, 10.0, "pass", (None, None, 1, 0)),
     ],
     ids=["chain", "lut-and-flip-flop", "missed-clock", "block-ram"],
 )
 def test_ice40_known_answer(
-    tmp_path: Path, part: str, rtl: str, mhz: int, grade: str, counts: tuple[int | None, ...]
+    tmp_path: Path,
+    part: str,
+    rtl: str,
+    mhz: int,
+    period: float,
+    grade: str,
+    counts: tuple[int | None, ...],
 ) -> None:
     report, text = _build(tmp_path, rtl, f"set_frequency clk {mhz}\n", part=part)
 
@@ -484,7 +490,7 @@ def test_ice40_known_answer(
     names = ("lut_count", "ff_count", "bram_count", "dsp_count")
     for name, count in zip(names, counts, strict=True):
         assert count is None or metrics[name] == count, text
-    assert metrics["per_clock"]["clk"]["period_ns"] == round(1e3 / mhz, 3)
+    assert metrics["per_clock"]["clk"]["period_ns"] == period
     assert (metrics["wns_ns"] < 0) is (grade == "fail")
     assert metrics["hold_slack"] == "not reported"
 
@@ -523,23 +529,33 @@ wire f, g;
     .PLLOUT_SELECT_PORTB("SHIFTREG_90deg"))
     pll (.REFERENCECLK(clk), .RESETB(1'b1), .BYPASS(1'b0),
          .PLLOUTGLOBALA(f), .PLLOUTGLOBALB(g));"""
+# The whole crossing in a module, where it and its instance ask Yosys to keep it apart.
+_ICE40_KEPT_PLL = """\
+(* keep_hierarchy *)
+CROSSING
+module top(input clk, input en, input en2, input a, output s);
+  (* keep_hierarchy *) crossing kept(.clk(clk), .en(en), .en2(en2), .a(a), .s(s));
+endmodule
+""".replace("CROSSING", _ICE40_CROSSING.replace("module top", "module crossing"))
 
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    ("clocks", "pcf"),
+    ("design", "clocks", "pcf"),
     [
-        (_ICE40_GATES, "set_frequency f0 150\nset_frequency g 150\n"),
-        (_ICE40_PLL, "set_frequency clk 50\n"),
+        (_ICE40_CROSSING, _ICE40_GATES, "set_frequency f0 150\nset_frequency g 150\n"),
+        (_ICE40_CROSSING, _ICE40_PLL, "set_frequency clk 50\n"),
+        (_ICE40_KEPT_PLL, _ICE40_PLL, "set_frequency clk 50\n"),
     ],
-    ids=["gated-clocks", "pll-phase"],
+    ids=["gated-clocks", "pll-phase", "kept-module"],
 )
 def test_ice40_missed_path_between_related_clocks_fails(
-    tmp_path: Path, clocks: str, pcf: str
+    tmp_path: Path, design: str, clocks: str, pcf: str
 ) -> None:
-    report, text = _build(tmp_path, _ICE40_CROSSING.replace("CLOCKS", clocks), pcf, part=_HX8K)
+    report, text = _build(tmp_path, design.replace("CLOCKS", clocks), pcf, part=_HX8K)
 
     assert report["status"]["grade"] == "fail", text
+    assert report["metrics"]["ff_count"] >= 24, text
     assert min(clock["wns_ns"] for clock in report["metrics"]["per_clock"].values()) >= 0
     assert report["metrics"]["wns_ns"] < 0
 
@@ -555,17 +571,22 @@ endmodule
 @pytest.mark.slow()
 @pytest.mark.parametrize("waived", [False, True], ids=["no-waiver", "waiver"])
 @pytest.mark.parametrize(
-    ("rtl", "kind"),
-    [(_LATCH, "latch"), (_LOOP, "comb_loop"), (_ICE40_CONSTANT_DRIVER, "comb_loop")],
+    ("rtl", "kind", "reason"),
+    [
+        (_LATCH, "latch", "is a latch of type"),
+        (_LOOP, "comb_loop", "comb_loop in unattributed"),
+        (_ICE40_CONSTANT_DRIVER, "comb_loop", "multi_driven in unattributed"),
+    ],
     ids=["latch", "comb-loop", "two-drivers"],
 )
 def test_ice40_structure_fails_under_any_waiver(
-    tmp_path: Path, rtl: str, kind: str, waived: bool
+    tmp_path: Path, rtl: str, kind: str, reason: str, waived: bool
 ) -> None:
     waiver = ("top", kind) if waived else ("", "")
     report, text = _build(tmp_path, rtl, "set_io clk J3\n", part=_HX8K, waiver=waiver)
 
     assert report["status"]["grade"] == "fail", text
+    assert reason in text
 
 
 @pytest.mark.slow()

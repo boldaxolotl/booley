@@ -61,6 +61,9 @@ _CLOCK_PATH |= dict.fromkeys(("SB_PLL40_CORE", "SB_PLL40_2F_CORE"), "REFERENCECL
 _CLOCK_PATH |= dict.fromkeys(("SB_PLL40_PAD", "SB_PLL40_2_PAD", "SB_PLL40_2F_PAD"), "PACKAGEPIN")
 # The divider mux of each PLL output, which may pass the input clock instead.
 _PLL_MUXES = {"CLKOP": "A", "CLKOS": "B", "CLKOS2": "C", "CLKOS3": "D"}
+# What nextpnr-ice40 appends to a net it moves to a global buffer, and to an input pad's net.
+_GLOBAL_SUFFIX_RE = re.compile(r"_\$glb_(?:clk|ce|sr)$")
+_PAD_SUFFIX_RE = re.compile(r"\$SB_IO_IN$")
 # A source net of a clock, the clock's rate against it, and its delay in turns of the clock.
 _Source = tuple[object, Fraction, Fraction]
 # RTL that sv2v, Yosys or nextpnr rejects. A named file that cannot be opened is not RTL.
@@ -201,9 +204,11 @@ def _count_ice40_cells(metrics: FpgaMetrics, used: Mapping[str, int], netlist: P
 def _rtl_name(net: str, rtl_nets: Container[str]) -> str:
     """The name of a clock net before nextpnr buffered it."""
     net = net.removeprefix("$glbnet$").removesuffix("$TRELLIS_IO_IN")
-    if net in rtl_nets:  # an RTL name may end like one of nextpnr-ice40's
-        return net
-    return re.sub(r"_\$glb_(?:clk|ce|sr)$", "", net).removesuffix("$SB_IO_IN")
+    for suffix in (_GLOBAL_SUFFIX_RE, _PAD_SUFFIX_RE):
+        if net in rtl_nets:  # an RTL name may end like one of nextpnr-ice40's
+            break
+        net = suffix.sub("", net)
+    return net
 
 
 def _clock_timing(clock: str, fmax_mhz: float, target_mhz: float, edges: int) -> ClockTiming:

@@ -2,7 +2,8 @@
 
 ``structure.ys`` runs in a Yosys process of its own, so it cannot change the build. It reads
 two designs ``synth.ys`` saved: the elaborated one, where each cell still names its
-instance, and the mapped one, just before Yosys turns latches into LUT loops. A
+instance, and the mapped one: just before Yosys turns latches into LUT loops on ECP5,
+after all of synthesis on iCE40. A
 latch or loop counts when the mapped design has it, a multi-driven net when the elaborated one
 does; the driver in the elaborated design names the owner.
 """
@@ -107,7 +108,7 @@ def synth_commands(
         f"techmap -map {LOOP_CELLS} t:$_DLATCH* a:booley_loop %u",
         f"{synth} map_luts:json",
         # Outside the kept blocks again, nextpnr and Booley see each clock's whole path.
-        "setattr -mod -unset keep_hierarchy; flatten",
+        "setattr -mod -unset keep_hierarchy; setattr -unset keep_hierarchy; flatten",
         f"write_json {netlist}",
     ]
 
@@ -117,14 +118,15 @@ def ice40_synth_commands(top: str, *, netlist: str) -> list[str]:
     return [
         f"write_rtlil {_ELABORATED_IL}",
         f"synth_ice40 -top {top}",
-        "flatten",
+        # Booley reads only the top module, so no block may stay outside it.
+        "setattr -mod -unset keep_hierarchy; setattr -unset keep_hierarchy; flatten",
         f"write_rtlil {_MAPPED_IL}",
         f"write_json {netlist}",
     ]
 
 
 def write_scripts(work_root: Path, *, ice40: bool) -> dict[str, str]:
-    """Write the check, and the map that gives each latch and loop gate a LUT of its own.
+    """Write the check and, for ECP5, the map that gives each latch and loop gate its own LUT.
 
     Return their texts by name.
     """

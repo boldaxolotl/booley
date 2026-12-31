@@ -39,7 +39,7 @@ class FpgaToolSet(Protocol):
     name: str  # plan, report and reuse identity
     display_name: str  # progress text
     licensed_tools: tuple[str, ...]  # seats one Job counts
-    reuse_tools: frozenset[str]  # tools whose versions gate --baseline reuse
+    reuse_tools: frozenset[str]  # versions gate reuse, besides the key's own
     top_comb_loop_note: str
 
     def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:

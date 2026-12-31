@@ -123,7 +123,8 @@ def test_ice40_path_between_pll_clocks_has_its_shortest_budget(
 
 def test_a_clock_named_like_a_global_net_keeps_its_own_row(tmp_path: Path) -> None:
     build = _finished_build(tmp_path)
-    clocks = {"clk_$glb_clk": 50, "clk": 200}  # the slow one comes first
+    # The slow one of each pair comes first.
+    clocks = {"clk_$glb_clk": 50, "clk": 200, "f$SB_IO_IN": 40, "f": 300}
     top = {
         "attributes": {"top": "1"},
         "netnames": {net: {"bits": [bit]} for bit, net in enumerate(clocks, 2)},
@@ -134,7 +135,12 @@ def test_a_clock_named_like_a_global_net_keeps_its_own_row(tmp_path: Path) -> No
             key: {"used": 0} for key in ("TRELLIS_COMB", "TRELLIS_FF", "DP16KD", "MULT18X18D")
         },
         "fmax": {
-            f"$glbnet${net}": {"achieved": mhz, "constraint": 100} for net, mhz in clocks.items()
+            promoted: {"achieved": mhz, "constraint": 100}
+            for promoted, mhz in zip(
+                ("$glbnet$clk_$glb_clk", "$glbnet$clk", "f$SB_IO_IN_$glb_clk", "f_$glb_clk"),
+                clocks.values(),
+                strict=True,
+            )
         },
         "critical_paths": [],
     }
@@ -144,7 +150,7 @@ def test_a_clock_named_like_a_global_net_keeps_its_own_row(tmp_path: Path) -> No
 
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
-    assert (list(metrics.per_clock), metrics.wns_ns) == (list(clocks), -10)
+    assert (list(metrics.per_clock), metrics.wns_ns) == (list(clocks), -15)
 
 
 def test_ice40_global_buffer_passes_a_constraint_on(tmp_path: Path) -> None:
