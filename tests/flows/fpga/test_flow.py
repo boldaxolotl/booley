@@ -1538,6 +1538,22 @@ def build_ecp5(
     return build
 
 
+@pytest.mark.parametrize("out_of_context", [False, True], ids=["whole-chip", "out-of-context"])
+def test_nextpnr_constraint_behind_the_designs_own_buffer(
+    nextpnr_project: Path, build_ecp5, out_of_context: bool
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {str(out_of_context).lower()}")
+    answer = _ecp5_answer()
+    buffer = {"type": "TRELLIS_IO", "parameters": {"DIR": "INPUT"}, "port_directions": {}}
+    cells = answer["netlist"]["modules"]["top"]["cells"]
+    cells["buffer"] = {**buffer, "connections": {"B": [5]}}  # the pad of ``clk``
+
+    outcome, _ = build_ecp5(answer)
+
+    assert outcome.exit_code == (EXIT_ERROR if out_of_context else EXIT_SUCCESS)
+    assert ("use FREQUENCY NET" in outcome.report_text) is out_of_context
+
+
 def _pll(output: str, **dividers: int) -> dict:
     """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
     parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}

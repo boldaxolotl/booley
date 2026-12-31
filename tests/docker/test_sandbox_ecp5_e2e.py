@@ -157,15 +157,15 @@ def _build(
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    ("constrained", "frontend", "io_buffers"),  # further flow_options may follow the frontend
+    ("constrained", "flow_options", "io_buffers"),
     [(True, "sv2v", 3), (False, "sv2v", 3), (True, "sv2v, out_of_context: true", 0)],
     ids=["constrained", "unconstrained-clock", "out-of-context"],
 )
 def test_flip_flop_chain(
-    tmp_path: Path, constrained: bool, frontend: str, io_buffers: int
+    tmp_path: Path, constrained: bool, flow_options: str, io_buffers: int
 ) -> None:
     lpf = _CLK_100 if constrained else 'IOBUF PORT "clk" IO_TYPE=LVCMOS33;\n'
-    report, text = _build(tmp_path, _CHAIN, lpf, frontend=frontend)
+    report, text = _build(tmp_path, _CHAIN, lpf, frontend=flow_options)
 
     assert report["status"]["grade"] == "pass", text
     metrics = report["metrics"]
@@ -179,6 +179,20 @@ def test_flip_flop_chain(
     (nextpnr_report,) = tmp_path.glob(".booley/build/**/report.json")
     used = json.loads(nextpnr_report.read_text(encoding="utf-8"))["utilization"]
     assert used["TRELLIS_IO"]["used"] == io_buffers
+
+
+@pytest.mark.slow()
+def test_out_of_context_clock_behind_the_designs_own_buffer(tmp_path: Path) -> None:
+    rtl = "module top(input clk, input d, output reg q); wire ck; IB b(.I(clk), .O(ck)); "
+    rtl += "always @(posedge ck) q <= d; endmodule\n"
+    options = "sv2v, out_of_context: true"
+
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend=options)
+    assert report["status"]["grade"] == "error", text
+    assert "use FREQUENCY NET" in text
+
+    report, text = _build(tmp_path, rtl, 'FREQUENCY NET "ck" 100 MHZ;\n', frontend=options)
+    assert report["status"]["grade"] == "pass", text
 
 
 @pytest.mark.slow()

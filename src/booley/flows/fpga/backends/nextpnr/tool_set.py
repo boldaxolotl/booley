@@ -269,6 +269,7 @@ class NextpnrToolSet:
                 tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
                 slang_options=slang_options if frontend == "slang" else [],
             ),
+            out_of_context=recipe.out_of_context,
             console_logs=logs,
             rtl_frontend=(
                 frontend
