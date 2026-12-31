@@ -85,7 +85,7 @@ def load_stored(build: FpgaBuild) -> FpgaMetrics | None:
     if producer is None:
         return None
     metrics = _metrics_of(build)
-    _read_reports(metrics, build.work_root)
+    _read_reports(metrics, build)
     metrics.structural_findings = structural.read_findings(build.work_root, build.rtl_frontend)
     _count_findings(metrics, metrics.structural_findings)
     metrics.cached = True
@@ -118,7 +118,7 @@ def read_run(
     _count_findings(metrics, structural.read_findings(build.work_root, build.rtl_frontend))
     if result.returncode == 0 and not result.timed_out:
         try:
-            _read_reports(metrics, build.work_root)
+            _read_reports(metrics, build)
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             metrics.returncode = 2
             metrics.infra_error = f"nextpnr {REPORT} is missing or unreadable: {exc!r}"
@@ -127,8 +127,9 @@ def read_run(
     return metrics, f"{result.stdout}\n{result.stderr}"
 
 
-def _read_reports(metrics: FpgaMetrics, work_root: Path) -> None:
+def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     """Fill *metrics* from the report nextpnr writes once routing is complete."""
+    work_root = build.work_root
     report = json.loads((work_root / REPORT).read_text(encoding="utf-8"))
     log = (work_root / NEXTPNR_LOG).read_text(encoding="utf-8", errors="replace")
     used = {bel: int(row["used"]) for bel, row in report["utilization"].items()}
@@ -139,7 +140,7 @@ def _read_reports(metrics: FpgaMetrics, work_root: Path) -> None:
         name, edges = _rtl_name(net), 2 if net in halved else 1
         metrics.per_clock[name] = _clock_timing(name, row["achieved"], row["constraint"], edges)
     slacks = [row.wns_ns for row in metrics.per_clock.values() if row.wns_ns is not None]
-    bits, drivers = _read_netlist(work_root / NETLIST)
+    bits, drivers, pads = _read_netlist(work_root / NETLIST)
     for crossing, slack in _crossing_slacks(report, log, bits, drivers):
         slacks.append(slack)
         if slack < 0:
@@ -163,6 +164,14 @@ def _read_reports(metrics: FpgaMetrics, work_root: Path) -> None:
             metrics.infra_error = "nextpnr ignored a constraint: " + " and ".join(
                 f"{mhz} MHz on {net!r}" for mhz, net in found.items()
             )
+    # Out of context, nextpnr does not carry a constraint through the design's own input buffer.
+    if build.out_of_context and (lost := [asked[bit] for bit in asked.keys() & pads]):
+        metrics.returncode = 2
+        nets = ", ".join(repr(net) for found in lost for net in found.values())
+        metrics.infra_error = (
+            f"nextpnr ignored the constraint on {nets}: out of context it does not pass the "
+            "design's own I/O buffer; use FREQUENCY NET on the buffer's output"
+        )
 
 
 def _rtl_name(net: str) -> str:
@@ -181,8 +190,9 @@ def _clock_timing(clock: str, fmax_mhz: float, target_mhz: float, edges: int) ->
     return timing
 
 
-def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any]]:
-    """The bit of each net name in the top module, and the clock cell driving each bit."""
+def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any], set[object]]:
+    """The bit of each net name in the top module, the clock cell driving each bit,
+    and the pad bits of the design's own input buffers."""
     modules = json.loads(path.read_text(encoding="utf-8"))["modules"].values()
     top = next(module for module in modules if "top" in module["attributes"])
     bits: dict[str, object] = {}  # aliases share one
@@ -197,7 +207,13 @@ def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any]]:
         for port, direction in cell["port_directions"].items()
         if direction == "output" and cell["connections"][port]
     }
-    return bits, drivers
+    pads = {
+        bit
+        for cell in top["cells"].values()
+        if cell["type"] == "TRELLIS_IO" and cell["parameters"].get("DIR") != "OUTPUT"
+        for bit in cell["connections"].get("B", ())
+    }
+    return bits, drivers, pads
 
 
 def _crossing_slacks(
