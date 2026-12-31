@@ -18,7 +18,10 @@ def _fake_tools(monkeypatch: pytest.MonkeyPatch, found: dict[str, str]) -> None:
     def run(command: list[str], **_: object) -> subprocess.CompletedProcess[str]:
         if command[0] == "/bin/broken":
             raise subprocess.TimeoutExpired(command, 1)
-        return subprocess.CompletedProcess(command, 0, f"\n{command[0]} 1.2.3\nsecond\n", "")
+        text = f"\n{command[0]} 1.2.3\nsecond\n"
+        if command[0] == "/bin/nextpnr-ecp5":  # as nextpnr does
+            return subprocess.CompletedProcess(command, 0, "", text)
+        return subprocess.CompletedProcess(command, 0, text, "warning\n")
 
     monkeypatch.setattr(toolchain.subprocess, "run", run)
 
@@ -29,7 +32,8 @@ def test_fingerprint_on_release_and_development_installs(
     from booley.evidence import measurement_runs as toolchain
     from booley.runtime.execution_identity import IdentityError
 
-    _fake_tools(monkeypatch, {"yosys": "/bin/yosys", "verilator": "/bin/broken"})
+    found = {name: f"/bin/{name}" for name in ("yosys", "nextpnr-ecp5")}
+    _fake_tools(monkeypatch, {**found, "verilator": "/bin/broken"})
     environ = {"BOOLEY_SANDBOX_IMAGE_ID": "sha256:image"}
     monkeypatch.setattr(toolchain, "booley_build_identity", lambda: DIGEST)
 
@@ -41,7 +45,8 @@ def test_fingerprint_on_release_and_development_installs(
         "build",
         None,
     )
-    assert release.tools == {"yosys": "/bin/yosys 1.2.3", "verilator": "unknown"}
+    versions = {name: f"{path} 1.2.3" for name, path in found.items()}
+    assert release.tools == {**versions, "verilator": "unknown"}
 
     package = tmp_path / "site" / "booley"
     package.mkdir(parents=True)

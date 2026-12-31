@@ -547,8 +547,11 @@ def _validate_fpga_baseline(
     _optional_finite(metrics.get("bram_count"), "metrics.bram_count")
     if metrics.get("dsp_count") is not None:
         _non_negative_int(metrics["dsp_count"], "metrics.dsp_count")
+    # A tool that reports no hold slack may also have no constrained path.
+    optional = require_opt_str(metrics, "hold_slack", field="metrics.hold_slack") is not None
     for k in ("wns_ns", "whs_ns"):
-        require_finite_number(metrics.get(k), field=f"metrics.{k}")
+        if not optional or metrics.get(k) is not None:
+            require_finite_number(metrics.get(k), field=f"metrics.{k}")
     _validate_baseline_per_clock(metrics.get("per_clock"))
     require_bool_value(conditions.get("has_critical"), field="conditions.has_critical")
     _require_non_neg_ints(conditions, _STRUCTURAL_KEYS, "conditions")
