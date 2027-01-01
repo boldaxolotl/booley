@@ -1768,7 +1768,7 @@ jobs:
               pytest tests/docker/test_sandbox_verible_e2e.py
               -q --tb=short -rs --basetemp "${VALIDATION_TMP}/pytest"
 
-          - name: Run ECP5 production-image builds
+          - name: Run ECP5 and iCE40 production-image builds
             env:
               VALIDATION_TMP: ${{ runner.temp }}/bwave-smoke/ecp5
               TMPDIR: ${{ runner.temp }}/bwave-smoke/ecp5

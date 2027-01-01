@@ -396,7 +396,9 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         # Before FuseSoC setup, whose own error would not name the accepted values.
         tool_set = self._tool_set(target)
         resolved = self._resolve_fpga_target(
-            target, build_root=build_root, setup_options=tool_set.setup_options
+            target,
+            build_root=build_root,
+            setup_options=tool_set.setup_options(self._target_handle(target)),
         )
         validate_top_parameter_intent(resolved, flow="fpga")
         part, constraints = tool_set.device_inputs(resolved, target=target)
@@ -662,6 +664,7 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
                 for clock, timing in cur.per_clock.items()
                 if timing.period_ns is None and timing.fmax_mhz is not None
             )
+            lines.extend(note_line(cfg, "NOTE", note) for note in cur.timing_notes)
             if cur.failure_output:
                 lines.append(self._format_failure_output(cfg, cur))
             if cur.log_path:

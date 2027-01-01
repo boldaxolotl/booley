@@ -12,6 +12,7 @@ from booley.flows.base import SubprocessResult
 from booley.flows.source_paths import ProjectSourcePaths
 from booley.flows.target_parameters import vlogparam_specs
 from booley.fusesoc import target_setup
+from booley.targets.domain import TargetHandle
 
 from ...metrics import FpgaMetrics
 from ...recipe import ResolvedFpgaRecipe, require_part
@@ -58,8 +59,13 @@ class VivadoToolSet:
     display_name = "Vivado"
     licensed_tools: tuple[str, ...] = ("vivado",)
     reuse_tools: frozenset[str] = frozenset({"vivado"})
-    setup_options: Mapping[str, str] = {}
     top_comb_loop_note = fpga_structural.TOP_COMB_LOOP_NOTE
+
+    def setup_options(
+        self,
+        handle: TargetHandle,  # noqa: ARG002 -- FpgaToolSet parameter
+    ) -> Mapping[str, str]:
+        return {}
 
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str

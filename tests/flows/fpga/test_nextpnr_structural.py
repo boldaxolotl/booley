@@ -49,3 +49,37 @@ def test_nextpnr_loop_with_no_single_owner_takes_no_waiver(tmp_path: Path) -> No
     (finding,) = nextpnr_structural.read_findings(tmp_path, "verilog") or ()
 
     assert (finding.module, finding.instance) == (None, None)
+
+
+@pytest.mark.parametrize(
+    ("parameters", "loops"),
+    [
+        ({}, 1),
+        ({"A_REG": "1"}, 0),
+        ({"PIPELINE_16x16_MULT_REG2": "1"}, 0),
+        ({"BOTOUTPUT_SELECT": "01"}, 0),
+        ({"TOPOUTPUT_SELECT": "01"}, 1),
+    ],
+    ids=["no-register", "input", "pipeline", "this-output", "other-output"],
+)
+def test_ice40_loop_through_a_multiplier_ends_at_a_register(
+    tmp_path: Path, parameters: dict, loops: int
+) -> None:
+    """nextpnr takes each multiplier for a register, so only Booley sees the loop."""
+    multiplier = {
+        "type": "SB_MAC16",
+        "attributes": {},
+        "parameters": parameters,
+        "port_directions": {"CLK": "input", "A": "input", "O": "output"},
+        "connections": {"CLK": [2], "A": [2, *["0"] * 15], "O": list(range(2, 34))},
+    }
+    netnames = {"o": {"bits": list(range(2, 34))}}
+    mapped = {"modules": {"top": {"cells": {"mac": multiplier}, "netnames": netnames}}}
+    elaborated = {"modules": {"top": {"cells": {}, "netnames": {}}}}
+    (tmp_path / "structure.json").write_bytes(json.dumps(mapped).encode())
+    (tmp_path / "elaborated.json").write_bytes(json.dumps(elaborated).encode())
+    (tmp_path / "drivers.txt").write_bytes(b"")
+
+    findings = nextpnr_structural.read_findings(tmp_path, None) or ()
+
+    assert [(f.kind, f.module) for f in findings] == [("comb_loop", None)] * loops
