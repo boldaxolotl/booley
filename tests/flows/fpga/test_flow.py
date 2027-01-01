@@ -1979,7 +1979,7 @@ def test_nextpnr_ice40_build_is_reused_until_nextpnr_changes(
     assert [run["cache"]["cached"] for run in (first, again, changed)] == [False, True, False]
     names = ("lut_count", "ff_count", "bram_count", "dsp_count", "wns_ns")
     assert [again["metrics"][name] for name in names] == [3, 2, 2, 1, 1.0]
-    assert "no delays for SB_MAC16" in reused.report_text
+    assert "counts a path through one without registers as two paths" in reused.report_text
     assert list(again["metrics"]["per_clock"]) == ["clk"]
 
 

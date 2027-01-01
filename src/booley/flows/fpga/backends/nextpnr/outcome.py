@@ -158,7 +158,10 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
             metrics.failure_output += f"{crossing}: setup slack {slack:.3f} ns\n"
     metrics.wns_ns = min(slacks, default=None)
     if "ICESTORM_LC" in used:
-        _count_ice40_cells(metrics, used, work_root / NETLIST)
+        cells = _read_top(work_root / NETLIST)["cells"]
+        _count_ice40_cells(metrics, used, cells)
+        if untimed := list(_untimed_multipliers(cells, drivers)):
+            metrics.returncode, metrics.infra_error = 2, "; ".join(untimed)
     else:
         metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
         metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
@@ -188,17 +191,42 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
         )
 
 
-def _count_ice40_cells(metrics: FpgaMetrics, used: Mapping[str, int], netlist: Path) -> None:
+def _count_ice40_cells(
+    metrics: FpgaMetrics, used: Mapping[str, int], cells: Mapping[str, Any]
+) -> None:
     """nextpnr reports whole logic cells only, and each may hold a LUT, a flip-flop or both."""
-    kinds = [cell["type"] for cell in _read_top(netlist)["cells"].values()]
+    kinds = [cell["type"] for cell in cells.values()]
     metrics.lut_count = kinds.count("SB_LUT4")
     metrics.ff_count = sum(kind.startswith("SB_DFF") for kind in kinds)
     # A device without multipliers has no row for them.
     metrics.bram_count, metrics.dsp_count = used["ICESTORM_RAM"], used.get("ICESTORM_DSP", 0)
     if metrics.dsp_count:
         metrics.timing_notes.append(
-            "nextpnr has no delays for SB_MAC16, so the slack leaves out the time in a multiplier"
+            "nextpnr has no delays for SB_MAC16 and ends every path there, so the slack leaves out "
+            "the time in a multiplier and counts a path through one without registers as two paths"
         )
+
+
+def _untimed_multipliers(cells: Mapping[str, Any], drivers: Mapping[object, Any]) -> Iterator[str]:
+    """What to change on each multiplier whose paths nextpnr skips or gives too much time.
+
+    It takes every port for a register on the rising edge of ``CLK``, whatever the parameters.
+    """
+    for name, cell in cells.items():
+        if cell["type"] != "SB_MAC16":
+            continue
+        clock = cell["connections"].get("CLK")
+        if not clock or not _clock_sources(clock[0], drivers, {}):
+            yield (
+                f"CLK of SB_MAC16 {name!r} is unconnected or constant, so nextpnr judges no path "
+                "into or out of it; connect CLK to a clock, also when the multiplier uses no register"
+            )
+        # One bit wide, so the last digit counts; a string of digits ends in a space.
+        if cell["parameters"].get("NEG_TRIGGER", "0").strip()[-1:] != "0":
+            yield (
+                f"SB_MAC16 {name!r} has NEG_TRIGGER(1), but nextpnr judges its paths at the rising "
+                "edge of CLK; set NEG_TRIGGER(0)"
+            )
 
 
 def _rtl_name(net: str, rtl_nets: Container[str]) -> str:

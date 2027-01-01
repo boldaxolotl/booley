@@ -179,3 +179,53 @@ def test_ice40_global_buffer_passes_a_constraint_on(tmp_path: Path) -> None:
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
     assert metrics.wns_ns == -4.002
+
+
+@pytest.mark.parametrize(
+    ("connections", "trigger", "errors"),
+    [
+        ({"CLK": [2]}, "0" * 32, (False, False)),
+        ({"CLK": [3]}, "0 ", (False, False)),
+        ({}, "0", (True, False)),
+        ({"CLK": ["x"]}, "0", (True, False)),
+        ({"CLK": [4]}, "0", (True, False)),
+        ({"CLK": [2]}, f"{1:032b}", (False, True)),
+        ({"CLK": ["0"]}, "1 ", (True, True)),
+    ],
+    ids=["clock", "buffered", "open", "undriven", "buffered-constant", "falling-edge", "both"],
+)
+def test_ice40_multiplier_nextpnr_cannot_time_is_an_error(
+    tmp_path: Path, connections: dict, trigger: str, errors: tuple[bool, bool]
+) -> None:
+    build = _finished_build(tmp_path)
+    cells = {
+        name: {
+            "type": "SB_GB",
+            "port_directions": {"GLOBAL_BUFFER_OUTPUT": "output"},
+            "connections": {"USER_SIGNAL_TO_GLOBAL_BUFFER": [net], "GLOBAL_BUFFER_OUTPUT": [bit]},
+        }
+        for name, net, bit in (("live", 2, 3), ("dead", "0", 4))
+    }
+    cells["u.mac"] = {
+        "type": "SB_MAC16",
+        "port_directions": dict.fromkeys(connections, "input"),
+        "connections": connections,
+        "parameters": {"NEG_TRIGGER": trigger},
+    }
+    top = {"attributes": {"top": "1"}, "netnames": {}, "cells": cells}
+    used = {"ICESTORM_LC": 0, "ICESTORM_RAM": 0, "ICESTORM_DSP": 1}
+    report = {"utilization": {bel: {"used": count} for bel, count in used.items()}}
+    report |= {"fmax": {}, "critical_paths": []}
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    NEXTPNR.store(build, min_mtime=None, producer_evidence={**_PRODUCER, "recipe_sha256": "c"})
+
+    fresh, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
+    stored = NEXTPNR.load_stored(build)
+
+    assert stored is not None
+    assert (stored.returncode, stored.infra_error) == (fresh.returncode, fresh.infra_error)
+    advice = ("connect CLK to a clock", "set NEG_TRIGGER(0)")
+    assert tuple(text in fresh.infra_error for text in advice) == errors
+    assert fresh.infra_error.count("SB_MAC16 'u.mac'") == sum(errors)
+    assert fresh.returncode == (2 if any(errors) else 0)

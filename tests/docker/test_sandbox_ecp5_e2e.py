@@ -451,13 +451,14 @@ module top(input clk, input we, input [7:0] a, input [15:0] d, output reg [15:0]
   always @(posedge clk) begin if (we) ram[a] <= d; q <= ram[a]; end
 endmodule
 """
-# Its output is not registered. FEEDBACK is what its A input takes.
+# Its output is not registered. The words in capitals are what a test sets.
 _ICE40_MULTIPLIER = """\
 module top(input clk, input a, output reg q);
   wire [31:0] o;
   reg [15:0] r;
-  SB_MAC16 #(.A_REG(REGISTERED), .TOPOUTPUT_SELECT(2'b11), .BOTOUTPUT_SELECT(2'b11))
-    mac (.CLK(clk), .CE(1'b1), .A(FEEDBACK), .B(r), .C(16'b0), .D(16'b0), .O(o));
+  SB_MAC16 #(.NEG_TRIGGER(FALLING), .A_REG(REGISTERED), .TOPOUTPUT_SELECT(2'b11),
+             .BOTOUTPUT_SELECT(2'b11))
+    mac (.CLK(CLOCK), .CE(1'b1), .A(FEEDBACK), .B(r), .C(16'b0), .D(16'b0), .O(o));
   always @(posedge clk) begin r <= {r[14:0], a}; q <= ^o; end
 endmodule
 """
@@ -497,17 +498,27 @@ def test_ice40_known_answer(
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    ("registered", "feedback", "grade"),
-    [("1'b0", "r", "pass"), ("1'b1", "~o[15:0]", "pass"), ("1'b0", "~o[15:0]", "fail")],
-    ids=["plain", "registered-feedback", "loop"],
+    ("values", "grade", "reason"),
+    [
+        ({}, "pass", ""),
+        ({"REGISTERED": "1'b1", "FEEDBACK": "~o[15:0]"}, "pass", ""),
+        ({"FEEDBACK": "~o[15:0]"}, "fail", "comb_loop"),
+        ({"CLOCK": ""}, "error", "CLK of SB_MAC16 'mac' is unconnected or constant"),
+        ({"FALLING": "1"}, "error", "SB_MAC16 'mac' has NEG_TRIGGER(1)"),
+    ],
+    ids=["plain", "registered-feedback", "loop", "open-clock", "falling-edge"],
 )
-def test_ice40_multiplier(tmp_path: Path, registered: str, feedback: str, grade: str) -> None:
-    rtl = _ICE40_MULTIPLIER.replace("REGISTERED", registered).replace("FEEDBACK", feedback)
+def test_ice40_multiplier(tmp_path: Path, values: dict[str, str], grade: str, reason: str) -> None:
+    rtl = _ICE40_MULTIPLIER
+    defaults = {"REGISTERED": "1'b0", "FEEDBACK": "r", "CLOCK": "clk", "FALLING": "1'b0"}
+    for word, value in (defaults | values).items():
+        rtl = rtl.replace(word, value)
     report, text = _build(tmp_path, rtl, "set_frequency clk 24\n", part=_UP5K)
 
     assert report["status"]["grade"] == grade, text
     assert report["metrics"]["dsp_count"] == 1
-    assert "no delays for SB_MAC16" in text
+    assert "counts a path through one without registers as two paths" in text
+    assert reason in text
 
 
 _ICE40_CROSSING = """\
