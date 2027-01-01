@@ -173,8 +173,9 @@ def _lut(init: str, *inputs: object) -> dict:
         (_lut("7777", 2, 9), -14.001),  # ~(clk & en)
         (_lut("6666", 2, 9), -14.001),  # clk ^ en
         (_lut("E2E2", 9, 2, 4), -4.002),  # a latch that clk opens
+        (_lut("D1D1", 2, 9, 4), -14.001),  # a latch that passes ~clk
     ],
-    ids=["buffer", "gate", "inverting-gate", "either-edge", "latch"],
+    ids=["buffer", "gate", "inverting-gate", "either-edge", "latch", "inverting-latch"],
 )
 def test_ice40_path_to_a_copy_of_its_clock(
     tmp_path: Path, gate: dict | None, slack: float
@@ -205,6 +206,27 @@ def test_ice40_path_to_a_copy_of_its_clock(
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
     assert metrics.wns_ns == slack
+
+
+@pytest.mark.parametrize(("enable", "noted"), [(3, True), (8, False)], ids=["clock", "signal"])
+def test_ice40_latch_that_a_clock_opens_is_noted(tmp_path: Path, enable: int, noted: bool) -> None:
+    """A latch enabled by the clock of a flip-flop, net 3, or by another signal, net 8."""
+    build = _finished_build(tmp_path)
+    flip_flop = {"type": "SB_DFF", "connections": {"C": [3], "D": [4], "Q": [9]}}
+    cells = {"latch": _lut("E2E2", 9, enable, 4), "flip_flop": flip_flop}
+    top = {"attributes": {"top": "1"}, "netnames": {}, "cells": cells}
+    report = {
+        "utilization": {"ICESTORM_LC": {"used": 0}, "ICESTORM_RAM": {"used": 0}},
+        "fmax": {},
+        "critical_paths": [],
+    }
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    (tmp_path / outcome.NEXTPNR_LOG).write_text("", "utf-8")
+
+    metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
+
+    assert ["opens a latch" in note for note in metrics.timing_notes] == [True] * noted
 
 
 @pytest.mark.parametrize(

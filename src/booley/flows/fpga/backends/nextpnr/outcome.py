@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import math
 import re
-from collections.abc import Container, Iterator, Mapping
+from collections.abc import Container, Iterable, Iterator, Mapping
 from dataclasses import replace
 from fractions import Fraction
 from itertools import product
@@ -53,6 +53,8 @@ _CLOCK_PATH |= {"DCSC": "CLK0 CLK1", "ECLKSYNCB": "ECLKI", "ECLKBRIDGECS": "CLK0
 _CLOCK_PATH |= {"PFUMX": "ALUT BLUT C0", "L6MUX21": "D0 D1 SD", "DELAYG": "A", "DELAYF": "A"}
 _CLOCK_PATH |= {"CCU2C": "A0 B0 C0 D0 A1 B1 C1 D1 CIN"}
 _CLOCK_PATH |= {"SB_LUT4": "I0 I1 I2 I3", "SB_CARRY": "I0 I1 CI"}
+# The clock inputs of the iCE40 flip-flops, block RAMs and multipliers.
+_ICE40_CLOCK_PINS = ("C", "RCLK", "RCLKN", "WCLK", "WCLKN", "CLK")
 # nextpnr-ice40 copies a constraint from the input of these to their outputs without a word.
 _ICE40_BUFFERS = {"SB_GB": "USER_SIGNAL_TO_GLOBAL_BUFFER"}
 _ICE40_BUFFERS |= {"SB_IO": "PACKAGE_PIN", "SB_GB_IO": "PACKAGE_PIN"}
@@ -160,6 +162,11 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     if "ICESTORM_LC" in used:
         cells = _read_top(work_root / NETLIST)["cells"]
         _count_ice40_cells(metrics, used, cells)
+        if _a_clock_opens_a_latch(cells, drivers):
+            metrics.timing_notes.append(
+                "nextpnr does not time a path from the clock edge that opens a latch, so the slack "
+                "may leave out the time from that edge to the next register"
+            )
         if untimed := list(_untimed_multipliers(cells, drivers)):
             metrics.returncode, metrics.infra_error = 2, "; ".join(untimed)
     else:
@@ -243,6 +250,31 @@ def _count_ice40_cells(
             "nextpnr times each loop from one pin only, so the slack may leave out a path "
             "that goes through several cells of a loop"
         )
+
+
+def _a_clock_opens_a_latch(cells: Mapping[str, Any], drivers: Mapping[object, Any]) -> bool:
+    """Whether a latch, which is a LUT that feeds itself, has an input that comes from a clock."""
+    memo: dict[object, set[_Source]] = {}
+
+    def roots(nets: Iterable[object]) -> set[object]:
+        return {root for net in nets for root, _, _ in _clock_sources(net, drivers, memo)}
+
+    latches: list[list[object]] = []
+    for cell in cells.values():
+        if cell["type"] == "SB_LUT4":
+            output = cell["connections"]["O"][0]
+            inputs = [net for _, net in _lut_inputs(cell)]
+            if output in inputs:
+                latches.append([net for net in inputs if net != output])
+    if not latches:
+        return False
+    clocks = roots(
+        net
+        for cell in cells.values()
+        for pin in _ICE40_CLOCK_PINS
+        for net in cell["connections"].get(pin, ())
+    )
+    return any(clocks & roots(inputs) for inputs in latches)
 
 
 def _untimed_multipliers(cells: Mapping[str, Any], drivers: Mapping[object, Any]) -> Iterator[str]:
@@ -429,17 +461,33 @@ def _clock_sources(
     return found
 
 
+def _lut_inputs(cell: Mapping[str, Any]) -> Iterator[tuple[int, object]]:
+    """The index and net of each connected input of an ``SB_LUT4``."""
+    for index in range(4):
+        if nets := cell["connections"].get(f"I{index}"):
+            yield index, nets[0]
+
+
 def _lut_shifts(cell: Mapping[str, Any], port: str) -> set[Fraction]:
     """Half a turn when the LUT's output falls as *port* rises, none when it rises too.
 
-    Empty for an input that changes nothing.
+    A latch is a LUT that feeds itself: only the inputs for which it does not hold its value
+    give its output an edge. Empty for an input of any other LUT that changes nothing.
     """
-    ports = cell["connections"]
-    if ports["O"][0] in [ports[pin][0] for pin in ("I0", "I1", "I2", "I3") if ports.get(pin)]:
-        return {Fraction()}  # a latch, whose enable is no edge of its output
+    output = cell["connections"]["O"][0]
+    fed_back = sum(1 << index for index, net in _lut_inputs(cell) if net == output)
     init, step = int(cell["parameters"].get("LUT_INIT", "0"), 2), 1 << int(port[1])
-    rows = [(init >> row & 1, init >> (row | step) & 1) for row in range(16) if not row & step]
-    return {Fraction(low, 2) for low, high in rows if low != high}
+
+    def value(row: int) -> int | None:  # None where the latch holds
+        low = init >> row & 1
+        return low if low == init >> (row | fed_back) & 1 else None
+
+    rows = [(value(row), value(row | step)) for row in range(16) if not row & (step | fed_back)]
+    shifts = {
+        Fraction(low, 2) for low, high in rows if low is not None and high not in (None, low)
+    }
+    # The enable of a latch is no edge of its output.
+    return shifts or ({Fraction()} if fed_back else set())
 
 
 def _clock_change(cell: Mapping[str, Any], output: str) -> tuple[Fraction, Fraction]:

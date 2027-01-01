@@ -683,6 +683,7 @@ def test_ice40_missed_path_through_a_waived_module_fails(
     report, text = _build(tmp_path, rtl, pcf, part=_HX8K, waiver=("icg", "latch"))
 
     assert "WAIVED -- latch in icg (u_icg): test" in text
+    assert "a path from the clock edge that opens a latch" in text
     assert report["metrics"]["wns_ns"] < 0, text
 
 

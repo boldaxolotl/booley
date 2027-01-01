@@ -47,7 +47,7 @@ _ICE40_CARRY = "t:$__ICE40_CARRY_WRAPPER"
 _ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
 _ARC_INPUTS["SB_MAC16"] = ("A", "B", "C", "D", "CI", "ACCUMCI", "SIGNEXTIN")
 _ARC_INPUTS["SB_MAC16"] += ("ADDSUBTOP", "ADDSUBBOT", "OLOADTOP", "OLOADBOT")
-# The LUT4 of each latch and gate: its INIT, then what its A, B and C inputs are.
+# The LUT of each latch and gate: its init value, then what its first three inputs are.
 _LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
 _LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
 _LOOP_LUTS |= {"NOR": "1111 A B B", "XOR": "6666 A B B", "XNOR": "9999 A B B"}
