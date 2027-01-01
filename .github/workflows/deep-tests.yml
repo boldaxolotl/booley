@@ -224,14 +224,14 @@ jobs:
             ${{ runner.temp }}/t3code-specialists/t3code-specialists.md
           if-no-files-found: warn
           retention-days: 30
-      - name: Compare ECP5 builds with the parity corpus
+      - name: Compare nextpnr builds with the parity corpus
         id: ecp5-corpus
         if: (success() || failure()) && steps.build-image.outcome == 'success'
         timeout-minutes: 30
         run: >-
           python .github/scripts/ecp5_corpus.py --image booley-sandbox:latest
           --work-dir "${RUNNER_TEMP}/ecp5-corpus"
-      - name: Upload ECP5 parity corpus reports
+      - name: Upload nextpnr parity corpus reports
         if: always() && steps.ecp5-corpus.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
