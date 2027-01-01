@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 import re
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -17,7 +17,8 @@ from booley.flows import synth_waivers, yosys_frontend
 from booley.flows.base import SubprocessResult
 from booley.flows.implementation_profiles import DEFAULT_PPA_PROFILE
 from booley.flows.source_paths import ProjectSourcePaths
-from booley.fusesoc import target_setup
+from booley.fusesoc import core_discovery, target_setup
+from booley.targets.domain import TargetHandle
 
 from ... import build_cache
 from ...metrics import FpgaMetrics
@@ -41,6 +42,17 @@ _PACKAGES = {
 }
 _FAMILY_OPTIONS = {"U": "--", "UM": "--um-", "UM5G": "--um5g-"}
 _PACKAGE_OPTIONS = {"BG": "CABGA", "MG": "CSFBGA", "TG": "TQFP"}
+# iCE40UP5K-SG48ITR: device, package, temperature grade, reel. An iCE40 Ultra is an iCE5LP4K.
+_ICE40_PART_RE = re.compile(
+    r"ICE40(?P<device>[A-Z]+\d+K?)-(?P<package>[A-Z]+\d+)I?(?:TR\w*)?", re.ASCII
+)
+_1K = "CB81 CB121 CB132 CM36 CM49 CM81 CM121 QN84 SWG16 TQ144 VQ100"
+_4K = "BG121 CB132 CM81 CM121 CM225 TQ144"
+_8K = "BG121 CB132 CM81 CM121 CM225 CT256"
+# The packages nextpnr-ice40 0.11.1 accepts per device.
+_ICE40_PACKAGES = {"LP384": "CM36 CM49 QN32", "UP3K": "SG48 UWG30", "UP5K": "SG48 UWG30"}
+_ICE40_PACKAGES |= {"LP1K": _1K, "HX1K": _1K, "LP4K": _4K, "HX4K": _4K, "LP8K": _8K, "HX8K": _8K}
+_ICE40_PACKAGES |= dict.fromkeys(("U1K", "U2K", "U4K"), "SG48")
 _SCRIPT = "build.sh"
 # The ``read_slang`` options known to name no file or folder the key would miss.
 _KEYED_SLANG_OPTIONS = frozenset({"--single-unit"})
@@ -52,18 +64,29 @@ _FREQUENCY_RE = re.compile(
 _CLOCK_COMMAND_RE = re.compile(
     r"^\W*(?:FREQUENCY|PERIOD)|(?:FREQUENCY|PERIOD)\s+(?:PORT|NET)\b", re.IGNORECASE
 )
-# So a source may instantiate an ECP5 primitive, such as the EHXPLLL PLL.
-_READ_CELLS = "read_verilog -lib -specify +/ecp5/cells_sim.v +/ecp5/cells_bb.v"
+# The one number nextpnr reads as it is written.
+_MHZ_RE = re.compile(rb"\d+\.?\d*|\.\d+")
+_TRAILING_CLOCK_RE = re.compile(rb"\bset_frequency\b", re.IGNORECASE)
+
+
+def _is_ice40(part: str) -> bool:
+    return part.upper().startswith("ICE")
 
 
 def _device_options(part: str) -> list[str]:
-    """nextpnr-ecp5's options for *part*; refuse a part number it has no device for."""
+    """nextpnr's options for *part*; refuse a part number it has no device for."""
+    if match := _ICE40_PART_RE.fullmatch(part.upper().replace("ICE5LP", "ICE40U", 1)):
+        device, package = match["device"], match["package"]
+        if package in _ICE40_PACKAGES.get(device, "").split():
+            package = "swg16tr" if package == "SWG16" else package.lower()
+            return [f"--{device.lower()}", "--package", package]
     match = _PART_RE.fullmatch(part.upper())
     family, _, size = match["device"].partition("-") if match else ("", "", "")
     if match is None or match["package"] not in _PACKAGES[size]:
         raise ValueError(
             f"fpga: part {part!r} is not a device nextpnr supports; supported families: Lattice "
-            "ECP5 (LFE5U, LFE5UM, LFE5UM5G), written in full, such as LFE5U-25F-6BG381C"
+            "ECP5 (LFE5U, LFE5UM, LFE5UM5G), written in full, such as LFE5U-25F-6BG381C, and "
+            "Lattice iCE40 (iCE40LP, iCE40HX, iCE40UP, iCE5LP), such as iCE40HX8K-CT256"
         )
     package = _PACKAGE_OPTIONS[match["package"][:2]] + match["package"][2:]
     return [f"{_FAMILY_OPTIONS[family]}{size}k", "--speed", match["speed"], "--package", package]
@@ -77,16 +100,48 @@ def _frontend(resolved: target_setup.ResolvedTarget, *, target: str) -> tuple[st
     return frontend or yosys_frontend.DEFAULT_FRONTEND, slang_options
 
 
-def _check_clock_constraints(lpf: Path, *, target: str) -> None:
-    """Refuse a clock constraint in a form nextpnr skips, for most without a word."""
+def _misread_lpf(data: bytes) -> Iterator[str]:
+    """The clock constraints in a form nextpnr skips, for most without a word."""
     # As nextpnr reads the file: it drops comments, then joins the lines.
-    text = lpf.read_bytes().decode("utf-8", errors="replace")
+    text = data.decode("utf-8", errors="replace")
     for command in re.sub(r"(?:#|//).*", "", text).replace("\n", "").split(";"):
         if _CLOCK_COMMAND_RE.search(command) and not _FREQUENCY_RE.fullmatch(command):
-            raise ValueError(
-                f"fpga: Target {target!r}: nextpnr ignores the clock constraint {command.strip()!r}; "
-                "write FREQUENCY PORT or FREQUENCY NET, in capitals, with a unit and a semicolon"
+            yield command.strip()
+
+
+def _misread_pcf(data: bytes) -> Iterator[str]:
+    """The clock constraints nextpnr reads as another value or skips, for most without a word.
+
+    It reads digits up to the first other character and ignores the words after the number.
+    A period it cannot hold, in whole picoseconds and 32 bits, turns negative.
+    """
+    for line in data.split(b"\n"):
+        command, *words = line.partition(b"#")[0].split() or [b""]
+        if command != b"set_frequency":  # nextpnr ignores the words after another command
+            misread = bool(_TRAILING_CLOCK_RE.search(b" ".join(words)))
+        else:
+            misread = not (
+                len(words) in (2, 3)
+                and _MHZ_RE.fullmatch(words[1])
+                and 0.0005 <= float(words[1]) <= 1e6
+                and b"".join(words[2:]).upper() in (b"", b"MHZ")
             )
+        if misread:
+            yield line.strip().decode("utf-8", errors="replace")
+
+
+def _check_clock_constraints(path: Path, *, ice40: bool, target: str) -> None:
+    """Refuse a clock constraint that nextpnr would misread or skip."""
+    if ice40:
+        found, does = _misread_pcf(path.read_bytes()), "misreads"
+        advice = "write set_frequency <net> <MHz>, such as set_frequency clk 12.5"
+    else:
+        found, does = _misread_lpf(path.read_bytes()), "ignores"
+        advice = "write FREQUENCY PORT or FREQUENCY NET, in capitals, with a unit and a semicolon"
+    for command in found:
+        raise ValueError(
+            f"fpga: Target {target!r}: nextpnr {does} the clock constraint {command!r}; {advice}"
+        )
 
 
 def _may_read_a_memory_file(recipe: ResolvedFpgaRecipe) -> bool:
@@ -150,19 +205,25 @@ _PROFILES = {
 
 
 class NextpnrToolSet:
-    """Yosys synthesis, then nextpnr place and route, for Lattice ECP5."""
+    """Yosys synthesis, then nextpnr place and route, for Lattice ECP5 and iCE40."""
 
     name = "nextpnr"
     display_name = "Yosys and nextpnr"
     licensed_tools: tuple[str, ...] = ()
-    reuse_tools: frozenset[str] = frozenset({"yosys", "nextpnr-ecp5"})
-    setup_options: Mapping[str, str] = {"arch": "ecp5"}  # Edalize requires it
+    # A build without a known version of its nextpnr has no reuse key, which also declines it.
+    reuse_tools: frozenset[str] = frozenset({"yosys"})
     top_comb_loop_note = ""
+
+    def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:
+        """The ``arch`` Edalize requires, from the part the Target writes."""
+        core = core_discovery.read_core(handle.core_file)
+        part = core_discovery.core_target_flow_option(core, handle.name, "part")
+        return {"arch": "ice40" if _is_ice40(str(part)) else "ecp5"}
 
     def device_inputs(
         self, resolved: target_setup.ResolvedTarget, *, target: str
     ) -> tuple[str, tuple[target_setup.ResolvedFile, ...]]:
-        """Check the build mode, the part, the RTL frontend, then the mandatory LPF fileset."""
+        """Check the build mode, the part, the RTL frontend, then the mandatory constraints."""
         part = require_part(resolved.flow_options)
         ecp5 = part.upper().startswith("LFE5")
         if resolved.flow_options.get("out_of_context") is True and not ecp5:
@@ -173,19 +234,28 @@ class NextpnrToolSet:
         _device_options(part)
         if _frontend(resolved, target=target)[0] == "verilog":
             yosys_frontend.refuse_systemverilog(resolved, target=target)
-        if lpf_files := tuple(f for f in resolved.rtl_files if f.file_type.upper() == "LPF"):
-            for lpf in lpf_files:
-                _check_clock_constraints(lpf.absolute(resolved.build_root), target=target)
-            return part, lpf_files
+        ice40 = _is_ice40(part)
+        file_type = "PCF" if ice40 else "LPF"
+        if files := tuple(f for f in resolved.rtl_files if f.file_type.upper() == file_type):
+            for file in files:
+                path = file.absolute(resolved.build_root)
+                _check_clock_constraints(path, ice40=ice40, target=target)
+            return part, files
+        holds = "set_frequency / set_io" if ice40 else "FREQUENCY / LOCATE COMP / IOBUF"
         raise ValueError(
-            f"fpga: Target {target!r} has no FPGA constraints. Add a `file_type: LPF` fileset "
-            "(FREQUENCY / LOCATE COMP / IOBUF) to the Target."
+            f"fpga: Target {target!r} has no FPGA constraints. Add a `file_type: {file_type}` "
+            f"fileset ({holds}) to the Target."
         )
 
     def resolve_profile(
         self, flow_options: Mapping[str, Any], *, override: Any, target: str
     ) -> NextpnrProfile:
         name = requested_ppa_profile(flow_options, override=override, target=target)
+        if name != DEFAULT_PPA_PROFILE and _is_ice40(require_part(flow_options)):
+            raise BoundaryError(
+                f"fpga: Target {target!r}: ppa_profile {name!r} is not measured for iCE40; use "
+                f"{DEFAULT_PPA_PROFILE!r}"
+            )
         if name not in _PROFILES:
             raise BoundaryError(
                 f"fpga: Target {target!r}: ppa_profile {name!r} is not available for nextpnr: no "
@@ -227,28 +297,40 @@ class NextpnrToolSet:
             and not yosys_frontend.slang_hierarchy_options(slang_options),
         )
         mapping = recipe.ppa_profile.as_dict()["mapping"]
-        synth = structural.synth_commands(
-            recipe.top,
-            modules=synth_waiver_modules,
-            frontend=frontend,
-            netlist=outcome.NETLIST,
-            options=mapping["synth_options"],
-        )
-        yosys_script = "\n".join([_READ_CELLS, read_rtl, *synth, ""])
+        ice40 = _is_ice40(recipe.part)
+        if ice40:
+            synth = structural.ice40_synth_commands(recipe.top, netlist=outcome.NETLIST)
+        else:
+            synth = structural.synth_commands(
+                recipe.top,
+                modules=synth_waiver_modules,
+                frontend=frontend,
+                netlist=outcome.NETLIST,
+                options=mapping["synth_options"],
+            )
+        # So a source may instantiate a primitive of the family, such as a PLL.
+        cells = "+/ice40/cells_sim.v" if ice40 else "+/ecp5/cells_sim.v +/ecp5/cells_bb.v"
+        read_cells = f"read_verilog -lib -specify {cells}"
+        yosys_script = "\n".join([read_cells, read_rtl, *synth, ""])
         (work_root / "synth.ys").write_text(yosys_script, encoding="utf-8", newline="\n")
-        check_scripts = structural.write_scripts(work_root)
+        check_scripts = structural.write_scripts(work_root, ice40=ice40)
+        nextpnr, constraints = ("nextpnr-ice40", "pcf") if ice40 else ("nextpnr-ecp5", "lpf")
         commands = [
             # One command, not `-s`: between top-level commands Yosys collects unused names,
             # so the split synthesis script would change nextpnr's results.
             ["yosys", "-l", outcome.YOSYS_LOG, "-p", "script synth.ys"],
             ["yosys", "-q", "-s", structural.SCRIPT],
             [
-                "nextpnr-ecp5",
+                nextpnr,
                 *_device_options(recipe.part),
                 *("--json", outcome.NETLIST, "--report", outcome.REPORT),
                 *("--log", outcome.NEXTPNR_LOG, "--seed", str(mapping["placer_seed"])),
-                *(arg for path in recipe.constraint_files for arg in ("--lpf", str(path))),
-                "--lpf-allow-unconstrained",
+                *(
+                    arg
+                    for path in recipe.constraint_files
+                    for arg in (f"--{constraints}", str(path))
+                ),
+                f"--{constraints}-allow-unconstrained",
                 "--timing-allow-fail",  # Booley judges the reported timing
                 *(["--out-of-context"] if recipe.out_of_context else []),
             ],
@@ -264,7 +346,7 @@ class NextpnrToolSet:
         # A missing tool fails its own step below.
         probes = [
             ("yosys", f"yosys -V > {outcome.VERSIONS} 2>&1 || true"),
-            ("nextpnr-ecp5", f"nextpnr-ecp5 --version >> {outcome.VERSIONS} 2>&1 || true"),
+            (nextpnr, f"{nextpnr} --version >> {outcome.VERSIONS} 2>&1 || true"),
         ]
         steps = [*probes, *((command[0], shlex.join(command)) for command in commands)]
         steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops()}")
@@ -285,14 +367,16 @@ class NextpnrToolSet:
                 recipe,
                 {"synth.ys": yosys_script, _SCRIPT: build_script, **check_scripts},
                 synth_waiver_modules=synth_waiver_modules,
-                tools=("yosys", "nextpnr-ecp5", *(("sv2v",) if frontend == "sv2v" else ())),
+                tools=("yosys", nextpnr, *(("sv2v",) if frontend == "sv2v" else ())),
                 slang_options=slang_options if frontend == "slang" else [],
             ),
             out_of_context=recipe.out_of_context,
             console_logs=logs,
+            # Without it a finding names no module, so no Synth Waiver covers one on iCE40.
             rtl_frontend=(
                 frontend
-                if frontend != "slang" or yosys_frontend.slang_keeps_instances(slang_options)
+                if not ice40
+                and (frontend != "slang" or yosys_frontend.slang_keeps_instances(slang_options))
                 else None
             ),
         )

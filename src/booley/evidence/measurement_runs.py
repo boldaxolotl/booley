@@ -38,6 +38,7 @@ _TOOL_PROBES: tuple[tuple[str, tuple[str, ...], int], ...] = (
     ("verilator", ("--version",), 10),
     ("yosys", ("-V",), 10),
     ("nextpnr-ecp5", ("--version",), 10),
+    ("nextpnr-ice40", ("--version",), 10),
     ("iverilog", ("-V",), 10),
     ("sv2v", ("--version",), 10),
     ("verible-verilog-lint", ("--version",), 10),

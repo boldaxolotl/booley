@@ -1,4 +1,4 @@
-"""Sandbox e2e for ECP5 builds: this checkout's ``fpga`` Flow with the image's Yosys and nextpnr.
+"""Sandbox e2e for ECP5 and iCE40 builds: this checkout's ``fpga`` Flow with the image's Yosys and nextpnr.
 
 Small designs with known answers. ``BOOLEY_ECP5_E2E_IMAGE`` names the image, which must then
 exist; without it the tests use ``booley-sandbox`` and skip when Docker or that image is missing.
@@ -30,11 +30,11 @@ filesets:
   rtl:
     files:
       - top.v: {file_type: FILE_TYPE}
-      - top.lpf: {file_type: LPF}
+      - top.lpf: {file_type: CONSTRAINTS}
 targets:
   fpga:
     flow: generic
-    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C, frontend: FRONTEND}
+    flow_options: {tool: nextpnr, part: PART, frontend: FRONTEND}
     filesets: [rtl]
     toplevel: top
 """
@@ -113,6 +113,7 @@ def _write(
     rtl: str,
     lpf: str,
     *,
+    part: str = "LFE5U-25F-6BG381C",
     frontend: str = "sv2v",
     waiver: tuple[str, str] = ("", ""),
 ) -> None:
@@ -124,7 +125,10 @@ def _write(
             *waiver
         )
     files = {
-        "ecp5.core": _CORE.replace("FILE_TYPE", file_type).replace("FRONTEND", frontend),
+        "ecp5.core": _CORE.replace("FILE_TYPE", file_type)
+        .replace("FRONTEND", frontend)
+        .replace("PART", part)
+        .replace("CONSTRAINTS", "LPF" if part.startswith("LFE5") else "PCF"),
         "top.v": rtl,
         "top.lpf": lpf,
         ".booley/config/booley.toml": toml,
@@ -139,11 +143,12 @@ def _build(
     rtl: str,
     lpf: str,
     *args: str,
+    part: str = "LFE5U-25F-6BG381C",
     frontend: str = "sv2v",
     waiver: tuple[str, str] = ("", ""),
 ) -> tuple[dict, str]:
     """Build *rtl* in the image, waiving a ``(module, kind)``; return its report and the Flow's text."""
-    _write(project, rtl, lpf, frontend=frontend, waiver=waiver)
+    _write(project, rtl, lpf, part=part, frontend=frontend, waiver=waiver)
     text = _run_flow(project, "fpga", *args)
     report = json.loads((project / "reports" / "fpga_fpga.json").read_text(encoding="utf-8"))
     return report["implementation"], text
@@ -432,3 +437,184 @@ def test_waived_build_is_reused_only_under_the_waiver(tmp_path: Path) -> None:
 
     assert removed["status"]["grade"] == "fail", text
     assert removed["cache"]["cached"] is False
+
+
+_HX8K, _UP5K = "iCE40HX8K-CT256", "iCE40UP5K-SG48"
+_LUTS_WITH_FLIP_FLOPS = """\
+module top(input clk, input en, input [7:0] d, output reg [7:0] q, output reg [7:0] n);
+  always @(posedge clk) begin q <= q ^ d; if (en) n <= n + d; end
+endmodule
+"""
+_ICE40_RAM = """\
+module top(input clk, input we, input [7:0] a, input [15:0] d, output reg [15:0] q);
+  reg [15:0] ram [0:255];
+  always @(posedge clk) begin if (we) ram[a] <= d; q <= ram[a]; end
+endmodule
+"""
+# Its output is not registered. The words in capitals are what a test sets.
+_ICE40_MULTIPLIER = """\
+module top(input clk, input a, output reg q);
+  wire [31:0] o;
+  reg [15:0] r;
+  SB_MAC16 #(.NEG_TRIGGER(FALLING), .A_REG(REGISTERED), .TOPOUTPUT_SELECT(2'b11),
+             .BOTOUTPUT_SELECT(2'b11))
+    mac (.CLK(CLOCK), .CE(1'b1), .A(FEEDBACK), .B(r), .C(16'b0), .D(16'b0), .O(o));
+  always @(posedge clk) begin r <= {r[14:0], a}; q <= ^o; end
+endmodule
+"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("part", "rtl", "mhz", "period", "grade", "counts"),
+    [
+        (_HX8K, _CHAIN, 100, 10.0, "pass", (0, 20, 0, 0)),
+        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 100, 10.0, "pass", (16, 16, 0, 0)),
+        (_HX8K, _LUTS_WITH_FLIP_FLOPS, 900, 1.111, "fail", (16, 16, 0, 0)),
+        (_HX8K, _ICE40_RAM, 100, 10.0, "pass", (None, None, 1, 0)),
+    ],
+    ids=["chain", "lut-and-flip-flop", "missed-clock", "block-ram"],
+)
+def test_ice40_known_answer(
+    tmp_path: Path,
+    part: str,
+    rtl: str,
+    mhz: int,
+    period: float,
+    grade: str,
+    counts: tuple[int | None, ...],
+) -> None:
+    report, text = _build(tmp_path, rtl, f"set_frequency clk {mhz}\n", part=part)
+
+    assert report["status"]["grade"] == grade, text
+    metrics = report["metrics"]
+    names = ("lut_count", "ff_count", "bram_count", "dsp_count")
+    for name, count in zip(names, counts, strict=True):
+        assert count is None or metrics[name] == count, text
+    assert metrics["per_clock"]["clk"]["period_ns"] == period
+    assert (metrics["wns_ns"] < 0) is (grade == "fail")
+    assert metrics["hold_slack"] == "not reported"
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("values", "grade", "reason"),
+    [
+        ({}, "pass", ""),
+        ({"REGISTERED": "1'b1", "FEEDBACK": "~o[15:0]"}, "pass", ""),
+        ({"FEEDBACK": "~o[15:0]"}, "fail", "comb_loop"),
+        ({"CLOCK": ""}, "error", "CLK of SB_MAC16 'mac' is unconnected or constant"),
+        ({"FALLING": "1"}, "error", "SB_MAC16 'mac' has NEG_TRIGGER(1)"),
+    ],
+    ids=["plain", "registered-feedback", "loop", "open-clock", "falling-edge"],
+)
+def test_ice40_multiplier(tmp_path: Path, values: dict[str, str], grade: str, reason: str) -> None:
+    rtl = _ICE40_MULTIPLIER
+    defaults = {"REGISTERED": "1'b0", "FEEDBACK": "r", "CLOCK": "clk", "FALLING": "1'b0"}
+    for word, value in (defaults | values).items():
+        rtl = rtl.replace(word, value)
+    report, text = _build(tmp_path, rtl, "set_frequency clk 24\n", part=_UP5K)
+
+    assert report["status"]["grade"] == grade, text
+    assert report["metrics"]["dsp_count"] == 1
+    assert "counts a path through one without registers as two paths" in text
+    assert reason in text
+
+
+_ICE40_CROSSING = """\
+module top(input clk, input en, input en2, input a, output reg s);
+  CLOCKS
+  reg [11:0] x, y;
+  reg [23:0] r, q;
+  always @(posedge f) begin x <= {x[10:0], a}; y <= {y[10:0], x[11]}; end
+  always @(posedge g) begin r <= x * y; q <= r ^ {q[22:0], q[23]}; s <= q[23]; end
+endmodule
+"""
+_ICE40_GATES = """\
+(* keep *) wire f0 = clk & en; (* keep *) wire g = clk & en2; wire f;
+  SB_GB buffer (.USER_SIGNAL_TO_GLOBAL_BUFFER(f0), .GLOBAL_BUFFER_OUTPUT(f));"""
+_ICE40_PLL = """\
+wire f, g;
+  SB_PLL40_2F_CORE #(.FEEDBACK_PATH("PHASE_AND_DELAY"), .DIVF(7'd0), .DIVQ(3'd3),
+    .FILTER_RANGE(3'd1), .PLLOUT_SELECT_PORTA("SHIFTREG_0deg"),
+    .PLLOUT_SELECT_PORTB("SHIFTREG_90deg"))
+    pll (.REFERENCECLK(clk), .RESETB(1'b1), .BYPASS(1'b0),
+         .PLLOUTGLOBALA(f), .PLLOUTGLOBALB(g));"""
+# The whole crossing in a module, where it and its instance ask Yosys to keep it apart.
+_ICE40_KEPT_PLL = """\
+(* keep_hierarchy *)
+CROSSING
+module top(input clk, input en, input en2, input a, output s);
+  (* keep_hierarchy *) crossing kept(.clk(clk), .en(en), .en2(en2), .a(a), .s(s));
+endmodule
+""".replace("CROSSING", _ICE40_CROSSING.replace("module top", "module crossing"))
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("design", "clocks", "pcf"),
+    [
+        (_ICE40_CROSSING, _ICE40_GATES, "set_frequency f0 150\nset_frequency g 150\n"),
+        (_ICE40_CROSSING, _ICE40_PLL, "set_frequency clk 50\n"),
+        (_ICE40_KEPT_PLL, _ICE40_PLL, "set_frequency clk 50\n"),
+    ],
+    ids=["gated-clocks", "pll-phase", "kept-module"],
+)
+def test_ice40_missed_path_between_related_clocks_fails(
+    tmp_path: Path, design: str, clocks: str, pcf: str
+) -> None:
+    report, text = _build(tmp_path, design.replace("CLOCKS", clocks), pcf, part=_HX8K)
+
+    assert report["status"]["grade"] == "fail", text
+    assert report["metrics"]["ff_count"] >= 24, text
+    assert min(clock["wns_ns"] for clock in report["metrics"]["per_clock"].values()) >= 0
+    assert report["metrics"]["wns_ns"] < 0
+
+
+_ICE40_CONSTANT_DRIVER = """\
+module top(input clk, input d, output q);
+  assign q = d;
+  assign q = 1'b0;
+endmodule
+"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize("waived", [False, True], ids=["no-waiver", "waiver"])
+@pytest.mark.parametrize(
+    ("rtl", "kind", "reason"),
+    [
+        (_LATCH, "latch", "is a latch of type"),
+        (_LOOP, "comb_loop", "comb_loop in unattributed"),
+        (_ICE40_CONSTANT_DRIVER, "comb_loop", "multi_driven in unattributed"),
+    ],
+    ids=["latch", "comb-loop", "two-drivers"],
+)
+def test_ice40_structure_fails_under_any_waiver(
+    tmp_path: Path, rtl: str, kind: str, reason: str, waived: bool
+) -> None:
+    waiver = ("top", kind) if waived else ("", "")
+    report, text = _build(tmp_path, rtl, "set_io clk J3\n", part=_HX8K, waiver=waiver)
+
+    assert report["status"]["grade"] == "fail", text
+    assert reason in text
+
+
+@pytest.mark.slow()
+def test_ice40_reuse_and_baseline(tmp_path: Path) -> None:
+    _write(tmp_path, _CHAIN, "set_frequency clk 100\n", part=_HX8K)
+    git(tmp_path, "init", "-q")
+    git(tmp_path, "add", "-A")
+    git(tmp_path, "commit", "-qm", "20 flip-flops")
+    longer = _CHAIN.replace("[19:0]", "[29:0]").replace("[18:0]", "[28:0]")
+    longer = longer.replace("chain[19]", "chain[29]")
+    options = ("--baseline", "HEAD")
+
+    report, text = _build(tmp_path, longer, "set_frequency clk 100\n", *options, part=_HX8K)
+    again, _ = _build(tmp_path, longer, "set_frequency clk 100\n", *options, part=_HX8K)
+    forced, _ = _build(tmp_path, longer, "set_frequency clk 100\n", "--no-cache", part=_HX8K)
+
+    delta = report["comparison"]["deltas"]["ff_count"]
+    assert (delta["current"], delta["baseline"]) == (30, 20), text
+    assert [run["cache"]["cached"] for run in (report, again, forced)] == [False, True, False]
+    assert again["metrics"] == forced["metrics"] == report["metrics"]

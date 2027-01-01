@@ -1391,6 +1391,76 @@ def test_nextpnr_run_is_refused(
     assert "is not supported" not in outcome.report_text
 
 
+_ICE40 = "tool: nextpnr, part: iCE40HX8K-CT256"
+
+
+@pytest.fixture
+def ice40_project(nextpnr_project: Path) -> Path:
+    """:func:`nextpnr_project` for an iCE40 part."""
+    _edit(nextpnr_project, _ECP5, _ICE40)
+    _edit(nextpnr_project, "file_type: LPF", "file_type: PCF")
+    _edit(nextpnr_project, _LPF, "set_frequency clk 200 MHz # not 200kHz")
+    return nextpnr_project
+
+
+def test_nextpnr_ice40_target_is_planned_only_with_the_flag(
+    nextpnr_project: Path, feature_flags: FeatureFlagHelper, request: pytest.FixtureRequest
+) -> None:
+    ecp5, _ = run_fpga(nextpnr_project, "--dry-run")
+    project = request.getfixturevalue("ice40_project")
+    refused, _ = run_fpga(project, "--dry-run")
+    assert refused.exit_code == EXIT_ERROR
+    assert refused.report_text == ecp5.report_text
+    feature_flags.enable(project / ".booley", "fpga-nextpnr")
+
+    planned, _ = run_fpga(project, "--dry-run")
+
+    assert planned.exit_code == EXIT_SUCCESS, planned.report_text
+    (unit,) = planned.detail["work_units"]
+    assert unit["recipe"]["flow_options"]["arch"] == "ice40"
+    _edit(project, _ICE40, f"{_ICE40}, out_of_context: true")
+    out_of_context, _ = run_fpga(project, "--dry-run")
+    assert out_of_context.exit_code == EXIT_ERROR
+    assert "has no out-of-context mode" in out_of_context.report_text
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "args", "message"),
+    [
+        ("HX8K-CT256", "HX8K-SG48", [], "iCE40 (iCE40LP, iCE40HX, iCE40UP, iCE5LP)"),
+        ("HX8K-CT256", "UL1K-SWG16", [], "iCE40 (iCE40LP, iCE40HX, iCE40UP, iCE5LP)"),
+        ("file_type: PCF", "file_type: LPF", [], "Add a `file_type: PCF` fileset"),
+        ("", "", ["--ppa-profile", "compact"], "'compact' is not measured for iCE40"),
+        ("", "", ["--ppa-profile", "max_frequency"], "use 'balanced'"),
+        *(
+            (_LPF, constraint, [], f"misreads the clock constraint {constraint!r}")
+            for constraint in (
+                *("set_frequency clk 100kHz", "set_frequency clk 100 kHz"),
+                *("set_frequency clk 1,000", "set_frequency clk 0", "set_frequency clk"),
+                "set_io clk J3 set_frequency clk 900",
+            )
+        ),
+    ],
+    ids=[
+        *("package-the-device-lacks", "unknown-device", "no-pcf", "compact", "max-frequency"),
+        *("glued-unit", "other-unit", "thousands", "zero", "no-number", "after-set-io"),
+    ],
+)
+def test_nextpnr_ice40_run_is_refused(
+    ice40_project: Path, feature_flags: FeatureFlagHelper, old, new, args, message
+) -> None:
+    if old == _LPF:
+        (ice40_project / "timing.xdc").write_bytes(new.encode())
+    else:
+        _edit(ice40_project, old, new)
+    feature_flags.enable(ice40_project / ".booley", "fpga-nextpnr")
+
+    outcome, _ = run_fpga(ice40_project, *args)
+
+    assert outcome.exit_code == EXIT_ERROR
+    assert message in outcome.report_text
+
+
 _NEXTPNR_STRUCTURES = json.loads(
     (Path(__file__).parents[2] / "fixtures/nextpnr_structural/recorded.json").read_text("utf-8")
 )
@@ -1503,12 +1573,14 @@ def build_ecp5(
         versions: dict[str, str] | None = None,
     ):
         shown = {"yosys": "Yosys 0.71+", "nextpnr-ecp5": "nextpnr-0.11.1", "sv2v": "v0.0.13"}
+        shown["nextpnr-ice40"] = shown["nextpnr-ecp5"]
         shown |= versions or {}
         writes = {
             "sv2v": {},
             "yosys": {"netlist.json": files["netlist"], "yosys.log": ""},
             "nextpnr-ecp5": {"report.json": files["report"], "nextpnr.log": files["log"]},
         }
+        writes["nextpnr-ice40"] = writes["nextpnr-ecp5"]
         for tool, outputs in writes.items():
             fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
             fake.log_file.unlink(missing_ok=True)
@@ -1533,7 +1605,7 @@ def build_ecp5(
                 if tool == "yosys":
                     refused = f"{'$_DLATCH_' in structure} and '-latches info' not in open('synth.ys').read()"
                     write = f"if {refused}: returncode, stderr = 1, {_REJECTED!r}\nelse:\n {write}"
-                elif tool == "nextpnr-ecp5":
+                elif tool.startswith("nextpnr"):
                     refused = f"('--ignore-loops' in args) is not {files.get('loops', False)}"
                     write = f"if {refused}: returncode, stderr = 125, {_LOOPS!r}\nelse:\n {write}"
                 fake.answer(script=write)
@@ -1880,6 +1952,35 @@ def test_nextpnr_changed_input_forces_a_fresh_build(
 
     assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
     assert (again["cache"]["cached"], changed["cache"]["cached"]) == (True, False)
+
+
+def test_nextpnr_ice40_build_is_reused_until_nextpnr_changes(
+    ice40_project: Path, build_ecp5
+) -> None:
+    answer = _ecp5_answer()
+    cells = ["SB_LUT4"] * 3 + ["SB_DFF", "SB_DFFNESR", "SB_CARRY"]
+    top = answer["netlist"]["modules"]["top"]
+    top["cells"] = {
+        str(index): {"type": cell, "port_directions": {}, "connections": {}}
+        for index, cell in enumerate(cells)
+    }
+    used = {"ICESTORM_LC": 9, "ICESTORM_RAM": 2, "ICESTORM_DSP": 1}
+    answer["report"] = {
+        "utilization": {bel: {"used": count} for bel, count in used.items()},
+        "fmax": {"clk$SB_IO_IN_$glb_clk": {"achieved": 250.0, "constraint": 200}},
+        "critical_paths": [],
+    }
+
+    _, first = build_ecp5(answer)
+    reused, again = build_ecp5(answer)
+    outcome, changed = build_ecp5(answer, versions={"nextpnr-ice40": "nextpnr-0.12"})
+
+    assert outcome.exit_code == EXIT_SUCCESS, outcome.report_text
+    assert [run["cache"]["cached"] for run in (first, again, changed)] == [False, True, False]
+    names = ("lut_count", "ff_count", "bram_count", "dsp_count", "wns_ns")
+    assert [again["metrics"][name] for name in names] == [3, 2, 2, 1, 1.0]
+    assert "counts a path through one without registers as two paths" in reused.report_text
+    assert list(again["metrics"]["per_clock"]) == ["clk"]
 
 
 def test_nextpnr_profile_and_out_of_context_never_share_a_build(

@@ -129,6 +129,8 @@ class FpgaMetrics:
     route_completed: bool = False
     timed_out: bool = False
     infra_error: str = ""
+    # What the slack leaves out, each printed as a NOTE.
+    timing_notes: list[str] = field(default_factory=list)
     # Error tail (log/stderr) surfaced on failure so the real diagnostic reaches
     # the report instead of hiding behind the concise infra_error reason.
     failure_output: str = ""
