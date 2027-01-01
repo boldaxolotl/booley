@@ -370,13 +370,14 @@ exact text, so any edit inside the stage, a comment included, mints a new key.
 Repeated `local-compat-fallback` records for one key mean the published image
 has drifted from the runtime base: republish it by editing the stage.
 
-## ECP5 parity corpus
+## nextpnr parity corpus
 
-`tests/ecp5_corpus/` holds open-source ECP5 projects, their Booley Targets and
-their native builds (`native.sh`) with the stored nextpnr reports. The weekly
-`Scheduled deep tests` workflow builds each project in the Sandbox Image with
-this checkout's `fpga` Flow (`.github/scripts/ecp5_corpus.py`) and compares the
-two reports. `corpus.toml` records each source's commit and license.
+`tests/ecp5_corpus/` holds open-source ECP5 and iCE40 projects, their Booley
+Targets and their native builds (`native.sh`) with the stored nextpnr reports.
+The weekly `Scheduled deep tests` workflow builds each project in the Sandbox
+Image with this checkout's `fpga` Flow (`.github/scripts/ecp5_corpus.py`) and
+compares the two reports. `corpus.toml` records each project's device family and
+each source's commit and license.
 
 A native build differs from the upstream commands in two ways that make it
 comparable. It passes `--seed 1`, the seed Booley fixes (ADR 0115), and it
@@ -394,7 +395,7 @@ a build fails, the diff ends in `no report` and the build's last output lines
 follow. The job's `ecp5-corpus-evidence` artifact holds the reports and, as
 `report.diff`, the diff of the whole reports. After a Yosys or nextpnr update,
 or a renamed Target or core, refresh the goldens with an image of this checkout
-and commit them:
+and commit them. Add project names after the options to refresh only those:
 
 ```console
 python3 .github/scripts/ecp5_corpus.py --image booley-sandbox:latest --refresh

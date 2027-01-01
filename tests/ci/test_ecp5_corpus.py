@@ -1,4 +1,4 @@
-"""The ECP5 parity corpus and the script that compares its builds (#8305)."""
+"""The nextpnr parity corpus and the script that compares its builds (#8305)."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ _ROOT = Path(__file__).parents[2]
 _CORPUS = _ROOT / "tests" / "ecp5_corpus"
 # The image's Flow and native build: one cell per source file the Project's core lists.
 _DOCKER = """
-import json
+import json, re
 from pathlib import Path
 project = Path(next(a for a in args if a.endswith(":/work")).removesuffix(":/work"))
 cells = (project / "corpus.core").read_text().count("verilogSource")
@@ -28,8 +28,9 @@ def write(prefix, achieved, paths, versions):
     (project / (prefix + "report.json")).write_text(json.dumps(report))
     (project / (prefix + "versions.txt")).write_bytes(versions)
 write("", ACHIEVED, PATHS, VERSIONS)
-if args[-1] == "refresh":
-    write("golden-", 100, [], b"tools 2")
+if "refresh" in args:  # the native build: version 2 of the nextpnr the container is told to ask
+    nextpnr = re.search(r"nextpnr-\\w+", " ".join(args[args.index("bash"):]))
+    write("golden-", 100, [], nextpnr[0].encode() + b" 2")
 """
 
 
@@ -45,6 +46,7 @@ def _run(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     *options: str,
+    family: str = "ecp5",
     comparison: str = "exact",
     sources: int = 2,
     achieved: float = 100,
@@ -66,7 +68,8 @@ def _run(
     (corpus / "p" / "golden" / "report.json").write_text(json.dumps(_golden(stored)))
     (corpus / "p" / "golden" / "versions.txt").write_bytes(b"tools 1")
     (corpus / "corpus.toml").write_text(
-        f'[[project]]\nname = "p"\ntarget = "fpga_p"\ncomparison = "{comparison}"\n'
+        f'[[project]]\nname = "p"\nfamily = "{family}"\ntarget = "fpga_p"\n'
+        f'comparison = "{comparison}"\n'
         f"[[project.upstream]]\nrepository = '{upstream.as_uri()}'\nref = '{ref}'\n"
         "into = '.'\npaths = ['top.v']\n"
     )
@@ -124,12 +127,23 @@ def test_run_compares_with_the_golden(
         assert "lut_a" in (project / "report.diff").read_text(encoding="utf-8")
 
 
-def test_refresh_stores_the_native_report(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    assert _run(tmp_path, monkeypatch, "--refresh", achieved=120, stored=90) == 1
+@pytest.mark.parametrize("family", ["ecp5", "ice40"])
+def test_refresh_stores_the_native_report(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    family: str,
+) -> None:
+    build = {"family": family, "versions": f"nextpnr-{family} 2", "achieved": 120}
+    assert _run(tmp_path, monkeypatch, "--refresh", stored=90, **build) == 1
+
+    printed = capsys.readouterr().out
+    assert "-clock clk: 100.000 MHz" in printed
+    assert "tool versions differ" not in printed
 
     golden = tmp_path / "corpus" / "p" / "golden"
     assert json.loads((golden / "report.json").read_text(encoding="utf-8")) == _golden(100)
-    assert (golden / "versions.txt").read_bytes() == b"tools 2"
+    assert (golden / "versions.txt").read_bytes() == f"nextpnr-{family} 2".encode()
 
 
 def test_a_project_that_cannot_be_built_is_reported(
@@ -148,6 +162,9 @@ def test_every_project_records_licence_and_provenance() -> None:
     assert {e["name"] for e in entries} == {p.name for p in _CORPUS.iterdir() if p.is_dir()}
     for entry in entries:
         project = _CORPUS / entry["name"]
+        # The script asks this family's nextpnr for its version: it must be the Target part's.
+        core = (project / "corpus.core").read_text(encoding="utf-8")
+        assert entry.get("family") == ("ice40" if "part: iCE40" in core else "ecp5")
         committed = entry.get("committed", [])
         assert all(re.fullmatch(r"[0-9a-f]{40}", u["ref"]) for u in entry["upstream"])
         for source in (*entry["upstream"], *committed):
