@@ -159,10 +159,12 @@ def test_a_project_that_cannot_be_built_is_reported(
 def test_every_project_records_licence_and_provenance() -> None:
     entries = tomllib.loads((_CORPUS / "corpus.toml").read_text(encoding="utf-8"))["project"]
 
-    assert {e.get("family") for e in entries} == {"ecp5", "ice40"}
     assert {e["name"] for e in entries} == {p.name for p in _CORPUS.iterdir() if p.is_dir()}
     for entry in entries:
         project = _CORPUS / entry["name"]
+        # The script asks this family's nextpnr for its version: it must be the Target part's.
+        core = (project / "corpus.core").read_text(encoding="utf-8")
+        assert entry.get("family") == ("ice40" if "part: iCE40" in core else "ecp5")
         committed = entry.get("committed", [])
         assert all(re.fullmatch(r"[0-9a-f]{40}", u["ref"]) for u in entry["upstream"])
         for source in (*entry["upstream"], *committed):
