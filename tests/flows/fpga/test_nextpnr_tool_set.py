@@ -13,6 +13,7 @@ from booley.flows.source_paths import ProjectSourcePaths
 
 _RECORDED = Path(__file__).resolve().parents[2] / "fixtures/nextpnr_structural/recorded.json"
 _PRODUCER = {"version": 1, "run_id": "r", "source_revision": "s", "source_sha256": "h"}
+_BUFFER = {"USER_SIGNAL_TO_GLOBAL_BUFFER": "input", "GLOBAL_BUFFER_OUTPUT": "output"}
 _BELS = ("TRELLIS_COMB", "TRELLIS_FF", "DP16KD", "MULT18X18D")
 
 
@@ -153,17 +154,42 @@ def test_a_clock_named_like_a_global_net_keeps_its_own_row(tmp_path: Path) -> No
     assert (list(metrics.per_clock), metrics.wns_ns) == (list(clocks), -15)
 
 
-def test_ice40_global_buffer_passes_a_constraint_on(tmp_path: Path) -> None:
-    """A 24 ns path between two buffered copies of a 50 MHz clock."""
+def _lut(init: str, *inputs: object) -> dict:
+    """An ``SB_LUT4`` that drives net 4, with the other inputs constant."""
+    pins = [*inputs, "0", "0", "0", "0"][:4]
+    return {
+        "type": "SB_LUT4",
+        "port_directions": {**dict.fromkeys(("I0", "I1", "I2", "I3"), "input"), "O": "output"},
+        "connections": {**{f"I{index}": [net] for index, net in enumerate(pins)}, "O": [4]},
+        "parameters": {"LUT_INIT": format(int(init, 16), "016b")},
+    }
+
+
+@pytest.mark.parametrize(
+    ("gate", "slack"),
+    [
+        (None, -4.002),  # the same buffer as clock ``f``
+        (_lut("8888", 2, 9), -4.002),  # clk & en
+        (_lut("7777", 2, 9), -14.001),  # ~(clk & en)
+        (_lut("6666", 2, 9), -14.001),  # clk ^ en
+        (_lut("E2E2", 9, 2, 4), -4.002),  # a latch that clk opens
+    ],
+    ids=["buffer", "gate", "inverting-gate", "either-edge", "latch"],
+)
+def test_ice40_path_to_a_copy_of_its_clock(
+    tmp_path: Path, gate: dict | None, slack: float
+) -> None:
+    """A 24 ns path from a buffered copy of a 50 MHz clock to another copy."""
     build = _finished_build(tmp_path)
     buffers = {
         name: {
             "type": "SB_GB",
-            "port_directions": {"GLOBAL_BUFFER_OUTPUT": "output"},
+            "port_directions": _BUFFER,
             "connections": {"USER_SIGNAL_TO_GLOBAL_BUFFER": [2], "GLOBAL_BUFFER_OUTPUT": [bit]},
         }
         for name, bit in (("f", 3), ("g", 4))
     }
+    buffers["g"] = gate or buffers["g"]
     netnames = {name: {"bits": [bit]} for bit, name in enumerate(("clk", "f", "g"), 2)}
     top = {"attributes": {"top": "1"}, "netnames": netnames, "cells": buffers}
     report = {
@@ -171,14 +197,60 @@ def test_ice40_global_buffer_passes_a_constraint_on(tmp_path: Path) -> None:
         "fmax": {},
         "critical_paths": [{"from": "posedge f", "to": "posedge g", "path": [{"delay": 24.0}]}],
     }
-    log = "Info: constraining clock net 'clk' to 50.00 MHz\n"
+    log = "".join(f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in ("clk", "g"))
     (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
     (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
     (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
 
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
-    assert metrics.wns_ns == -4.002
+    assert metrics.wns_ns == slack
+
+
+@pytest.mark.parametrize(
+    ("capture", "start", "gates", "slack"),
+    [
+        # The listed 3 ns turn round in a latch; 17 ns arrive, before 1 ns of setup.
+        ("g", "source", {"latch": _lut("E2E2", 9, 8, 4)}, 2.0),
+        ("g", "clk-to-q", {"latch": _lut("E2E2", 9, 8, 4)}, 17.0),
+        # Of a ring of two gates, Fmax knows 2 ns and the list 3 ns.
+        ("f", "clk-to-q", {"a": _lut("7777", 4, 9)}, 17.0),
+    ],
+    ids=["listed-path-turns-round", "listed-path-is-whole", "path-missing-from-fmax"],
+)
+def test_ice40_path_across_a_loop(
+    tmp_path: Path, capture: str, start: str, gates: dict, slack: float
+) -> None:
+    """To a register on ``g``, a buffered copy of the 50 MHz clock ``f``, or on ``f`` itself."""
+    build = _finished_build(tmp_path)
+    copy = {
+        "type": "SB_GB",
+        "port_directions": _BUFFER,
+        "connections": {"USER_SIGNAL_TO_GLOBAL_BUFFER": [2], "GLOBAL_BUFFER_OUTPUT": [3]},
+    }
+    if "a" in gates:
+        ring = _lut("7777", 4, 9)
+        ring["connections"]["O"] = [5]
+        gates = {"a": _lut("7777", 5, 9), "b": ring}
+    netnames = {name: {"bits": [bit]} for bit, name in enumerate(("f", "g"), 2)}
+    top = {"attributes": {"top": "1"}, "netnames": netnames, "cells": {"copy": copy, **gates}}
+    end = {"cell": "q", "port": "I0"}
+    path = [{"type": start, "delay": 2.0}, {"type": "setup", "delay": 1.0, "to": end}]
+    report = {
+        "utilization": {"ICESTORM_LC": {"used": 0}, "ICESTORM_RAM": {"used": 0}},
+        "fmax": {"f": {"achieved": 500.0, "constraint": 50}},
+        "critical_paths": [{"from": "posedge f", "to": f"posedge {capture}", "path": path}],
+        "detailed_net_timings": [{"endpoints": [{**end, "delay": [1.0, 17.0]}]}],
+    }
+    log = "".join(f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in "fg")
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
+
+    metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
+
+    assert round(metrics.wns_ns or 0.0, 1) == slack
+    assert ["times each loop" in note for note in metrics.timing_notes] == [True] * ("a" in gates)
 
 
 @pytest.mark.parametrize(
@@ -201,7 +273,7 @@ def test_ice40_multiplier_nextpnr_cannot_time_is_an_error(
     cells = {
         name: {
             "type": "SB_GB",
-            "port_directions": {"GLOBAL_BUFFER_OUTPUT": "output"},
+            "port_directions": _BUFFER,
             "connections": {"USER_SIGNAL_TO_GLOBAL_BUFFER": [net], "GLOBAL_BUFFER_OUTPUT": [bit]},
         }
         for name, net, bit in (("live", 2, 3), ("dead", "0", 4))

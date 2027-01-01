@@ -298,16 +298,14 @@ class NextpnrToolSet:
         )
         mapping = recipe.ppa_profile.as_dict()["mapping"]
         ice40 = _is_ice40(recipe.part)
-        if ice40:
-            synth = structural.ice40_synth_commands(recipe.top, netlist=outcome.NETLIST)
-        else:
-            synth = structural.synth_commands(
-                recipe.top,
-                modules=synth_waiver_modules,
-                frontend=frontend,
-                netlist=outcome.NETLIST,
-                options=mapping["synth_options"],
-            )
+        synth = structural.synth_commands(
+            recipe.top,
+            ice40=ice40,
+            modules=synth_waiver_modules,
+            frontend=frontend,
+            netlist=outcome.NETLIST,
+            options=mapping["synth_options"],
+        )
         # So a source may instantiate a primitive of the family, such as a PLL.
         cells = "+/ice40/cells_sim.v" if ice40 else "+/ecp5/cells_sim.v +/ecp5/cells_bb.v"
         read_cells = f"read_verilog -lib -specify {cells}"
@@ -348,8 +346,10 @@ class NextpnrToolSet:
             ("yosys", f"yosys -V > {outcome.VERSIONS} 2>&1 || true"),
             (nextpnr, f"{nextpnr} --version >> {outcome.VERSIONS} 2>&1 || true"),
         ]
+        # Its list of the worst path goes round a loop instead of back to the register.
+        loop_options = ["--detailed-timing-report"] if ice40 else []
         steps = [*probes, *((command[0], shlex.join(command)) for command in commands)]
-        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops()}")
+        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops(*loop_options)}")
         lines = [
             'set -e\ncd "$(dirname "$0")"',
             # The last marker names the step a failed run stopped in.
@@ -372,11 +372,9 @@ class NextpnrToolSet:
             ),
             out_of_context=recipe.out_of_context,
             console_logs=logs,
-            # Without it a finding names no module, so no Synth Waiver covers one on iCE40.
             rtl_frontend=(
                 frontend
-                if not ice40
-                and (frontend != "slang" or yosys_frontend.slang_keeps_instances(slang_options))
+                if frontend != "slang" or yosys_frontend.slang_keeps_instances(slang_options)
                 else None
             ),
         )

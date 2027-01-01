@@ -141,7 +141,7 @@ def read_run(
 def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     """Fill *metrics* from the report nextpnr writes once routing is complete."""
     work_root = build.work_root
-    report = json.loads((work_root / REPORT).read_text(encoding="utf-8"))
+    report = _read_report(work_root / REPORT)
     log = (work_root / NEXTPNR_LOG).read_text(encoding="utf-8", errors="replace")
     used = {bel: int(row["used"]) for bel, row in report["utilization"].items()}
     ends = (f"{path['from']} {path['to']}".split() for path in report["critical_paths"])
@@ -191,6 +191,39 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
         )
 
 
+def _path_ns(path: Mapping[str, Any]) -> float:
+    return sum(segment["delay"] for segment in path["path"])
+
+
+def _read_report(file: Path) -> dict[str, Any]:
+    """nextpnr's report, with the longer delay where it contradicts itself on a loop.
+
+    The path nextpnr-ice40 lists may turn round in a loop instead of leading back to a
+    register, and its Fmax may leave out a path that it lists. Booley asks for the detailed
+    timings of a design with a loop only.
+    """
+    report = json.loads(file.read_text(encoding="utf-8"))
+    if "detailed_net_timings" not in report:
+        return report
+    arrivals: dict[tuple[str, str], float] = {}  # of any clock: the report does not say which
+    for net in report["detailed_net_timings"]:
+        for end in net["endpoints"]:
+            key = end["cell"], end["port"]
+            arrivals[key] = max(arrivals.get(key, 0.0), end["delay"][1])
+    for path in report["critical_paths"]:
+        ends, segments = f"{path['from']} {path['to']}".split(), path["path"]
+        if len(ends) != 4:
+            continue
+        if ends[1] == ends[3]:
+            row, edges = report["fmax"][ends[1]], 1 if ends[0] == ends[2] else 2
+            row["achieved"] = min(row["achieved"], 1e3 / (_path_ns(path) * edges))
+        elif next(s["type"] for s in segments if s["type"] != "clk-to-clk") == "source":
+            end = segments[-1]["to"]
+            around = [s for s in segments if s["type"] in ("clk-to-clk", "setup")]
+            path["path"] = [*around, {"delay": arrivals[end["cell"], end["port"]]}]
+    return report
+
+
 def _count_ice40_cells(
     metrics: FpgaMetrics, used: Mapping[str, int], cells: Mapping[str, Any]
 ) -> None:
@@ -204,6 +237,11 @@ def _count_ice40_cells(
         metrics.timing_notes.append(
             "nextpnr has no delays for SB_MAC16 and ends every path there, so the slack leaves out "
             "the time in a multiplier and counts a path through one without registers as two paths"
+        )
+    if structural.nextpnr_cuts_a_loop(cells.values()):
+        metrics.timing_notes.append(
+            "nextpnr times each loop from one pin only, so the slack may leave out a path "
+            "that goes through several cells of a loop"
         )
 
 
@@ -338,7 +376,7 @@ def _crossing_slacks(
             if launch[0] == capture[0] and launch[0] in common
         ]
         if budgets:
-            slack = round(min(budgets) - sum(segment["delay"] for segment in path["path"]), 3)
+            slack = round(min(budgets) - _path_ns(path), 3)
             yield f"{ends[0]} {names[0]} -> {ends[2]} {names[1]}", slack
 
 
@@ -381,12 +419,27 @@ def _clock_sources(
     cell, output = drivers[bit]
     rate, shift = _clock_change(cell, output)
     for port in _CLOCK_PATH[cell["type"]].split():
+        shifts = _lut_shifts(cell, port) if cell["type"] == "SB_LUT4" else {shift}
         for net in cell["connections"].get(port, [])[:1]:
             found |= {
-                (root, before * rate, turns * rate + shift)
+                (root, before * rate, turns * rate + late)
                 for root, before, turns in _clock_sources(net, drivers, memo)
+                for late in shifts
             }
     return found
+
+
+def _lut_shifts(cell: Mapping[str, Any], port: str) -> set[Fraction]:
+    """Half a turn when the LUT's output falls as *port* rises, none when it rises too.
+
+    Empty for an input that changes nothing.
+    """
+    ports = cell["connections"]
+    if ports["O"][0] in [ports[pin][0] for pin in ("I0", "I1", "I2", "I3") if ports.get(pin)]:
+        return {Fraction()}  # a latch, whose enable is no edge of its output
+    init, step = int(cell["parameters"].get("LUT_INIT", "0"), 2), 1 << int(port[1])
+    rows = [(init >> row & 1, init >> (row | step) & 1) for row in range(16) if not row & step]
+    return {Fraction(low, 2) for low, high in rows if low != high}
 
 
 def _clock_change(cell: Mapping[str, Any], output: str) -> tuple[Fraction, Fraction]:
