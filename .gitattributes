@@ -34,7 +34,7 @@ tests/flows/synth/fixtures/area_hier_yosys_*.txt -text -whitespace
 # Captured slang diagnostics keep the producer's trailing spaces in echoed source gutters.
 tests/flows/synth/fixtures/slang_*_yosys_*.txt -text -whitespace
 
-# The ECP5 parity corpus: vendored files and golden reports keep their exact bytes.
+# The nextpnr parity corpus: vendored files and golden reports keep their exact bytes.
 tests/ecp5_corpus/** -text -whitespace
 
 # Frozen experiment downloads retain exact bytes, including blank patch context.

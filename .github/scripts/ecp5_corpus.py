@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""Compare Booley's ECP5 builds of the parity corpus with their native golden builds.
+"""Compare Booley's nextpnr builds of the parity corpus with their native golden builds.
 
-Each project of ``tests/ecp5_corpus/corpus.toml`` is fetched at its pinned commits and built
-in the Sandbox Image by this checkout's ``fpga`` Flow. ``--refresh`` also runs the project's
-``native.sh`` there and stores its nextpnr report as the golden copy before comparing.
+Each ECP5 or iCE40 project of ``tests/ecp5_corpus/corpus.toml`` is fetched at its pinned
+commits and built in the Sandbox Image by this checkout's ``fpga`` Flow. ``--refresh`` also
+runs the project's ``native.sh`` there and stores its nextpnr report as the golden copy before
+comparing.
 """
 
 from __future__ import annotations
@@ -40,7 +41,7 @@ mkdir native
 cd native
 SRC=$(echo ../"$1"-fusesoc/*/"$1"/src/*) sh /work/native.sh
 cp report.json /work/golden-report.json
-{ yosys -V; nextpnr-ecp5 --version; } > /work/golden-versions.txt 2>&1
+{ yosys -V; "$3" --version; } > /work/golden-versions.txt 2>&1
 """
 
 Report = dict[str, Any]
@@ -81,12 +82,12 @@ def _stage(entry: dict[str, Any], source: Path, work: Path) -> Path:
     return project
 
 
-def _build(image: str, project: Path, target: str, *, refresh: bool) -> tuple[int, str]:
+def _build(image: str, project: Path, entry: dict[str, Any], *, refresh: bool) -> tuple[int, str]:
     command = ["docker", "run", "--rm", "--init", "--network", "none"]
     command += ["-v", f"{project}:/work", "-v", f"{_REPOSITORY / 'src'}:/bsrc:ro"]
     command += ["-e", "PYTHONPATH=/bsrc", image, "timeout", str(_BUILD_LIMIT)]
-    command += ["bash", "-c", _BUILD, "build", target]
-    command.append("refresh" if refresh else "compare")
+    command += ["bash", "-c", _BUILD, "build", entry["target"]]
+    command += ["refresh" if refresh else "compare", f"nextpnr-{entry['family']}"]
     run = subprocess.run(
         command,
         check=False,
@@ -153,7 +154,7 @@ def _check(entry: dict[str, Any], args: argparse.Namespace, work: Path) -> bool:
     golden_report = source / "golden" / "report.json"
     golden_versions = source / "golden" / "versions.txt"
     project = _stage(entry, source, work)
-    code, output = _build(args.image, project, entry["target"], refresh=args.refresh)
+    code, output = _build(args.image, project, entry, refresh=args.refresh)
     if code != 0:
         stage = "native build" if (project / "report.json").is_file() else "Flow"
         print(f"{name}: FAIL")

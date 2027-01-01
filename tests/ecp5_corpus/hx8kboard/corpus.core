@@ -1,0 +1,13 @@
+CAPI=2:
+name: ::hx8kboard:0
+filesets:
+  rtl:
+    files:
+      - examples/hx8kboard/example.v: {file_type: verilogSource}
+      - examples/hx8kboard/hx8kboard.pcf: {file_type: PCF}
+targets:
+  fpga_hx8kboard:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [rtl]
+    toplevel: top

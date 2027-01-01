@@ -1,0 +1,13 @@
+CAPI=2:
+name: ::up5k_rgb:0
+filesets:
+  rtl:
+    files:
+      - examples/up5k_rgb/rgb.v: {file_type: verilogSource}
+      - examples/up5k_rgb/rgb.pcf: {file_type: PCF}
+targets:
+  fpga_up5k_rgb:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40UP5K-SG48, frontend: verilog}
+    filesets: [rtl]
+    toplevel: top
