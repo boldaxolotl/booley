@@ -262,10 +262,10 @@ def _a_clock_opens_a_latch(cells: Mapping[str, Any], drivers: Mapping[object, An
     latches: list[list[object]] = []
     for cell in cells.values():
         if cell["type"] == "SB_LUT4":
-            output = cell["connections"]["O"][0]
+            outputs = cell["connections"].get("O", ())  # absent when the pin is left open
             inputs = [net for _, net in _lut_inputs(cell)]
-            if output in inputs:
-                latches.append([net for net in inputs if net != output])
+            if set(inputs) & set(outputs):
+                latches.append([net for net in inputs if net not in outputs])
     if not latches:
         return False
     clocks = roots(
