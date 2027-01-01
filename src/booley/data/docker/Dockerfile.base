@@ -419,9 +419,9 @@ RUN echo ">>> Installing sv2v ${SV2V_VERSION}..." \
 # Verible (pinned prebuilt static binary — the sv2v pattern). Bundled
 # lint EDA tool for .core lint Targets with flow_options.tool: verible.
 # renovate: datasource=github-releases depName=chipsalliance/verible versioning=regex:^v(?<major>\d+)\.(?<minor>\d+)-(?<patch>\d+)-g[0-9a-f]+$
-ARG VERIBLE_VERSION=v0.0-4306-g230db676
+ARG VERIBLE_VERSION=v0.0-4318-g18044dc8
 # pin-companion: VERIBLE_VERSION
-ARG VERIBLE_SHA256=8d9b868f57b092511e94a9e5706de718fa95bae6a48f8aeb3c297323760d4203
+ARG VERIBLE_SHA256=b8a949679a10ee2f469c2966e251ff9e39c738938897691e92cbdedc89f7e88d
 RUN echo ">>> Installing Verible ${VERIBLE_VERSION}..." \
     && curl --proto '=https' --tlsv1.2 -fsSL --retry 8 --retry-delay 30 --retry-all-errors "https://github.com/chipsalliance/verible/releases/download/${VERIBLE_VERSION}/verible-${VERIBLE_VERSION}-linux-static-x86_64.tar.gz" \
     -o /tmp/verible.tar.gz \
