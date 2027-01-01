@@ -414,10 +414,17 @@ def test_missed_path_through_a_waived_clock_gate_fails(tmp_path: Path) -> None:
 
 
 @pytest.mark.slow()
-def test_waived_build_is_reused_only_under_the_waiver(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("part", "constraint"),
+    [("LFE5U-25F-6BG381C", _CLK_100), ("iCE40HX8K-CT256", "set_io clk J3\n")],
+    ids=["ecp5", "ice40"],
+)
+def test_waived_build_is_reused_only_under_the_waiver(
+    tmp_path: Path, part: str, constraint: str
+) -> None:
     waiver = ("top", "latch")
-    fresh, text = _build(tmp_path, _LATCH, _CLK_100, waiver=waiver)
-    reused, reused_text = _build(tmp_path, _LATCH, _CLK_100, waiver=waiver)
+    fresh, text = _build(tmp_path, _LATCH, constraint, part=part, waiver=waiver)
+    reused, reused_text = _build(tmp_path, _LATCH, constraint, part=part, waiver=waiver)
 
     assert fresh["status"]["grade"] == reused["status"]["grade"] == "pass", reused_text
     assert reused["cache"]["cached"] is True
@@ -428,12 +435,14 @@ def test_waived_build_is_reused_only_under_the_waiver(tmp_path: Path) -> None:
     git(tmp_path, "init", "-q")
     git(tmp_path, "add", "top.v", "top.lpf", "ecp5.core", ".booley/config")
     git(tmp_path, "commit", "-qm", "waived latch")
-    compared, text = _build(tmp_path, _LATCH, _CLK_100, "--baseline", "HEAD", waiver=waiver)
+    compared, text = _build(
+        tmp_path, _LATCH, constraint, "--baseline", "HEAD", part=part, waiver=waiver
+    )
 
     assert compared["status"]["grade"] == "pass", text
     assert compared["comparison"]["baseline"]["conditions"] == fresh["conditions"]
 
-    removed, text = _build(tmp_path, _LATCH, _CLK_100)
+    removed, text = _build(tmp_path, _LATCH, constraint, part=part)
 
     assert removed["status"]["grade"] == "fail", text
     assert removed["cache"]["cached"] is False
@@ -504,15 +513,26 @@ def test_ice40_known_answer(
         ({"REGISTERED": "1'b1", "FEEDBACK": "~o[15:0]"}, "pass", ""),
         ({"FEEDBACK": "~o[15:0]"}, "fail", "comb_loop"),
         ({"CLOCK": ""}, "error", "CLK of SB_MAC16 'mac' is unconnected or constant"),
+        ({"OPEN": "yes"}, "error", "CLK of SB_MAC16 'kept.mac' is unconnected or constant"),
         ({"FALLING": "1"}, "error", "SB_MAC16 'mac' has NEG_TRIGGER(1)"),
     ],
-    ids=["plain", "registered-feedback", "loop", "open-clock", "falling-edge"],
+    ids=[
+        "plain",
+        "registered-feedback",
+        "loop",
+        "open-clock",
+        "open-clock-of-a-kept-module",
+        "falling-edge",
+    ],
 )
 def test_ice40_multiplier(tmp_path: Path, values: dict[str, str], grade: str, reason: str) -> None:
     rtl = _ICE40_MULTIPLIER
     defaults = {"REGISTERED": "1'b0", "FEEDBACK": "r", "CLOCK": "clk", "FALLING": "1'b0"}
     for word, value in (defaults | values).items():
         rtl = rtl.replace(word, value)
+    if "OPEN" in values:
+        rtl = rtl.replace("module top", "(* keep_hierarchy *) module inner")
+        rtl += "module top(input clk, input a, output q); inner kept(.clk(), .a(a), .q(q)); endmodule\n"
     report, text = _build(tmp_path, rtl, "set_frequency clk 24\n", part=_UP5K)
 
     assert report["status"]["grade"] == grade, text
@@ -571,33 +591,100 @@ def test_ice40_missed_path_between_related_clocks_fails(
     assert report["metrics"]["wns_ns"] < 0
 
 
-_ICE40_CONSTANT_DRIVER = """\
-module top(input clk, input d, output q);
-  assign q = d;
-  assign q = 1'b0;
+_ICE40_HELD = """\
+module held(input a, input b, input c, output [3:0] y); {} endmodule
+module top(input clk, input a, input b, input c, output [3:0] y); held u(a, b, c, y); endmodule
+"""
+_ICE40_RING_OF_TWO = """\
+module stage(input a, input b, output y); assign y = ~(a & b); endmodule
+module held(input a, input b, input c, output [3:0] y);
+  stage u_0(y[1], a, y[0]); stage u_1(y[0], b, y[1]); assign y[3:2] = {a, c};
+endmodule
+module top(input clk, input a, input b, input c, output [3:0] y); held u(a, b, c, y); endmodule
+"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("rtl", "kind", "luts"),
+    [
+        (_ICE40_HELD.format("reg q; always @* if (a) q = b; assign y = q;"), "latch", 1),
+        (
+            _ICE40_HELD.format(
+                "reg m, s; always @* if (!a) m = ~s; always @* if (a) s = m; assign y = {m, s};"
+            ),
+            "latch",
+            3,
+        ),
+        (_ICE40_RING_OF_TWO, "comb_loop", 4),
+        (
+            _ICE40_HELD.format(
+                "assign y[1:0] = {b ? y[0] | c : ~y[1] & a, a ? y[1] ^ b : y[0] & c};"
+                " assign y[3:2] = 0;"
+            ),
+            "comb_loop",
+            7,
+        ),
+        (
+            _ICE40_HELD.format("assign y = {y[0], y[1], y[2], y[3]} + {a, b, c, a};"),
+            "comb_loop",
+            4,
+        ),
+        (_ICE40_HELD.format("assign y = a; assign y = 4'b0;"), "multi_driven", 0),
+    ],
+    ids=["latch", "latches-in-a-loop", "two-instances", "crossing", "carry-chain", "two-drivers"],
+)
+def test_ice40_structure_is_judged_by_its_synth_waiver(
+    tmp_path: Path, rtl: str, kind: str, luts: int
+) -> None:
+    waiver = ("held", "latch" if kind == "latch" else "comb_loop")
+    waived, text = _build(tmp_path, rtl, "set_io clk J3\n", part=_HX8K, waiver=waiver)
+    refused, refused_text = _build(tmp_path, rtl, "set_io clk J3\n", part=_HX8K)
+
+    waivable = kind != "multi_driven"
+    assert waived["status"]["grade"] == ("pass" if waivable else "fail"), text
+    assert (f"WAIVED -- {kind} in held (u): test" in text) is waivable
+    assert waived["metrics"]["lut_count"] == luts
+    assert ("nextpnr times each loop from one pin only" in text) is (luts > 1)
+    assert refused["status"]["grade"] == "fail", refused_text
+    assert f"CRITICAL -- {kind} in held (u)" in refused_text
+    paste = f'[[synth_waivers]]\n    module = "held"\n    kind = "{kind}"'
+    assert (paste in refused_text) is waivable
+
+
+# A product of registers on ``clk`` ends at a register on the gated clock ``g``.
+_ICE40_WAIVED_GATE = """\
+module icg(input clk, input en, output g, output reg l);
+  always @* if (!clk) l = en;
+  assign g = GATE;
+endmodule
+module top(input clk, input en, input [3:0] i, output reg q);
+  reg [31:0] s;
+  wire g, held, odd = ^(s[15:0] * s[31:16]);
+  icg u_icg(.clk(clk), .en(en), .g(g), .l());
+  icg u_hold(.clk(s[0]), .en(odd), .g(), .l(held));
+  always @(posedge clk) s <= {s[27:0], i};
+  always @(posedge g) q <= DATA;
 endmodule
 """
 
 
 @pytest.mark.slow()
-@pytest.mark.parametrize("waived", [False, True], ids=["no-waiver", "waiver"])
 @pytest.mark.parametrize(
-    ("rtl", "kind", "reason"),
-    [
-        (_LATCH, "latch", "is a latch of type"),
-        (_LOOP, "comb_loop", "comb_loop in unattributed"),
-        (_ICE40_CONSTANT_DRIVER, "comb_loop", "multi_driven in unattributed"),
-    ],
-    ids=["latch", "comb-loop", "two-drivers"],
+    ("gate", "data", "mhz"),
+    [("clk & l", "odd", 100), ("~(clk & l)", "odd", 50), ("clk & l", "held", 100)],
+    ids=["gate", "inverting-gate", "through-a-latch"],
 )
-def test_ice40_structure_fails_under_any_waiver(
-    tmp_path: Path, rtl: str, kind: str, reason: str, waived: bool
+def test_ice40_missed_path_through_a_waived_module_fails(
+    tmp_path: Path, gate: str, data: str, mhz: int
 ) -> None:
-    waiver = ("top", kind) if waived else ("", "")
-    report, text = _build(tmp_path, rtl, "set_io clk J3\n", part=_HX8K, waiver=waiver)
+    rtl = _ICE40_WAIVED_GATE.replace("GATE", gate).replace("DATA", data)
+    pcf = f"set_frequency clk {mhz}\nset_frequency g {mhz}\n"
+    report, text = _build(tmp_path, rtl, pcf, part=_HX8K, waiver=("icg", "latch"))
 
-    assert report["status"]["grade"] == "fail", text
-    assert reason in text
+    assert "WAIVED -- latch in icg (u_icg): test" in text
+    assert "a path from the clock edge that opens a latch" in text
+    assert report["metrics"]["wns_ns"] < 0, text
 
 
 @pytest.mark.slow()

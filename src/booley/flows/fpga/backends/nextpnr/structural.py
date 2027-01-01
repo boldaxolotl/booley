@@ -2,10 +2,9 @@
 
 ``structure.ys`` runs in a Yosys process of its own, so it cannot change the build. It reads
 two designs ``synth.ys`` saved: the elaborated one, where each cell still names its
-instance, and the mapped one: just before Yosys turns latches into LUT loops on ECP5,
-after all of synthesis on iCE40. A
-latch or loop counts when the mapped design has it, a multi-driven net when the elaborated one
-does; the driver in the elaborated design names the owner.
+instance, and the mapped one, just before Yosys turns latches into LUT loops. A latch or loop
+counts when the mapped design has it, a multi-driven net when the elaborated one does; the
+driver in the elaborated design names the owner.
 """
 
 from __future__ import annotations
@@ -41,16 +40,26 @@ _COMBINATIONAL = (
     f"{_GATES} t:MULT18X18D r:REG_*=CLK* %d "
     "t:LUT4 t:PFUMX t:L6MUX21 t:CCU2C t:TRELLIS_DPR16X4 t:DCCA t:DCSC %u %u %u %u %u %u %u"
 )
-_ICE40_COMBINATIONAL = "t:SB_LUT4 t:SB_CARRY t:SB_GB t:SB_MAC16 %u %u %u"
+_ICE40_COMBINATIONAL = f"{_GATES} t:SB_LUT4 t:SB_CARRY t:SB_GB t:SB_MAC16 %u %u %u %u"
+# Yosys keeps each iCE40 carry and the LUT beside it in one cell until after abc9.
+_ICE40_CARRY = "t:$__ICE40_CARRY_WRAPPER"
 # The only inputs of these cells with a path to an output: a memory write waits for the clock.
 _ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
 _ARC_INPUTS["SB_MAC16"] = ("A", "B", "C", "D", "CI", "ACCUMCI", "SIGNEXTIN")
 _ARC_INPUTS["SB_MAC16"] += ("ADDSUBTOP", "ADDSUBBOT", "OLOADTOP", "OLOADBOT")
-# The LUT4 of each latch and gate: its INIT, then what its A, B and C inputs are.
+# The LUT of each latch and gate: its init value, then what its first three inputs are.
 _LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
 _LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
 _LOOP_LUTS |= {"NOR": "1111 A B B", "XOR": "6666 A B B", "XNOR": "9999 A B B"}
 _LOOP_LUTS |= {"ANDNOT": "2222 A B B", "ORNOT": "BBBB A B B"}
+_ICE40_CARRY_MAP = """\
+module \\$__ICE40_CARRY_WRAPPER (input A, B, CI, I0, I3, output CO, O);
+  parameter LUT = 0;
+  parameter I3_IS_CI = 0;
+  SB_CARRY carry (.I0(A), .I1(B), .CI(CI), .CO(CO));
+  SB_LUT4 #(.LUT_INIT(LUT)) lut (.I0(I0), .I1(A), .I2(B), .I3(I3_IS_CI ? CI : I3), .O(O));
+endmodule
+"""
 # ``scc`` works on whole cells, so it only narrows the design down for read_findings.
 _STRUCTURE_YS = f"""\
 read_rtlil {_ELABORATED_IL}
@@ -83,7 +92,13 @@ _HOLD_CELLS = frozenset({"$mux", "$pmux", "$bwmux", "$pos"})
 
 
 def synth_commands(
-    top: str, *, modules: Sequence[str], frontend: str, netlist: str, options: Sequence[str]
+    top: str,
+    *,
+    ice40: bool,
+    modules: Sequence[str],
+    frontend: str,
+    netlist: str,
+    options: Sequence[str],
 ) -> list[str]:
     """Synthesis after the RTL is read: save both designs, and keep *modules* as blocks."""
     if invalid := [module for module in modules if not _MODULE_NAME.fullmatch(module)]:
@@ -96,7 +111,13 @@ def synth_commands(
         for module in sorted(set(modules))
         for pattern in yosys_frontend.module_patterns(module, frontend=frontend, top=top)
     ]
-    synth = " ".join(["synth_ecp5 -top", top, "-latches info", *options, "-run"])
+    tool = "synth_ice40" if ice40 else "synth_ecp5"
+    synth = " ".join([tool, "-top", top, "-latches info", *options, "-run"])
+    # The model tells Yosys the ports and paths of the carry cell.
+    model = "read_verilog -D ICE40_HX -icells -lib -specify +/ice40/abc9_model.v"
+    loops = f"-set_attr booley_loop 1 {_GATES}"
+    if ice40:
+        loops = f"-specify {loops} {_ICE40_CARRY} %u"
     return [
         f"write_rtlil {_ELABORATED_IL}",
         *([f"setattr -mod -set keep_hierarchy 1 {' '.join(kept)}"] if kept else []),
@@ -104,64 +125,65 @@ def synth_commands(
         f"write_rtlil {_MAPPED_IL}",
         # abc9 breaks each loop once, so it fails on a latch fed by itself and on crossing loops.
         # A LUT of its own is no loop to it. Without a latch or loop this maps nothing.
-        f"scc -set_attr booley_loop 1 {_GATES} w:* %u",
+        *([model] if ice40 else []),
+        f"scc {loops} w:* %u",
         f"techmap -map {LOOP_CELLS} t:$_DLATCH* a:booley_loop %u",
         f"{synth} map_luts:json",
         # Outside the kept blocks again, nextpnr and Booley see each clock's whole path.
         "setattr -mod -unset keep_hierarchy; setattr -unset keep_hierarchy; flatten",
-        f"write_json {netlist}",
-    ]
-
-
-def ice40_synth_commands(top: str, *, netlist: str) -> list[str]:
-    """Synthesis after the RTL is read, which refuses most latches; save both designs."""
-    return [
-        f"write_rtlil {_ELABORATED_IL}",
-        f"synth_ice40 -top {top}",
-        # Booley reads only the top module, so no block may stay outside it.
-        "setattr -mod -unset keep_hierarchy; setattr -unset keep_hierarchy; flatten",
-        f"write_rtlil {_MAPPED_IL}",
+        # The open input of a kept block must not pass for a driven net.
+        *(["setundef -undriven -undef A:top"] if ice40 else []),
         f"write_json {netlist}",
     ]
 
 
 def write_scripts(work_root: Path, *, ice40: bool) -> dict[str, str]:
-    """Write the check and, for ECP5, the map that gives each latch and loop gate its own LUT.
+    """Write the check and the map that gives each latch and loop gate its own LUT.
 
     Return their texts by name.
     """
+    lut, init_name, pins = (
+        ("SB_LUT4", "LUT_INIT", "I0 I1 I2 I3 O") if ice40 else ("LUT4", "INIT", "A B C D Z")
+    )
+    in0, in1, in2, in3, out = pins.split()
     cells = []
     for gate, row in _LOOP_LUTS.items():
         init, a, b, c = row.split()
         output = "Q" if gate.startswith("DLATCH") else "Y"
         inputs = ", ".join(sorted({a, b, c} - {output}))
         cells.append(
-            f"module \\$_{gate}_ (input {inputs}, output {output});\n  LUT4 #(.INIT(16'h{init})) "
-            f"_TECHMAP_REPLACE_ (.A({a}), .B({b}), .C({c}), .D(1'b0), .Z({output}));\nendmodule\n"
+            f"module \\$_{gate}_ (input {inputs}, output {output});\n"
+            f"  {lut} #(.{init_name}(16'h{init})) _TECHMAP_REPLACE_ "
+            f"(.{in0}({a}), .{in1}({b}), .{in2}({c}), .{in3}(1'b0), .{out}({output}));\nendmodule\n"
         )
-    scripts = {SCRIPT: _STRUCTURE_YS, LOOP_CELLS: "".join(cells)}
+    structure = _STRUCTURE_YS
     if ice40:
-        scripts = {SCRIPT: _STRUCTURE_YS.replace(_COMBINATIONAL, _ICE40_COMBINATIONAL)}
+        cells.append(_ICE40_CARRY_MAP)
+        structure = structure.replace(_COMBINATIONAL, _ICE40_COMBINATIONAL).replace(
+            f"read_rtlil {_MAPPED_IL}\n",
+            f"read_rtlil {_MAPPED_IL}\ntechmap -map {LOOP_CELLS} {_ICE40_CARRY}\n",
+        )
+    scripts = {SCRIPT: structure, LOOP_CELLS: "".join(cells)}
     for name, text in scripts.items():
         (work_root / name).write_text(text, encoding="utf-8", newline="\n")
     return scripts
 
 
-def ignore_loops() -> str:
-    """Shell text that gives nextpnr ``--ignore-loops`` when Booley's own trace says so."""
+def ignore_loops(*options: str) -> str:
+    """Shell text for ``--ignore-loops`` and *options*, when Booley's own trace has a loop."""
     program = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
-        f"from {__package__} import structural; structural.print_ignore_loops()"
+        f"from {__package__} import structural; structural.print_ignore_loops({', '.join(map(repr, options))})"
     )
     source = Path(booley.__file__).parents[1].as_posix()
     return f"$({shlex.join([Path(sys.executable).as_posix(), '-c', program, source])})"
 
 
-def print_ignore_loops() -> None:
+def print_ignore_loops(*options: str) -> None:
     """In the build directory: nextpnr refuses every loop, and each latch is one by then."""
     findings = read_findings(Path(), None) or ()
     if any(finding.kind in (_Kind.LATCH, _Kind.COMB_LOOP) for finding in findings):
-        print("--ignore-loops")
+        print("--ignore-loops", *options)
 
 
 def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...] | None:
@@ -326,6 +348,19 @@ def _arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
             if kind == "SB_MAC16":
                 reached = _unregistered(cell["parameters"], source, sink, sinks)
             yield from ((s, t) for s in sources for t in reached)
+
+
+def nextpnr_cuts_a_loop(cells: Iterable[Mapping[str, Any]]) -> bool:
+    """Whether a loop leads through more than one pin of the placed *cells*.
+
+    nextpnr walks each loop once from a pin it picks, and leaves out a path across that pin.
+    A LUT that feeds itself alone, which is how a latch is built, loses no path.
+    """
+    cells = [cell for cell in cells if cell["type"] in ("SB_LUT4", "SB_CARRY", "SB_GB")]
+    carries = [cell["connections"].values() for cell in cells if cell["type"] == "SB_CARRY"]
+    carried = {bit for ports in carries for bits in ports for bit in bits}
+    loops = _loops(arc for cell in cells for arc in _arcs(cell))
+    return any(len(loop) > 1 or loop[0] in carried for loop in loops)
 
 
 def _unregistered(
