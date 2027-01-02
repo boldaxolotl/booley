@@ -16,7 +16,10 @@ def test_nextpnr_ignores_loops_only_for_a_traced_latch_or_loop(
 ) -> None:
     monkeypatch.chdir(tmp_path)
     nextpnr_structural.print_ignore_loops()  # no trace
-    for design, option in [("carry-chain", ""), ("ring", "--ignore-loops\n")]:
+    for design, option in [
+        ("carry-chain", ""),
+        ("ring", "--ignore-loops --detailed-timing-report\n"),
+    ]:
         for name, content in _NEXTPNR_STRUCTURES[design]["files"].items():
             text = content if isinstance(content, str) else json.dumps(content)
             (tmp_path / name).write_bytes(text.encode())
@@ -83,3 +86,29 @@ def test_ice40_loop_through_a_multiplier_ends_at_a_register(
     findings = nextpnr_structural.read_findings(tmp_path, None) or ()
 
     assert [(f.kind, f.module) for f in findings] == [("comb_loop", None)] * loops
+
+
+@pytest.mark.parametrize(
+    ("kind", "pins", "registers", "cut"),
+    [
+        ("LUT4", ("A", "Z"), (), False),
+        ("CCU2C", ("A0", "S0"), (), True),
+        ("MULT18X18D", ("A0", "P0"), (), True),
+        ("MULT18X18D", ("A0", "P0"), ("INPUTA",), True),
+        ("MULT18X18D", ("A0", "P0"), ("INPUTA", "INPUTB"), False),
+        ("MULT18X18D", ("A0", "P0"), ("OUTPUT",), False),
+    ],
+    ids=["latch", "carry", "multiplier", "one-input", "both-inputs", "output"],
+)
+def test_nextpnr_cuts_a_cell_that_feeds_itself(
+    kind: str, pins: tuple[str, str], registers: tuple[str, ...], cut: bool
+) -> None:
+    """One pin of a carry cell or multiplier leads to outputs that the loop does not pass."""
+    cell = {
+        "type": kind,
+        "port_directions": dict(zip(pins, ("input", "output"), strict=True)),
+        "connections": {pin: [2] for pin in pins},
+        "parameters": {f"REG_{name}_CLK": "CLK0" for name in registers},
+    }
+
+    assert nextpnr_structural.nextpnr_cuts_a_loop([cell]) is cut
