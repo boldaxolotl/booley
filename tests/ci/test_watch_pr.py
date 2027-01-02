@@ -555,6 +555,25 @@ def test_queue_states(state: watch_pr.Snapshot, expected: str) -> None:
     assert watch_pr.classify_queue(state, memory, now=0).outcome == expected
 
 
+QUEUE, PROTECTIONS = {"name": "Mergify Merge Queue"}, {"name": "Mergify Merge Protections"}
+PASS, FAIL = {"conclusion": "SUCCESS"}, {"conclusion": "FAILURE"}
+
+
+@pytest.mark.parametrize(
+    ("rollup", "expected"),
+    [
+        ([QUEUE | FAIL | {"state": ""}, PROTECTIONS | PASS], ("failure", "queue_failed")),
+        ([PROTECTIONS | PASS, QUEUE | FAIL | {"state": None}], ("failure", "queue_failed")),
+        ([QUEUE | PASS, PROTECTIONS | FAIL], ("success", "pending")),
+        ([PROTECTIONS | FAIL], (None, "pending")),
+    ],
+)
+def test_queue_state_ignores_other_mergify_checks(rollup: Any, expected: Any) -> None:
+    state = watch_pr._parse_rollup(rollup)
+    queue = watch_pr.classify_queue(snapshot(mergify_state=state), watch_pr.QueueMemory(), now=0)
+    assert (state, queue.outcome) == expected
+
+
 def test_requeue_ignores_stale_dequeued_label_and_waits_for_merge() -> None:
     """Mergify adds ``queued`` before clearing the prior attempt's ``dequeued`` label."""
     transport = FakeTransport(
