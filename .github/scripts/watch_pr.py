@@ -49,6 +49,9 @@ IMMEDIATE_ERROR = re.compile(
 # few seconds after the queue command it still shows only that stale label.
 DEQUEUED_LABEL = "dequeued"
 ACTIVE_QUEUE_LABELS = frozenset({"queued", "merge-queue-checking"})
+# Mergify's queue status. It also posts "Mergify Merge Protections", whose
+# result says nothing about the queue.
+MERGE_QUEUE_CHECK = "Mergify Merge Queue"
 # How long a dequeued label older than the newest queue command is tolerated
 # before the watcher concludes Mergify never acted on that command.
 STALE_DEQUEUE_GRACE_SECONDS = QUEUE_POLL_SECONDS
@@ -314,14 +317,13 @@ def _parse_dequeued_at(value: Any) -> datetime | None:
 
 
 def _parse_rollup(value: Any) -> str | None:
-    """Read only explicitly structured Mergify fields from check data."""
+    """Return the lowercase state of Mergify's merge queue check, if present."""
     mergify_state: str | None = None
     for index, raw in enumerate(require_list(value, field="statusCheckRollup")):
         entry = require_dict(raw, field=f"statusCheckRollup[{index}]")
-        name = as_str(entry.get("name", entry.get("context")))
-        if name is None or "mergify" not in name.lower():
+        if entry.get("name", entry.get("context")) != MERGE_QUEUE_CHECK:
             continue
-        state = as_str(entry.get("state", entry.get("conclusion")))
+        state = as_str(entry.get("state")) or as_str(entry.get("conclusion"))
         if state is not None:
             mergify_state = state.lower()
     return mergify_state
