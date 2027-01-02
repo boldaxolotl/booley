@@ -1,0 +1,16 @@
+CAPI=2:
+name: ::ulx3s_qa:0
+filesets:
+  rtl:
+    files:
+      - examples/ulx3s/hello.v: {file_type: verilogSource}
+      - examples/ulx3s/uart.v: {file_type: verilogSource, is_include_file: true}
+      - examples/ulx3s/pll_120.v: {file_type: verilogSource, is_include_file: true}
+      - examples/ulx3s/util.v: {file_type: verilogSource, is_include_file: true}
+  pins: {files: [examples/ulx3s/ulx3s_v20.lpf: {file_type: LPF}]}
+targets:
+  fpga_ulx3s_hello:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-85F-6BG381C, frontend: verilog}
+    filesets: [rtl, pins]
+    toplevel: top

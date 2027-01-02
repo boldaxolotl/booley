@@ -1,0 +1,5 @@
+[fpga_ecp5_same.fpga]
+lut_count_max = 40
+"clk.fmax_mhz_min" = 90
+"clk.wns_ns_min" = 0
+track = ["ff_count", "dsp_count"]

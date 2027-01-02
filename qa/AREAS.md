@@ -17,7 +17,7 @@ optional is not covered by a primary run.
 |---|---|
 | Product artifact installation | [coverage/cov-collect](missions/coverage/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/install](missions/uart/MISSION.md) |
 | Host bootstrap | [taxi/setup](missions/taxi/MISSION.md), [uart/bootstrap-init](missions/uart/MISSION.md) |
-| Project initialization | [coverage/cov-collect](missions/coverage/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/bootstrap-init](missions/uart/MISSION.md) |
+| Project initialization | [coverage/cov-collect](missions/coverage/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/setup](missions/taxi/MISSION.md), [uart/bootstrap-init](missions/uart/MISSION.md) |
 | Project scaffolding | [uart/bootstrap-init](missions/uart/MISSION.md) |
 | Agent authentication | [gui/ui-policy](missions/gui/MISSION.md), [picorv32/agent-clis](missions/picorv32/MISSION.md), [uart/auth](missions/uart/MISSION.md) |
 | Multiple Agent CLIs | [picorv32/agent-clis](missions/picorv32/MISSION.md) |
@@ -25,13 +25,13 @@ optional is not covered by a primary run.
 | Project inventory | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/cleanup](missions/uart/MISSION.md), [uart/project-inventory](missions/uart/MISSION.md) (optional) |
 | Host EDA provisioning | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | EDA license policy | [scheduler/sched-seats](missions/scheduler/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
-| Doctor diagnostics | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-cutover](missions/scheduler/MISSION.md), [scheduler/sched-seats](missions/scheduler/MISSION.md), [scheduler/setup](missions/scheduler/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/doctor-upgrade](missions/uart/MISSION.md), [uart/external-image](missions/uart/MISSION.md) (optional), [uart/final-regression](missions/uart/MISSION.md), [uart/sandbox-isolation](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Doctor diagnostics | [gui/setup](missions/gui/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-cutover](missions/scheduler/MISSION.md), [scheduler/sched-seats](missions/scheduler/MISSION.md), [scheduler/setup](missions/scheduler/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional), [uart/doctor-upgrade](missions/uart/MISSION.md), [uart/external-image](missions/uart/MISSION.md) (optional), [uart/final-regression](missions/uart/MISSION.md), [uart/sandbox-isolation](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Product upgrade | [uart/doctor-upgrade](missions/uart/MISSION.md) |
 | Host policy | [uart/host-policy](missions/uart/MISSION.md) (optional) |
 | Unproxied Sandbox | [uart/host-policy](missions/uart/MISSION.md) (optional) |
 | Local-first operation | [uart/host-policy](missions/uart/MISSION.md) (optional), [uart/install](missions/uart/MISSION.md) |
 | Project setup | [taxi/setup](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
-| Target catalog | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md) |
+| Target catalog | [nextpnr/setup](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [taxi/targets-doctor](missions/taxi/MISSION.md) |
 | Target selection | [taxi/targets-doctor](missions/taxi/MISSION.md) |
 | Simulation test protocol | [uart/sim-protocol](missions/uart/MISSION.md) |
 | Test Variants | [uart/sim-protocol](missions/uart/MISSION.md) |
@@ -57,17 +57,17 @@ optional is not covered by a primary run.
 | Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) |
 | Simulation Record | [coverage/cov-retention](missions/coverage/MISSION.md), [picorv32/sim-record](missions/picorv32/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [uart/sim-record](missions/uart/MISSION.md) |
 | Lint Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
-| Synthesis Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
-| FPGA Flow | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
-| Synth Waivers | [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| Synthesis Flow | [nextpnr/structure](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| FPGA Flow | [nextpnr/boards](missions/nextpnr/MISSION.md), [nextpnr/clocks](missions/nextpnr/MISSION.md), [nextpnr/inputs](missions/nextpnr/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [nextpnr/structure](missions/nextpnr/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| Synth Waivers | [nextpnr/structure](missions/nextpnr/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | Flow output retention (`[retention]`) | [uart/doctor-upgrade](missions/uart/MISSION.md) |
 | Specialist reviews | [taxi/repair](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Mutation testing | [mutation/mut-determinism](missions/mutation/MISSION.md), [mutation/mut-failures](missions/mutation/MISSION.md), [mutation/mut-kinds](missions/mutation/MISSION.md), [mutation/mut-removed](missions/mutation/MISSION.md), [mutation/mut-scope](missions/mutation/MISSION.md), [mutation/mut-scoring](missions/mutation/MISSION.md), [mutation/mut-selection](missions/mutation/MISSION.md), [mutation/mut-sites](missions/mutation/MISSION.md), [mutation/mut-timeouts](missions/mutation/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Specialist isolation | [uart/reviews-mutation](missions/uart/MISSION.md) |
-| Target Metrics declaration | [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Target Metrics declaration | [coverage/cov-metrics](missions/coverage/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Custom simulation metrics | [picorv32/mdd](missions/picorv32/MISSION.md) |
-| Commit measurement | [gui/dashboard-live](missions/gui/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
-| Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
+| Commit measurement | [gui/dashboard-live](missions/gui/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md) |
+| Unmet bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Measurement `error` verdicts | [coverage/cov-metrics](missions/coverage/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/metrics](missions/taxi/MISSION.md) |
 | Changed Booley Config and coverage waivers | [coverage/cov-closure](missions/coverage/MISSION.md), [taxi/repair](missions/taxi/MISSION.md) |
 | Base runs | [picorv32/mdd](missions/picorv32/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/repair](missions/uart/MISSION.md) |
@@ -102,11 +102,12 @@ optional is not covered by a primary run.
 | sv2v integration | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | OpenROAD integration | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
 | Vivado integration | [scheduler/sched-seats](missions/scheduler/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| nextpnr integration | [nextpnr/boards](missions/nextpnr/MISSION.md), [nextpnr/clocks](missions/nextpnr/MISSION.md), [nextpnr/inputs](missions/nextpnr/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [nextpnr/structure](missions/nextpnr/MISSION.md) |
 | B-Wave with Verilator integration | [taxi/bwave](missions/taxi/MISSION.md) |
 | Simulation EDA tool resolution | [picorv32/baseline](missions/picorv32/MISSION.md) |
 | Lint EDA tool resolution | [taxi/lint-synth](missions/taxi/MISSION.md) |
 | Synthesis EDA tool resolution | [taxi/lint-synth](missions/taxi/MISSION.md) |
-| FPGA EDA tool resolution | [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| FPGA EDA tool resolution | [nextpnr/inputs](missions/nextpnr/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | Native simulation coverage | [coverage/cov-collect](missions/coverage/MISSION.md), [coverage/cov-numeric](missions/coverage/MISSION.md) |
 | Approved coverage waivers | [coverage/cov-waivers](missions/coverage/MISSION.md) |
 | Coverage bounds | [coverage/cov-closure](missions/coverage/MISSION.md), [coverage/cov-metrics](missions/coverage/MISSION.md) |

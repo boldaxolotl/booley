@@ -29,12 +29,13 @@ step never hides the bugs behind it.
 | [coverage](missions/coverage/MISSION.md) | Native coverage on a fixed fixture Project with known counts: collection, arithmetic, coverage bounds, waivers, storage, a measured test-gap closure, the Coverage Analyst |
 | [mutation](missions/mutation/MISSION.md) | Mutation Flow on a fixture Project with a hand-written list of every Mutant: sites and decoys, every Mutant kind and Verilator drops, determinism, selection, scoring, hangs, bad input, removed surface |
 | [scheduler](missions/scheduler/MISSION.md) | Memory-budget Job scheduling on the Caliptra demo Project plus a memory-hog Custom Flow: estimates, queueing and its reasons, strict queue order, shrinking reservations, real OOM kills, Simulation Record items, Specialists admitted beside Flows, thread counts, Vivado Seat Caps, retired `[jobs]` keys |
+| [nextpnr](missions/nextpnr/MISSION.md) | FPGA builds with Yosys and nextpnr (Lattice ECP5 and iCE40): hand-worked slack on a fixture Project of related clocks, latches, loops and Synth Waivers, two board projects against their own Makefiles, bad constraints and refused options, build reuse and FPGA Target Metrics |
 | [gui](missions/gui/MISSION.md) | T3 Code in a host browser on the picorv32 demo with a candidate build: pairing, managed policy and in-Sandbox sign-in, the web Dashboard under a live request and its measurement, the Run form, Developer Agents in threads, `bwave gui` and the Waveform Viewer, Sandbox stop and start, terminal output, Measurement Report, viewport and color scheme, docs site, all checked against the CLI |
 
-Each mission's primary areas fit an 8-hour budget (`gui`: 4 hours) and run in
-priority order; areas marked optional follow-up sit outside that budget. Host
-and client coverage (Windows, other agent clients) comes from rerunning a
-mission on that host or client.
+Each mission's primary areas fit an 8-hour budget (`gui` and `nextpnr`: 4 hours)
+and run in priority order; areas marked optional follow-up sit outside that
+budget. Host and client coverage (Windows, other agent clients) comes from
+rerunning a mission on that host or client.
 
 ## Skills
 

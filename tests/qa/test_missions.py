@@ -68,6 +68,7 @@ def test_every_mission_is_present():
         "coverage",
         "gui",
         "mutation",
+        "nextpnr",
         "picorv32",
         "scheduler",
         "taxi",
