@@ -561,6 +561,35 @@ def test_ice40_multiplier(tmp_path: Path, values: dict[str, str], grade: str, re
     assert reason in text
 
 
+_SHIFTER = "module top(input clk, d, output q); reg [7:0] s; always @(posedge clk) s <= {s, "
+_PAD_OUTPUT = "d}; (* syn_useioff *) reg r; always @(negedge clk) r <= ^s; assign q = r;"
+_PAD_INPUT = "r}; (* syn_useioff *) reg r; always @(negedge clk) r <= d; assign q = ^s;"
+_SB_IO = "d}; SB_IO #(6'b010101, 0, 1) r(.PACKAGE_PIN(q), .OUTPUT_CLK(clk), .D_OUT_0(^s));"
+_PADS = 'FREQUENCY PORT "clk" 40 MHZ;\nLOCATE COMP "q" SITE "P3";\nLOCATE COMP "d" SITE "L16";\n'
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("register", "grade", "half"),
+    [
+        (_PAD_OUTPUT, "error", None),
+        (_PAD_INPUT, "error", None),
+        (_PAD_OUTPUT.replace("negedge", "posedge"), "pass", False),
+        (_PAD_OUTPUT.replace("(* syn_useioff *)", ""), "pass", True),
+        (_SB_IO, "pass", True),
+    ],
+    ids=["falling-output", "falling-input", "rising", "falling-in-the-fabric", "ice40-falling"],
+)
+def test_register_at_a_pad(tmp_path: Path, register: str, grade: str, half: bool | None) -> None:
+    """A path to the falling edge has *half* of the 25 ns period."""
+    part, lpf = (_UP5K, "set_frequency clk 40\n") if register == _SB_IO else (_ECP5, _PADS)
+    report, text = _build(tmp_path, f"{_SHIFTER}{register} endmodule\n", lpf, part=part)
+
+    assert report["status"]["grade"] == grade, text
+    assert ("the paths of 'r' at the rising edge" in text) is (grade == "error")
+    assert half in (None, 0 < report["metrics"]["wns_ns"] < 12.5)
+
+
 _ONE_FLIP_FLOP = """\
 module top(input clk, input en, input d, output reg q);
   CLOCK
