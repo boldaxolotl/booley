@@ -102,9 +102,9 @@ RUN printf 'Acquire::Retries "8";\n' > /etc/apt/apt.conf.d/99-network-retries \
 # fetched full (NOT --shallow-submodules): sv-elab/slang pin non-tip commits a
 # shallow submodule fetch can miss.
 # renovate: datasource=github-tags depName=YosysHQ/yosys
-ARG YOSYS_VERSION=v0.71
+ARG YOSYS_VERSION=v0.72
 # pin-companion: YOSYS_VERSION
-ARG YOSYS_REF=b4c586fd37d0ec61bb38fc1a85fd6a2fde48fcd1
+ARG YOSYS_REF=fef57373cb4dd79fa27f5f4d1e8e0fcbf8502026
 RUN echo ">>> Building Yosys ${YOSYS_VERSION} (${YOSYS_REF}) + slang from source (this takes a while)..." \
     && apt-get update && apt-get install -y --no-install-recommends \
         cmake gawk pkg-config tcl-dev libreadline-dev libffi-dev zlib1g-dev \
