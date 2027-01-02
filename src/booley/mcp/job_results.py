@@ -280,16 +280,22 @@ def _latest_report(
     context: CallContext | None = None,
     report_dirs: tuple[Path, ...] | None = None,
 ) -> dict[str, Any] | None:
-    """Read the most recent run report from disk.
+    """Read the most recent run report from disk."""
+    report_dirs = (
+        _endpoint_report_dirs(located, context=context) if report_dirs is None else report_dirs
+    )
+    path = _latest_report_file(endpoint, report_dirs)
+    return None if path is None else _read_report_json(path)
+
+
+def _latest_report_file(endpoint: str | None, report_dirs: tuple[Path, ...]) -> Path | None:
+    """The file of the most recent run report.
 
     With *endpoint* set, prefer that endpoint's flat ``<endpoint>.json`` (the latest copy
     ``base.write_report`` refreshes each run), falling back to its newest
     numbered ``<endpoint>/<N>/report.json``. Without *endpoint*, return the most recent
     ``report.json`` across every endpoint (the inline dispatch behaviour).
     """
-    report_dirs = (
-        _endpoint_report_dirs(located, context=context) if report_dirs is None else report_dirs
-    )
     if not report_dirs:
         return None
 
@@ -297,7 +303,7 @@ def _latest_report(
         flats = [reports / f"{endpoint}.json" for reports in report_dirs]
         existing_flats = [path for path in flats if path.is_file()]
         if existing_flats:
-            return _read_report_json(max(existing_flats, key=lambda path: path.stat().st_mtime))
+            return max(existing_flats, key=lambda path: path.stat().st_mtime)
         numbered = sorted(
             (
                 path
@@ -307,7 +313,7 @@ def _latest_report(
             key=lambda p: p.stat().st_mtime,
             reverse=True,
         )
-        return _read_report_json(numbered[0]) if numbered else None
+        return numbered[0] if numbered else None
 
     latest: Path | None = None
     latest_mtime = 0.0
@@ -316,7 +322,7 @@ def _latest_report(
         if mtime > latest_mtime:
             latest_mtime = mtime
             latest = report_file
-    return _read_report_json(latest) if latest else None
+    return latest
 
 
 def _try_read_report() -> dict[str, Any] | None:
@@ -415,13 +421,17 @@ class JobRepository:
         )
 
     def latest_report(
-        self,
-        endpoint: str | None = None,
-        *,
-        located: LocatedJob | None = None,
-        context: CallContext | None = None,
+        self, endpoint: str | None = None, *, located: LocatedJob | None = None
     ) -> dict[str, Any] | None:
-        return _latest_report(endpoint, report_dirs=self.report_dirs(located, context=context))
+        return _latest_report(endpoint, report_dirs=self.report_dirs(located))
+
+    def latest_report_with_path(
+        self, endpoint: str | None, *, context: CallContext
+    ) -> tuple[Path, dict[str, Any]] | None:
+        """The most recent run report with the file it was read from."""
+        path = _latest_report_file(endpoint, self.report_dirs(context=context))
+        report = None if path is None else _read_report_json(path)
+        return None if path is None or report is None else (path, report)
 
     def _command_dir(self, run_id: str) -> Path | None:
         """Where a ``measure`` or ``review`` Job keeps its progress and result: beside its ``job.log``."""

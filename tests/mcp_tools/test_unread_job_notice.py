@@ -426,8 +426,11 @@ async def test_structured_view_carries_every_text_block(monkeypatch, tool, argum
 
     result = await _call(_application(), tool, arguments)
 
-    assert result.structured_content is not None
-    assert result.structured_content["text"] == _texts(result)
+    if tool == "booley_report":  # the report is text only
+        assert result.structured_content is None
+    else:
+        assert result.structured_content is not None
+        assert result.structured_content["text"] == _texts(result)
     view = mcp_runner_fake.model_view(result)
     for marker in [*markers, f"{NOTICE} later-job"]:
         assert marker in view

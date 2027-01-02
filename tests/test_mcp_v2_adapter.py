@@ -16,8 +16,10 @@ from mcp.types import INTERNAL_ERROR, INVALID_PARAMS
 from starlette.requests import Request
 
 import tests.mcp_runner_fake as fake
+from booley.core.timefmt import utc_now_rfc3339
 from booley.mcp import _bootstrap
 from booley.mcp import server as mcp_server
+from booley.runtime import job_records as jobrec
 from tests.time_budget import hang_guard_s
 
 
@@ -373,9 +375,19 @@ def test_http_and_stdio_return_identical_text_and_structured_payloads(
         json.dumps(report).encode("utf-8")
     )
 
+    review = {"mcp_tool": "reviewer", "run_id": "review-1", "passed": True}
+    (tmp_path / "runtime" / "mcp-tool-reports").mkdir()
+    (tmp_path / "runtime" / "mcp-tool-reports" / "reviewer.json").write_bytes(
+        json.dumps(review).encode("utf-8")
+    )
+    job = jobrec.JobRecord("review-1", "reviewer", utc_now_rfc3339(), 60, status="done")
+    job.exit_code, job.ended_at = 0, job.started_at
+    jobrec.write_record(job, root=tmp_path / "runtime" / "jobs")
+
     calls = [
         {"name": "booley_report", "arguments": {"endpoint": "sim"}},
         {"name": "booley_report", "arguments": {"unexpected": 1}},
+        {"name": "booley_poll", "arguments": {"run_id": "review-1"}},
     ]
     stdio_sdk, _ = _built(tmp_path, monkeypatch)
     stdio_results = asyncio.run(_stdio_wire_calls(stdio_sdk, calls))
@@ -383,12 +395,13 @@ def test_http_and_stdio_return_identical_text_and_structured_payloads(
     http_results = asyncio.run(_http_wire_calls(http_sdk, http_catalog, calls))
 
     assert http_results == stdio_results
-    ok_result, err_result = http_results
+    ok_result, err_result, poll_result = http_results
     assert ok_result["isError"] is False
     assert "RESULT: PASS" in ok_result["content"][0]["text"]
-    assert ok_result["structuredContent"] == {
-        "text": [block["text"] for block in ok_result["content"]],
-        "reports": [report],
+    assert "structuredContent" not in ok_result
+    assert poll_result["structuredContent"] == {
+        "text": [block["text"] for block in poll_result["content"]],
+        "reports": [review],
         "passed": True,
     }
     assert err_result["isError"] is True

@@ -38,8 +38,8 @@ unchanged progress does not read as a stalled Job.
 
 ## Structured results
 
-A finished result, an inline endpoint result, and `booley_report` attach the
-report as `structuredContent`. Claude Code shows the model only that payload
+A finished result and an inline endpoint result attach the report as
+`structuredContent`. Claude Code shows the model only that payload
 when it is present, so a result that carries it also carries every text block,
 in order, in its leading `text` field: the health warning, the poll head, the
 card, the still-running list, and the unread-Job notice. The report fields
@@ -51,6 +51,18 @@ first: those paths (a payload that drops the whole report counts them in
 `omitted_run_logs`), then live-checkpoint entries, then artifact pointers
 (counted in `omitted_artifact_entries`). The text and the `run_id` stay, so the
 payload can exceed the budget by the text's excess plus 4 KB.
+
+## Fetched reports
+
+A `booley_report` result carries text only, for a report of any endpoint,
+whether that run passed or failed: the header fields with the `run_id`, the
+`report_text`, the path of the report file it read, and the report's `detail`
+as JSON. The next run of an endpoint replaces its `<endpoint>.json`, so compare
+the `run_id` before you open that file. For a `sim` report, `detail` leaves
+out per-Test-Run metrics, the Pre-Sim preview, and most of each passing record.
+The text stays within 64 KB: past it, the artifact paths replace `detail`, and
+past it again, only the end of `report_text` stays. A line says what was left
+out.
 
 ## Discovery and visibility
 

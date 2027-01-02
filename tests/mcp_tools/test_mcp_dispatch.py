@@ -212,57 +212,188 @@ def test_inline_flow_publishes_a_running_job_record(monkeypatch, tmp_path):
     assert remaining == []
 
 
-_SIM_CARD = "```text\nflow: sim\ntarget: lite\npassed: False\n```\n--- report ---\nRESULT: FAIL"
-_SIM_REPORT = {"flow": "sim", "target": "lite", "passed": False, "report_text": "RESULT: FAIL"}
+_SIM_CARD = "```text\nflow: sim\ntarget: lite\npassed: False\nrun_id: sim-1\n```\n--- report ---\nRESULT: FAIL"
+_SIM_REPORT = {"flow": "sim", "target": "lite", "passed": False, "run_id": "sim-1"}
+_SIM_REPORT["report_text"] = "RESULT: FAIL"
+_RECORD = {"observations": [1], "metrics": {"cycles": 1}}
+_PASSING_SIM = {
+    **_SIM_REPORT,
+    "passed": True,
+    "detail": {
+        "pre_sim_runs": [{"output": "ok"}],
+        "pre_sim_lines": ["ok"],
+        "pre_sim_total": 1,
+        "records": {"lite": {"grade": "pass", **_RECORD}, "heavy": {"grade": "fail", **_RECORD}},
+    },
+}
+_TRIMMED = (
+    '\ndetail: {"pre_sim_total": 1, "records": {"lite": {"grade": "pass"}, '
+    '"heavy": {"grade": "fail", "observations": [1]}}}'
+)
 
 
-_SIM_FOUND = {"reports": [_SIM_REPORT], "passed": False}
+def _other_report(kind: str, name: str) -> dict:
+    return {kind: name, "passed": True, "run_id": "r-1", "detail": {"n": 1}, "report_text": "OK"}
+
+
+def _other_card(kind: str, name: str) -> str:
+    return f"```text\n{kind}: {name}\npassed: True\nrun_id: r-1\n```\n--- report ---\nOK"
 
 
 @pytest.mark.parametrize(
-    ("seeded", "arguments", "card", "structured"),
+    ("seeded", "arguments", "card", "read", "detail"),
     [
-        pytest.param(True, {"endpoint": "sim"}, _SIM_CARD, _SIM_FOUND, id="endpoint"),
-        pytest.param(True, {"endpoint": "   "}, _SIM_CARD, _SIM_FOUND, id="blank-is-latest"),
         pytest.param(
-            True,
+            {}, {"endpoint": "sim"}, _SIM_CARD, "flow-reports/sim.json", "", id="endpoint"
+        ),
+        pytest.param(
+            {},
+            {"endpoint": "   "},
+            _SIM_CARD,
+            "flow-reports/sim/1/report.json",
+            "",
+            id="blank-is-latest",
+        ),
+        pytest.param(
+            {},
             {"endpoint": "lint"},
             "```text\nflow: lint\n```",
-            {"reports": [{"flow": "lint"}]},
+            "flow-reports/lint.json",
+            "",
             id="report-without-text",
         ),
         pytest.param(
-            True,
+            {"flow-reports/sim.json": _PASSING_SIM},
+            {"endpoint": "sim"},
+            _SIM_CARD.replace("False", "True"),
+            "flow-reports/sim.json",
+            _TRIMMED,
+            id="passing-sim",
+        ),
+        pytest.param(
+            {"mcp-tool-reports/reviewer.json": _other_report("mcp_tool", "reviewer")},
+            {"endpoint": "reviewer"},
+            _other_card("mcp_tool", "reviewer"),
+            "mcp-tool-reports/reviewer.json",
+            '\ndetail: {"n": 1}',
+            id="specialist",
+        ),
+        pytest.param(
+            {"flow-reports/drc_check.json": _other_report("flow", "drc_check")},
+            {"endpoint": "drc_check"},
+            _other_card("flow", "drc_check"),
+            "flow-reports/drc_check.json",
+            '\ndetail: {"n": 1}',
+            id="project-endpoint",
+        ),
+        pytest.param(
+            {},
             {"endpoint": "fpga"},
             "No completed run report found for endpoint 'fpga'. Reports on disk: lint, sim.",
             None,
+            "",
             id="other-endpoint",
         ),
         pytest.param(
-            False,
+            None,
             {},
             "No completed run report found. No endpoint reports have been written in this run yet.",
             None,
+            "",
             id="no-reports",
         ),
     ],
 )
 def test_report_tool_fetches_the_latest_report(
-    monkeypatch, tmp_path, seeded, arguments, card, structured
+    monkeypatch, tmp_path, seeded, arguments, card, read, detail
 ):
     app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
-    if seeded:
-        lint = _seed_report(tmp_path / "runtime", "lint", {"flow": "lint"})
+    runtime = tmp_path / "runtime"
+    if seeded is not None:
+        lint = _seed_report(runtime, "lint", {"flow": "lint"})
         os.utime(lint / "lint" / "1" / "report.json", (0, 0))  # older than the sim report
-        _seed_report(tmp_path / "runtime", "sim", _SIM_REPORT)
+        _seed_report(runtime, "sim", _SIM_REPORT)
+        for name, report in seeded.items():
+            (runtime / name).parent.mkdir(exist_ok=True)
+            (runtime / name).write_bytes(json.dumps(report).encode("utf-8"))
 
     payload = mcp_runner_fake.call(app, "booley_report", arguments)
 
+    assert payload.structured_content is None
+    if read is not None:
+        card = f"{card}\nreport file: {runtime / read}{detail}"
     assert payload.content[0].text == card
-    if structured is None:
-        assert payload.structured_content is None
-    else:
-        assert payload.structured_content == {"text": [card], **structured}
+
+
+_BIG_TARGETS = ("a", "b", "records")
+_SIM_BIG = {
+    "flow": "sim",
+    "report_text": "RESULT: FAIL",
+    "detail": {
+        "records": {
+            name: {"observations": "x" * 30_000, "artifacts": {"simulation": f"{name}.json"}}
+            for name in _BIG_TARGETS
+        }
+    },
+}
+_MANY_ARTIFACTS = {
+    "flow": "fpga",
+    "target": [f"target_{index:04}" for index in range(1200)],
+    "artifacts": {f"path_{index:04}": "p" * 40 for index in range(2000)},
+    "report_text": "y" * 70_000 + "RESULT: FAIL",
+}
+_TEXT_ONLY = {"flow": "lint", "report_text": "\u03bb" * 35_000 + "RESULT: FAIL"}
+_CUT = "... (only the end of report_text is shown; all of it is in the report file below)\n"
+_LEFT_OUT = "detail left out to stay within 64 KB; the full report is in the report file above"
+
+
+@pytest.mark.parametrize(
+    ("report", "present", "absent"),
+    [
+        pytest.param(
+            _SIM_BIG,
+            ["--- report ---\nRESULT: FAIL\n", _LEFT_OUT]
+            + [f'"{name}": {{"simulation": "{name}.json"}}' for name in _BIG_TARGETS],
+            ["\ndetail: ", _CUT],
+            id="sim-detail",
+        ),
+        pytest.param(
+            _MANY_ARTIFACTS,
+            [_CUT, "yRESULT: FAIL\n", "path_0000", "omitted_artifact_entries: "],
+            [_LEFT_OUT],
+            id="many-artifacts",
+        ),
+        pytest.param(_TEXT_ONLY, [_CUT, "\u03bbRESULT: FAIL\n"], [_LEFT_OUT], id="text-only"),
+    ],
+)
+def test_oversized_report_text_stays_within_the_limit(
+    monkeypatch, tmp_path, report, present, absent
+):
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
+    reports = _seed_report(tmp_path / "runtime", "sim", {**report, "run_id": "big-1"})
+    stored = (reports / "sim.json").read_bytes()
+
+    text = _text(mcp_runner_fake.call(app, "booley_report", {"endpoint": "sim"}))
+
+    assert len(text.encode("utf-8")) <= _STRUCTURED_LIMIT
+    assert text.startswith(f"```text\nflow: {report['flow']}\n")
+    assert "run_id: big-1\n```" in text
+    assert f"report file: {reports / 'sim.json'}" in text
+    assert [part for part in present if part not in text] == []
+    assert [part for part in absent if part in text] == []
+    assert (reports / "sim.json").read_bytes() == stored
+
+
+def test_report_text_keeps_detail_up_to_the_limit():
+    def render(size: int) -> str:
+        report = {"detail": {"n": 1}, "report_text": "x" * size}
+        return ReportEncoder.fetched_report(report, Path("report.json"))
+
+    fits = _STRUCTURED_LIMIT - len(render(1)) + 1
+
+    assert len(render(fits)) == _STRUCTURED_LIMIT
+    assert "\ndetail: " in render(fits)
+    assert "\ndetail: " not in render(fits + 1)
 
 
 def test_report_tool_is_hidden_outside_the_allowlist(monkeypatch):
