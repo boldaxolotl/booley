@@ -1,0 +1,81 @@
+CAPI=2:
+name: ::nextpnr_qa:0
+filesets:
+  crossing: {files: [rtl/crossing.v: {file_type: verilogSource}]}
+  lpf: {files: [constraints/clk.lpf: {file_type: LPF}]}
+  pcf: {files: [constraints/clk.pcf: {file_type: PCF}]}
+  same: {files: [rtl/clocks_same.v: {file_type: verilogSource}]}
+  inverted: {files: [rtl/clocks_inverted.v: {file_type: verilogSource}]}
+  muxed: {files: [rtl/clocks_muxed.v: {file_type: verilogSource}]}
+  divided: {files: [rtl/clocks_divided.v: {file_type: verilogSource}]}
+  gated: {files: [rtl/clocks_gated.v: {file_type: verilogSource}]}
+targets:
+  fpga_ecp5_same:
+    flow: generic
+    flow_options:
+      tool: nextpnr
+      part: LFE5U-25F-6BG381C
+      frontend: verilog
+      booley: {doctor: [fpga]}
+    filesets: [crossing, same, lpf]
+    toplevel: top
+  fpga_ice40_same:
+    flow: generic
+    flow_options:
+      tool: nextpnr
+      part: iCE40HX8K-CT256
+      frontend: verilog
+      booley: {doctor: [fpga]}
+    filesets: [crossing, same, pcf]
+    toplevel: top
+  fpga_ecp5_inverted:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C, frontend: verilog}
+    filesets: [crossing, inverted, lpf]
+    toplevel: top
+  fpga_ice40_inverted:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [crossing, inverted, pcf]
+    toplevel: top
+  fpga_ecp5_muxed:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C, frontend: verilog}
+    filesets: [crossing, muxed, lpf]
+    toplevel: top
+  fpga_ice40_muxed:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [crossing, muxed, pcf]
+    toplevel: top
+  fpga_ecp5_divided:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C, frontend: verilog}
+    filesets: [crossing, divided, lpf]
+    toplevel: top
+  fpga_ice40_divided:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [crossing, divided, pcf]
+    toplevel: top
+  fpga_ecp5_gated:
+    flow: generic
+    flow_options: {tool: nextpnr, part: LFE5U-25F-6BG381C, frontend: verilog}
+    filesets: [crossing, gated, lpf]
+    toplevel: top
+  fpga_ice40_gated:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [crossing, gated, pcf]
+    toplevel: top
+  # The same RTL for `booley flow synth`. Swap `same` for another clocks fileset.
+  synth_crossing:
+    flow: generic
+    flow_options:
+      tool: yosys
+      arch: xilinx
+      synth_mode: logical
+      frontend: verilog
+      booley: {doctor: [synth]}
+    filesets: [crossing, same]
+    toplevel: top

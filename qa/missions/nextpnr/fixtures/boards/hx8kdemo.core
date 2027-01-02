@@ -1,0 +1,13 @@
+CAPI=2:
+name: ::hx8kdemo_qa:0
+filesets:
+  rtl:
+    files: [picosoc/hx8kdemo.v, picosoc/spimemio.v, picosoc/simpleuart.v, picosoc/picosoc.v, picorv32.v]
+    file_type: verilogSource
+  pins: {files: [picosoc/hx8kdemo.pcf: {file_type: PCF}]}
+targets:
+  fpga_hx8kdemo:
+    flow: generic
+    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256, frontend: verilog}
+    filesets: [rtl, pins]
+    toplevel: hx8kdemo
