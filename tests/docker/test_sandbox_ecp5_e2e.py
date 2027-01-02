@@ -396,6 +396,25 @@ def test_missed_path_between_related_clocks_fails(
 
 
 @pytest.mark.slow()
+@pytest.mark.parametrize(("mhz", "grade"), [(200, "fail"), (50, "pass")])
+@pytest.mark.parametrize("cell", ["IB", "BB"])
+def test_path_from_a_clock_behind_the_designs_own_buffer(
+    tmp_path: Path, cell: str, mhz: int, grade: str
+) -> None:
+    pins = {"IB": ".I(clk)", "BB": ".B(clk), .I(1'b0), .T(1'b1)"}[cell]
+    clocks = f"wire f; {cell} pad({pins}, .O(f)); (* keep *) wire g = f & en;"
+    rtl = _CROSSING.replace("CLOCKS", clocks).replace("EDGE", "posedge")
+    rtl = rtl.replace("input clk", "inout clk") if cell == "BB" else rtl
+    lpf = f'FREQUENCY PORT "clk" {mhz} MHZ;\nFREQUENCY NET "g" {mhz} MHZ;\n'
+    report, text = _build(tmp_path, rtl, lpf)
+
+    assert report["status"]["grade"] == grade, text
+    assert ("posedge f -> posedge g: setup slack -" in text) is (grade == "fail")
+    metrics = report["metrics"]
+    assert metrics["wns_ns"] < min(clock["wns_ns"] for clock in metrics["per_clock"].values())
+
+
+@pytest.mark.slow()
 @pytest.mark.parametrize("case", json.loads(_RECORDED.read_text(encoding="utf-8")))
 def test_recorded_design_still_has_its_findings(tmp_path: Path, case: str) -> None:
     """``tests/flows/fpga/test_flow.py`` judges the files recorded for the same design."""

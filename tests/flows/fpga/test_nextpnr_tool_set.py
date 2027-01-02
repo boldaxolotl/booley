@@ -450,6 +450,31 @@ def test_clock_without_a_constraint_is_named(
 
 
 @pytest.mark.parametrize(
+    ("mhz", "rows", "slack"),
+    [({"clk": 50, "g": 50}, "fg", -4.0), ({"clk": 10, "f": 50, "g": 10}, "", -4.002)],
+    ids=["from-the-pad", "its-own"],
+)
+def test_ecp5_clock_behind_the_designs_own_buffer_has_a_constraint(
+    tmp_path: Path, mhz: dict, rows: str, slack: float
+) -> None:
+    """A 24 ns path from clock ``f``, the output of the buffer on pad ``clk``, to a gated copy."""
+    build = _finished_build(tmp_path)
+    cells = {"pad": _cell("TRELLIS_IO", "O", B=2, O=3), "g": _lut("8888", 3, 9, ecp5=True)}
+    nets = {name: {"bits": [bit]} for bit, name in enumerate(("clk", "f", "g"), 2)}
+    top = {"attributes": {"top": "1"}, "netnames": nets, "cells": cells}
+    fmax = {f"$glbnet${net}": {"achieved": 500.0, "constraint": 50.0} for net in rows}
+    path = {"from": "posedge $glbnet$f", "to": "posedge $glbnet$g", "path": [{"delay": 24.0}]}
+    report = json.loads((tmp_path / outcome.REPORT).read_text("utf-8"))
+    report |= {"fmax": fmax, "critical_paths": [path]}
+    log = "".join(f"Info: constraining clock net '{n}' to {v}.00 MHz\n" for n, v in mhz.items())
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
+
+    assert NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())[0].wns_ns == slack
+
+
+@pytest.mark.parametrize(
     ("capture", "start", "gates", "slack"),
     [
         # The listed 3 ns turn round in a latch; 17 ns arrive, before 1 ns of setup.
