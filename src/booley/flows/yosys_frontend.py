@@ -281,7 +281,8 @@ def rtl_frontend_commands(
     ``inc_dirs`` / ``defines`` / ``slang_options``) to ``read_slang``.
     *keep_dead_logic* lowers processes without optimizing, so a loop gated by a
     constant stays. *defer* leaves the elaboration of ``sv2v`` and ``verilog`` RTL to the
-    synthesis command, as when Yosys reads the files named on its command line.
+    synthesis command, as when Yosys reads the files named on its command line;
+    ``slang`` ignores it, and it drops the ``proc`` of *keep_dead_logic*.
     """
     q = quote_yosys_path
     proc = "proc -noopt" if keep_dead_logic else "proc"
