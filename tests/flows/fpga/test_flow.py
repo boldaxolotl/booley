@@ -2763,6 +2763,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
 ) -> None:
     """A route-not-reached failure keeps ``infra_error`` concise, surfaces the log and
     stderr tail in ``failure_output``, persists ``run.log`` and names the run's directories."""
+    from booley.mcp.flow_result_text import name_files
+
     _write_project_config(tmp_path)
     vivado.answer(
         returncode=1,
@@ -2794,6 +2796,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
         key: report["artifacts"][key] for key in ("log", "live_dirs")
     }
     assert (tmp_path / report["artifacts"]["log"]).is_file()
+    rows = name_files("", {"flow": "fpga", "detail": outcome.detail}, None)
+    assert "default: impl folder: .booley/build/edalize/fpga/default/top.runs/impl_1" in rows
     assert report["status"]["grade"] == "error"
     assert report["metrics"]["lut_count"] == 10
     progress = _progress(tmp_path)

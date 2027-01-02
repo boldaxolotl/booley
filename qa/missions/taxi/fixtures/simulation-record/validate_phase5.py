@@ -214,12 +214,13 @@ def validate_mcp_response(
     *,
     external_origin_target: Path | None = None,
 ) -> None:
-    """Require a bounded response whose artifact references and tests authenticate.
+    """Require a bounded text response whose report file authenticates.
 
     ``report_invocation`` is the retained numbered invocation directory of the
-    MCP run (``.../flow-reports/sim/<n>``). ``external_origin_target`` is the
-    origin Simulation Record's Target directory, needed only when the response
-    refers to a Simulation Record another invocation produced.
+    MCP run (``.../flow-reports/sim/<n>``), whose ``report.json`` the response
+    must name. ``external_origin_target`` is the origin Simulation Record's
+    Target directory, needed only when the report refers to a Simulation Record
+    another invocation produced.
     """
     raw = response_path.read_bytes()
     _need(0 < len(raw) <= max_bytes, "MCP response exceeds the declared bound")
@@ -230,12 +231,12 @@ def validate_mcp_response(
     _need(isinstance(content, list) and content, "MCP text card is missing")
     text = "\n".join(item.get("text", "") for item in content if isinstance(item, dict))
     # MCP clients serialize the structured payload under either spelling.
-    structured = envelope.get("structuredContent", envelope.get("structured_content"))
-    _need(isinstance(structured, dict), "MCP structured output is missing")
-    reports = structured.get("reports")
-    _need(isinstance(reports, list) and reports, "MCP structured report is missing")
-    report = reports[0]
-    _need(isinstance(report, dict), "MCP structured report is invalid")
+    _need(
+        not {"structuredContent", "structured_content"} & set(envelope),
+        "MCP Flow response carries structured output from an older Booley",
+    )
+    report = _load(report_invocation / "report.json")
+    _need_named_report(text, report)
     exit_code = report.get("exit_code")
     _need(type(exit_code) is int, "MCP exit code is missing")
     _need(f"EXIT_CODE: {exit_code}" in text, "MCP text card exit code differs")
@@ -255,6 +256,21 @@ def validate_mcp_response(
         _validate_mcp_simulation_record(simulation_record, bases)
 
 
+def _report_lines(text: object) -> list[str]:
+    lines = str(text).splitlines()
+    return [line.strip() for line in lines if line.strip().startswith("report: ")]
+
+
+def _need_named_report(text: str, report: dict[str, object]) -> None:
+    """Require the text to name the one path the retained report says it was written to."""
+    named = _report_lines(text)
+    _need(len(named) == 1, "MCP text card does not name one report file")
+    _need(
+        named[0] in _report_lines(report.get("report_text")),
+        "MCP text card names another report file",
+    )
+
+
 def _validate_mcp_simulation_record(value: object, bases: dict[str, Path | None]) -> None:
     _need(isinstance(value, dict), "MCP Simulation Record detail is invalid")
     _need(
@@ -262,15 +278,9 @@ def _validate_mcp_simulation_record(value: object, bases: dict[str, Path | None]
         "MCP Simulation Record grade is invalid",
     )
     _need(isinstance(value.get("complete"), bool), "MCP Simulation Record completion is missing")
-    # A passing record is sent as a stub without the observation preview.
-    preview = "observations" in value
-    if preview:
-        total = _validate_mcp_observations(value)
-    else:
-        _need(value["grade"] == "pass", "MCP observation preview is missing")
-        total = _validate_mcp_passing_counts(value)
+    total = _validate_mcp_observations(value)
     retained = _read_mcp_artifacts(value, bases)
-    _validate_mcp_checkpoint_binding(value, retained["simulation"], total, preview=preview)
+    _validate_mcp_checkpoint_binding(value, retained["simulation"], total)
 
 
 def _read_mcp_artifacts(
@@ -324,7 +334,7 @@ def _read_artifact(
 
 
 def _validate_mcp_checkpoint_binding(
-    simulation_record: dict[str, object], simulation_path: Path, total: int, *, preview: bool
+    simulation_record: dict[str, object], simulation_path: Path, total: int
 ) -> None:
     """Bind the response to the authenticated checkpoint's identity and selected tests."""
     projection, checkpoint, _ = load_simulation_json(simulation_path)
@@ -335,8 +345,6 @@ def _validate_mcp_checkpoint_binding(
     _need_sealed_workload(checkpoint)
     selected = _selected_tests(work_items(checkpoint))
     _need(total == len(selected), "MCP observation total differs from the checkpoint selection")
-    if not preview:
-        return
     _need(
         simulation_record.get("manifest_sha256") == checkpoint["manifest_sha256"],
         "MCP manifest digest differs from the retained checkpoint",
@@ -394,18 +402,6 @@ def _mcp_observation_total(counts: dict[str, dict[str, int]]) -> int:
     totals = {sum(counter.values()) for counter in counts.values()}
     _need(len(totals) == 1 and min(totals) > 0, "MCP observation totals disagree")
     return totals.pop()
-
-
-def _validate_mcp_passing_counts(value: dict[str, object]) -> int:
-    """Require a stub's counts to agree with its ``pass`` grade; return their total."""
-    counts = _mcp_observation_counts(value)
-    _need(
-        set(counts["execution"]) == {"completed"}
-        and set(counts["functional"]) == {"pass"}
-        and set(counts["assertions"]) <= {"clean", "not_observed"},
-        "MCP passing counts contradict the grade",
-    )
-    return _mcp_observation_total(counts)
 
 
 def _validate_mcp_observation(value: object) -> None:
