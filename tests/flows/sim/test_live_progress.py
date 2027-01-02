@@ -16,9 +16,15 @@ from booley.flows.sim.live_progress import (
     observe_stage,
     publish_checkpoint,
 )
+from tests.booley_checkouts_support import commit_all, init_repo, isolate_git
 from tests.conftest import symlink_or_skip
 from tests.flows.sim.leased_session import canned_build_session
 from tests.flows.sim.prepared_group import run_prepared_group
+from tests.flows.sim.simulation_record_boundary import (
+    FAIL_PROCESS,
+    PASS_PROCESS,
+    run_simulation_record_sim,
+)
 from tests.flows.sim.test_execution_engine import (
     _compile_surface_patch,
     _handle,
@@ -26,6 +32,7 @@ from tests.flows.sim.test_execution_engine import (
     _prepared,
     _write_transport,
 )
+from tests.target_test_support import write_sim_preview_project
 from tests.time_budget import hang_guard_s
 
 
@@ -630,3 +637,33 @@ def test_log_pointer_sharing_error_is_retried_then_recorded_as_observation_healt
         assert calls[0] > 1
         assert "log" not in document["active"][0]
         assert document["observation_health"]["error"].startswith("PermissionError: ")
+
+
+def test_resumed_record_counts_its_finished_test_runs(tmp_path, monkeypatch):
+    targets = {"sim": ["a", "b", "c"]}
+    reports = tmp_path / "reports"
+
+    def interrupted(launch):
+        if launch.tests == ("b",):
+            raise KeyboardInterrupt
+        return FAIL_PROCESS
+
+    seen = []
+    isolate_git(tmp_path, monkeypatch)
+
+    def resumed(launch):
+        newest = max(reports.glob("sim/[0-9]*/progress.json"), key=lambda p: int(p.parent.name))
+        seen.append(
+            (launch.tests, json.loads(newest.read_text(encoding="utf-8")).get("test_runs"))
+        )
+        return PASS_PROCESS
+
+    init_repo(tmp_path)
+    write_sim_preview_project(tmp_path, targets)
+    commit_all(tmp_path)
+    with pytest.raises(KeyboardInterrupt):
+        run_simulation_record_sim(tmp_path, monkeypatch, targets, interrupted, target="sim")
+    record = reports / "sim/1/targets/sim/simulation.json"
+    run_simulation_record_sim(tmp_path, monkeypatch, targets, resumed, resume_from=record)
+
+    assert seen[0] == (("b",), {"total": 3, "finished": 1, "failed": 1})

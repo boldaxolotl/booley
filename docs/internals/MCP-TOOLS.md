@@ -33,7 +33,7 @@ Everything runs inside the Sandbox; for extra software, use a
 The `QUEUED` or `RUNNING` handoff, the attached handoff, and a `booley_poll`
 of a running Job carry text only, never `structuredContent`. Claude Code shows
 the model only `structuredContent` when it is present, which would hide the next
-action. The `booley_poll` card for one `run_id` also says when the poll ran, so
+action. Every running `booley_poll` reply also says when the poll ran, so
 unchanged progress does not read as a stalled Job.
 
 ## Structured results

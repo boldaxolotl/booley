@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -16,6 +17,7 @@ from booley.flows.sim.adapter_transport import (
     partial_result_identity,
     read_adapter_result,
 )
+from booley.flows.sim.live_progress import WorkItemProgress, watch_batch
 
 from .freshness import (
     ArtifactStamp,
@@ -62,7 +64,9 @@ def execute_adapter_attempt(
     terminal_before = snapshot_artifact(request.identity.result_path)
     partial = partial_result_identity(request.identity)
     partial_before = snapshot_artifact(partial.result_path)
-    process = invoke(list(request.command), timeout=request.timeout_s)
+    is_batch = identity.adapter == "cocotb" and len(identity.selected_tests) != 1
+    with watch_batch(lambda: read_batch_progress(partial)) if is_batch else nullcontext():
+        process = invoke(list(request.command), timeout=request.timeout_s)
     # Invokers return only after their owned child has been stopped and reaped.
     outcome = _authenticate_attempt(request, process, terminal_before, partial_before)
     if outcome.result is not None and not request.identity.result_path.exists():
@@ -78,6 +82,27 @@ def execute_adapter_attempt(
             cleanup_error=diagnostic,
         )
     return outcome
+
+
+def read_batch_progress(identity: AdapterTransportIdentity) -> WorkItemProgress | None:
+    """Count the Test Runs a running Cocotb batch has finished, from its partial result.
+
+    ``None`` when the partial has no count to offer: it is not written yet, names no Test
+    yet, or was published after the simulation, when a pending trace hides the verdicts.
+    """
+    # Opening a FIFO would block the watcher, and the attempt that joins it.
+    if not identity.result_path.is_file():
+        return None
+    try:
+        result = read_adapter_result(identity)
+    except AdapterTransportError:
+        return None
+    if not result.test_results or _published_after_simulation(result):
+        return None
+    # A Test the batch has not finished reads "timeout" in a partial result.
+    verdicts = [test.verdict for test in result.test_results]
+    failed = verdicts.count("fail")
+    return WorkItemProgress(len(verdicts), verdicts.count("pass") + failed, failed)
 
 
 def _authenticate_attempt(

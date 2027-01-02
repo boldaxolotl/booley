@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import replace
 from pathlib import Path
 
@@ -632,3 +633,72 @@ def test_write_adapter_result_retries_transient_sharing_error(
 
     assert read_adapter_result(identity) == result
     assert attempts[identity.result_path] == 2
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "traced", "expected"),
+    [
+        (("pass", "fail", "timeout"), False, (3, 2, 1)),
+        (("inconclusive",), True, None),
+        ((), False, None),
+        (None, False, None),
+    ],
+    ids=["running", "pending-trace", "no-test-yet", "no-file"],
+)
+def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
+    from booley.flows.sim.execution.attempt import read_batch_progress
+
+    names = tuple("abc"[: len(verdicts or ())])
+    identity = replace(_identity(tmp_path), selected_tests=names)
+    if verdicts is not None:
+        tests = tuple(
+            AdapterTestResult(
+                name, verdict, 0.0, "d", termination="timeout", failure_kind="timeout"
+            )
+            if verdict == "timeout"
+            else AdapterTestResult(name, verdict, failure_kind="design" * (verdict == "fail"))
+            for name, verdict in zip(names, verdicts, strict=True)
+        )
+        result = AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=names,
+            test_results=tests,
+            termination="timeout",
+            failure_kind="timeout",
+            detail="running",
+            trace=AdapterTraceResult("pending") if traced else None,
+        )
+        write_adapter_result(identity, result)
+
+    count = read_batch_progress(identity)
+
+    assert (count and (count.total, count.finished, count.failed)) == expected
+
+
+def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
+    from booley.flows.sim.execution.attempt import read_batch_progress
+
+    identity = replace(_identity(tmp_path), selected_tests=("a", "b"))
+    publish = cocotb._partial_result_publisher(identity, ["a", "b"], tmp_path / "results.xml")
+    assert publish is not None
+
+    publish("cocotb.regression m.a failed\n")
+    for _ in range(5_000):
+        publish("chatter\n")
+    publish("cocotb.regression m.b passed\n")
+
+    count = read_batch_progress(partial_result_identity(identity))
+    assert count and (count.total, count.finished, count.failed) == (2, 2, 1)
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
+def test_batch_progress_never_opens_a_fifo(tmp_path) -> None:
+    from booley.flows.sim.execution.attempt import read_batch_progress
+
+    identity = _identity(tmp_path)
+    identity.result_path.parent.mkdir(parents=True, exist_ok=True)
+    os.mkfifo(identity.result_path)
+
+    assert read_batch_progress(identity) is None
