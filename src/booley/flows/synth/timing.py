@@ -100,6 +100,25 @@ def parse_perclock(text: str) -> dict[str, PerClockRow]:
     return rows
 
 
+class TimingPath(NamedTuple):
+    """A Target's worst setup path between registers (``reg2reg``) or of all (``overall``).
+
+    ``start`` and ``end`` are the net a register drives (its cell name when neither
+    output has a net), or a port's name. ``levels`` counts the cells between the two ends.
+    """
+
+    kind: str
+    start: str
+    end: str
+    slack_ns: float
+    levels: int
+
+    @property
+    def report(self) -> str:
+        """The file holding the full path, in ``artifacts.timing``, else ``live_dirs.timing``."""
+        return f"{self.kind}.rpt"
+
+
 # Names kept per list in the JSON detail; the run log holds every name.
 UNCONSTRAINED_SAMPLE_SIZE = 10
 _CHECK_PREFIX = "STA_CONSTRAINT_CHECK:"

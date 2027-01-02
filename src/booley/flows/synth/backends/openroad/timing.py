@@ -16,11 +16,13 @@ from booley.flows.synth.pdk import DEFAULT_LIB_DIR
 from booley.flows.synth.timing import StaTimingConfig
 
 from .reporting import (
+    PATH_ENDS_PROC_TCL,
     constraint_check_tcl,
     hold_timing_tcl,
     path_clocks_tcl,
     perclock_timing_tcl,
     reg2reg_timing_tcl,
+    timing_path_tcl,
     top_paths_report_tcl,
 )
 
@@ -156,8 +158,10 @@ def _sta_report_tcl(report_dir: Path, count: int) -> str:
     hold_rpt = (report_dir / "hold.rpt").as_posix()
     reg2reg_rpt = (report_dir / "reg2reg.rpt").as_posix()
     worst_clocks_block = path_clocks_tcl("STA_WORST_CLOCKS", "[lindex $paths 0]")
+    worst_path_block = timing_path_tcl("STA_WORST_PATH", "[lindex $paths 0]")
     return (
-        f"set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]\n"
+        PATH_ENDS_PROC_TCL
+        + f"set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count {count}]\n"
         f"set csv_out [open {{{csv}}} w]\n"
         "set slacks {}\n"
         f"foreach path [lrange $paths 0 {count - 1}] {{\n"
@@ -170,7 +174,10 @@ def _sta_report_tcl(report_dir: Path, count: int) -> str:
         "close $csv_out\n"
         "if {[llength $slacks] > 0} {\n"
         '  puts [format "STA_WORST_SLACK_NS: %.6f" [lindex $slacks 0]]\n'
-        f"{worst_clocks_block}}}\n"
+        f"{worst_clocks_block}"
+        # A design without registers names no path.
+        "if {![catch {all_registers} _regs] && [llength $_regs] > 0} {\n"
+        f"{worst_path_block}}}\n}}\n"
         + top_paths_report_tcl("slacks", count, rpt)
         + hold_timing_tcl(hold_rpt, report_paths=count)
         + perclock_timing_tcl()

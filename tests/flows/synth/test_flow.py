@@ -2420,6 +2420,7 @@ _PHYSICAL_FILES = {
     "reports/timing/overall.rpt": "timing report\n",
     "reports/timing/overall.csv.rpt": "",
     "reports/timing/hold.rpt": "hold timing report\n",
+    "reports/timing/reg2reg.rpt": "reg2reg timing report\n",
 }
 
 
@@ -2573,6 +2574,19 @@ def _sta(
     return text + "".join(_perclock_marker(*clock) for clock in clocks)
 
 
+def _path(marker: str, levels: int, start: str, end: str) -> str:
+    """A path marker line; each end is its ``Q`` net, ``QN`` net and cell, comma-separated."""
+    ends = (
+        "{0}_Q={1} {0}_QN={2} {0}_cell={3}".format(role, *names.split(","))
+        for role, names in (("start", start), ("end", end))
+    )
+    return f"{marker}: levels={levels} {' '.join(ends)}\n"
+
+
+_REG2REG_ENDS = (41, "u_ctrl.state[1],_7_,_489486_", "u_core.acc[95],,_12_")
+_TIMING_DIR = ".booley/build/flow-reports/synth/1/artifacts/synth_lite/timing"
+
+
 def _violated(slack: float = -0.1, *clocks: tuple[str, float, float, None]) -> _Run:
     """A finished physical run whose worst setup slack is *slack*."""
     return _ok(), _physical_files(_sta(slack, *clocks))
@@ -2643,7 +2657,9 @@ def _baseline_then_candidate(
 
 _SUMMARY_CASES: dict[str, dict[str, Any]] = {
     "pass": {
-        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_slack=0.12, reg2reg_period=3.916),
+        "openroad": _sta(0.12, ("clk", 2.5, 0.12, 0.1), reg2reg_slack=0.12, reg2reg_period=3.916)
+        + _path("STA_WORST_PATH", *_REG2REG_ENDS)
+        + _path("STA_REG2REG_PATH", *_REG2REG_ENDS),
         "has": [
             "RESULT: PASS",
             "65.8 kGE (52,480 µm²)",
@@ -2652,9 +2668,45 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
             "420.168 MHz",
             "+0.120 ns",
             "hold slack +0.100 ns, reg2reg Fmax 263.435 MHz",
+            "lite: worst reg2reg path: u_ctrl.state[1] -> u_core.acc[95], slack +0.120 ns, "
+            f"41 levels; full path: {_TIMING_DIR}/reg2reg.rpt\n",
         ],
-        "lacks": ["I/O-bound"],
-        "fields": {"passed": True, "io_bound_critical": False},
+        "lacks": ["I/O-bound", "worst overall path"],
+        "fields": {
+            "passed": True,
+            "io_bound_critical": False,
+            "worst_paths": {
+                "reg2reg": {
+                    "start": "u_ctrl.state[1]",
+                    "end": "u_core.acc[95]",
+                    "slack_ns": 0.12,
+                    "levels": 41,
+                    "report": "reg2reg.rpt",
+                }
+            },
+        },
+    },
+    # A report_checks that failed leaves no report, so the result names none.
+    "path-report-not-written": {
+        "files": {
+            **_stat_files(6400.0, 100),
+            "openroad.log": _sta(0.12, reg2reg_slack=0.12)
+            + _path("STA_REG2REG_PATH", *_REG2REG_ENDS),
+            **{k: v for k, v in _PHYSICAL_FILES.items() if not k.endswith("/reg2reg.rpt")},
+        },
+        "mode": "physical",
+        "has": ["slack +0.120 ns, 41 levels\n"],
+        "lacks": ["reg2reg.rpt"],
+        "fields": {
+            "worst_paths": {
+                "reg2reg": {
+                    "start": "u_ctrl.state[1]",
+                    "end": "u_core.acc[95]",
+                    "slack_ns": 0.12,
+                    "levels": 41,
+                }
+            }
+        },
     },
     "multiclock": {
         "openroad": _sta(0.0, ("fast", 1.0, 0.5, 0.1), ("slow", 4.0, 0.0, 0.1)),
@@ -2685,12 +2737,17 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
             "excludes placement and wire delays",
             "RESULT: PASS",
         ],
-        "lacks": ["-- ps", "no timing was reported"],
+        "lacks": ["-- ps", "no timing was reported", " path: "],
         "fields": {"synth_mode": "logical", "area_source": "yosys_mapped"},
     },
     "io-bound": {
-        "openroad": _sta(-2.0, ("clk", 4.0, -2.0, 0.1), reg2reg_slack=-0.25),
+        "openroad": _sta(-2.0, ("clk", 4.0, -2.0, 0.1), reg2reg_slack=-0.25)
+        + _path("STA_WORST_PATH", 1, ",,late_i", "u_core.acc[2],_9_,_12_")
+        + _path("STA_REG2REG_PATH", *_REG2REG_ENDS),
         "has": [
+            "u_ctrl.state[1] -> u_core.acc[95], slack -0.250 ns, 41 levels",
+            "worst overall path: late_i -> u_core.acc[2], slack -2.000 ns, 1 level; "
+            f"full path: {_TIMING_DIR}/overall.rpt\n",
             "-2.000 ns",
             "-0.250 ns",
             "file_type: SDC",
@@ -2865,9 +2922,13 @@ def test_timing_snapshot_failure_cleans_partial_evidence(synth_cli: SynthCli) ->
     with patch(
         "booley.flows.synth.flow.artifacts.publish_file", side_effect=fail_second_timing_file
     ):
-        _outcome, report = _physical(synth_cli, _sta(0.5, ("clk", 4.0, 0.5, 0.1)))
+        log = _sta(0.5, ("clk", 4.0, 0.5, 0.1), reg2reg_slack=0.5)
+        outcome, report = _physical(synth_cli, log + _path("STA_REG2REG_PATH", *_REG2REG_ENDS))
 
     assert timing_calls == 2
+    # Without a published copy the result names the live report.
+    live = report["artifacts"]["live_dirs"]["timing"]
+    assert f"full path: {live}/reg2reg.rpt\n" in outcome.report_text
     assert "timing" not in report["artifacts"]
     published = synth_cli.project / ".booley/build/flow-reports/synth/1/artifacts/synth_lite"
     assert not (published / "timing").exists()

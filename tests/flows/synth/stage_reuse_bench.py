@@ -230,7 +230,9 @@ class Bench:
         # Slack differs per invocation, so a reused result is visibly the producer's.
         slack = 2.0 + self.openroad_calls / 1000
         (build / "openroad.log").write_text(
-            f"STA_WORST_SLACK_NS: {slack:.6f}\n"
+            f"STA_WORST_SLACK_NS: {slack:.6f}\nSTA_REG2REG_SLACK_NS: {slack:.6f}\n"
+            "STA_REG2REG_PATH: levels=2 start_Q=a start_QN= start_cell=_1_"
+            " end_Q=b end_QN= end_cell=_2_\n"
             f"STA_PERCLOCK: name=clk period_ns=4.000000 wns_ns={slack:.6f} whs_ns=0.1 setup_same_clock=1\n"
             "Design area 7000 u^2 50% utilization.\n"
         )
@@ -238,6 +240,7 @@ class Bench:
         (timing / "overall.rpt").write_text(f"slack {slack}\n")
         (timing / "overall.csv.rpt").write_text(f"a,b,{slack}\n")
         (timing / "hold.rpt").write_text(f"hold slack {slack}\n")
+        (timing / "reg2reg.rpt").write_text(f"reg2reg slack {slack}\n")
         return None
 
     def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:
