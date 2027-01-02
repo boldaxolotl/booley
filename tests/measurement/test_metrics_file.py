@@ -790,7 +790,8 @@ def test_a_default_the_eda_tool_never_reports_is_turned_off_per_target(
     assert vivado == {"lut_count_max": 9, "clk.whs_ns_min": 0.1}
 
     # A table has one `off`: the line keeps what the table already turns off.
-    path.write_bytes((defaults + tables + 'off = ["lut_count_max"]\n').encode())
+    # An entry that names no default bound is left out of it.
+    path.write_bytes((defaults + tables + 'off = ["lut_count_max", "whs_ns_min"]\n').encode())
     with pytest.raises(MetricsFileError) as raised:
         load_metrics_rules(tmp_path)
     assert raised.value.errors[0].corrected_line == 'off = ["lut_count_max", "clk.whs_ns_min"]'

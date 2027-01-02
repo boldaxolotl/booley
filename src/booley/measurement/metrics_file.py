@@ -441,8 +441,11 @@ class _Loader:
         unreported = self._unreported.get(header, {})
         off = {ref.address for ref in parsed.off}
         refused = [b for b in defaults if b.metric in unreported and _address_of(b) not in off]
-        # One `off` holds them all: TOML refuses a second one in the table.
-        keys = [*(ref.key for ref in parsed.off), *(bound.key for bound in refused)]
+        # One `off` holds them all: TOML refuses a second one in the table. An entry that
+        # names no default bound stays out, or the line would not load.
+        named = {_address_of(bound) for bound in defaults}
+        kept = [ref.key for ref in parsed.off if ref.address in named]
+        keys = [*kept, *(bound.key for bound in refused)]
         line = f"off = {json.dumps(keys, ensure_ascii=False).translate(_TOML_KEY_ESCAPES)}"
         for bound in refused:
             defaults_header = table_header("defaults", flow)
