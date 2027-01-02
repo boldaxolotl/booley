@@ -8,6 +8,7 @@ import pytest
 from booley.flows.base import SubprocessResult
 from booley.flows.fpga.backends.nextpnr import outcome, structural
 from booley.flows.fpga.backends.nextpnr.tool_set import NEXTPNR
+from booley.flows.fpga.metrics import FpgaMetrics
 from booley.flows.fpga.tool_set import FpgaBuild
 from booley.flows.source_paths import ProjectSourcePaths
 
@@ -196,8 +197,6 @@ def _wide(high: str, low: str) -> dict:
         (_lut("7777", 2, 9, ecp5=True), -14.001),
         (_lut("D1D1", 2, 9, 4, ecp5=True), -14.001),
         (_lut("6666", 2, "0"), -4.002),  # clk ^ a pin tied low
-        # clk & b, where b = ~(g & en) | t: a loop of two gates.
-        ({"g": _lut("8888", 2, 8), "b": _lut("F7F7", 4, 9, 10, output=8)}, -14.001),
         (_wide("AAAA", "0000"), -4.002),  # clk & en
         (_wide("5555", "FFFF"), -14.001),  # ~(clk & en)
         ({"g": _cell("CCU2C", "S0", A0=2, B0=9, S0=4)}, -14.001),
@@ -224,6 +223,64 @@ def _wide(high: str, low: str) -> dict:
             },
             -14.001,
         ),
+        # b & clk, where b is g at half the rate.
+        ({"g": _lut("8888", 8, 2), "b": _cell("CLKDIVF", "CDIVX", CLKI=4, CDIVX=8)}, -14.001),
+        # Half of clk & ~b, where b is g at twice the rate: a quarter turn later on each pass.
+        (
+            {
+                "g": _cell("CLKDIVF", "CDIVX", CLKI=8, CDIVX=4),
+                "a": _lut("2222", 2, 7, ecp5=True, output=8),
+                "b": _cell("EHXPLLL", "CLKOP", {"CLKFB_DIV": "10"}, CLKI=4, CLKOP=7),
+            },
+            -19.0,
+        ),
+        # More buffers in a row than Python recurses into.
+        (
+            {str(n): _lut("AAAA", n - 1 if n > 100 else 2, output=n) for n in range(100, 1300)}
+            | {"g": _lut("AAAA", 1299)},
+            -4.002,
+        ),
+        # g halves b = ~~clk & c, whose pin c = b changes nothing: a turn late, as f halves clk.
+        (
+            {
+                "f": _cell("CLKDIVF", "CDIVX", CLKI=2, CDIVX=3),
+                "n": _lut("5555", 2, output=10),
+                "x": _lut("5555", 10, output=11),
+                "b": _lut("AAAA", 11, 13, output=12),
+                "c": _lut("AAAA", 12, output=13),
+                "g": _cell("CLKDIVF", "CDIVX", CLKI=12, CDIVX=4),
+            },
+            -14.001,
+        ),
+        # More halvings, each on one of two ways, than histories of them would fit in memory.
+        (
+            {
+                f"{way}{n}": _cell("CLKDIVF", "CDIVX", CLKI=100 + 3 * n if n else 2, CDIVX=net)
+                for n in range(40)
+                for way, net in (("l", 101 + 3 * n), ("r", 102 + 3 * n))
+            }
+            | {
+                str(n): _lut("EEEE", 101 + 3 * n, 102 + 3 * n, output=103 + 3 * n)
+                for n in range(40)
+            }
+            | {"g": _lut("AAAA", 220)},
+            -24.0,
+        ),
+        # clk & p & q, where p and q are PLL copies of it 1/1016 and 1/1000 of a turn late.
+        (
+            {"g": _lut("8080", 2, 7, 8, ecp5=True)}
+            | {
+                str(net): _cell(
+                    "EHXPLLL",
+                    "CLKOS",
+                    {"CLKOP_DIV": div, "CLKOS_DIV": div, "CLKOS_FPHASE": "001"},
+                    CLKI=4,
+                    CLKOS=net,
+                )
+                for net, div in ((7, f"{127:b}"), (8, f"{125:b}"))
+            },
+            -23.98,
+        ),
     ],
     ids=[
         "buffer",
@@ -235,16 +292,43 @@ def _wide(high: str, low: str) -> dict:
         "ecp5-inverting-gate",
         "ecp5-inverting-latch",
         "tied-pin",
-        "loop",
         "ecp5-wide-gate",
         "ecp5-wide-inverting-gate",
         "ecp5-sum-bit",
         "ecp5-clock-switch",
         "ecp5-too-many-inputs",
+        "ecp5-loop-with-a-divider",
+        "ecp5-loop-that-restores-the-rate",
+        "long-chain",
+        "ignored-pin",
+        "many-dividers",
+        "ecp5-loops-with-phase-shifts",
     ],
 )
 def test_path_to_a_copy_of_its_clock(tmp_path: Path, gate: dict | None, slack: float) -> None:
-    """A 24 ns path from a buffered copy of a 50 MHz clock to another copy."""
+    assert _path_to_a_copy(tmp_path, gate, "posedge").wns_ns == slack
+
+
+@pytest.mark.parametrize("ecp5", [False, True], ids=["ice40", "ecp5"])
+@pytest.mark.parametrize("pins", [(2, 8), (8, 2)], ids=["clk-first", "loop-first"])
+@pytest.mark.parametrize(("init", "tap"), [("AAAA", 7), ("5555", 8)], ids=["a", "not-b"])
+def test_clock_from_a_loop_of_gates_has_both_phases(
+    tmp_path: Path, ecp5: bool, pins: tuple[int, int], init: str, tap: int
+) -> None:
+    """Clock ``g`` is ``a`` or ``~b``, where ``a = clk & b`` and ``b = ~(a & en) | t``."""
+    gates = {
+        "a": _lut("8888", *pins, ecp5=ecp5, output=7),
+        "b": _lut("F7F7", 7, 9, 10, ecp5=ecp5, output=8),
+        "g": _lut(init, tap, ecp5=ecp5),
+    }
+    metrics = _path_to_a_copy(tmp_path, gates, "posedge", "negedge")
+    assert metrics.failure_output == "".join(
+        f"{edge} f -> posedge g: setup slack -14.001 ns\n" for edge in ("posedge", "negedge")
+    )
+
+
+def _path_to_a_copy(tmp_path: Path, gate: dict | None, *edges: str) -> FpgaMetrics:
+    """A 24 ns path from *edges* of a buffered copy of a 50 MHz clock to another copy."""
     build = _finished_build(tmp_path)
     buffers = {
         name: {
@@ -261,16 +345,18 @@ def test_path_to_a_copy_of_its_clock(tmp_path: Path, gate: dict | None, slack: f
     report = {
         "utilization": {"ICESTORM_LC": {"used": 0}, "ICESTORM_RAM": {"used": 0}},
         "fmax": {},
-        "critical_paths": [{"from": "posedge f", "to": "posedge g", "path": [{"delay": 24.0}]}],
+        "critical_paths": [
+            {"from": f"{edge} f", "to": "posedge g", "path": [{"delay": 24.0}]} for edge in edges
+        ],
     }
-    log = "".join(f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in ("clk", "g"))
+    log = "".join(
+        f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in ("clk", "f", "g")
+    )
     (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
     (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
     (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
 
-    metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
-
-    assert metrics.wns_ns == slack
+    return NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())[0]
 
 
 @pytest.mark.parametrize(
