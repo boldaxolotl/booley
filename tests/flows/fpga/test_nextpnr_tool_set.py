@@ -396,6 +396,16 @@ _G_DERIVED = f"{_CLK_CONSTRAINED}Info:     Derived frequency constraint of 25.0 
             None,
             [],
         ),
+        # A clock mux holds no register, so its inputs are not named, only what it drives.
+        *(
+            (
+                [_cell(mux, out, CLK0=2, CLK1=8, **{out: 3}), _cell("TRELLIS_FF", "Q", CLK=3)],
+                "",
+                None,
+                ["g[1]"],
+            )
+            for mux, out in (("DCSC", "DCSOUT"), ("ECLKBRIDGECS", "ECSOUT"))
+        ),
     ],
     ids=[
         "ecp5-divider",
@@ -406,6 +416,8 @@ _G_DERIVED = f"{_CLK_CONSTRAINED}Info:     Derived frequency constraint of 25.0 
         "ecp5-constrained-pll",
         "ice40-constrained-pll",
         "ecp5-constrained-pad",
+        "ecp5-clock-mux",
+        "ecp5-edge-clock-mux",
     ],
 )
 def test_clock_without_a_constraint_is_named(

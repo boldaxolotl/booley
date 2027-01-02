@@ -58,7 +58,8 @@ _CLOCK_PATH |= {"SB_LUT4": "I0 I1 I2 I3", "SB_CARRY": "I0 I1 CI"}
 # when low and high.
 _LUTS = {"LUT4": "INIT", "SB_LUT4": "LUT_INIT"}
 _LUT_MUXES = ("PFUMX", "L6MUX21")
-# The clock inputs of the cells that hold registers, as type and pin.
+# The clock inputs of the cells that hold registers, as type and pin. A PLL's SCLK only shifts
+# in its delay setting, and the clock muxes DCSC and ECLKBRIDGECS pass a clock on.
 _CLOCK_PIN_RE = re.compile(
     r"SB_DFF\w*\.C|(?!SB_PLL40|DCSC|ECLKBRIDGECS)\w+\.(?:WCK|CLOCK|SBCLKI|LEDDCLK|"
     r"(?:[RWSE]|(?:IN|OUT)PUT_?|CH[01]_FF_[RT]XI_)?CLK[NABRW0-3]?)"
