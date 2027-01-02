@@ -176,8 +176,6 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     metrics.wns_ns = min(slacks, default=None)
     if "ICESTORM_LC" in used:
         _count_ice40_cells(metrics, used, top["cells"])
-        if untimed := list(_untimed_multipliers(top["cells"], drivers)):
-            metrics.returncode, metrics.infra_error = 2, "; ".join(untimed)
     else:
         metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
         metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
@@ -208,6 +206,11 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
         metrics.infra_error = (
             f"nextpnr ignored the constraint on {nets}: out of context it does not pass the "
             "design's own I/O buffer; use FREQUENCY NET on the buffer's output"
+        )
+    if misjudged := [*_untimed_multipliers(top["cells"], drivers), *_falling_io_registers(top)]:
+        metrics.returncode, metrics.infra_error = (
+            2,
+            "; ".join(filter(None, [metrics.infra_error, *misjudged])),
         )
 
 
@@ -360,6 +363,37 @@ def _untimed_multipliers(cells: Mapping[str, Any], drivers: Mapping[object, Any]
                 f"SB_MAC16 {name!r} has NEG_TRIGGER(1), but nextpnr judges its paths at the rising "
                 "edge of CLK; set NEG_TRIGGER(0)"
             )
+
+
+def _falling_io_registers(top: Mapping[str, Any]) -> Iterator[str]:
+    """What to change when nextpnr-ecp5 puts registers on the falling edge in I/O cells.
+
+    It packs every flip-flop with ``syn_useioff`` into one, or stops. In an I/O cell it takes each
+    register for one on the rising edge, whatever ``CLKMUX`` says.
+    """
+    outputs = {
+        bit
+        for cell in top["cells"].values()
+        if cell["type"] == "TRELLIS_FF" and cell.get("parameters", {}).get("CLKMUX") == "INV"
+        # Binary digits, or a string of decimal ones, which ends in a space.
+        if cell["attributes"].get("syn_useioff", "").strip("0xz ")
+        for bit in cell["connections"]["Q"]
+    }
+    nets, ports = top["netnames"], top.get("ports", {})
+    names: dict[object, str] = {}
+    # The register's own net keeps the attribute; an alias of it does not. Where Yosys dropped
+    # that net, any other name is better than a port's.
+    for name in sorted(
+        nets, key=lambda n: ("syn_useioff" not in nets[n].get("attributes", {}), n in ports, n)
+    ):
+        for bit in outputs.intersection(nets[name]["bits"]):
+            names.setdefault(bit, name)
+    if names:
+        yield (
+            f"nextpnr judges the paths of {', '.join(map(repr, sorted(set(names.values()))))} at the "
+            "rising edge, but each is a register on the falling edge in an I/O cell; clock it on the "
+            "rising edge, or remove syn_useioff so that it stays in the fabric"
+        )
 
 
 def _rtl_name(net: str, rtl_nets: Container[str]) -> str:

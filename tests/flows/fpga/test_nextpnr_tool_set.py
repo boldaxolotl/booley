@@ -545,3 +545,43 @@ def test_ice40_multiplier_nextpnr_cannot_time_is_an_error(
     assert tuple(text in fresh.infra_error for text in advice) == errors
     assert fresh.infra_error.count("SB_MAC16 'u.mac'") == sum(errors)
     assert fresh.returncode == (2 if any(errors) else 0)
+
+
+_DROPPED = "Warning: net 'gone' does not exist in design, ignoring clock constraint\n"
+_FALLING = (
+    "nextpnr judges the paths of {} at the rising edge, but each is a register on the falling edge "
+    "in an I/O cell; clock it on the rising edge, or remove syn_useioff so that it stays in the fabric"
+)
+
+
+@pytest.mark.parametrize(
+    ("clock", "attribute", "nets", "log", "named"),
+    [
+        ("INV", f"{1:032b}", {"q": [5], "r": [5]}, _DROPPED, "'r'"),
+        ("INV", "1", {"dbg": [5], "u.r": [5, 6]}, "", "'u.r'"),
+        ("CLK", "1", {"r": [5]}, "", ""),
+        ("INV", f"{0:032b}", {"r": [5]}, "", ""),
+    ],
+    ids=["falling-and-ignored-constraint", "falling", "rising", "falling-in-the-fabric"],
+)
+def test_ecp5_io_register_on_the_falling_edge_is_an_error(
+    tmp_path: Path, clock: str, attribute: str, nets: dict, log: str, named: str
+) -> None:
+    build = _finished_build(tmp_path)
+    register = _cell("TRELLIS_FF", "Q", {"CLKMUX": clock}, CLK=2, DI=4, Q=5)
+    register["attributes"] = {"syn_useioff": attribute}
+    top = {"attributes": {"top": "1"}, "ports": {"q": {}}, "cells": {"r_Q": register}}
+    own = {"syn_useioff": attribute}  # kept by the register's net, not by its alias "dbg"
+    top["netnames"] = {
+        n: {"bits": b, "attributes": {} if n == "dbg" else own} for n, b in nets.items()
+    }
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
+    NEXTPNR.store(build, min_mtime=None, producer_evidence={**_PRODUCER, "recipe_sha256": "c"})
+    errors = ["nextpnr ignored the constraint on 'gone': no such port or net"] if log else []
+    errors += [_FALLING.format(named)] if named else []
+
+    fresh, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
+    for metrics in (fresh, NEXTPNR.load_stored(build)):
+        assert metrics is not None
+        assert (metrics.returncode, metrics.infra_error) == (2 if errors else 0, "; ".join(errors))
