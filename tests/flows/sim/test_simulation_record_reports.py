@@ -30,6 +30,7 @@ from booley.flows.test_runs import build_test_run
 # Private seam: the MCP reader of report.json is the consumer these regressions pin; it has no
 # public alias.
 from booley.mcp.job_results import _read_report_json
+from booley.mcp.report_encoding import ReportEncoder
 from tests.conftest import VERDICTS, attach_color_terminal, symlink_or_skip
 from tests.flows.sim.fault_point_support import inject_faults
 from tests.flows.sim.simulation_record_test_support import (
@@ -122,6 +123,8 @@ def test_cycle_card_global_limits_and_utf8_names(tmp_path, monkeypatch, budget):
 
 
 def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
+    from booley.mcp.flow_result_text import name_files
+
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDOUT_BYTES", "12000")
     monkeypatch.setenv("BOOLEY_MCP_MAX_STDERR_BYTES", "12000")
     smoke = build_test_run("smoke")
@@ -135,8 +138,15 @@ def test_simulation_record_card_renders_each_target_once(tmp_path, monkeypatch):
         )
         for name in ("one", "two")
     ]
-    text = "\n".join(_simulation_record_report_lines(outcomes))
+    report_path = (tmp_path / "report.json").resolve()
+    text = "\n".join(_simulation_record_report_lines(outcomes, report_path=report_path))
     assert text.count("smoke: cycles=0") == 2
+
+    for earlier in ("", "x" * 13_000 + "\n"):  # a result that fits, and one that is cut
+        card = ReportEncoder.text_result(0, earlier + text, "")
+        named = name_files(card, {"flow": "sim"}, report_path)
+        assert named.count(str(report_path)) == 1
+        assert f"report: {report_path}" in named.splitlines()
 
 
 @pytest.mark.parametrize("reason", ["x\n", "x\r\nz", "x\u2028z"])

@@ -2772,6 +2772,8 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
 
 @pytest.mark.parametrize("case", ["pass", "fail", "physical"])
 def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) -> None:
+    from booley.mcp.flow_result_text import name_files
+
     files = dict.fromkeys(_BUILD_FILES, "x\n")
     failed = case == "fail"
     if case == "physical":
@@ -2810,6 +2812,9 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     assert ("Yosys died before stat output" in log_text) is failed
     assert (_YOSYS_AREA in log_text) is (case == "pass")
     assert f"lite: log: {published['log']}" in outcome.report_text
+    rows = name_files("", {"flow": "synth", "detail": outcome.detail}, None).splitlines()
+    assert f"lite: build folder: {published['live_dirs']['build']}" in rows
+    assert (f"lite: timing folder: {published.get('timing')}" in rows) is (case == "physical")
     if case == "pass":
         assert (report["metrics"]["cell_count"], report["metrics"]["area_kge"]) == (
             100,

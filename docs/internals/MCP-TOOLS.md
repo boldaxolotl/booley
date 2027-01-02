@@ -36,21 +36,35 @@ the model only `structuredContent` when it is present, which would hide the next
 action. The `booley_poll` card for one `run_id` also says when the poll ran, so
 unchanged progress does not read as a stalled Job.
 
+## Finished Flow results
+
+The finished result of a built-in or Custom Flow carries text only, whether it
+passed, failed, or ended in an error. After the output, a `files` section names
+the run's numbered `report.json`, once, and the folders and logs an agent opens
+next, such as a `synth` Target's build and timing folders. Cutting long output
+never removes them. Booley shows only the last of a Job's repeated queue lines;
+`job.log` keeps them all.
+
+A Custom Flow's `detail` is in its report file, not in the result. Put what the
+agent must see at once in `report_text`.
+
 ## Structured results
 
-A finished result, an inline endpoint result, and `booley_report` attach the
-report as `structuredContent`. Claude Code shows the model only that payload
-when it is present, so a result that carries it also carries every text block,
-in order, in its leading `text` field: the health warning, the poll head, the
-card, the still-running list, and the unread-Job notice. The report fields
-follow it. `booley.mcp._bootstrap.call_registered_tool` copies the blocks once
-the response is final, so a new endpoint or text step needs nothing more.
-A passing `sim` record lists up to eight run logs per Target in `run_logs` and
-counts the rest in its `omitted`. Past the 64 KB budget, Booley trims the report
-first: those paths (a payload that drops the whole report counts them in
-`omitted_run_logs`), then live-checkpoint entries, then artifact pointers
-(counted in `omitted_artifact_entries`). The text and the `run_id` stay, so the
-payload can exceed the budget by the text's excess plus 4 KB.
+A finished Specialist or `measure` result, the result of any other endpoint
+that is not a Flow, and `booley_report` attach the report as
+`structuredContent`. Claude Code shows the model only that payload when it is
+present, so a result that carries it also carries every text block, in order,
+in its leading `text` field: the health warning, the poll head, the card, the
+still-running list, and the unread-Job notice. The report fields follow it.
+`booley.mcp._bootstrap.call_registered_tool` copies the blocks once the
+response is final, so a new endpoint or text step needs nothing more. A `sim`
+report in `booley_report` lists up to eight run logs of a passing Target's
+record in `run_logs` and counts the rest in its `omitted`. Past the 64 KB
+budget, Booley trims the report first: those paths (a payload that drops the
+whole report counts them in `omitted_run_logs`), then live-checkpoint entries,
+then artifact pointers (counted in `omitted_artifact_entries`). The text and
+the `run_id` stay, so the payload can exceed the budget by the text's excess
+plus 4 KB.
 
 ## Discovery and visibility
 

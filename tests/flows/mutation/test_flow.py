@@ -2214,6 +2214,8 @@ def test_cancelled_sweep_names_the_baseline_log(tmp_path: Path, monkeypatch) -> 
 
 
 def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) -> None:
+    from booley.mcp.flow_result_text import name_files
+
     def baseline_times_out(index: int | None) -> subprocess.CompletedProcess:
         return _fake_proc(rc=1, stdout="ERROR: Verilator simulation timed out (300s)\n")
 
@@ -2225,6 +2227,8 @@ def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) ->
     assert fake.runs == [None]  # no Mutant ran
     log = tmp_path / result.detail["artifacts"]["baseline_log"]
     assert "simulation timed out" in log.read_text("utf-8")
+    rows = name_files("", {"flow": "mutation", "detail": result.detail}, None).splitlines()
+    assert f"baseline log: {result.detail['artifacts']['baseline_log']}" in rows
 
 
 @pytest.mark.parametrize(
