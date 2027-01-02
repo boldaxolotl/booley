@@ -1185,7 +1185,8 @@ def test_threads_a_snapshot_has_no_time_for_are_titled_by_a_later_one(world, mon
 
     # The first snapshot runs out of time for the third thread, which a slow T3 Code must not
     # read as a stalled one: the next snapshots title it, each thread looked up once.
-    assert rounds[0] != rounds[-1]
+    assert sum(owner.startswith("Title") for owner in rounds[0].values()) == 2
+    assert rounds[1] == rounds[-1]
     assert rounds[-1] == {f"run{n}": f"Title {n}" for n in range(3)}
     assert sorted(asked) == sorted(titles)
 
