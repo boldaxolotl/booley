@@ -57,9 +57,15 @@ optional is not covered by a primary run.
 | Simulation Flow | [gui/setup](missions/gui/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/baseline](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/evaluate](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/sim-protocol](missions/uart/MISSION.md) |
 | Simulation Record | [coverage/cov-retention](missions/coverage/MISSION.md), [picorv32/sim-record](missions/picorv32/MISSION.md), [scheduler/sched-records](missions/scheduler/MISSION.md), [taxi/sim-record](missions/taxi/MISSION.md), [uart/sim-record](missions/uart/MISSION.md) |
 | Lint Flow | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
-| Synthesis Flow | [nextpnr/structure](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Synthesis Flow | [nextpnr/structure](missions/nextpnr/MISSION.md), [picorv32/baseline](missions/picorv32/MISSION.md), [scheduler/sched-shrink](missions/scheduler/MISSION.md), [synth/baseline](missions/synth/MISSION.md), [synth/failures](missions/synth/MISSION.md), [synth/frontends](missions/synth/MISSION.md), [synth/modes](missions/synth/MISSION.md), [synth/reading](missions/synth/MISSION.md), [synth/reuse](missions/synth/MISSION.md), [synth/waivers](missions/synth/MISSION.md), [taxi/cleanup](missions/taxi/MISSION.md), [taxi/final-regression](missions/taxi/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/repair](missions/taxi/MISSION.md), [uart/feature](missions/uart/MISSION.md), [uart/final-regression](missions/uart/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
+| Reuse of earlier synthesis runs | [synth/reuse](missions/synth/MISSION.md) |
+| Synthesis mode for one run | [synth/modes](missions/synth/MISSION.md) |
+| Worst timing paths in synthesis | [synth/reading](missions/synth/MISSION.md) |
+| Area by module | [synth/reading](missions/synth/MISSION.md) |
+| Yosys Verilog frontend | [synth/frontends](missions/synth/MISSION.md) |
+| Flow `--baseline` comparison | [nextpnr/reuse](missions/nextpnr/MISSION.md), [picorv32/mdd](missions/picorv32/MISSION.md), [synth/baseline](missions/synth/MISSION.md) |
 | FPGA Flow | [nextpnr/boards](missions/nextpnr/MISSION.md), [nextpnr/clocks](missions/nextpnr/MISSION.md), [nextpnr/inputs](missions/nextpnr/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [nextpnr/structure](missions/nextpnr/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
-| Synth Waivers | [nextpnr/structure](missions/nextpnr/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
+| Synth Waivers | [nextpnr/structure](missions/nextpnr/MISSION.md), [synth/waivers](missions/synth/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | Flow output retention (`[retention]`) | [uart/doctor-upgrade](missions/uart/MISSION.md) |
 | Specialist reviews | [taxi/repair](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
 | Mutation testing | [mutation/mut-determinism](missions/mutation/MISSION.md), [mutation/mut-failures](missions/mutation/MISSION.md), [mutation/mut-kinds](missions/mutation/MISSION.md), [mutation/mut-removed](missions/mutation/MISSION.md), [mutation/mut-scope](missions/mutation/MISSION.md), [mutation/mut-scoring](missions/mutation/MISSION.md), [mutation/mut-selection](missions/mutation/MISSION.md), [mutation/mut-sites](missions/mutation/MISSION.md), [mutation/mut-timeouts](missions/mutation/MISSION.md), [taxi/observability](missions/taxi/MISSION.md), [uart/reviews-mutation](missions/uart/MISSION.md) |
@@ -96,11 +102,11 @@ optional is not covered by a primary run.
 | Verilator lint integration | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
 | Icarus simulation integration | [picorv32/sim-record](missions/picorv32/MISSION.md), [uart/sim-record](missions/uart/MISSION.md) |
 | Verible lint integration | [taxi/lint-synth](missions/taxi/MISSION.md), [uart/setup-interactive](missions/uart/MISSION.md) |
-| Yosys logical synthesis integration | [taxi/lint-synth](missions/taxi/MISSION.md) |
-| Slang integration | [taxi/lint-synth](missions/taxi/MISSION.md) |
-| Yosys physical synthesis integration | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
-| sv2v integration | [picorv32/baseline](missions/picorv32/MISSION.md) |
-| OpenROAD integration | [picorv32/baseline](missions/picorv32/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
+| Yosys logical synthesis integration | [synth/modes](missions/synth/MISSION.md), [synth/reading](missions/synth/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
+| Slang integration | [synth/frontends](missions/synth/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
+| Yosys physical synthesis integration | [picorv32/baseline](missions/picorv32/MISSION.md), [synth/reuse](missions/synth/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
+| sv2v integration | [picorv32/baseline](missions/picorv32/MISSION.md), [synth/frontends](missions/synth/MISSION.md) |
+| OpenROAD integration | [picorv32/baseline](missions/picorv32/MISSION.md), [synth/reading](missions/synth/MISSION.md), [synth/reuse](missions/synth/MISSION.md), [taxi/lint-synth](missions/taxi/MISSION.md) |
 | Vivado integration | [scheduler/sched-seats](missions/scheduler/MISSION.md), [taxi/vivado-fpga](missions/taxi/MISSION.md) (optional) |
 | nextpnr integration | [nextpnr/boards](missions/nextpnr/MISSION.md), [nextpnr/clocks](missions/nextpnr/MISSION.md), [nextpnr/inputs](missions/nextpnr/MISSION.md), [nextpnr/reuse](missions/nextpnr/MISSION.md), [nextpnr/setup](missions/nextpnr/MISSION.md), [nextpnr/structure](missions/nextpnr/MISSION.md) |
 | B-Wave with Verilator integration | [taxi/bwave](missions/taxi/MISSION.md) |

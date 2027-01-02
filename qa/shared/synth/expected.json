@@ -1,5 +1,5 @@
 {
-  "derivation": "Written by hand from the fixture's RTL, SDC and waivers and from docs/user/FLOW-SYNTH.md (`doc` in a rule). RUNBOOK.md, Reading `expected.json`, says where a run shows each fact.",
+  "derivation": "Written by hand from the fixture's RTL, SDC and waivers and from docs/user/FLOW-SYNTH.md (`doc` in a rule) and, for `relations`, from the `synth-yosys-reuse` Feature Flag's description and #8257 (`flag`). RUNBOOK.md, Reading `expected.json` and Reading `relations`, says how to check each one.",
   "targets": {
     "synth_reuse": {
       "modules": ["reuse_top"],
@@ -120,6 +120,167 @@
       "facts": {
         "message": {"expect": "rtl/syntax_error.sv:3", "rule": "line 2 has no semicolon, so the parser stops at the first token of line 3"}
       }
+    }
+  },
+  "relations": {
+    "reuse_unchanged": {
+      "target": "synth_reuse",
+      "reuse": {"yosys": "reused", "openroad": "reused"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: nothing OpenROAD reads changed, and a reused run reports the numbers of the run it names; flag: nothing Yosys reads changed"
+    },
+    "reuse_memory": {
+      "target": "synth_rom",
+      "reuse": {"yosys": "runs", "openroad": "reused"}, "moves": {"registers": 0, "gates": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: nothing OpenROAD reads changed; flag: a design that reads a memory file never reuses Yosys"
+    },
+    "reuse_sdc": {
+      "target": "synth_reuse", "edit": {"file": "sdc/clk.sdc", "from": "-period 10.0", "to": "-period 8.0"},
+      "reuse": {"yosys": "reused", "openroad": "runs"}, "moves": {"registers": 0, "setup_slack": "down"},
+      "rule": "doc, Reusing earlier runs: a changed clock period runs OpenROAD again; flag: Yosys does not read the SDC; the same path has less time"
+    },
+    "reuse_comment": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "// 8 registers per tap", "to": "// Eight registers per tap"},
+      "reuse": {"yosys": "reused", "openroad": "reused"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: a comment leaves the netlist as it was; flag: sv2v drops comments, so Yosys reads the same file"
+    },
+    "rerun_logic": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "LOGIC_TAPS = 2", "to": "LOGIC_TAPS = 3"},
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 8, "area": "up"},
+      "rule": "one more tap is 8 registers and an increment, so the netlist Yosys writes and OpenROAD reads is another one"
+    },
+    "rerun_header": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_defs.svh", "from": "HEADER_TAPS = 2", "to": "HEADER_TAPS = 3"},
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 8, "area": "up"},
+      "rule": "as `rerun_logic`: `TAPS` adds the header's constant"
+    },
+    "rerun_define": {
+      "target": "synth_reuse", "edit": {"file": "synth.core", "from": "default: 2", "to": "default: 3"},
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 8, "area": "up"},
+      "rule": "as `rerun_logic`: `TAPS` adds the define"
+    },
+    "rerun_memory": {
+      "target": "synth_rom", "edit": {"file": "mem/rom.hex", "from": "0 1 2 3", "to": "f 1 2 3"},
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 0, "gates": "up", "area": "up"},
+      "rule": "word 0 no longer equals its address, so `q` needs gates; flag: a design that reads a memory file never reuses Yosys"
+    },
+    "rerun_no_cache": {
+      "target": "synth_reuse", "options": ["--no-cache"],
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: `--no-cache` runs OpenROAD anyway; flag: and Yosys; the inputs are the same"
+    },
+    "undo_logic": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "LOGIC_TAPS = 2", "to": "LOGIC_TAPS = 3"}, "undo": true,
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: only the Target's last completed run can be reused, and that one had the edit; the RTL is the first run's again"
+    },
+    "rerun_after_no_cache": {
+      "target": "synth_reuse", "before": ["--no-cache"],
+      "reuse": {"yosys": "reused", "openroad": "reused"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Reusing earlier runs: `--no-cache` stores its new results; flag: for both stages"
+    },
+    "logical_run": {
+      "target": "synth_reuse", "options": ["--synth-mode", "logical"],
+      "reuse": {"yosys": "reused"}, "moves": {"registers": 0},
+      "facts": {"crit_path": "logical estimate", "message": "the Target declares physical"},
+      "rule": "doc, Running synthesis: the option lowers a physical Target for one run; flag: both modes run the same Yosys scripts"
+    },
+    "physical_after_logical": {
+      "target": "synth_reuse", "before": ["--synth-mode", "logical"],
+      "reuse": {"yosys": "reused"}, "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "doc, Fast logical estimates: a physical run after a logical one is unaffected"
+    },
+    "physical_after_logical_edit": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "LOGIC_TAPS = 2", "to": "LOGIC_TAPS = 3"}, "before": ["--synth-mode", "logical"],
+      "reuse": {"yosys": "reused", "openroad": "runs"}, "moves": {"registers": 8, "area": "up"},
+      "rule": "flag: the logical run already ran Yosys on the edited RTL; doc, Reusing earlier runs: OpenROAD last read the netlist of the unedited RTL"
+    },
+    "logical_run_no_sdc": {
+      "target": "synth_no_sdc", "options": ["--synth-mode", "logical"],
+      "verdict": "ERROR", "exit": 2, "facts": {"message": "has no timing constraints"},
+      "rule": "doc, Fast logical estimates: a one-run logical pass still needs the Target's SDC"
+    },
+    "raise_logical": {
+      "target": "synth_area", "options": ["--synth-mode", "physical"],
+      "verdict": "ERROR", "exit": 2, "facts": {"message": "can only lower a physical Target"},
+      "rule": "doc, Running synthesis: the option cannot raise a logical Target; verdict table: bad configuration"
+    },
+    "frontend_slang": {
+      "target": "synth_plain", "options": ["--frontend", "slang"],
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 0},
+      "rule": "the RTL is the same; doc, Reusing earlier runs: OpenROAD is skipped only when the frontend is the same; flag: only sv2v runs reuse Yosys"
+    },
+    "frontend_verilog": {
+      "target": "synth_plain", "options": ["--frontend", "verilog"],
+      "reuse": {"yosys": "runs", "openroad": "runs"}, "moves": {"registers": 0},
+      "rule": "as `frontend_slang`"
+    },
+    "frontend_verilog_on_sv": {
+      "target": "synth_reuse", "options": ["--frontend", "verilog"],
+      "verdict": "ERROR", "exit": 2, "facts": {"message": "has SystemVerilog sources"},
+      "rule": "doc, RTL frontend: a `systemVerilogSource` file under `verilog` ends in ERROR"
+    },
+    "late_input_on_time": {
+      "target": "synth_timing", "edit": {"file": "sdc/timing.sdc", "from": "clk 9.5", "to": "clk 0.2"},
+      "moves": {"registers": 0, "setup_slack": "up"},
+      "facts": {"worst_reg2reg": {"start": ["a_q", "b_q"], "end": ["product_q"]}, "worst_overall": null, "io_bound_note": false},
+      "rule": "without the late input the multiplier is the worst path of the whole design; doc, Reading results: the second line and the note appear only when another path is"
+    },
+    "constrained_input": {
+      "target": "synth_timing", "edit": {"file": "sdc/timing.sdc", "from": "{a b}", "to": "{a b free_in}"},
+      "moves": {"registers": 0},
+      "facts": {"unconstrained": {"endpoints": 1, "inputs": [], "outputs": ["free_out"]}},
+      "rule": "`free_in` now has a delay, which also constrains the data input of the `free_out` register; the `free_out` port still has none"
+    },
+    "area_list_option": {
+      "target": "synth_area", "options": ["--no-flatten"],
+      "moves": {"registers": 0},
+      "facts": {"area_by_module": [{"module": "area_big", "instances": 1, "percent": 80}, {"module": "area_small", "instances": 4, "percent": 20}]},
+      "rule": "doc, Running synthesis: the option does for one run what `flatten: false` does in `synth_area_modules`"
+    },
+    "waive_loop": {
+      "target": "synth_loop", "edit": {"file": "project-data/synth-waivers.toml", "from": "module = \"waived_loop\"", "to": "module = \"unwaived_loop\""},
+      "verdict": "PASS", "exit": 0, "facts": {"waived": [["unwaived_loop", "comb_loop"]], "critical": []},
+      "rule": "doc, Synth Waivers: a waiver accepts every loop in every instance of its module"
+    },
+    "unwaive_loop": {
+      "target": "synth_waived", "edit": {"file": "project-data/synth-waivers.toml", "from": "module = \"waived_loop\"", "to": "module = \"unwaived_loop\""},
+      "verdict": "FAIL", "exit": 1, "facts": {"waived": [["waived_latch", "latch"]], "critical": [["waived_loop", "comb_loop"]]},
+      "rule": "the edit of `waive_loop` leaves this Target's loop without a waiver; the latch keeps its own"
+    },
+    "baseline_smaller": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "LOGIC_TAPS = 2", "to": "LOGIC_TAPS = 3"}, "baseline": "unedited",
+      "moves": {"area_delta": "up"},
+      "rule": "doc, Reading results: the delta is the change from the baseline, which has 8 registers fewer"
+    },
+    "baseline_larger": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "LOGIC_TAPS = 2", "to": "LOGIC_TAPS = 3"}, "baseline": "edited",
+      "moves": {"area_delta": "down"},
+      "rule": "as `baseline_smaller` with the sides swapped"
+    },
+    "baseline_broken": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "assign q = taps[TAPS-1];", "to": "assign q = taps[TAPS-1]"}, "baseline": "edited",
+      "verdict": "ERROR", "exit": 2, "facts": {"message": "ERROR (baseline)"},
+      "rule": "doc, verdict table: no verdict, because there is nothing to compare with"
+    },
+    "syntax_break": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "assign q = taps[TAPS-1];", "to": "assign q = taps[TAPS-1]"},
+      "verdict": "FAIL", "exit": 1, "facts": {"message": "rtl/reuse_top.sv:17"},
+      "rule": "doc, verdict table: the design cannot be synthesized, whatever an earlier run stored; the parser stops at the token after the missing semicolon"
+    },
+    "syntax_fixed": {
+      "target": "synth_reuse", "edit": {"file": "rtl/reuse_top.sv", "from": "assign q = taps[TAPS-1];", "to": "assign q = taps[TAPS-1]"}, "undo": true,
+      "moves": {"registers": 0, "area": "same", "setup_slack": "same"},
+      "rule": "the RTL is the first run's again, so the numbers are too, reused or not"
+    },
+    "threshold_miss": {
+      "target": "synth_miss", "config": {"fail_on_timing_violation": true},
+      "verdict": "FAIL", "exit": 1, "facts": {"setup_slack": "negative", "message": "fail_on_timing_violation"},
+      "rule": "doc, verdict table: a timing violation is FAIL with this setting"
+    },
+    "threshold_met": {
+      "target": "synth_plain", "config": {"fail_on_timing_violation": true},
+      "moves": {"registers": 0},
+      "rule": "doc, verdict table: the setting changes only a violation"
     }
   }
 }
