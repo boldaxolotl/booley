@@ -4,7 +4,8 @@ The encoder preserves the historical character-based text tails and JSON byte
 budget. Oversized structured reports fall back to scalar verdict metadata and
 bounded recovery pointers under the 64 KB UTF-8 cap. ``mirror_text`` puts the
 result's text blocks first in the payload and trims the report, never the text,
-to make room. Input reports are never modified.
+to make room. Input reports are never modified. Finished Flow results carry no
+structured report (see ``flow_result_text``).
 """
 
 from __future__ import annotations

@@ -24,7 +24,6 @@ from tests.qa.simulation_checkpoint_support import (
 
 from booley.flows.sim.record.checkpoint import decode_simulation_checkpoint
 from booley.flows.sim.record.projection import decode_simulation_projection
-from booley.mcp.report_encoding import ReportEncoder
 
 ROOT = Path(__file__).resolve().parents[2]
 TAXI_VALIDATOR = ROOT / "qa/missions/taxi/fixtures/simulation-record/validate_phase5.py"
@@ -256,9 +255,6 @@ def _retain(invocation: Path, key: str, raw: bytes) -> dict[str, object]:
     return _reference(key, relative, raw)
 
 
-_PASSING_AXES = {"execution": "completed", "functional": "pass", "assertions": "clean"}
-
-
 def _mcp_observations(names: list[str]) -> dict[str, object]:
     preview = [
         {
@@ -306,14 +302,9 @@ def _mcp_simulation_record(invocation: Path, names: list[str]) -> dict[str, obje
     }
 
 
-def _mcp_envelope(simulation_record: dict[str, object], structured_key: str) -> dict[str, object]:
-    report = {"exit_code": 0, "detail": {"records": {"taxi": simulation_record}}}
-    return {
-        "meta": None,
-        "content": [{"type": "text", "text": "EXIT_CODE: 0\nPASS"}],
-        "is_error": False,
-        structured_key: {"reports": [report]},
-    }
+def _mcp_envelope(report_path: Path, **extra: object) -> dict[str, object]:
+    text = f"EXIT_CODE: 0\nPASS\n--- files ---\nreport: {report_path}"
+    return {"meta": None, "content": [{"type": "text", "text": text}], "is_error": False, **extra}
 
 
 #: Mutates one MCP Simulation Record detail; gets the invocation that retains its artifacts.
@@ -325,15 +316,19 @@ def _mcp_response(
     mutate: McpMutation = lambda simulation_record, invocation: None,
     *,
     names: tuple[str, ...] = ("alpha", "beta"),
-    structured_key: str = "structured_content",
 ) -> tuple[Path, Path]:
-    """Write one MCP response and the artifacts it references; return it and its invocation."""
+    """Write one MCP response and the report it names; return it and the report's invocation."""
     invocation = tmp_path / "flow-reports/sim/3"
     simulation_record = _mcp_simulation_record(invocation, list(names))
     mutate(simulation_record, invocation)
-    return _write(
-        tmp_path / "mcp.json", _mcp_envelope(simulation_record, structured_key)
-    ), invocation
+    report_path = (invocation / "report.json").resolve()
+    report = {
+        "exit_code": 0,
+        "report_text": f"taxi: PASS\n  report: {report_path}",
+        "detail": {"records": {"taxi": simulation_record}},
+    }
+    _write(report_path, report)
+    return _write(tmp_path / "mcp.json", _mcp_envelope(report_path)), invocation
 
 
 def _validate_mcp(taxi, response: Path, invocation: Path, **locations: Path) -> None:
@@ -341,32 +336,26 @@ def _validate_mcp(taxi, response: Path, invocation: Path, **locations: Path) -> 
 
 
 @pytest.mark.parametrize(
-    ("mutate", "names", "structured_key"),
+    ("mutate", "names"),
     [
-        pytest.param(None, ("alpha", "beta"), "structured_content", id="snake-case-key"),
-        pytest.param(None, ("alpha", "beta"), "structuredContent", id="camel-case-key"),
+        pytest.param(None, ("alpha", "beta"), id="passing"),
         pytest.param(
             None,
             tuple(f"test-{index:02d}" for index in range(40)),
-            "structured_content",
             id="truncated-preview-of-full-selection",
         ),
         pytest.param(
             lambda simulation_record, _: simulation_record.update(grade="inconclusive"),
             ("alpha", "beta"),
-            "structured_content",
             id="inconclusive-grade",
         ),
     ],
 )
 def test_taxi_mcp_validator_accepts_authenticated_response(
-    taxi, tmp_path: Path, mutate: McpMutation | None, names: tuple[str, ...], structured_key: str
+    taxi, tmp_path: Path, mutate: McpMutation | None, names: tuple[str, ...]
 ) -> None:
     response, invocation = _mcp_response(
-        tmp_path,
-        mutate or (lambda simulation_record, invocation: None),
-        names=names,
-        structured_key=structured_key,
+        tmp_path, mutate or (lambda simulation_record, invocation: None), names=names
     )
     _validate_mcp(taxi, response, invocation)
     with pytest.raises(ValueError, match="declared bound"):
@@ -377,8 +366,8 @@ def test_taxi_mcp_validator_accepts_captured_response(taxi) -> None:
     response = CAPTURED / "mcp/mcp-sim-response.json"
     invocation = CAPTURED / "mcp/flow-reports/sim/1"
     _assert_booley_reads(invocation / "targets/sim_mac_10g/simulation.json")
-    structured = json.loads(response.read_bytes())["result"]["structuredContent"]
-    for simulation_record in structured["reports"][0]["detail"]["records"].values():
+    report = json.loads((invocation / "report.json").read_bytes())
+    for simulation_record in report["detail"]["records"].values():
         assert set(simulation_record["artifacts"]) == {"simulation"}
     _validate_mcp(taxi, response, invocation)
 
@@ -620,38 +609,36 @@ def test_taxi_mcp_validator_rejects_unauthenticated_or_inconsistent_response(
         _validate_mcp(taxi, response, invocation)
 
 
-def _as_sent(simulation_record: dict) -> None:
-    """Replace the record with what the MCP transport sends for it."""
-    report = {"flow": "sim", "detail": {"records": {"taxi": simulation_record}}}
-    sent = ReportEncoder().structured_report(report)
-    assert sent is not None
-    stub = sent["reports"][0]["detail"]["records"]["taxi"]
-    assert "observations" not in stub
-    simulation_record.clear()
-    simulation_record.update(stub)
-
-
-def test_taxi_mcp_validator_binds_a_passing_stub(taxi, tmp_path: Path) -> None:
-    response, invocation = _mcp_response(tmp_path, _detail(_as_sent))
-    _validate_mcp(taxi, response, invocation)
-
-    for counts, message in (
-        ({"functional": {"fail": 2}}, "contradict the grade"),
-        ({"execution": {"timeout": 2}}, "contradict the grade"),
-        ({"assertions": {"dirty": 2}}, "contradict the grade"),
-        ({"assertions": {"typo": 2}}, "contradict the grade"),
-        ({"functional": {"pass": 1}}, "totals disagree"),
-        (
-            {key: {name: 3} for key, name in _PASSING_AXES.items()},
-            "total differs from the checkpoint selection",
+@pytest.mark.parametrize(
+    ("change", "message"),
+    [
+        pytest.param(
+            lambda item: item["content"][0].update(
+                text=item["content"][0]["text"].replace("flow-reports", "other/flow-reports")
+            ),
+            "names another report file",
+            id="another-sessions-report",
         ),
-    ):
-        response, invocation = _mcp_response(tmp_path, _detail(_as_sent))
-        document = json.loads(response.read_bytes())
-        records = document["structured_content"]["reports"][0]["detail"]["records"]
-        records["taxi"]["observation_counts"].update(counts)
-        with pytest.raises(ValueError, match=message):
-            _validate_mcp(taxi, _write(response, document), invocation)
+        pytest.param(
+            lambda item: item.update(structuredContent={}), "older Booley", id="structured-output"
+        ),
+        pytest.param(
+            lambda item: item["content"][0].update(
+                text=item["content"][0]["text"].replace("EXIT_CODE: 0", "EXIT_CODE: 1")
+            ),
+            "exit code differs",
+            id="exit-code",
+        ),
+    ],
+)
+def test_taxi_mcp_validator_rejects_a_response_not_bound_to_the_report(
+    taxi, tmp_path: Path, change: Callable[[dict], object], message: str
+) -> None:
+    response, invocation = _mcp_response(tmp_path)
+    document = json.loads(response.read_bytes())
+    change(document)
+    with pytest.raises(ValueError, match=message):
+        _validate_mcp(taxi, _write(response, document), invocation)
 
 
 def test_taxi_mcp_validator_rejects_symlinked_artifact(taxi, tmp_path: Path) -> None:

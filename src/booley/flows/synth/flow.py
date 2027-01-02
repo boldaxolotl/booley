@@ -1030,8 +1030,8 @@ def _target_summary(metrics: SynthMetrics, baseline: SynthMetrics | None = None)
         "unexpected_comb_loops": metrics.unexpected_comb_loops,
         "multi_driven": metrics.multi_driven,
         **metrics.warning_detail(),
-        # The aggregate detail is what reaches the agent as MCP
-        # structuredContent, so the pointers ride along with the numbers.
+        # The MCP result text names these folders from the report, so the
+        # pointers ride along with the numbers.
         "artifacts": {
             **({"log": metrics.log_path} if metrics.log_path else {}),
             **({"live_dirs": dict(metrics.dirs)} if metrics.dirs else {}),
