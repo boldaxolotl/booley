@@ -168,7 +168,7 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
         name, edges = _rtl_name(net, bits), 2 if net in halved else 1
         metrics.per_clock[name] = _clock_timing(name, row["achieved"], row["constraint"], edges)
     slacks = [row.wns_ns for row in metrics.per_clock.values() if row.wns_ns is not None]
-    targets = _clock_targets(report, log, bits, drivers)
+    targets = _clock_targets(report, log, bits, drivers, pads)
     for crossing, slack in _crossing_slacks(report, targets, bits, drivers):
         slacks.append(slack)
         if slack < 0:
@@ -312,11 +312,6 @@ def _unconstrained_clocks(
 ) -> Iterator[str]:
     """Each clock of a register that no constraint reaches, by the name nextpnr gives its net."""
     clocks = set(_register_clocks(top["cells"])) - targets.keys()
-    # nextpnr-ecp5 moves a constraint from a pad to the output of its buffer without a word.
-    for cell in top["cells"].values():
-        pins = cell["connections"]
-        if cell["type"] == "TRELLIS_IO" and not targets.keys().isdisjoint(pins.get("B", ())):
-            clocks.difference_update(pins.get("O", ()))
     nets, ports = top["netnames"], top.get("ports", {})
 
     def rank(name: str) -> tuple[bool, int, int, str]:
@@ -390,9 +385,9 @@ def _read_top(path: Path) -> dict[str, Any]:
 
 def _read_netlist(
     top: Mapping[str, Any],
-) -> tuple[dict[str, object], dict[object, Any], set[object]]:
+) -> tuple[dict[str, object], dict[object, Any], dict[object, list[object]]]:
     """The bit of each net name in the *top* module, the clock cell driving each bit,
-    and the pad bits of the design's own input buffers."""
+    and the output of the design's own input buffer on each pad bit."""
     bits: dict[str, object] = {}  # aliases share one
     for name, net in top["netnames"].items():
         order = -1 if net.get("upto") else 1
@@ -408,7 +403,7 @@ def _read_netlist(
         if not cell["type"].startswith("SB_PLL40") or port.startswith("PLLOUT")
     }
     pads = {
-        bit
+        bit: cell["connections"].get("O", [])
         for cell in top["cells"].values()
         if cell["type"] == "TRELLIS_IO" and cell["parameters"].get("DIR") != "OUTPUT"
         for bit in cell["connections"].get("B", ())
@@ -417,7 +412,11 @@ def _read_netlist(
 
 
 def _clock_targets(
-    report: Mapping[str, Any], log: str, bits: Mapping[str, object], drivers: Mapping[object, Any]
+    report: Mapping[str, Any],
+    log: str,
+    bits: Mapping[str, object],
+    drivers: Mapping[object, Any],
+    pads: Mapping[object, list[object]],
 ) -> dict[object, float]:
     """The target in MHz of each net with a constraint."""
     targets = {
@@ -425,6 +424,10 @@ def _clock_targets(
         for pattern, rounding in _TARGET_RES.items()
         for match in pattern.finditer(log)
     }
+    # nextpnr-ecp5 moves a constraint from a pad to the output of its buffer without a word,
+    # unless the output has its own.
+    passed_on = {bit: targets[pad] for pad in pads.keys() & targets for bit in pads[pad]}
+    targets = passed_on | targets
     exact = {
         bits.get(_rtl_name(net, bits)): row["constraint"] for net, row in report["fmax"].items()
     }
