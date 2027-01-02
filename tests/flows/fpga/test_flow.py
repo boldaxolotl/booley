@@ -1642,8 +1642,9 @@ _ASSERT = "ERROR: Assert `valid_wires_for_net.count(w)' failed in /src/route/rou
         (("DCCA", "CLKI", "CLKO"), "true", 125, _ASSERT, True),
         (("DCCA", "CLKI", "CLKO"), "true", 125, "ERROR: failed to place PLL 'p'", False),
         (("DCCA", "CLKI", "CLKO"), "false", 134, _ABORT, False),
+        (("LUT4", "A", "Z"), "true", 134, _ABORT, False),
     ],
-    ids=["dcca", "dcsc", "dcca-without-load", "other-error", "whole-chip"],
+    ids=["dcca", "dcsc", "dcca-assert-125", "other-error", "whole-chip", "no-buffer"],
 )
 def test_nextpnr_names_a_clock_buffer_it_cannot_build_out_of_context(
     nextpnr_project: Path, build_ecp5, gate, out_of_context, code, said, named
@@ -1654,7 +1655,7 @@ def test_nextpnr_names_a_clock_buffer_it_cannot_build_out_of_context(
 
     assert outcome.exit_code == EXIT_ERROR, outcome.report_text
     message = f"nextpnr cannot build {gate[0]} '6' with out_of_context: true; build the whole chip"
-    assert (message in outcome.report_text) is named
+    assert ((message if named else "cannot build") in outcome.report_text) is named
 
 
 def _pll(output: str, **dividers: int) -> dict:
