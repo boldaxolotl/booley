@@ -1,7 +1,8 @@
 # Synthesis fixture recipes
 
 This runbook gives an agent running a QA mission on the ASIC Synthesis Flow the
-fixture's layout, its staging, and how to read its expected results.
+fixture's layout, its staging, and how to read its expected results. The
+[`synth` mission](../../missions/synth/MISSION.md) uses it.
 `<asset>` below is `qa/shared/synth/` in the Booley checkout under test.
 
 ## Fixture
@@ -40,7 +41,7 @@ these places to edit in its own copy:
 2. Append `project-data/synth-waivers.toml` to `config/booley.toml` in the
    Booley Directory the Project resolves (never assume `.booley`). Enable no
    Feature Flag here: a candidate that does not register the flag refuses the
-   whole configuration.
+   whole configuration. The mission adds it.
 3. Commit the fixture and the initialized Project files.
 4. Run `booley flow synth --target <T>` once for each Target, through
    `booley session enter -- ...` from the host, and compare the run with
@@ -71,7 +72,33 @@ with the tool versions; compare such numbers only between two runs.
 | `setup_slack`, `crit_path` | The columns of the result table |
 | `area_by_module` | The area list, in this order |
 | `waived`, `critical`, `unused_waivers` | The `WAIVED`, `CRITICAL` and unused-waiver `NOTE` lines, as module and kind |
-| `message` | Text in the error or in the `RESULT` line |
+| `message` | Text anywhere in the terminal output: the error, the `RESULT` line, a note such as `OVERRIDE`, or a `Status` cell |
 
 `synth_no_sdc` stops before it has a result table or a `RESULT` line: its
 `ERROR` is the message and exit code 2.
+
+## Reading `relations`
+
+Each relation compares a second run with a plain run of the same `target` on the
+committed fixture just before it. `verdict` and `exit` of the Target apply to
+the second run unless the relation gives its own.
+
+| Key | Meaning |
+|---|---|
+| `target` | The Target of both runs |
+| `edit` | Replace `from`, which occurs once in `file`, with `to` |
+| `options` | Flow options of the second run |
+| `before` | Options of an extra run between the edit and the second run |
+| `undo` | The edited state runs once and the edit is undone before the second run |
+| `config` | `[flows.synth]` keys set for the second run |
+| `baseline` | The second run uses `--baseline`, and there is no separate plain run. `unedited`: leave the edit uncommitted and compare with `HEAD`. `edited`: commit the edit, return to the committed fixture and compare with that commit |
+| `reuse` | Per stage, `reused` or `runs`; a stage left out is not judged |
+| `moves` | `registers` and `gates` as a number are the difference from the plain run. `up`, `down` or `same` is a direction; for `area_delta` it is the sign of the Δ column |
+| `facts` | As above; null, `false` or an empty list means the line must be absent |
+| `rule` | `doc` is `docs/user/FLOW-SYNTH.md`, `flag` the `synth-yosys-reuse` contract |
+
+- Restore the committed fixture before each relation. An edit whose `file` is
+  `project-data/synth-waivers.toml` goes into the staged `booley.toml`.
+- A stage is `reused` when the run prints its `REUSED` line, else it `runs`.
+- In a candidate that still registers `synth-yosys-reuse` but does not have it
+  enabled, Yosys always runs: only the OpenROAD column applies.

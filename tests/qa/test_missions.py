@@ -71,9 +71,15 @@ def test_every_mission_is_present():
         "nextpnr",
         "picorv32",
         "scheduler",
+        "synth",
         "taxi",
         "uart",
     }
+    for index in ("README.md", "AREAS.md"):
+        listed = re.findall(
+            r"\]\(missions/([\w-]+)/", (QA_ROOT / index).read_text(encoding="utf-8")
+        )
+        assert set(listed) == {path.parent.name for path in MISSIONS}, index
 
 
 @pytest.mark.parametrize("mission", MISSIONS, ids=lambda path: path.parent.name)

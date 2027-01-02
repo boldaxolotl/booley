@@ -30,11 +30,12 @@ step never hides the bugs behind it.
 | [mutation](missions/mutation/MISSION.md) | Mutation Flow on a fixture Project with a hand-written list of every Mutant: sites and decoys, every Mutant kind and Verilator drops, determinism, selection, scoring, hangs, bad input, removed surface |
 | [scheduler](missions/scheduler/MISSION.md) | Memory-budget Job scheduling on the Caliptra demo Project plus a memory-hog Custom Flow: estimates, queueing and its reasons, strict queue order, shrinking reservations, real OOM kills, Simulation Record items, Specialists admitted beside Flows, thread counts, Vivado Seat Caps, retired `[jobs]` keys |
 | [nextpnr](missions/nextpnr/MISSION.md) | FPGA builds with Yosys and nextpnr (Lattice ECP5 and iCE40): hand-worked slack on a fixture Project of related clocks, latches, loops and Synth Waivers, two board projects against their own Makefiles, bad constraints and refused options, build reuse and FPGA Target Metrics |
+| [synth](missions/synth/MISSION.md) | ASIC Synthesis Flow on a fixture Project: Yosys and OpenROAD result reuse, logical and physical runs, frontends, timing paths and area lists, Synth Waivers, `--baseline`, failure verdicts |
 | [gui](missions/gui/MISSION.md) | T3 Code in a host browser on the picorv32 demo with a candidate build: pairing, managed policy and in-Sandbox sign-in, the web Dashboard under a live request and its measurement, the Run form, Developer Agents in threads, `bwave gui` and the Waveform Viewer, Sandbox stop and start, terminal output, Measurement Report, viewport and color scheme, docs site, all checked against the CLI |
 
-Each mission's primary areas fit an 8-hour budget (`gui` and `nextpnr`: 4 hours)
-and run in priority order; areas marked optional follow-up sit outside that
-budget. Host and client coverage (Windows, other agent clients) comes from
+Each mission's primary areas fit an 8-hour budget (`gui`, `nextpnr` and `synth`:
+4 hours) and run in priority order; areas marked optional follow-up sit outside
+that budget. Host and client coverage (Windows, other agent clients) comes from
 rerunning a mission on that host or client.
 
 ## Skills
@@ -92,6 +93,7 @@ booley bootstrap --with-qa-skills
 | [`shared/DEVELOPER-CHILD.md`](shared/DEVELOPER-CHILD.md) | Rules for every mission area that starts a Developer Agent child: T3 Code threads by default, pairing a tab on the host, Measured Commits and their GUI check |
 | [`shared/coverage/`](shared/coverage/RUNBOOK.md) | Native-coverage fixture Project, expected values, fault injectors, and evaluator |
 | [`shared/mutation/`](shared/mutation/RUNBOOK.md) | Mutation fixture Project, hand-written expected Mutants and outcomes, and fault files; used by the `mutation` mission |
+| [`shared/synth/`](shared/synth/RUNBOOK.md) | Synthesis fixture Project with hand-written expected results and run-to-run relations; used by the `synth` mission |
 | [`shared/t3/`](shared/t3/RUNBOOK.md) | T3 Code in a host browser on the picorv32 demo with a candidate build: setup, pairing, threads, the web Dashboard, GUI-vs-CLI oracles, evidence, cleanup; used by the `gui` mission and `booley-gui-check`, and by DEVELOPER-CHILD for its tab rules and oracles |
 | [`shared/qa-host/`](shared/qa-host/RUNBOOK.md) | Docker-in-Docker QA Host that runs a candidate build's host commands on its own Docker daemon, leaving the canonical install untouched: stand up, pair, reuse, tear down, measurements |
 

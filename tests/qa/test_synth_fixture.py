@@ -15,15 +15,23 @@ import yaml
 
 SYNTH_ROOT = Path(__file__).resolve().parents[2] / "qa" / "shared" / "synth"
 PROJECT = SYNTH_ROOT / "project"
+MISSION = SYNTH_ROOT.parents[1] / "missions" / "synth" / "MISSION.md"
 MEASUREMENT = re.compile(r"\d\.\d|\b(?:ns|ps|um2|µm²|kGE|MHz)\b")
 # The only numbers an expectation may hold: counts and shares, never an area or a slack.
 COUNTS = {"registers", "gates", "instances", "percent", "endpoints"}
 
 
-def _expected() -> dict[str, dict[str, Any]]:
+def _expected(section: str = "targets") -> dict[str, dict[str, Any]]:
     oracle = json.loads((SYNTH_ROOT / "expected.json").read_text(encoding="utf-8"))
-    targets: dict[str, dict[str, Any]] = oracle["targets"]
-    return targets
+    entries: dict[str, dict[str, Any]] = oracle[section]
+    return entries
+
+
+def _areas() -> dict[str, str]:
+    """Return the text of each mission area by its slug."""
+    text = MISSION.read_text(encoding="utf-8").split("\n## Areas\n")[1].split("\n## ")[0]
+    parts = re.split(r"^### \d+\. ([\w-]+) —", text, flags=re.MULTILINE)
+    return dict(zip(parts[1::2], parts[2::2], strict=True))
 
 
 def _rtl(core: dict[str, Any], target: str) -> str:
@@ -86,6 +94,11 @@ def test_expected_results_and_project_agree_on_names() -> None:
             for row in facts[name]["expect"]
         ]
         assert reported == [[waiver["module"], waiver["kind"]] for waiver in waivers], target
+    for name, relation in _expected("relations").items():
+        assert relation["target"] in expected, name
+        if edit := relation.get("edit"):
+            text = (PROJECT / edit["file"]).read_text(encoding="utf-8")
+            assert text.count(edit["from"]) == 1, name
 
 
 def test_expectations_state_a_rule_and_no_measurement() -> None:
@@ -97,3 +110,38 @@ def test_expectations_state_a_rule_and_no_measurement() -> None:
             assert not MEASUREMENT.search(json.dumps(fact["expect"], ensure_ascii=False)), (
                 f"{target}: {name} is an absolute measurement"
             )
+    for name, relation in _expected("relations").items():
+        assert relation["rule"].strip(), name
+        expect = {key: relation.get(key, {}) for key in ("reuse", "moves", "facts")}
+        assert set(_number_keys(expect, name)) <= COUNTS, name
+        assert not MEASUREMENT.search(json.dumps(expect, ensure_ascii=False)), name
+
+
+def test_reuse_area_has_a_rerun_for_every_input() -> None:
+    relations = _expected("relations")
+    named = set(re.findall(r"`(\w+)`", _areas()["reuse"]))
+    rerun = [
+        relation
+        for name, relation in relations.items()
+        if name in named
+        and "undo" not in relation
+        and relation.get("reuse") == {"yosys": "runs", "openroad": "runs"}
+    ]
+    edited = {edit["file"] for relation in rerun if (edit := relation.get("edit"))}
+    assert edited == {"rtl/reuse_top.sv", "rtl/reuse_defs.svh", "synth.core", "mem/rom.hex"}
+    for relation in rerun:
+        moves = relation["moves"]
+        if "edit" in relation:
+            assert moves["area"] == "up"
+            assert moves["registers"] == 8 or moves["gates"] == "up"
+        else:
+            assert (relation["options"], moves["area"]) == (["--no-cache"], "same")
+    assert any("edit" not in relation for relation in rerun)
+
+
+def test_mission_areas_use_every_relation_and_no_measurement() -> None:
+    areas = "\n".join(_areas().values())
+    named = set(re.findall(r"`(\w+)`", areas))
+    assert set(_expected("relations")) <= named
+    assert {name for name in named if name.startswith("synth_")} == set(_expected())
+    assert not MEASUREMENT.search(areas)
