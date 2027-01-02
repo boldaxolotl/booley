@@ -47,6 +47,9 @@ _ICE40_CARRY = "t:$__ICE40_CARRY_WRAPPER"
 _ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
 _ARC_INPUTS["SB_MAC16"] = ("A", "B", "C", "D", "CI", "ACCUMCI", "SIGNEXTIN")
 _ARC_INPUTS["SB_MAC16"] += ("ADDSUBTOP", "ADDSUBBOT", "OLOADTOP", "OLOADBOT")
+# The cells nextpnr times a path through, and those where one pin leads to several outputs.
+_ONE_OUTPUT = ("SB_LUT4", "SB_CARRY", "SB_GB", "LUT4", "PFUMX", "L6MUX21", "DCCA", "DCSC")
+_MORE_OUTPUTS = ("CCU2C", "TRELLIS_DPR16X4", "MULT18X18D")
 # The LUT of each latch and gate: its init value, then what its first three inputs are.
 _LOOP_LUTS = {"DLATCH_N": "E2E2 D E Q", "DLATCH_P": "E2E2 Q E D", "MUX": "E2E2 A S B"}
 _LOOP_LUTS |= {"NOT": "5555 A A A", "AND": "8888 A B B", "NAND": "7777 A B B", "OR": "EEEE A B B"}
@@ -169,21 +172,25 @@ def write_scripts(work_root: Path, *, ice40: bool) -> dict[str, str]:
     return scripts
 
 
-def ignore_loops(*options: str) -> str:
-    """Shell text for ``--ignore-loops`` and *options*, when Booley's own trace has a loop."""
+def ignore_loops() -> str:
+    """Shell text for nextpnr's loop options, when Booley's own trace has a loop."""
     program = (
         "import sys; sys.path.insert(0, sys.argv[1]); "
-        f"from {__package__} import structural; structural.print_ignore_loops({', '.join(map(repr, options))})"
+        f"from {__package__} import structural; structural.print_ignore_loops()"
     )
     source = Path(booley.__file__).parents[1].as_posix()
     return f"$({shlex.join([Path(sys.executable).as_posix(), '-c', program, source])})"
 
 
-def print_ignore_loops(*options: str) -> None:
-    """In the build directory: nextpnr refuses every loop, and each latch is one by then."""
+def print_ignore_loops() -> None:
+    """In the build directory: nextpnr refuses every loop, and each latch is one by then.
+
+    The path it then lists as the worst may go round a loop instead of back to the register,
+    so Booley also asks for the timing of each endpoint.
+    """
     findings = read_findings(Path(), None) or ()
     if any(finding.kind in (_Kind.LATCH, _Kind.COMB_LOOP) for finding in findings):
-        print("--ignore-loops", *options)
+        print("--ignore-loops --detailed-timing-report")
 
 
 def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...] | None:
@@ -356,11 +363,23 @@ def nextpnr_cuts_a_loop(cells: Iterable[Mapping[str, Any]]) -> bool:
     nextpnr walks each loop once from a pin it picks, and leaves out a path across that pin.
     A LUT that feeds itself alone, which is how a latch is built, loses no path.
     """
-    cells = [cell for cell in cells if cell["type"] in ("SB_LUT4", "SB_CARRY", "SB_GB")]
+    cells = [cell for cell in cells if _nextpnr_times_through(cell)]
+    # nextpnr-ice40 places a carry cell and a LUT behind the same pins.
     carries = [cell["connections"].values() for cell in cells if cell["type"] == "SB_CARRY"]
-    carried = {bit for ports in carries for bits in ports for bit in bits}
+    branching = {bit for ports in carries for bits in ports for bit in bits}
+    branching |= _drivers(cell for cell in cells if cell["type"] in _MORE_OUTPUTS).keys()
     loops = _loops(arc for cell in cells for arc in _arcs(cell))
-    return any(len(loop) > 1 or loop[0] in carried for loop in loops)
+    return any(len(loop) > 1 or loop[0] in branching for loop in loops)
+
+
+def _nextpnr_times_through(cell: Mapping[str, Any]) -> bool:
+    """Whether nextpnr follows a path from an input of *cell* to an output."""
+    if cell["type"] == "MULT18X18D":
+        clocks = {name for name, clock in cell["parameters"].items() if clock != "NONE"}
+        # It takes a multiplier with one registered input for one without registers.
+        inputs = {"REG_INPUTA_CLK", "REG_INPUTB_CLK"}
+        return "REG_OUTPUT_CLK" not in clocks and not inputs <= clocks
+    return cell["type"] in (*_ONE_OUTPUT, *_MORE_OUTPUTS)
 
 
 def _unregistered(

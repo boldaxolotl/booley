@@ -1497,9 +1497,13 @@ def _ecp5_answer(
     gates = {
         str(output): {
             "type": cell,
-            "port_directions": {clock: "input", "B": "input", "C": "input", out: "output"},
-            "connections": {clock: nets[pin][-1:], "B": nets[side], "C": ["1"], out: [output]},
-            "parameters": answer.get("parameters", {}) if output == 6 else {},
+            "port_directions": {clock: "input", "B": "input", "C0": "input", out: "output"},
+            "connections": {clock: nets[pin][-1:], "B": nets[side], "C0": ["1"], out: [output]},
+            # A LUT gives A & B.
+            "parameters": {
+                "INIT": "1000" * 4,
+                **(answer.get("parameters", {}) if output == 6 else {}),
+            },
         }
         for pin, side, output, (cell, clock, out) in (
             (answer.get("clk_pin", "a"), "enable", 5, ("LUT4", "A", "Z")),

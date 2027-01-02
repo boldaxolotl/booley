@@ -346,10 +346,8 @@ class NextpnrToolSet:
             ("yosys", f"yosys -V > {outcome.VERSIONS} 2>&1 || true"),
             (nextpnr, f"{nextpnr} --version >> {outcome.VERSIONS} 2>&1 || true"),
         ]
-        # nextpnr-ice40's list of the worst path goes round a loop instead of back to the register.
-        loop_options = ["--detailed-timing-report"] if ice40 else []
         steps = [*probes, *((command[0], shlex.join(command)) for command in commands)]
-        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops(*loop_options)}")
+        steps[-1] = (steps[-1][0], f"{steps[-1][1]} {structural.ignore_loops()}")
         lines = [
             'set -e\ncd "$(dirname "$0")"',
             # The last marker names the step a failed run stopped in.
