@@ -58,13 +58,14 @@ def _verbose(architecture: str, wrapper: str, layers: list[tuple[str, int]]) -> 
 
 
 def _inspected(user: str | None) -> str:
-    document = {"Id": "sha256:image", "Os": "linux", "Architecture": "amd64", "Size": 123}
+    document = {"Id": "sha256:image", "Os": "linux", "Architecture": "amd64", "Size": _LOCAL_SIZE}
     document["Config"] = {} if user is None else {"User": user}
     document["RepoDigests"] = ["example@sha256:manifest"]
     document["RootFS"] = {"Layers": ["sha256:one", "sha256:two"]}
     return json.dumps([document])
 
 
+_LOCAL_SIZE = 5_000_000_000
 _SANDBOX = "ghcr.io/example/sandbox@sha256:amd64"
 _INDEX = "ghcr.io/example/riscv@sha256:index"
 _CHILD = "ghcr.io/example/riscv@sha256:runtime"
@@ -115,14 +116,10 @@ def test_main_reports_measured_registry_runtime_and_local_images(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _engine_docker(tmp_path, monkeypatch)
-    limits = tmp_path / "limits.toml"
-    limits.write_text(
-        "schema = 1\n[images.sandbox]\ndocker_local_size_bytes = 123\n", encoding="utf-8"
-    )
     report_path, summary = tmp_path / "report.json", tmp_path / "summary.md"
     arguments = ["--registry-image", f"sandbox={_SANDBOX}", "--registry-image", f"riscv={_INDEX}"]
     arguments += ["--registry-image", f"plain={_PLAIN}"]
-    arguments += ["--runtime-image", "proxy=proxy-image", "--limits", str(limits)]
+    arguments += ["--runtime-image", "proxy=proxy-image", "--limits", str(LIMITS)]
     arguments += ["--local-image", "root-empty=root-empty"]
     arguments += ["--local-image", "root-unset=root-unset"]
     arguments += ["--json", str(report_path), "--markdown", str(summary)]
@@ -144,7 +141,7 @@ def test_main_reports_measured_registry_runtime_and_local_images(
     assert rows["riscv"]["registry"]["layers"] == [{"digest": "sha256:riscv", "bytes": 42}]
     assert rows["plain"]["registry"]["layers"] == [{"digest": "sha256:plain", "bytes": 7}]
     sandbox = rows["sandbox"]
-    assert sandbox["docker_local_size_bytes"] == 123
+    assert sandbox["docker_local_size_bytes"] == _LOCAL_SIZE
     assert sandbox["history_layer_bytes"] == [100, 23]
     assert sandbox["rootfs_diff_ids"] == ["sha256:one", "sha256:two"]
     assert sandbox["repository_digests"] == ["example@sha256:manifest"]
@@ -168,7 +165,8 @@ def test_main_reports_measured_registry_runtime_and_local_images(
         "storage_driver_status": [["driver-type", "containerd"]],
     }
     assert payload["size_limits"]["passed"] is True
-    assert "Registry layers" in summary.read_text(encoding="utf-8")
+    row = "| sandbox | 0.00 GB / 0.00 GiB | 5.00 GB / 4.66 GiB |"
+    assert row in summary.read_text(encoding="utf-8")
 
 
 def test_report_rejects_conflicting_layer_sizes() -> None:
@@ -218,35 +216,39 @@ def test_size_limits_cover_local_and_registry_storage_views() -> None:
     )
     limits = {
         "sandbox": {
-            "docker_local_size_bytes": 100,
             "unpacked_layer_history_bytes": 100,
             "merged_visible_filesystem_bytes": 90,
             "registry_compressed_layer_bytes": 20,
         },
         "riscv": {
-            "docker_local_size_bytes": 200,
             "unpacked_layer_history_bytes": 80,
-            "merged_visible_filesystem_bytes": 100,
-            "registry_compressed_layer_bytes": 40,
+            "merged_visible_filesystem_bytes": 70,
+            "registry_compressed_layer_bytes": 10,
         },
     }
 
     errors = image_size_report.apply_size_limits(payload, limits)
 
-    assert errors == ["riscv unpacked_layer_history_bytes is 20 bytes over its 80-byte ceiling"]
+    assert errors == [
+        "riscv unpacked_layer_history_bytes is 20 bytes over its 80-byte ceiling",
+        "riscv merged_visible_filesystem_bytes is 20 bytes over its 70-byte ceiling",
+        "riscv registry_compressed_layer_bytes is 20 bytes over its 10-byte ceiling",
+    ]
     assert payload["size_limits"]["passed"] is False
     assert payload["size_limits"]["images"]["sandbox"]["merged_visible_filesystem_bytes"] == {
         "actual_bytes": 90,
         "max_bytes": 90,
         "passed": True,
     }
+    with pytest.raises(ValueError, match="unsupported size metric"):
+        image_size_report.apply_size_limits(payload, {"sandbox": {"docker_local_size_bytes": 100}})
 
 
 def test_size_limits_fail_closed_when_a_named_image_is_not_measured() -> None:
     payload = image_size_report.report({"sandbox": _measurement("base", 100, None)})
 
     errors = image_size_report.apply_size_limits(
-        payload, {"riscv": {"docker_local_size_bytes": 200}}
+        payload, {"riscv": {"unpacked_layer_history_bytes": 200}}
     )
 
     assert errors == ["size-limited image was not measured: riscv"]
@@ -257,7 +259,7 @@ def test_runtime_measurement_skips_registry_only_limit() -> None:
 
     errors = image_size_report.apply_size_limits(
         payload,
-        {"sandbox": {"docker_local_size_bytes": 100, "registry_compressed_layer_bytes": 1}},
+        {"sandbox": {"unpacked_layer_history_bytes": 100, "registry_compressed_layer_bytes": 1}},
     )
 
     assert errors == []
@@ -276,7 +278,6 @@ def test_committed_size_limits_bound_both_runtime_images_below_baseline() -> Non
     for name, image_limits in limits.items():
         assert set(image_limits) == {
             "registry_compressed_layer_bytes",
-            "docker_local_size_bytes",
             "unpacked_layer_history_bytes",
             "merged_visible_filesystem_bytes",
         }
@@ -285,19 +286,18 @@ def test_committed_size_limits_bound_both_runtime_images_below_baseline() -> Non
             image_limits["registry_compressed_layer_bytes"]
             < baseline_image["registry"]["compressed_layer_bytes"]
         )
-        for metric in (
-            "docker_local_size_bytes",
-            "unpacked_layer_history_bytes",
-            "merged_visible_filesystem_bytes",
-        ):
+        for metric in ("unpacked_layer_history_bytes", "merged_visible_filesystem_bytes"):
             assert image_limits[metric] < baseline_image[metric]
 
 
 def test_size_limits_can_select_one_image_variant() -> None:
-    limits = {"sandbox": {"docker_local_size_bytes": 10}, "riscv": {"docker_local_size_bytes": 20}}
+    limits = {
+        "sandbox": {"merged_visible_filesystem_bytes": 10},
+        "riscv": {"merged_visible_filesystem_bytes": 20},
+    }
 
     assert image_size_report.select_limits(limits, ["sandbox"]) == {
-        "sandbox": {"docker_local_size_bytes": 10}
+        "sandbox": {"merged_visible_filesystem_bytes": 10}
     }
 
     with pytest.raises(ValueError, match="unknown size-limit image"):

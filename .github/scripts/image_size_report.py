@@ -382,7 +382,6 @@ def apply_size_limits(payload: dict[str, object], limits: dict[str, dict[str, in
                 actual = None if registry is None else registry.get("compressed_layer_bytes")
             else:
                 if metric not in {
-                    "docker_local_size_bytes",
                     "unpacked_layer_history_bytes",
                     "merged_visible_filesystem_bytes",
                 }:
