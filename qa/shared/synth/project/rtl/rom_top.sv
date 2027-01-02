@@ -6,7 +6,7 @@ module rom_top (
 );
   logic [3:0] addr_q;
   logic [3:0] rom[16];
-  // Yosys runs in the Target's `synth` build directory; `copyto` lands in this one.
+  // Yosys runs in the Target's `synth` build directory; `copyto` lands in this one (#8661).
   initial $readmemh("../booley_qa_synth_1/synth_rom/rom.hex", rom);
   always_ff @(posedge clk) begin
     addr_q <= d;

@@ -15,7 +15,7 @@
       "verdict": "PASS", "exit": 0,
       "rule": "doc, verdict table: synthesis finished, the netlist is clean and no logic lies between the registers",
       "facts": {
-        "registers": {"expect": 8, "rule": "4 bits each of `addr_q` and `q`; an unread memory file would leave `q` without data"},
+        "registers": {"expect": 8, "rule": "4 bits each of `addr_q` and `q`"},
         "gates": {"expect": 0, "rule": "word i of `mem/rom.hex` is i, so `q` takes `addr_q` unchanged"},
         "worst_reg2reg": {"expect": {"start": ["addr_q"], "end": ["q"]}, "rule": "the ROM read is the only path between registers"}
       }

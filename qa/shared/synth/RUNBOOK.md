@@ -56,6 +56,8 @@ from a run. Each Target has the `verdict` and `exit` code of a plain run of the
 unedited fixture, the `modules` of its design with the top first, and `facts`.
 The `rule` beside each expectation says what it follows from. When the rule is
 wrong, the finding is a `qa-bug`.
+`facts` does not list everything a run prints, such as unused-waiver `NOTE`s of
+other Targets, so an unlisted line alone is not a mismatch.
 
 A Target whose verdict is `PASS` is meant to be clean, so `WARN` there is a
 finding. `expected.json` holds no area or slack number, because those change

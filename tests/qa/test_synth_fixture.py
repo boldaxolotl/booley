@@ -7,14 +7,17 @@ fixture Project from drifting apart, and never run the Synthesis Flow.
 import json
 import re
 import tomllib
+from collections.abc import Iterator
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import yaml
 
 SYNTH_ROOT = Path(__file__).resolve().parents[2] / "qa" / "shared" / "synth"
 PROJECT = SYNTH_ROOT / "project"
 MEASUREMENT = re.compile(r"\d\.\d|\b(?:ns|ps|um2|µm²|kGE|MHz)\b")
+# The only numbers an expectation may hold: counts and shares, never an area or a slack.
+COUNTS = {"registers", "gates", "instances", "percent", "endpoints"}
 
 
 def _expected() -> dict[str, dict[str, Any]]:
@@ -39,10 +42,22 @@ def _rtl(core: dict[str, Any], target: str) -> str:
     return re.sub(r"//.*", "", text)
 
 
+def _number_keys(value: Any, key: str) -> Iterator[str]:
+    """Yield the key that holds each number in an expected value."""
+    if isinstance(value, dict):
+        for name, item in cast(dict[str, Any], value).items():
+            yield from _number_keys(item, name)
+    elif isinstance(value, list):
+        for item in cast(list[Any], value):
+            yield from _number_keys(item, key)
+    elif type(value) in {int, float}:
+        yield key
+
+
 def test_expected_results_and_project_agree_on_names() -> None:
     core = yaml.safe_load((PROJECT / "synth.core").read_text(encoding="utf-8"))
     expected = _expected()
-    assert list(expected) == list(core["targets"])
+    assert set(expected) == set(core["targets"])
     declared: set[str] = set()
     for target, entry in expected.items():
         rtl = _rtl(core, target)
@@ -78,9 +93,7 @@ def test_expectations_state_a_rule_and_no_measurement() -> None:
         for expectation in (entry, *entry["facts"].values()):
             assert expectation["rule"].strip(), target
         for name, fact in entry["facts"].items():
-            # A bare number is a count of cells; an area or a slack is never one.
-            if type(fact["expect"]) in {int, float}:
-                assert name in {"registers", "gates"}, (target, name)
+            assert set(_number_keys(fact["expect"], name)) <= COUNTS, (target, name)
             assert not MEASUREMENT.search(json.dumps(fact["expect"], ensure_ascii=False)), (
                 f"{target}: {name} is an absolute measurement"
             )

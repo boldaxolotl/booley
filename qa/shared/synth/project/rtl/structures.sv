@@ -1,4 +1,4 @@
-// One intended structure per module; `booley.toml` waives the `waived_*` modules only.
+// One intended structure per module; waivers match `waived_*` only; `multi_top`'s matches nothing.
 module waived_latch (input logic en, input logic d, output logic q);
   always_latch if (en) q = d;
 endmodule
