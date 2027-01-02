@@ -3,7 +3,7 @@
 # The native B-Wave binary is compiled on a bookworm builder on purpose: its
 # glibc (2.36) is older than the final image's Ubuntu 26.04 (2.43), so the
 # binary's symbol requirements resolve there.
-FROM rust:1.100.1-slim-bookworm@sha256:e7e97f5b70b6b2ddad4aa07a235d2cf56863618ea254483aebf9e93fbac6f3bc AS bwave-builder
+FROM rust:1.101.0-slim-bookworm@sha256:caa025454039d15b7ee1b7b546feda744fd691614fb9a9299c92b33459e0d7de AS bwave-builder
 COPY crates/bwave/ /build/bwave/
 # One job per CPU, but at most one per 2 GiB of build-machine memory (issue #7754).
 RUN cpus="$(nproc)" \
