@@ -4,21 +4,19 @@ schema = 1
 # candidates, measured 2026-12-31 including nextpnr-ecp5, nextpnr-ice40 and
 # their device databases (the standard image's EDA tools, agent CLIs, T3 Code
 # and headless Chrome, plus the RISC-V tooling in the riscv image): each is the
-# measurement times 1.10, rounded up to the next 10 MB. docker_local_size_bytes
-# and registry_compressed_layer_bytes both come from the compressed content
-# size, which CI's Docker reports as `.Size`; Docker 29.8.0 and later add the
-# unpacked layers to `.Size` and so exceed the former. Every ceiling remains
-# below the committed 0.2.10 control, so accidental restoration of the OpenROAD
-# development tree, Rust toolchain, duplicate CLIs, or unstripped artifacts
-# fails before promotion.
+# measurement times 1.10, rounded up to the next 10 MB. Docker's `.Size`
+# (docker_local_size_bytes in the report) has no ceiling: Docker 29.8.0 and
+# later add the unpacked layers to the compressed content size, so its value
+# depends on the Docker version. Every ceiling remains below the committed
+# 0.2.10 control, so accidental restoration of the OpenROAD development tree,
+# Rust toolchain, duplicate CLIs, or unstripped artifacts fails before
+# promotion.
 [images.sandbox]
 registry_compressed_layer_bytes = 1_620_000_000
-docker_local_size_bytes = 1_620_000_000
 unpacked_layer_history_bytes = 4_100_000_000
 merged_visible_filesystem_bytes = 4_050_000_000
 
 [images.riscv]
 registry_compressed_layer_bytes = 1_950_000_000
-docker_local_size_bytes = 1_950_000_000
 unpacked_layer_history_bytes = 5_380_000_000
 merged_visible_filesystem_bytes = 5_320_000_000
