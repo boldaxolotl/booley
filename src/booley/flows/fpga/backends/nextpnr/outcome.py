@@ -374,7 +374,7 @@ def _falling_io_registers(top: Mapping[str, Any]) -> Iterator[str]:
     outputs = {
         bit
         for cell in top["cells"].values()
-        if cell["type"] == "TRELLIS_FF" and cell["parameters"].get("CLKMUX") == "INV"
+        if cell["type"] == "TRELLIS_FF" and cell.get("parameters", {}).get("CLKMUX") == "INV"
         # Binary digits, or a string of decimal ones, which ends in a space.
         if cell["attributes"].get("syn_useioff", "").strip("0xz ")
         for bit in cell["connections"]["Q"]
