@@ -58,8 +58,12 @@ _CLOCK_PATH |= {"SB_LUT4": "I0 I1 I2 I3", "SB_CARRY": "I0 I1 CI"}
 # when low and high.
 _LUTS = {"LUT4": "INIT", "SB_LUT4": "LUT_INIT"}
 _LUT_MUXES = ("PFUMX", "L6MUX21")
-# The clock inputs of the cells that hold registers, which are not in _CLOCK_PATH.
-_CLOCK_PIN_RE = re.compile(r"C|WCK|(?:[RWSE]|CH[01]_FF_[RT]XI_)?CLK[NABRW0-3]?")
+# The clock inputs of the cells that hold registers, as type and pin. A PLL's SCLK only shifts
+# in its delay setting, and the clock muxes DCSC and ECLKBRIDGECS pass a clock on.
+_CLOCK_PIN_RE = re.compile(
+    r"SB_DFF\w*\.C|(?!SB_PLL40|DCSC|ECLKBRIDGECS)\w+\.(?:WCK|CLOCK|SBCLKI|LEDDCLK|"
+    r"(?:[RWSE]|(?:IN|OUT)PUT_?|CH[01]_FF_[RT]XI_)?CLK[NABRW0-3]?)"
+)
 # nextpnr-ice40 copies a constraint from the input of these to their outputs without a word.
 _ICE40_BUFFERS = {"SB_GB": "USER_SIGNAL_TO_GLOBAL_BUFFER"}
 _ICE40_BUFFERS |= {"SB_IO": "PACKAGE_PIN", "SB_GB_IO": "PACKAGE_PIN"}
@@ -158,25 +162,29 @@ def _read_reports(metrics: FpgaMetrics, build: FpgaBuild) -> None:
     ends = (f"{path['from']} {path['to']}".split() for path in report["critical_paths"])
     # From one edge of a clock to the other, nextpnr's Fmax counts the path twice.
     halved = {e[1] for e in ends if len(e) == 4 and e[1] == e[3] and e[0] != e[2]}
-    bits, drivers, pads = _read_netlist(work_root / NETLIST)
+    top = _read_top(work_root / NETLIST)
+    bits, drivers, pads = _read_netlist(top)
     for net, row in report["fmax"].items():
         name, edges = _rtl_name(net, bits), 2 if net in halved else 1
         metrics.per_clock[name] = _clock_timing(name, row["achieved"], row["constraint"], edges)
     slacks = [row.wns_ns for row in metrics.per_clock.values() if row.wns_ns is not None]
-    for crossing, slack in _crossing_slacks(report, log, bits, drivers):
+    targets = _clock_targets(report, log, bits, drivers)
+    for crossing, slack in _crossing_slacks(report, targets, bits, drivers):
         slacks.append(slack)
         if slack < 0:
             metrics.failure_output += f"{crossing}: setup slack {slack:.3f} ns\n"
     metrics.wns_ns = min(slacks, default=None)
-    cells = _read_top(work_root / NETLIST)["cells"]
     if "ICESTORM_LC" in used:
-        _count_ice40_cells(metrics, used, cells)
-        if untimed := list(_untimed_multipliers(cells, drivers)):
+        _count_ice40_cells(metrics, used, top["cells"])
+        if untimed := list(_untimed_multipliers(top["cells"], drivers)):
             metrics.returncode, metrics.infra_error = 2, "; ".join(untimed)
     else:
         metrics.lut_count, metrics.ff_count = used["TRELLIS_COMB"], used["TRELLIS_FF"]
         metrics.bram_count, metrics.dsp_count = used["DP16KD"], used["MULT18X18D"]
-    metrics.timing_notes += _untimed_loops(cells, drivers)
+    metrics.timing_notes += [
+        *_unconstrained_clocks(top, bits, targets),
+        *_untimed_loops(top["cells"], drivers),
+    ]
     metrics.route_completed = True
     if dropped := _DROPPED_RE.findall(log):
         metrics.returncode = 2
@@ -295,16 +303,41 @@ def _a_clock_opens_a_latch(cells: Mapping[str, Any], drivers: Mapping[object, An
         for bit, (cell, _) in drivers.items()
         if cell["type"] in (*_LUTS, *_LUT_MUXES)
     }
-    clocks = (
-        net
-        for cell in cells.values()
-        if cell["type"] not in _CLOCK_PATH
-        for pin, nets in cell["connections"].items()
-        if _CLOCK_PIN_RE.fullmatch(pin)
-        for net in nets
-    )
     latched = (net for bit, nets in luts.items() if bit in nets for net in nets if net != bit)
-    return not roots(latched).isdisjoint(roots(clocks))
+    return not roots(latched).isdisjoint(roots(_register_clocks(cells)))
+
+
+def _unconstrained_clocks(
+    top: Mapping[str, Any], bits: Mapping[str, object], targets: Mapping[object, float]
+) -> Iterator[str]:
+    """Each clock of a register that no constraint reaches, by the name nextpnr gives its net."""
+    clocks = set(_register_clocks(top["cells"])) - targets.keys()
+    # nextpnr-ecp5 moves a constraint from a pad to the output of its buffer without a word.
+    for cell in top["cells"].values():
+        pins = cell["connections"]
+        if cell["type"] == "TRELLIS_IO" and not targets.keys().isdisjoint(pins.get("B", ())):
+            clocks.difference_update(pins.get("O", ()))
+    nets, ports = top["netnames"], top.get("ports", {})
+
+    def rank(name: str) -> tuple[bool, int, int, str]:
+        return name not in ports, name.count("$"), name.count("."), name
+
+    names: dict[object, str] = {}
+    for name in sorted(bits, key=rank):
+        # nextpnr names a bit without its index only when it is bit 0 of a net of one bit.
+        net = nets.get(name, {"bits": "0"})
+        if bits[name] in clocks and len(net["bits"]) == 1 and not net.get("offset"):
+            names.setdefault(bits[name], name)
+    for name in names.values():
+        yield f"clock {name} is unconstrained, so it has no setup slack"
+
+
+def _register_clocks(cells: Mapping[str, Any]) -> Iterator[object]:
+    """The net at the clock input of each register, memory and multiplier."""
+    for cell in cells.values():
+        for pin, nets in cell["connections"].items():
+            if _CLOCK_PIN_RE.fullmatch(f"{cell['type']}.{pin}"):
+                yield from (net for net in nets if not isinstance(net, str))  # no constant
 
 
 def _untimed_multipliers(cells: Mapping[str, Any], drivers: Mapping[object, Any]) -> Iterator[str]:
@@ -355,10 +388,11 @@ def _read_top(path: Path) -> dict[str, Any]:
     return next(module for module in modules if "top" in module["attributes"])
 
 
-def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any], set[object]]:
-    """The bit of each net name in the top module, the clock cell driving each bit,
+def _read_netlist(
+    top: Mapping[str, Any],
+) -> tuple[dict[str, object], dict[object, Any], set[object]]:
+    """The bit of each net name in the *top* module, the clock cell driving each bit,
     and the pad bits of the design's own input buffers."""
-    top = _read_top(path)
     bits: dict[str, object] = {}  # aliases share one
     for name, net in top["netnames"].items():
         order = -1 if net.get("upto") else 1
@@ -382,15 +416,10 @@ def _read_netlist(path: Path) -> tuple[dict[str, object], dict[object, Any], set
     return bits, drivers, pads
 
 
-def _crossing_slacks(
+def _clock_targets(
     report: Mapping[str, Any], log: str, bits: Mapping[str, object], drivers: Mapping[object, Any]
-) -> Iterator[tuple[str, float]]:
-    """Setup slack of the worst path between each two constrained clocks of one source.
-
-    nextpnr judges such a path in its log only, and not at all when both clocks have the
-    same delay from their source, come from one PLL, or have no path of their own. It also
-    allows the path a whole period, whatever the edges, rates and phases of the clocks.
-    """
+) -> dict[object, float]:
+    """The target in MHz of each net with a constraint."""
     targets = {
         bits.get(_rtl_name(match["net"], bits)): float(match["mhz"]) + rounding
         for pattern, rounding in _TARGET_RES.items()
@@ -411,6 +440,21 @@ def _crossing_slacks(
         if source in targets and bit not in targets
     }:
         targets |= found
+    return targets
+
+
+def _crossing_slacks(
+    report: Mapping[str, Any],
+    targets: Mapping[object, float],
+    bits: Mapping[str, object],
+    drivers: Mapping[object, Any],
+) -> Iterator[tuple[str, float]]:
+    """Setup slack of the worst path between each two constrained clocks of one source.
+
+    nextpnr judges such a path in its log only, and not at all when both clocks have the
+    same delay from their source, come from one PLL, or have no path of their own. It also
+    allows the path a whole period, whatever the edges, rates and phases of the clocks.
+    """
     for path in report["critical_paths"]:
         ends = f"{path['from']} {path['to']}".split()
         # An asynchronous end has no edge. nextpnr judges a clock's own paths itself.

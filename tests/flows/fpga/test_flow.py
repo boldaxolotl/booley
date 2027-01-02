@@ -1517,6 +1517,12 @@ def _ecp5_answer(
         "connections": {"CLKI": nets["a"], "CLKOS": nets["half"]},
         "parameters": {"CLKOP_DIV": "110", "CLKOS_DIV": "110", "CLKOS_CPHASE": "11"},
     }
+    for name in ("clk", "g"):
+        gates[f"{name}_register"] = {
+            "type": "TRELLIS_FF",
+            "port_directions": {"CLK": "input"},
+            "connections": {"CLK": nets[name][-1:]},
+        }
     return {
         "report": {
             "utilization": {bel: {"used": used, "available": 999} for bel, used in bels.items()},

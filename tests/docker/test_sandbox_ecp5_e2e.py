@@ -561,6 +561,70 @@ def test_ice40_multiplier(tmp_path: Path, values: dict[str, str], grade: str, re
     assert reason in text
 
 
+_ONE_FLIP_FLOP = """\
+module top(input clk, input en, input d, output reg q);
+  CLOCK
+  always @(posedge g) q <= d;
+endmodule
+"""
+_DIVIDED = "reg t = 0; always @(posedge clk) t <= ~t; (* keep *) wire g = t;"
+_ECP5_PLL = "wire g; EHXPLLL #(.CLKOP_DIV(6)) pll (.CLKI(clk), .CLKFB(g), .CLKOP(g));"
+_ICE40_ONE_PLL = """wire g; SB_PLL40_CORE #(.DIVF(7'd31), .DIVQ(3'd3), .FILTER_RANGE(3'd1))
+    pll (.REFERENCECLK(clk), .RESETB(1'b1), .BYPASS(1'b0), .PLLOUTGLOBAL(g));"""
+_OUT_OF_CONTEXT = "sv2v, out_of_context: true"
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("part", "clock", "frontend"),
+    [
+        (_ECP5, _DIVIDED, "sv2v"),
+        (_ECP5, "(* keep *) wire g = clk & en;", _OUT_OF_CONTEXT),
+        (_ECP5, _ECP5_PLL, "sv2v"),
+        (_ECP5, "wire g; IB buffer (.I(clk), .O(g));", "sv2v"),
+        (_HX8K, _DIVIDED, "sv2v"),
+        (_HX8K, _ICE40_ONE_PLL, "sv2v"),
+        (_UP5K, "(* keep *) wire g = ~clk;", "sv2v"),
+        (_UP5K, "(* keep *) wire g = clk & en;", "sv2v"),
+        (_UP5K, _DIVIDED, "sv2v"),
+    ],
+    ids=[
+        "ecp5-divided",
+        "ecp5-gated-out-of-context",
+        "ecp5-pll",
+        "ecp5-pad",
+        "ice40-divided",
+        "ice40-pll",
+        "ice40-multiplier-inverted",
+        "ice40-multiplier-gated",
+        "ice40-multiplier-divided",
+    ],
+)
+def test_derived_clock_is_named_only_without_a_constraint(
+    tmp_path: Path, part: str, clock: str, frontend: str
+) -> None:
+    """A PLL and a pad pass on the constraint of ``clk``; any other clock needs its own."""
+    rtl = _ONE_FLIP_FLOP.replace("CLOCK", clock)
+    if part == _UP5K:
+        rtl = _ICE40_MULTIPLIER.replace("(CLOCK)", "(g)").replace("FALLING", "0")
+        rtl = rtl.replace("REGISTERED", "1").replace("FEEDBACK", "r")
+        rtl = rtl.replace("input a,", "input a, input en,").replace(
+            "wire [31:0]", f"{clock} wire [31:0]"
+        )
+    line = 'FREQUENCY NET "{}" 24 MHZ;\n' if part == _ECP5 else "set_frequency {} 24\n"
+    passed_on = "pll" in clock or "IB" in clock
+    clk, both = line.format("clk"), line.format("clk") + line.format("g")
+
+    for constraints, named in (
+        ("" if passed_on else clk, ["g"]),
+        (clk if passed_on else both, []),
+    ):
+        report, text = _build(tmp_path, rtl, constraints, part=part, frontend=frontend)
+
+        assert report["status"]["grade"] == "pass", text
+        assert re.findall(r"clock (\S+) is unconstrained", text) == named
+
+
 _ICE40_CROSSING = """\
 module top(input clk, input en, input en2, input a, output reg s);
   CLOCKS

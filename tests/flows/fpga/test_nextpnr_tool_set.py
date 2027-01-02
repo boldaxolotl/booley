@@ -285,6 +285,9 @@ def test_path_to_a_copy_of_its_clock(tmp_path: Path, gate: dict | None, slack: f
         ("MULT18X18D", "CLK0", 3, True, False),
         ("ODDRX1F", "SCLK", 3, True, False),
         ("TRELLIS_FF", "CLK", 3, True, True),
+        ("SB_SPRAM256KA", "CLOCK", 3, True, False),
+        ("SB_IO", "OUTPUT_CLK", 3, True, False),
+        ("SB_MAC16", "C", 3, False, False),  # a data input
     ],
 )
 def test_latch_that_a_clock_opens_is_noted(
@@ -352,6 +355,98 @@ def test_latch_sees_a_clock_only_through_pins_that_matter(
         **enable,
     }
     assert _latch_noted(_finished_build(tmp_path), cells, ecp5=False) is noted
+
+
+_PLL_OF_CLK = _cell("EHXPLLL", "CLKOP", CLKI=2, CLKOP=3)
+_ICE40_PLL_OF_CLK = _cell("SB_PLL40_CORE", "PLLOUTGLOBAL", REFERENCECLK=2, PLLOUTGLOBAL=3, SCLK=8)
+_DIVIDER = _cell("TRELLIS_FF", "Q", CLK=2, Q=3)
+_CLK_CONSTRAINED = "Info: constraining clock net 'clk' to 50.00 MHz\n"
+_G_DERIVED = f"{_CLK_CONSTRAINED}Info:     Derived frequency constraint of 25.0 MHz for net g[1]\n"
+
+
+@pytest.mark.parametrize(
+    ("cells", "log", "row", "named"),
+    [
+        ([_DIVIDER, _cell("TRELLIS_FF", "Q", CLK=3, Q=9)], _CLK_CONSTRAINED, None, ["g[1]"]),
+        ([_DIVIDER, _cell("TRELLIS_FF", "Q", CLK=3, Q=9)], "", None, ["clk", "g[1]"]),
+        (
+            [_PLL_OF_CLK, _cell("DP16KD", "DOA0", CLKA=3, CLKB="0", DOA0=9)],
+            "",
+            (12, None),
+            ["g[1]"],
+        ),
+        (
+            [_lut("8888", 2, 8, output=3), _cell("SB_MAC16", "O", CLK=3, C=9, O=7)],
+            "",
+            None,
+            ["g[1]"],
+        ),
+        (
+            [_ICE40_PLL_OF_CLK, _cell("SB_SPRAM256KA", "DATAOUT", CLOCK=3, DATAOUT=9)],
+            "",
+            None,
+            ["g[1]"],
+        ),
+        ([_PLL_OF_CLK, _cell("TRELLIS_FF", "Q", CLK=3, Q=9)], _G_DERIVED, (25.0, 40.0), []),
+        ([_ICE40_PLL_OF_CLK, _cell("SB_DFF", "Q", C=3, Q=9)], _G_DERIVED, None, []),
+        # nextpnr passes the constraint through the design's own buffer without a word.
+        (
+            [_cell("TRELLIS_IO", "O", B=2, O=3), _cell("TRELLIS_FF", "Q", CLK=3, Q=9)],
+            _CLK_CONSTRAINED,
+            None,
+            [],
+        ),
+        # A clock mux holds no register, so its inputs are not named, only what it drives.
+        *(
+            (
+                [_cell(mux, out, CLK0=2, CLK1=8, **{out: 3}), _cell("TRELLIS_FF", "Q", CLK=3)],
+                "",
+                None,
+                ["g[1]"],
+            )
+            for mux, out in (("DCSC", "DCSOUT"), ("ECLKBRIDGECS", "ECSOUT"))
+        ),
+    ],
+    ids=[
+        "ecp5-divider",
+        "ecp5-divider-of-an-unconstrained-clock",
+        "ecp5-pll",
+        "ice40-multiplier",
+        "ice40-pll",
+        "ecp5-constrained-pll",
+        "ice40-constrained-pll",
+        "ecp5-constrained-pad",
+        "ecp5-clock-mux",
+        "ecp5-edge-clock-mux",
+    ],
+)
+def test_clock_without_a_constraint_is_named(
+    tmp_path: Path, cells: list[dict], log: str, row: tuple | None, named: list[str]
+) -> None:
+    """Clock ``g[1]`` comes from port ``clk``. Its Fmax *row* has a target and gives a period."""
+    build = _finished_build(tmp_path)
+    nets = {"a_copy": [2], "clk": [2], "g": [3], "u.g": [3], "z": [7, 3], "other": ["0", 8, 9]}
+    top = {
+        "attributes": {"top": "1"},
+        "ports": {"clk": {"direction": "input"}, "z": {"direction": "output"}},
+        "netnames": {name: {"bits": bits, "offset": name == "g"} for name, bits in nets.items()},
+        "cells": {str(index): cell for index, cell in enumerate(cells)},
+    }
+    bels = {bel: {"used": 0} for bel in (*_BELS, *_ICE40_BELS)}
+    if not any(cell["type"].startswith("SB_") for cell in cells):
+        del bels["ICESTORM_LC"]
+    fmax = {"$glbnet$g[1]": {"achieved": 100.0, "constraint": row[0]}} if row else {}
+    report = {"utilization": bels, "fmax": fmax, "critical_paths": []}
+    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
+
+    metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
+
+    assert [clock.period_ns for clock in metrics.per_clock.values()] == ([row[1]] if row else [])
+    assert metrics.timing_notes == [
+        f"clock {name} is unconstrained, so it has no setup slack" for name in named
+    ]
 
 
 @pytest.mark.parametrize(
