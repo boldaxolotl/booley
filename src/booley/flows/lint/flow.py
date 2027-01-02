@@ -1337,7 +1337,7 @@ class LintFlow(BuiltinFlow[LintRequest]):
         )
 
         display, detail = _lint_result_parts(selectors, unique, elapsed, target_results)
-        # The copy that reaches the agent as MCP structuredContent: the stdout
+        # The MCP result text names these paths from the report: the stdout
         # "See <report> ..." line is tail-truncatable, ``detail`` is not.
         artifact_block = artifacts.artifacts_block(self.args.work_dir, report=report_path)
         artifact_block.update(self._log_artifacts(target_results))

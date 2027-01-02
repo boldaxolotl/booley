@@ -482,10 +482,9 @@ def test_sim_projection_trims_the_preview_and_passing_records():
 
 def test_sim_projection_halves_a_passing_multi_target_report():
     captured = Path(__file__).resolve().parents[1] / (
-        "qa/fixtures/taxi_simulation_record/mcp/mcp-sim-response.json"
+        "qa/fixtures/taxi_simulation_record/mcp/flow-reports/sim/1/report.json"
     )
-    response = json.loads(captured.read_text(encoding="utf-8"))
-    report = response["result"]["structuredContent"]["reports"][0]
+    report = json.loads(captured.read_text(encoding="utf-8"))
     # The capture already lacks cycle_counts and metrics: its size was the payload before.
     (record,) = report["detail"]["records"].values()
     report["detail"]["records"] = {f"sim_{index}": record for index in range(3)}

@@ -19,6 +19,7 @@ from booley.mcp import (
     call_context,
     catalog,
     endpoint_process,
+    flow_result_text,
     job_ownership,
     job_results,
     measure_tool,
@@ -475,9 +476,22 @@ class JobManager(JobLifecycle):
         result = self.terminal_result(run_id)
         return self._result_card(result, record=self._record_for(run_id))
 
-    @staticmethod
-    def _result_card(result: JobResult, *, record: jobrec.JobRecord | None = None) -> str:
-        """The result text: a ``measure`` Job's own summary layout, else the generic card."""
+    def _is_flow_result(
+        self, record: jobrec.JobRecord | None, report: dict[str, Any] | None
+    ) -> bool:
+        """Whether the Job ran as a Flow: its own report says, else the catalog.
+
+        A Job kept across a restart may name an endpoint since removed or reused.
+        """
+        if report is not None and ("flow" in report or "mcp_tool" in report):
+            return "flow" in report
+        return record is not None and bool(self.is_flow_endpoint(record.endpoint))
+
+    def _result_card(self, result: JobResult, *, record: jobrec.JobRecord | None = None) -> str:
+        """The result text: a ``measure`` Job's own summary layout, else the generic card.
+
+        A Flow's card shows the last queue line and ends by naming the run's files.
+        """
         report = result.report if result.report_fresh else None
         is_measure = (
             report is not None and report.get("endpoint") == measure_tool.MEASURE_ENDPOINT
@@ -491,27 +505,37 @@ class JobManager(JobLifecycle):
                 run_id=None if record is None else record.run_id,
                 work_dir=None if record is None else record.work_dir,
             )
-        return _subprocess_runner.format_mcp_tool_result(
-            result.exit_code, result.stdout, result.stderr, result.report
+        is_flow = self._is_flow_result(record, report)
+        stderr = flow_result_text.keep_last_queue_line(result.stderr) if is_flow else result.stderr
+        card = _subprocess_runner.format_mcp_tool_result(
+            result.exit_code, result.stdout, stderr, result.report
         )
+        if is_flow:
+            card = flow_result_text.restore_queue_line(card, stderr)
+        if not is_flow or report is None:
+            return card
+        run_file = (
+            None if record is None else self._repository.run_file(record.endpoint, record.run_id)
+        )
+        return flow_result_text.name_files(card, report, run_file)
 
     def result_content(self, run_id: str, *, result: JobResult | None = None) -> CallToolResult:
-        """``result_text`` as MCP content, with structuredContent attached.
+        """``result_text`` as MCP content, with structuredContent attached unless a Flow ran.
 
         Only a *fresh* report (one that provably belongs to this run, see
         ``JobRepository.report``) is attached — the structured verdict must vouch for
         the run's outcome, unlike the text card, which may show a non-fresh
-        report with its caveats spelled out.
+        report with its caveats spelled out. A Flow result is text only.
         """
         result = result or self.terminal_result(run_id)
         exit_code, report, report_fresh = result.exit_code, result.report, result.report_fresh
-        content = [
-            TextContent(
-                type="text", text=self._result_card(result, record=self._record_for(run_id))
-            )
-        ]
+        record = self._record_for(run_id)
+        content = [TextContent(type="text", text=self._result_card(result, record=record))]
+        attached = report if report_fresh else None
+        if self._is_flow_result(record, attached):
+            attached = None
         return _subprocess_runner.with_structured_report(
-            content, report if report_fresh else None, is_error=exit_code != 0
+            content, attached, is_error=exit_code != 0
         )
 
 

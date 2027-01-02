@@ -628,7 +628,10 @@ def test_inline_call_attaches_latest_readable_report(
 def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
     """The stderr verdict and the fresh report render one verdict (324ad230d)."""
 
+    run_ids = []
+
     async def child(cmd, *, env, **_kwargs):
+        run_ids.append(env["BOOLEY_RUN_ID"])
         step = tmp_path / "runtime" / "flow-reports" / "lint" / "1"
         step.mkdir(parents=True, exist_ok=True)
         report = {"flow": "lint", "run_id": env["BOOLEY_RUN_ID"], "report_text": "RESULT: FAIL"}
@@ -643,12 +646,11 @@ def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
     text = payload.content[0].text
     assert text.count("RESULT: FAIL") == 1
     assert "report_text:" not in text
-    assert payload.structured_content is not None
     from booley.mcp import _job_dispatch
 
     # Private seam: `result_text` renders a terminal Job for standalone callers (tests/mcp_tools);
     # a call reaches only the card it builds. It must also show the verdict once.
-    run_id = payload.structured_content["reports"][0]["run_id"]
+    (run_id,) = run_ids
     standalone = _job_dispatch.JobManager(server._McpLifetime(None, None))
     assert standalone.result_text(run_id).count("RESULT: FAIL") == 1
 
