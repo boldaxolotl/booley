@@ -748,7 +748,12 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
                 ("ubuntu", ["tests/session/test_win.py"], 5),
                 ("windows", ["tests/session/test_win.py"], 3),
             ],
-            {"linux.json": {"tests/session/test_win.py::test_case_0": 400.0}},
+            {
+                "linux.json": {
+                    f"tests/session/test_win.py::test_case_{i}": 400.0 if i == 0 else 0.0
+                    for i in range(10)
+                }
+            },
             id="recorded-durations",
         ),
     ],

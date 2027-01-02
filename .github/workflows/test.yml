@@ -566,7 +566,9 @@ jobs:
   # fails here instead of in the merge queue. ci_flake_stress.py selects the
   # modules and the repeat count (with its cost cap); pushes, manual runs and
   # Mergify queue drafts never select this job. Plain load distribution
-  # spreads each test's repetitions across workers to expose shared state.
+  # spreads each test's repetitions across workers to expose shared state, and
+  # every first repetition is queued before any second one, so the cutoff that
+  # ends the run before the job limit leaves each test some repetitions.
   flake-stress:
     needs: changes
     if: fromJSON(needs.changes.outputs.jobs)['flake-stress']
@@ -582,6 +584,13 @@ jobs:
       # only when OS-specific changed modules fit its budget.
       matrix: ${{ fromJSON(needs.changes.outputs.stress_matrix) }}
     steps:
+      # The job limit counts from here. Six minutes cover tests still running at the
+      # cutoff (the longest `timeout` marker that runs here is 240 s) and the uploads.
+      - name: Set the repetition cutoff
+        id: cutoff
+        shell: bash
+        run: echo "deadline=$(( $(date +%s) + 19 * 60 ))" >> "${GITHUB_OUTPUT}"
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -627,6 +636,8 @@ jobs:
           STRESS_COUNT: ${{ matrix.count }}
           HEADROOM: ${{ runner.os == 'Windows' && '--timeout-headroom-warn=0.5' || '' }}
           TEST_TIMEOUT: ${{ runner.os == 'Windows' && '120' || '60' }}
+          PYTHONPATH: .github/scripts
+          STRESS_DEADLINE: ${{ steps.cutoff.outputs.deadline }}
         run: |
           # NUL-delimited: Windows Python would turn "\n" into "\r\n".
           mapfile -d '' -t modules < <(python -c 'import json, os, sys; sys.stdout.write("\0".join(json.loads(os.environ["STRESS_MODULES"])))')
@@ -634,6 +645,8 @@ jobs:
           # shellcheck disable=SC2086 # HEADROOM holds zero or one option.
           pytest "${modules[@]}" -q --tb=short -n 4 --dist=load \
             --count="${STRESS_COUNT}" --basetemp "${RUNNER_TEMP}/pytest" \
+            --repeat-scope=session -p ci_flake_stress_cutoff \
+            --stress-deadline="${STRESS_DEADLINE}" \
             -m "not native_bwave" --timeout="${TEST_TIMEOUT}" ${HEADROOM} \
             --durations=30 --junitxml="${RUNNER_TEMP}/junit.xml" || status=$?
           # Exit 5 (nothing ran) is fine when every changed module skipped itself at
