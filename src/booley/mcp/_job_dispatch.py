@@ -12,7 +12,7 @@ from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
-from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.boundary import BoundaryError, as_dict, require_finite_number
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.mcp import (
     _subprocess_runner,
@@ -546,10 +546,10 @@ def _listed_progress(rec: jobrec.JobRecord) -> str | None:
     if rec.endpoint != "sim":
         return None
     try:
-        counts = (running_progress(rec.run_id) or {}).get("test_runs")
+        counts = as_dict((running_progress(rec.run_id) or {}).get("test_runs"))
     except jobrec.JobRecordError as exc:
         return f"Progress unavailable: {exc}"
-    if not isinstance(counts, dict):
+    if counts is None:
         return None
     return (
         f"Progress: {counts.get('finished', 0)} of {counts.get('total', 0)} Test Runs finished, "

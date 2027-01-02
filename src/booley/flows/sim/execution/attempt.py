@@ -90,6 +90,9 @@ def read_batch_progress(identity: AdapterTransportIdentity) -> WorkItemProgress 
     ``None`` when the partial has no count to offer: it is not written yet, names no Test
     yet, or was published after the simulation, when a pending trace hides the verdicts.
     """
+    # Opening a FIFO would block the watcher, and the attempt that joins it.
+    if not identity.result_path.is_file():
+        return None
     try:
         result = read_adapter_result(identity)
     except AdapterTransportError:
