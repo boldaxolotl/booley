@@ -1,0 +1,92 @@
+CAPI=2:
+name: booley:qa:synth:1
+filesets:
+  reuse:
+    files:
+    - rtl/reuse_defs.svh: {is_include_file: true}
+    - rtl/reuse_top.sv
+    file_type: systemVerilogSource
+  rom:
+    files:
+    - rtl/rom_top.sv: {file_type: systemVerilogSource}
+    - mem/rom.hex: {file_type: user, copyto: rom.hex}
+  plain: {files: [rtl/plain.v], file_type: verilogSource}
+  timing: {files: [rtl/timing_top.sv], file_type: systemVerilogSource}
+  area: {files: [rtl/area_top.sv], file_type: systemVerilogSource}
+  structures: {files: [rtl/structures.sv], file_type: systemVerilogSource}
+  syntax: {files: [rtl/syntax_error.sv], file_type: systemVerilogSource}
+  clk_sdc: {files: [sdc/clk.sdc], file_type: SDC}
+  fast_sdc: {files: [sdc/fast.sdc], file_type: SDC}
+  timing_sdc: {files: [sdc/timing.sdc], file_type: SDC}
+parameters:
+  DEFINE_TAPS: {datatype: int, paramtype: vlogdefine, default: 2}
+targets:
+  # Physical Targets lower the utilization: at the default, OpenROAD warns
+  # (GPL-0302) about designs this small, and the warning counts as actionable.
+  synth_reuse:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [reuse, clk_sdc]
+    toplevel: reuse_top
+    parameters: [DEFINE_TAPS]
+  synth_rom:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [rom, clk_sdc]
+    toplevel: rom_top
+  synth_plain:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [plain, clk_sdc]
+    toplevel: plain
+  synth_timing:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [timing, timing_sdc]
+    toplevel: timing_top
+  synth_miss:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [plain, fast_sdc]
+    toplevel: plain
+  synth_no_sdc:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, advanced_settings_openroad: {utilization_pct: 30}}
+    filesets: [plain]
+    toplevel: plain
+  synth_area:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical}
+    filesets: [area]
+    toplevel: area_top
+  synth_area_modules:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical, flatten: false}
+    filesets: [area]
+    toplevel: area_top
+  synth_waived:
+    flow: generic
+    # slang: under sv2v, Yosys's inferred-latch warning makes an accepted latch WARN.
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical, frontend: slang}
+    filesets: [structures]
+    toplevel: waived_top
+  synth_latch:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical}
+    filesets: [structures]
+    toplevel: latch_top
+  synth_loop:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical}
+    filesets: [structures]
+    toplevel: loop_top
+  synth_multi:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical}
+    filesets: [structures]
+    toplevel: multi_top
+  synth_syntax:
+    flow: generic
+    flow_options: {tool: yosys, arch: xilinx, synth_mode: logical}
+    filesets: [syntax]
+    toplevel: syntax_error

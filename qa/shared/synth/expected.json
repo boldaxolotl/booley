@@ -1,0 +1,125 @@
+{
+  "derivation": "Written by hand from the fixture's RTL, SDC and waivers and from docs/user/FLOW-SYNTH.md (`doc` in a rule). RUNBOOK.md, Reading `expected.json`, says where a run shows each fact.",
+  "targets": {
+    "synth_reuse": {
+      "modules": ["reuse_top"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, verdict table: synthesis finished, the netlist is clean and a 10 ns clock is met by an 8-bit increment",
+      "facts": {
+        "registers": {"expect": 48, "rule": "8 bits for each of 6 taps: LOGIC_TAPS 2 + HEADER_TAPS 2 + DEFINE_TAPS 2"},
+        "worst_reg2reg": {"expect": {"start": ["taps"], "end": ["taps"]}, "rule": "`taps` is the only register"}
+      }
+    },
+    "synth_rom": {
+      "modules": ["rom_top"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, verdict table: synthesis finished, the netlist is clean and no logic lies between the registers",
+      "facts": {
+        "registers": {"expect": 8, "rule": "4 bits each of `addr_q` and `q`; an unread memory file would leave `q` without data"},
+        "gates": {"expect": 0, "rule": "word i of `mem/rom.hex` is i, so `q` takes `addr_q` unchanged"},
+        "worst_reg2reg": {"expect": {"start": ["addr_q"], "end": ["q"]}, "rule": "the ROM read is the only path between registers"}
+      }
+    },
+    "synth_plain": {
+      "modules": ["plain"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, verdict table: synthesis finished, the netlist is clean and a 10 ns clock is met by an 8-bit adder",
+      "facts": {
+        "registers": {"expect": 16, "rule": "8 bits each of `a_q` and `sum`"},
+        "worst_reg2reg": {"expect": {"start": ["a_q"], "end": ["sum"]}, "rule": "the adder is the only path between registers"}
+      }
+    },
+    "synth_timing": {
+      "modules": ["timing_top"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, verdict table: synthesis finished, the netlist is clean and every constrained path meets 10 ns; unconstrained paths do not change the verdict",
+      "facts": {
+        "registers": {"expect": 50, "rule": "`a_q` 8, `b_q` 8, `product_q` 16, `product` 16, `late_q` 1, `free_out` 1"},
+        "worst_reg2reg": {"expect": {"start": ["a_q", "b_q"], "end": ["product_q"]}, "rule": "the multiplier is the only logic between registers"},
+        "worst_overall": {"expect": {"start": ["late"], "end": ["late_q"]}, "rule": "`sdc/timing.sdc` delays `late` by all but 0.5 ns of the period, and no other path is that long; doc, Reading results: a second line names the worst path of the whole design when it is another one"},
+        "io_bound_note": {"expect": true, "rule": "doc, Reading results: a note says so when the worst path starts at an input"},
+        "unconstrained": {"expect": {"endpoints": 2, "inputs": ["free_in"], "outputs": ["free_out"]}, "rule": "`sdc/timing.sdc` gives these two ports no delay; the endpoints are the data input of the `free_out` register and the `free_out` port"}
+      }
+    },
+    "synth_miss": {
+      "modules": ["plain"],
+      "verdict": "WARN", "exit": 0,
+      "rule": "doc, verdict table: a timing violation is WARN while `fail_on_timing_violation` is unset",
+      "facts": {
+        "setup_slack": {"expect": "negative", "rule": "the input delay in `sdc/fast.sdc` alone is longer than the clock period"},
+        "message": {"expect": "timing VIOLATED", "rule": "doc, verdict table: WARN also stands for EDA warnings, so the run must name the violation"}
+      }
+    },
+    "synth_no_sdc": {
+      "modules": ["plain"],
+      "verdict": "ERROR", "exit": 2,
+      "rule": "doc, Timing constraints: a physical Target without SDC stops with an error before synthesis starts",
+      "facts": {
+        "message": {"expect": "has no timing constraints", "rule": "the Target has no `file_type: SDC` fileset"}
+      }
+    },
+    "synth_area": {
+      "modules": ["area_top", "area_big", "area_small"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, Fast logical estimates: a logical Target needs no SDC; verdict table: the netlist is clean",
+      "facts": {
+        "registers": {"expect": 80, "rule": "64 in `area_big` and 4 in each of 4 `area_small` instances"},
+        "gates": {"expect": 0, "rule": "the design only shifts registers"},
+        "crit_path": {"expect": "logical estimate", "rule": "doc, Fast logical estimates: the Crit path column reads so"}
+      }
+    },
+    "synth_area_modules": {
+      "modules": ["area_top", "area_big", "area_small"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "the `synth_area` design and options with `flatten: false`",
+      "facts": {
+        "area_by_module": {
+          "expect": [{"module": "area_big", "instances": 1, "percent": 80}, {"module": "area_small", "instances": 4, "percent": 20}],
+          "rule": "doc, Finding where the area is: largest first, own cells times instances; every cell is the same flip-flop, so the shares are 64 and 4 x 4 of 80, and `area_top` has no cells of its own"
+        }
+      }
+    },
+    "synth_waived": {
+      "modules": ["waived_top", "waived_latch", "waived_loop"],
+      "verdict": "PASS", "exit": 0,
+      "rule": "doc, Synth Waivers: a latch or a loop fails the run unless a waiver accepts it, and here one accepts each",
+      "facts": {
+        "waived": {"expect": [["waived_latch", "latch"], ["waived_loop", "comb_loop"]], "rule": "each module holds the one structure its waiver names"},
+        "unused_waivers": {"expect": [["multi_top", "comb_loop"]], "rule": "doc, Synth Waivers: a NOTE names a waiver that matched nothing in this Target"}
+      }
+    },
+    "synth_latch": {
+      "modules": ["latch_top", "unwaived_latch"],
+      "verdict": "FAIL", "exit": 1,
+      "rule": "doc, verdict table: a latch no Synth Waiver accepts",
+      "facts": {
+        "critical": {"expect": [["unwaived_latch", "latch"]], "rule": "the only latch; no waiver names its module"}
+      }
+    },
+    "synth_loop": {
+      "modules": ["loop_top", "unwaived_loop"],
+      "verdict": "FAIL", "exit": 1,
+      "rule": "doc, verdict table: a combinational loop no Synth Waiver accepts",
+      "facts": {
+        "critical": {"expect": [["unwaived_loop", "comb_loop"]], "rule": "the only loop; it belongs to the deepest instance that holds all its cells"}
+      }
+    },
+    "synth_multi": {
+      "modules": ["multi_top"],
+      "verdict": "FAIL", "exit": 1,
+      "rule": "doc, Synth Waivers: a waiver never accepts a multi-driven net",
+      "facts": {
+        "critical": {"expect": [["multi_top", "multi_driven"]], "rule": "two `assign` statements drive `y`"},
+        "unused_waivers": {"expect": [["waived_latch", "latch"], ["waived_loop", "comb_loop"], ["multi_top", "comb_loop"]], "rule": "the design has no latch and no loop, so even the waiver that names `multi_top` matches nothing"}
+      }
+    },
+    "synth_syntax": {
+      "modules": ["syntax_error"],
+      "verdict": "FAIL", "exit": 1,
+      "rule": "doc, verdict table: the design cannot be synthesized",
+      "facts": {
+        "message": {"expect": "rtl/syntax_error.sv:3", "rule": "line 2 has no semicolon, so the parser stops at the first token of line 3"}
+      }
+    }
+  }
+}
