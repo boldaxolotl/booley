@@ -1,5 +1,7 @@
 """SDK-independent report encoding and the MCP output budget policy.
 
+``booley_report`` carries no payload: ``fetched_report`` renders its text under the 64 KB cap.
+
 The encoder preserves the historical character-based text tails and JSON byte
 budget. Oversized structured reports fall back to scalar verdict metadata and
 bounded recovery pointers under the 64 KB UTF-8 cap. ``mirror_text`` puts the
@@ -14,16 +16,35 @@ import copy
 import json
 import logging
 import os
+from pathlib import Path
 from typing import Any
 
 logger = logging.getLogger(__name__)
 _DEFAULT_MAX_STDOUT_BYTES = 12_000
 _DEFAULT_MAX_STDERR_BYTES = 4_000
 # Over this, `_structured_from_report` returns `reports: []` and `truncated: true`, keeping the
-# verdict and artifact pointers so the agent can still open the durable report.
+# verdict and artifact pointers so the agent can still open the durable report. The
+# ``booley_report`` text has the same cap.
 _MAX_STRUCTURED_REPORT_BYTES = 64 * 1024
+_FETCHED_HEADER = (
+    "flow",
+    "mcp_tool",
+    "target",
+    "passed",
+    "exit_code",
+    "timestamp",
+    "elapsed_s",
+    "run_id",
+)
+_LEFT_OUT_DETAIL = (
+    "detail left out to stay within 64 KB; the full report is in the report file above"
+)
+_CUT_REPORT_TEXT = (
+    "... (only the end of report_text is shown; all of it is in the report file below)\n"
+)
 # The report part keeps at least this much when the mirrored text takes the budget, so the
 # verdict scalars and ``run_id`` always survive; artifact pointers are trimmed last, with a tally.
+# The ``booley_report`` text reserves it for the end of ``report_text``.
 _MIN_RECOVERY_BYTES = 4 * 1024
 
 
@@ -187,7 +208,7 @@ def _transport_record(record: object) -> object:
 
 
 def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
-    """Trim a ``sim`` report to what the structured payload carries.
+    """Trim a ``sim`` report for the structured payload and the ``booley_report`` text.
 
     Drops the per-Test-Run maps (``cycle_counts``, ``records.*.metrics`` and
     ``records.*.sim_metrics``), the Pre-Sim preview (``pre_sim_runs`` and
@@ -211,61 +232,62 @@ def _simulation_transport_report(report: dict[str, Any]) -> dict[str, Any]:
     return report
 
 
-def _drop_run_logs(report: dict[str, Any], payload: dict[str, Any], budget: int) -> int:
-    """Drop run-log paths, last Target first, until *payload* fits; return how many are left out."""
+def _utf8_size(text: str) -> int:
+    return len(text.encode("utf-8"))
+
+
+def _fetched_artifact_lines(report: dict[str, Any], budget: int) -> list[str]:
+    """The artifact paths of *report*, dropped from the last one on until they fit *budget*."""
+    found: dict[str, Any] = {}
     detail = report.get("detail")
-    records = detail.get("records") if isinstance(detail, dict) else None
-    if report.get("flow") != "sim" or not isinstance(records, dict):
-        return 0
-    stubs = [item for item in records.values() if isinstance(item, dict) and "run_logs" in item]
-    for stub in reversed(stubs):
-        if _payload_size(payload) <= budget:
-            break
-        logs = stub["run_logs"]
-        stub["run_logs"] = {"listed": [], "omitted": logs["omitted"] + len(logs["listed"])}
-    return sum(stub["run_logs"]["omitted"] for stub in stubs)
-
-
-def _live_checkpoint_summary(
-    report: dict[str, Any], budget: int = _MAX_STRUCTURED_REPORT_BYTES
-) -> dict[str, Any] | None:
-    """Keep current owned log pointers when completed Target detail exceeds the cap."""
-    active = report.get("active")
-    if report.get("complete") is not False or not isinstance(active, list):
-        return None
-    summary = {
-        key: report[key]
-        for key in ("flow", "run_id", "timestamp", "phase", "complete", "partial")
-        if key in report
-    }
-    summary["active"] = [
-        {key: item[key] for key in ("target", "stage", "role", "operation", "log") if key in item}
-        for item in active
-        if isinstance(item, dict)
+    if report.get("flow") == "sim" and isinstance(detail, dict):
+        # Collected apart from the other sources, so a Target may have any name.
+        found = _implementation_artifacts({"results": detail.get("records")})
+        # The shared scan would read a Target named ``artifacts`` as the pointers of ``records``.
+        report = {**report, "detail": {k: v for k, v in detail.items() if k != "records"}}
+    _merge_artifacts(found, _report_artifacts(report))
+    payload: dict[str, Any] = {"artifacts": found} if found else {}
+    _enforce_structured_budget(payload, budget)
+    return [
+        f"{key}: {json.dumps(payload[key])}"
+        for key in ("artifacts", "omitted_artifact_entries")
+        if key in payload
     ]
-    omitted = 0
-    while summary["active"] and _payload_size(summary) > budget // 2:
-        summary["active"].pop()
-        omitted += 1
-    if omitted:
-        summary["omitted_active_entries"] = omitted
-    return summary
 
 
-def _shrink_active(payload: dict[str, Any], budget: int) -> None:
-    """Drop live-checkpoint entries from an already-truncated *payload* until it fits.
+def _fetched_report(report: dict[str, Any], path: Path) -> str:
+    """The ``booley_report`` text of the *report* read from *path*, within the 64 KB cap.
 
-    Runs before ``_enforce_structured_budget`` so a second trim keeps the artifact pointers
-    and the checkpoint's other fields instead of clearing everything but the verdict.
+    Over the cap, artifact paths replace ``detail``; still over, only the end of
+    ``report_text`` stays.
     """
-    active = payload.get("active")
-    if not isinstance(active, list):
-        return
-    omitted = payload.get("omitted_active_entries", 0)
-    while active and _payload_size(payload) > budget:
-        active.pop()
-        omitted += 1
-        payload["omitted_active_entries"] = omitted
+    report = _simulation_transport_report(report)
+    fields = [f"{k}: {report[k]}" for k in _FETCHED_HEADER if report.get(k) not in (None, "")]
+    header = "```text\n" + "\n".join(fields) + "\n```"
+    body = str(report.get("report_text") or "")
+    file_line = f"report file: {path}"
+    detail = report.get("detail")
+    has_detail = isinstance(detail, dict) and bool(detail)
+
+    def render(text: str, after: list[str]) -> str:
+        section = [header, "--- report ---", text] if text else [header]
+        return "\n".join([*section, file_line, *after])
+
+    full = render(body, [f"detail: {json.dumps(detail)}"] if has_detail else [])
+    if _utf8_size(full) <= _MAX_STRUCTURED_REPORT_BYTES:
+        return full
+    notes = [_LEFT_OUT_DETAIL] if has_detail else []
+    fixed = _utf8_size(render(_CUT_REPORT_TEXT, notes))
+    budget = _MAX_STRUCTURED_REPORT_BYTES - fixed - _MIN_RECOVERY_BYTES
+    after = [*notes, *_fetched_artifact_lines(report, budget)]
+    short = render(body, after)
+    if _utf8_size(short) <= _MAX_STRUCTURED_REPORT_BYTES:
+        return short
+    data = body.encode("utf-8")
+    room = max(_MAX_STRUCTURED_REPORT_BYTES - _utf8_size(render(_CUT_REPORT_TEXT, after)), 0)
+    # ``ignore`` drops a character split by the cut.
+    tail = data[max(len(data) - room, 0) :].decode("utf-8", errors="ignore")
+    return render(_CUT_REPORT_TEXT + tail, after)
 
 
 def _structured_from_report(
@@ -288,15 +310,9 @@ def _structured_from_report(
         payload: dict[str, Any] = {"reports": [report]}
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
-        omitted_run_logs = _drop_run_logs(report, payload, budget)
         if _payload_size(payload) > budget:
             # Oversized: keep the cheap scalar verdict, drop the heavy body.
             payload = {"reports": [], "truncated": True}
-            if omitted_run_logs:
-                payload["omitted_run_logs"] = omitted_run_logs
-            live = _live_checkpoint_summary(report, budget)
-            if live is not None:
-                payload.update(live)
             for key in ("flow", "mcp_tool", "target", "exit_code", "run_id"):
                 if report.get(key) is not None:
                     payload[key] = report[key]
@@ -422,6 +438,11 @@ class ReportEncoder:
         return _structured_from_report(report)
 
     @staticmethod
+    def fetched_report(report: dict[str, Any], path: Path) -> str:
+        """Return the bounded text of a stored report, naming the file it was read from."""
+        return _fetched_report(report, path)
+
+    @staticmethod
     def mirror_text(texts: list[str], payload: dict[str, Any]) -> dict[str, Any]:
         """Return *payload* led by a ``text`` field holding every text block of the result.
 
@@ -440,6 +461,5 @@ class ReportEncoder:
         rebuilt = _structured_from_report(reports[0], budget) if reports else None
         if rebuilt is None:
             rebuilt = copy.deepcopy(payload)
-            _shrink_active(rebuilt, budget)
             _enforce_structured_budget(rebuilt, budget)
         return {"text": texts, **rebuilt}

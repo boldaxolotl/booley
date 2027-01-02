@@ -51,21 +51,30 @@ agent must see at once in `report_text`.
 
 ## Structured results
 
-A finished Specialist or `measure` result, the result of any other endpoint
-that is not a Flow, and `booley_report` attach the report as
-`structuredContent`. Claude Code shows the model only that payload when it is
-present, so a result that carries it also carries every text block, in order,
-in its leading `text` field: the health warning, the poll head, the card, the
-still-running list, and the unread-Job notice. The report fields follow it.
-`booley.mcp._bootstrap.call_registered_tool` copies the blocks once the
-response is final, so a new endpoint or text step needs nothing more. A `sim`
-report in `booley_report` lists up to eight run logs of a passing Target's
-record in `run_logs` and counts the rest in its `omitted`. Past the 64 KB
-budget, Booley trims the report first: those paths (a payload that drops the
-whole report counts them in `omitted_run_logs`), then live-checkpoint entries,
-then artifact pointers (counted in `omitted_artifact_entries`). The text and
-the `run_id` stay, so the payload can exceed the budget by the text's excess
-plus 4 KB.
+A finished Specialist or `measure` result and the result of any other endpoint
+that is not a Flow attach the report as `structuredContent`. Claude Code shows
+the model only that payload when it is present, so a result that carries it also
+carries every text block, in order, in its leading `text` field: the health
+warning, the poll head, the card, the still-running list, and the unread-Job
+notice. The report fields follow it.
+`booley.mcp._bootstrap.call_registered_tool` copies the blocks once the response
+is final, so a new endpoint or text step needs nothing more. Past the 64 KB
+budget, Booley trims the report first: the report body, then artifact pointers
+(counted in `omitted_artifact_entries`). The text and the `run_id` stay, so the
+payload can exceed the budget by the text's excess plus 4 KB.
+
+## Fetched reports
+
+A `booley_report` result carries text only, for a report of any endpoint,
+whether that run passed or failed: the header fields with the `run_id`, the
+`report_text`, the path of the report file it read, and the report's `detail`
+as JSON. The next run of an endpoint replaces its `<endpoint>.json`, so compare
+the `run_id` before you open that file. For a `sim` report, `detail` leaves
+out per-Test-Run metrics, the Pre-Sim preview, and most of each passing record;
+the record's `run_logs` lists up to eight run logs per Target and counts the
+rest in its `omitted`. The text stays within 64 KB: past it, the artifact paths
+replace `detail`, and past it again, only the end of `report_text` stays. A line
+says what was left out.
 
 ## Discovery and visibility
 

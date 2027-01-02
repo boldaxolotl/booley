@@ -21,7 +21,7 @@ import pytest
 
 import tests.mcp_runner_fake as fake
 from booley.flows.lint.flow import LintFlow
-from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
+from booley.mcp import catalog, endpoint_process, job_results, server
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime import job_records as jobrec
 from booley.runtime.pid import is_pid_alive
@@ -1566,34 +1566,6 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             release.set()
             # The released run must finish cleanly, not merely stop blocking.
             assert future.result(timeout=hang_guard_s()).result.exit_code == 1
-
-
-def test_oversized_live_checkpoint_preserves_owned_active_log_pointer():
-    # Private seam: the transport's size bound is a module limit with no public reader.
-    active = {
-        "target": "sim",
-        "stage": "executing",
-        "role": "candidate",
-        "log": {"path": "build/current/run.log", "live": True, "complete": False},
-    }
-    report = {
-        "flow": "sim",
-        "run_id": "current",
-        "phase": "running",
-        "complete": False,
-        "partial": True,
-        "active": [active],
-        "detail": {"completed": "large diagnostic" * report_encoding._MAX_STRUCTURED_REPORT_BYTES},
-    }
-    payload = ReportEncoder.structured_report(report)
-    assert payload["truncated"] is True
-    assert payload["reports"] == []
-    checkpoint = payload
-    assert checkpoint["active"] == [active]
-    assert checkpoint["run_id"] == "current"
-    assert checkpoint["complete"] is False and checkpoint["partial"] is True
-    assert "passed" not in payload and "exit_code" not in checkpoint
-    assert report_encoding._payload_size(payload) <= report_encoding._MAX_STRUCTURED_REPORT_BYTES
 
 
 class TestMainSweepsStaleScratch:
