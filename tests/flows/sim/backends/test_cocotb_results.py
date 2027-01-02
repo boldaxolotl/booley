@@ -127,6 +127,22 @@ def test_timeout_progress_keeps_dots_inside_captured_parametrized_names(filtered
     ]
 
 
+def test_timeout_progress_does_not_call_a_skipped_test_active():
+    output = """\
+0.00ns INFO cocotb.regression running tests.counter.test_skips (1/3)
+1.00ns INFO cocotb.regression skipping tests.counter.test_skips: not configured
+1.00ns INFO cocotb.regression running tests.counter.test_a (2/3)
+2.00ns INFO cocotb.regression tests.counter.test_a passed
+"""
+    selected = ["test_skips", "test_a", "test_later"]
+
+    results = cr.recover_timeout_progress(output, selected)
+
+    assert cr.TIMEOUT_ACTIVE_DETAIL not in {
+        detail for *_, detail in cr.reconcile(selected, results)
+    }
+
+
 # Captured from the pinned producer; provenance and reproduction live beside it.
 _RESULTS_XML = Path(__file__).parents[3] / "fixtures/cocotb_results/2.1.0/results.xml"
 _NO_MATCH_XML = Path(__file__).parents[3] / "fixtures/cocotb_results/2.1.0/results-no-match.xml"

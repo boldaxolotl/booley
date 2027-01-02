@@ -4,6 +4,8 @@
 display only. Report and document text, JSON, MCP diagnostics, redirected progress
 records, and UTC diagnostic log prefixes keep their own representations, and a
 printed report excerpt stays an exact copy of the stored report.
+``format_duration(whole_minutes=True)`` also serves the MCP progress line of a
+running Job.
 """
 
 from __future__ import annotations
@@ -215,14 +217,20 @@ def format_clock(value: object, *, now: object = None, tz: tzinfo | None = None)
     return f"{shown.year:04d}-{shown.month:02d}-{shown.day:02d} {clock}"
 
 
-def format_duration(value: object) -> str:
-    """Render finite elapsed seconds with adaptive units and floored whole seconds."""
+def format_duration(value: object, *, whole_minutes: bool = False) -> str:
+    """Render finite elapsed seconds with adaptive units and floored whole seconds.
+
+    *whole_minutes* renders ``47 s``, then from one minute ``12 min``.
+    """
     try:
         seconds = as_float(value)
     except OverflowError:
         seconds = None
     if seconds is None:
         return "unknown"
+    if whole_minutes:
+        whole = max(0, int(seconds))
+        return f"{whole} s" if whole < 60 else f"{whole // 60} min"
     if seconds <= 0:
         return "0s"
     if seconds < 1:

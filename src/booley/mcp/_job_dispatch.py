@@ -12,7 +12,7 @@ from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
-from booley.core.boundary import BoundaryError, as_dict, require_finite_number
+from booley.core.boundary import BoundaryError, require_finite_number
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.mcp import (
     _subprocess_runner,
@@ -24,6 +24,7 @@ from booley.mcp import (
     job_results,
     measure_tool,
     schema_extractor,
+    sim_progress,
 )
 from booley.mcp.call_context import CallContext
 from booley.mcp.job_lifecycle import JobActivity, JobLifecycle, JobPoll, JobResult, OwnedPoll
@@ -361,7 +362,10 @@ def format_job_running_poll(
         f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. "
         f"{_polled_at()} {advice} {_WAIT_RULE}"
     )
-    progress = running_progress(run_id)
+    try:
+        progress = running_progress(run_id)
+    except jobrec.JobRecordError as exc:
+        progress, message = None, f"{message} Progress unavailable: {exc}"
     if progress is None:
         return _with_execution_context(message, run_id, rec, is_flow=is_flow)
     if rec is not None and rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
@@ -374,6 +378,8 @@ def format_job_running_poll(
     completed = progress.get("completed_targets", [])
     pending = progress.get("pending_targets", [])
     phase = progress.get("phase", "running")
+    if line := sim_progress.progress_line(progress):
+        message = f"{message} {line}"
     checkpoint = (
         f"{message} Nonterminal checkpoint ({phase}): completed targets "
         f"{completed}; pending targets {pending}. This partial checkpoint is "
@@ -554,22 +560,17 @@ def _render_job_poll(
 
 
 def _listed_progress(rec: jobrec.JobRecord) -> str | None:
-    """What a running Job's entry says about its progress: units finished of the total."""
+    """What a running Job's entry says about its progress."""
     if rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
         progress = running_progress(rec.run_id)
         return None if progress is None else mcp_job.running_text(rec.endpoint, progress)
     if rec.endpoint != "sim":
         return None
     try:
-        counts = as_dict((running_progress(rec.run_id) or {}).get("test_runs"))
+        progress = running_progress(rec.run_id)
     except jobrec.JobRecordError as exc:
         return f"Progress unavailable: {exc}"
-    if counts is None:
-        return None
-    return (
-        f"Progress: {counts.get('finished', 0)} of {counts.get('total', 0)} Test Runs finished, "
-        f"{counts.get('failed', 0)} failed."
-    )
+    return None if progress is None else sim_progress.progress_line(progress)
 
 
 def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:

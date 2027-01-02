@@ -1517,6 +1517,7 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(
     if "pid" in record:
         lines = text.splitlines()
         assert "completed targets ['a']; pending targets ['b']" in text
+        assert "Progress:" not in text  # the checkpoint counts no Test Runs
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
@@ -1897,7 +1898,7 @@ def test_inline_result_keeps_verdict_and_notes_unreadable_report(monkeypatch, tm
     assert "Report unavailable:" in text
 
 
-def test_attached_untracked_poll_with_held_progress_is_an_error_result(monkeypatch):
+def test_attached_untracked_poll_notes_held_progress(monkeypatch):
     # An untracked attach needs a live child of an earlier server whose process argv
     # matches the Job's command, which no test child can have: stub the Job manager.
     submission = SimpleNamespace(poll=JobPoll("run-1", "running", False), attached=True)
@@ -1914,8 +1915,8 @@ def test_attached_untracked_poll_with_held_progress_is_an_error_result(monkeypat
     result = asyncio.run(
         _job_dispatch.dispatch_async_job("sim", [], 60, jobs, context=_call_ctx())  # type: ignore[arg-type]
     )
-    assert isinstance(result, CallToolResult) and result.is_error
-    assert "run-1" in result.content[0].text
+    assert isinstance(result, CallToolResult) and not result.is_error
+    assert "Progress unavailable: Job progress for run-1 unreadable" in result.content[0].text
 
 
 @pytest.mark.parametrize("logged", [True, False], ids=["log", "no-log"])
