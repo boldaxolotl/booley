@@ -40,6 +40,7 @@ from typing import Any, NoReturn
 _INSTALLED_POLICY = "/etc/t3code/policy.json"
 _PAIRING_BASE_URL = "http://127.0.0.1:3780"
 _READY = "T3 Code server is ready."
+_UNREGISTERED = "No T3 Code server is running from this T3 home."
 _COMMAND_TIMEOUT_S = 60
 _CANARY_PATH = "rtl/booley_fff_canary.sv"
 _CANARY_QUERY = "booley_fff_canary"
@@ -77,8 +78,46 @@ def start_server(root: Path, log: Path) -> subprocess.Popen[bytes]:
         )
 
 
-def wait_until_ready(server: subprocess.Popen[bytes], log: Path, timeout_s: float) -> None:
+def _fail_if_exited(server: subprocess.Popen[bytes], log: Path) -> None:
+    status = server.poll()
+    if status is not None:
+        fail(
+            f"T3 Code exited during the checks (exit status {status})",
+            log.read_text(encoding="utf-8", errors="replace"),
+        )
+
+
+def wait_until_ready(
+    server: subprocess.Popen[bytes],
+    root: Path,
+    log: Path,
+    timeout_s: float,
+    policy: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Return what ``t3 policy show`` reports once *server* answers T3 Code's own commands.
+
+    T3 Code logs that it is ready shortly before it writes the record by which its commands
+    find it, so in between they do not see it (#8640). Both steps share *timeout_s*. With *policy*, a
+    report that differs from it fails at once.
+    """
     deadline = time.monotonic() + timeout_s
+    _wait_for_ready_line(server, log, deadline)
+    while True:
+        shown = _policy_show(root)
+        _fail_if_exited(server, log)
+        problems = _policy_problems(shown, policy) if policy is not None else []
+        registered = not shown["status"].startswith(_UNREGISTERED)
+        if problems or registered or time.monotonic() >= deadline:
+            break
+        time.sleep(0.2)
+    if not _LOADED.fullmatch(shown["status"]):
+        problems.append(f"the running server does not use the installed policy: {shown['status']}")
+    if problems:
+        fail("t3 policy show does not report Booley's policy in effect", "\n".join(problems))
+    return shown
+
+
+def _wait_for_ready_line(server: subprocess.Popen[bytes], log: Path, deadline: float) -> None:
     while time.monotonic() < deadline and server.poll() is None:
         if _READY in log.read_text(encoding="utf-8", errors="replace"):
             return
@@ -136,11 +175,14 @@ def _differences(prefix: str, expected: dict[str, Any], shown: dict[str, Any]) -
     ]
 
 
-def _check_policy_show(root: Path, policy: dict[str, Any]) -> dict[str, Any]:
+def _policy_show(root: Path) -> dict[str, Any]:
     result = run_t3("policy", "show", "--base-dir", str(root / "home"))
     if result.returncode:
         fail("t3 policy show failed", command_output(result))
-    shown = _parse_show(result.stdout)
+    return _parse_show(result.stdout)
+
+
+def _policy_problems(shown: dict[str, Any], policy: dict[str, Any]) -> list[str]:
     expected = {
         key: [setting["value"], setting["locked"]]
         for key, setting in policy.get("settings", {}).items()
@@ -149,11 +191,7 @@ def _check_policy_show(root: Path, policy: dict[str, Any]) -> dict[str, Any]:
     problems += _differences("limits", policy["limits"], shown["limits"])
     if (shown["organization"], shown["path"]) != (policy["organization"], _INSTALLED_POLICY):
         problems.append(f"policy source: {shown['organization']} at {shown['path']}")
-    if not _LOADED.fullmatch(shown["status"]):
-        problems.append(f"the running server does not use the installed policy: {shown['status']}")
-    if problems:
-        fail("t3 policy show does not report Booley's policy in effect", "\n".join(problems))
-    return shown
+    return problems
 
 
 def _expires_in_future(value: object) -> bool:
@@ -468,14 +506,9 @@ def main() -> int:
         log = root / "serve.log"
         server = start_server(root, log)
         try:
-            wait_until_ready(server, log, args.ready_timeout)
-            shown = _check_policy_show(root, policy)
+            shown = wait_until_ready(server, root, log, args.ready_timeout, policy)
             pairing, credential = _check_pairing(root)
-            if server.poll() is not None:
-                fail(
-                    f"T3 Code exited during the checks (exit status {server.poll()})",
-                    log.read_text(encoding="utf-8", errors="replace"),
-                )
+            _fail_if_exited(server, log)
             file_search = _check_file_search(
                 root / "project",
                 _listening_port(log),
@@ -484,11 +517,7 @@ def main() -> int:
                 log,
                 timeout_s=args.search_timeout,
             )
-            if server.poll() is not None:
-                fail(
-                    f"T3 Code exited during the checks (exit status {server.poll()})",
-                    log.read_text(encoding="utf-8", errors="replace"),
-                )
+            _fail_if_exited(server, log)
         finally:
             stop_server(server)
     evidence = {

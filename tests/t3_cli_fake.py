@@ -76,6 +76,11 @@ def watch_title_lookups(
     return threads
 
 
+# What `t3 policy show` ends with until the server has written its server-runtime.json.
+T3_NO_SERVER = (
+    "No T3 Code server is running from this T3 home. The installed policy applies when one starts."
+)
+
 _SERVER_SCRIPT = """\
 import base64, hashlib, json, os, select, socket, struct, sys, time, urllib.parse
 from pathlib import Path
@@ -183,7 +188,7 @@ if args[:2] == ["policy", "check"]:
     if cfg["check_exit"]:
         say("ManagedPolicyFileError: T3 Code cannot use the managed policy at " + args[2])
     sys.exit(cfg["check_exit"])
-if args[:1] == ["serve"]:
+if args[:1] == ["serve"] and "--help" not in args:
     say("Managed policy applies.")
     if isinstance(cfg["serve_exit"], int):
         say("Listening on http://127.0.0.1:3773")
@@ -204,11 +209,21 @@ if args[:1] == ["serve"]:
                 conn, _ = srv.accept()
                 with conn:
                     _handle_conn(conn)
+asked = here / "policy-shows"
+unregistered = (asked.stat().st_size if asked.exists() else 0) < cfg["unregistered"]
 if args[:2] == ["policy", "show"]:
+    with asked.open("a") as shows:
+        shows.write(".")
     if cfg["dies"]:
         (here / "die").write_text("")
         time.sleep(1)
-    say(cfg["show"])
+    policy = cfg["show"].rstrip("\\n").rpartition("\\n")[0]
+    say(f"{policy}\\n{cfg['no_server']}" if unregistered else cfg["show"])
+if args[:2] == ["project", "add"]:
+    if unregistered:
+        say("ServerAlreadyRunningError: do not change it while a server is running.")
+        sys.exit(78)
+    (here / "project-added").touch()
 if args[:3] == ["auth", "session", "issue"]:
     say("token-for-" + args[args.index("--scope") + 1])
 if args[:3] == ["auth", "pairing", "create"]:
@@ -226,6 +241,7 @@ def write_t3_server_cli(
     check_exit: int = 0,
     serve: str = "ready",
     search: str = "ok",
+    unregistered: int = 0,
 ) -> None:
     """Write an executable ``t3`` into *directory* that answers like T3 Code's server CLI.
 
@@ -236,7 +252,10 @@ def write_t3_server_cli(
     or ``"ws-rejected"``); it stops when its parent exits and records its PID in
     ``serve.pid`` beside the fake. ``policy show`` prints *show*. ``auth pairing create``
     prints *pairing* (as JSON unless it is a string) with ``{base}`` replaced by the
-    ``--base-url`` argument. ``auth session issue`` prints a token that names its scope.
+    ``--base-url`` argument. The first *unregistered* ``policy show`` answers end in T3 Code's
+    "no server is running" line instead, and until then ``project add`` exits 78; after that
+    it leaves ``project-added`` beside the fake. ``auth session issue`` prints a token that
+    names its scope.
     """
     serve_exit = {"ready": None, "refused": 77, "hang": "hang", "dies": None}[serve]
     config = {
@@ -246,6 +265,8 @@ def write_t3_server_cli(
         "show": show,
         "pairing": pairing,
         "search": search,
+        "unregistered": unregistered,
+        "no_server": T3_NO_SERVER,
         "timeout_s": hang_guard_s(),
     }
     (directory / "t3.json").write_text(json.dumps(config), encoding="utf-8", newline="\n")

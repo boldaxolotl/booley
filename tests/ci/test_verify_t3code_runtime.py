@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from tests.subprocess_budget import run_bounded_child
-from tests.t3_cli_fake import write_t3_server_cli
+from tests.t3_cli_fake import T3_NO_SERVER, write_t3_server_cli
 from tests.time_budget import scaled
 
 _ROOT = Path(__file__).parents[2]
@@ -52,6 +52,18 @@ _WITHOUT_CONNECT = {k: v for k, v in _LIMITS.items() if k != "connect"}
     ("fake", "failure"),
     [
         pytest.param({}, "", id="ok"),
+        pytest.param({"unregistered": 2}, "", id="registers-late"),
+        pytest.param({"unregistered": 10**6}, T3_NO_SERVER, id="never-registers"),
+        pytest.param(
+            {"unregistered": 1, "show": _show(limits={**_LIMITS, "connect": 0})},
+            "limits.connect",
+            id="wrong-limit-before-registering",
+        ),
+        pytest.param(
+            {"unregistered": 1, "serve": "dies"},
+            "exited during the checks (exit status 1)\nManaged policy applies.",
+            id="dies-before-registering",
+        ),
         pytest.param({"check_exit": 77}, "policy check", id="policy-rejected"),
         pytest.param({"serve": "refused"}, "did not become ready", id="not-ready"),
         pytest.param({"serve": "hang"}, "did not become ready", id="hung"),
@@ -150,6 +162,8 @@ def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str
     extra_args: list[str] = []
     if fake.get("serve") == "hang":
         extra_args += ["--ready-timeout", f"{scaled(2):g}"]
+    if fake.get("unregistered") == 10**6:
+        extra_args += ["--ready-timeout", f"{scaled(3):g}"]
     if fake.get("search") == "ws-stall":
         extra_args += ["--search-timeout", f"{scaled(0.5):g}"]
     result = run_bounded_child(
@@ -174,9 +188,34 @@ def test_t3code_runtime_check(tmp_path: Path, fake: dict[str, Any], failure: str
         assert recorded["policy_show"]["limits"] == _LIMITS
         assert {"pairUrl", "expiresAt"} <= set(recorded["pairing"]["keys"])
         assert recorded["file_search"]["entries"] == ["rtl/booley_fff_canary.sv"]
+    if "show" in fake:  # a wrong answer fails at once
+        assert (bin_dir / "policy-shows").stat().st_size == 1
+    if fake.get("unregistered") == 10**6:
+        assert (bin_dir / "policy-shows").stat().st_size > 1
     if fake.get("serve") == "hang":
         with pytest.raises(ProcessLookupError):
             os.kill(int((bin_dir / "serve.pid").read_text(encoding="utf-8")), 0)
+
+
+@pytest.mark.parametrize("probe", ["agent_tools", "claude_headers", "specialists"])
+def test_other_probes_wait_until_the_server_registers(tmp_path: Path, probe: str) -> None:
+    write_t3_server_cli(tmp_path, show=_show(), pairing="", unregistered=2)
+    (tmp_path / "claude").symlink_to("t3")  # the probes wrap it; the fake server never runs it
+    denied = _ROOT / "src/booley/data/docker/t3code-denied-tools.txt"
+    options = ["--denied-tools", str(denied)] if probe == "agent_tools" else []
+    env = {
+        **os.environ,
+        "PATH": f"{tmp_path}{os.pathsep}{os.environ['PATH']}",
+        "PYTHONPATH": str(_ROOT / "src"),
+        "TMPDIR": str(tmp_path),
+    }
+
+    result = run_bounded_child(
+        [sys.executable, str(_SCRIPT.with_name(f"verify_t3code_{probe}.py")), *options], env=env
+    )
+
+    # The fake runs no thread, so each probe fails later on; its first command must not.
+    assert (tmp_path / "project-added").exists(), result.stderr
 
 
 @pytest.mark.parametrize(

@@ -674,7 +674,7 @@ def _run_threads(
     home, project, log = root / "home", root / "project", root / "serve.log"
     server = start_server(root, log)
     try:
-        wait_until_ready(server, log, 120)
+        wait_until_ready(server, root, log, 120)
         added = run_t3("project", "add", "--base-dir", str(home), str(project))
         if added.returncode:
             fail("t3 project add failed", command_output(added))

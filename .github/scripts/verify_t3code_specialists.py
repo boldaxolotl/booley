@@ -990,7 +990,7 @@ def _run_probe(root: Path, api: FakeModelApi, mcp: _MockBooleyMcp) -> dict[str, 
     _configure_env(root, api, mcp.server_port, capture)
     server = start_server(root, log)
     try:
-        wait_until_ready(server, log, 120)
+        wait_until_ready(server, root, log, 120)
         _run_t3_ok("project", "add", "--base-dir", str(home), str(project))
         version, helps, auth = _probe_cli_and_auth(home)
         c_rep, c_show, schemas, c_tools, c_unallow, c_allow, c_wrote = _run_claude_phases(
