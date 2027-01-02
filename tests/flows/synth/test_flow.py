@@ -5709,6 +5709,10 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
         write_stored_baseline_run,
     )
 
+    # As a loaded host's Vivado does: it answers one version probe and not the next (#8602).
+    host_vivado = PathToolFake.install(tmp_path / "host", "vivado", monkeypatch)
+    host_vivado.answer("-version", stdout="vivado v2025.2\n")
+    host_vivado.answer("-version", returncode=1)
     _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
@@ -5751,6 +5755,7 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
     assert report["comparison"]["baseline"]["metrics"]["synth_mode"] == "logical"
     assert report["metrics"]["synth_mode"] == "logical"
     assert not any(cmd[0] == "openroad" for cmd in synth_cli.commands)
+    assert host_vivado.calls() == []
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"

@@ -44,6 +44,7 @@ from tests.flows.sim.test_coverage_record import _POINT_ID
 from tests.flows.sim.test_coverage_waiver_entries import _document, _entry
 from tests.harness.test_checkout_flow import git
 from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
+from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
 
@@ -1612,8 +1613,14 @@ def test_measure_reads_stored_evidence_for_old_commit_with_cores(
 ) -> None:
     from booley.measurement.base_run import base_run_view
     from booley.measurement.run_view import resolve_base, run_view
-    from tests.flows.baseline_reuse_helpers import write_stored_baseline_run
+    from tests.flows.baseline_reuse_helpers import (
+        install_stub_tool_versions,
+        write_stored_baseline_run,
+    )
 
+    host_vivado = PathToolFake.install(tmp_path / "host", "vivado", monkeypatch)
+    host_vivado.answer("-version", stdout="vivado v2025.2\n")
+    install_stub_tool_versions(tmp_path, monkeypatch, {})
     project, old_cores, _ = _make_old_and_migrated_measure_repo(tmp_path)
     write_stored_baseline_run(
         project,
@@ -1642,3 +1649,4 @@ def test_measure_reads_stored_evidence_for_old_commit_with_cores(
         ).base_run_id
         == "old-1"
     )
+    assert host_vivado.calls() == []
