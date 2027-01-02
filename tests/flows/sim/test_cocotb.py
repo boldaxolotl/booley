@@ -11,6 +11,7 @@ real icarus/verilator cocotb runs are the Sandbox e2e's job.
 from __future__ import annotations
 
 import json
+import time
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -18,6 +19,13 @@ from unittest.mock import patch
 import pytest
 
 from booley.flows.base import SubprocessResult
+from booley.flows.sim.adapter_transport import (
+    AdapterResult,
+    AdapterTestResult,
+    partial_result_identity,
+    work_transport_identity,
+    write_adapter_result,
+)
 from booley.flows.sim.backends import cocotb_results as cr
 from booley.flows.sim.result import format_summary
 from booley.mcp.base import EXIT_ERROR, EXIT_FAILURE, EXIT_SUCCESS
@@ -27,6 +35,7 @@ from tests.flows.sim.simulation_record_boundary import (
     run_simulation_record_sim,
 )
 from tests.flows.sim.test_flow import SimulateFlow
+from tests.time_budget import hang_guard_s
 
 # A .core declaring a Cocotb Target (flow_options.cocotb_module).
 _COCOTB_CORE_TEXT = """\
@@ -560,3 +569,68 @@ class TestCocotbDryRun:
         (preview,) = result.outcome.detail["record_preview"]
         # Naming tests needs the registry, so success shows it was read; two tests, one batch.
         assert preview["work_items"] == 1
+
+
+def _live_test_runs(tmp_path: Path) -> dict[str, int] | None:
+    path = tmp_path / "reports/sim/1/progress.json"
+    return json.loads(path.read_text(encoding="utf-8")).get("test_runs")
+
+
+def _run_batch_and_wait(launch, tmp_path: Path, verdicts: dict[str, str], counts) -> None:
+    """Publish the adapter's mid-run partial and wait for the live count to reach *counts*."""
+    results = tuple(
+        AdapterTestResult(name, verdict, 0.0, "d", termination="timeout", failure_kind="timeout")
+        if verdict == "timeout"
+        else AdapterTestResult(name, verdict, 0.0, "d", failure_kind="design")
+        if verdict == "fail"
+        else AdapterTestResult(name, verdict)
+        for name, verdict in verdicts.items()
+    )
+    partial = AdapterResult(
+        passed=False,
+        inconclusive=False,
+        sva_errors=0,
+        tests=tuple(verdicts),
+        termination="timeout",
+        failure_kind="timeout",
+        detail="running",
+        test_results=results,
+    )
+    write_adapter_result(partial_result_identity(work_transport_identity(launch.work)), partial)
+    expected = dict(zip(("total", "finished", "failed"), counts, strict=True))
+    deadline = time.monotonic() + hang_guard_s()
+    while _live_test_runs(tmp_path) != expected:
+        assert time.monotonic() < deadline, _live_test_runs(tmp_path)
+        time.sleep(0.02)
+
+
+def test_cocotb_batch_counts_its_finished_tests_while_it_runs(tmp_path, monkeypatch) -> None:
+    def launch(launched):
+        verdicts = {"test_reset": "pass", "test_count": "fail", "test_fail_assert": "timeout"}
+        _run_batch_and_wait(launched, tmp_path, verdicts, (3, 2, 1))
+        return SubprocessResult(returncode=0, stdout=_cocotb_output(_PASSING), duration_s=1.0)
+
+    run = run_simulation_record_sim(
+        tmp_path, monkeypatch, _TESTS, launch, files=_CORE_FILES, target="ccfg"
+    )
+
+    assert run.result.exit_code == EXIT_SUCCESS
+    assert _live_test_runs(tmp_path) == {"total": 3, "finished": 3, "failed": 0}
+
+
+def test_unfiltered_cocotb_batch_counts_the_tests_it_discovers(tmp_path, monkeypatch) -> None:
+    def launch(launched):
+        _run_batch_and_wait(launched, tmp_path, {"x": "pass", "y": "timeout"}, (2, 1, 0))
+        stdout = _cocotb_output([("x", "pass", ""), ("y", "fail", "b"), ("z", "fail", "b")])
+        return SubprocessResult(returncode=0, stdout=stdout, duration_s=1.0)
+
+    run_simulation_record_sim(
+        tmp_path,
+        monkeypatch,
+        {"ccfg": []},
+        launch,
+        files={**_CORE_FILES, ".booley/config/tests.toml": ""},
+        target="ccfg",
+    )
+
+    assert _live_test_runs(tmp_path) == {"total": 3, "finished": 3, "failed": 2}

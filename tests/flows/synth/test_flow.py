@@ -2772,6 +2772,8 @@ def test_run_result_reaches_the_summary(synth_cli: SynthCli, name: str) -> None:
 
 @pytest.mark.parametrize("case", ["pass", "fail", "physical"])
 def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) -> None:
+    from booley.mcp.flow_result_text import name_files
+
     files = dict.fromkeys(_BUILD_FILES, "x\n")
     failed = case == "fail"
     if case == "physical":
@@ -2810,6 +2812,9 @@ def test_run_publishes_report_log_and_build_dir(synth_cli: SynthCli, case: str) 
     assert ("Yosys died before stat output" in log_text) is failed
     assert (_YOSYS_AREA in log_text) is (case == "pass")
     assert f"lite: log: {published['log']}" in outcome.report_text
+    rows = name_files("", {"flow": "synth", "detail": outcome.detail}, None).splitlines()
+    assert f"lite: build folder: {published['live_dirs']['build']}" in rows
+    assert (f"lite: timing folder: {published.get('timing')}" in rows) is (case == "physical")
     if case == "pass":
         assert (report["metrics"]["cell_count"], report["metrics"]["area_kge"]) == (
             100,
@@ -5709,6 +5714,10 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
         write_stored_baseline_run,
     )
 
+    # As a loaded host's Vivado does: it answers one version probe and not the next (#8602).
+    host_vivado = PathToolFake.install(tmp_path / "host", "vivado", monkeypatch)
+    host_vivado.answer("-version", stdout="vivado v2025.2\n")
+    host_vivado.answer("-version", returncode=1)
     _, project, revision, runs = _setup_synth_reuse_project(synth_cli, tmp_path, monkeypatch)
     seed = synth_cli.run(
         "--baseline", revision, "--no-cache", "--report-dir", str(project / "seed")
@@ -5751,6 +5760,7 @@ def test_screening_baseline_runs_logical_and_never_reuses_a_physical_baseline(
     assert report["comparison"]["baseline"]["metrics"]["synth_mode"] == "logical"
     assert report["metrics"]["synth_mode"] == "logical"
     assert not any(cmd[0] == "openroad" for cmd in synth_cli.commands)
+    assert host_vivado.calls() == []
 
 
 _REUSE_TOML = "[flows.synth]\nenabled = true\n"

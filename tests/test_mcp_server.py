@@ -11,7 +11,9 @@ import signal
 import sys
 import tempfile
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Event
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -19,7 +21,7 @@ import pytest
 
 import tests.mcp_runner_fake as fake
 from booley.flows.lint.flow import LintFlow
-from booley.mcp import catalog, endpoint_process, job_results, report_encoding, server
+from booley.mcp import catalog, endpoint_process, job_results, server
 from booley.mcp.report_encoding import ReportEncoder
 from booley.runtime import job_records as jobrec
 from booley.runtime.pid import is_pid_alive
@@ -626,7 +628,10 @@ def test_inline_call_attaches_latest_readable_report(
 def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
     """The stderr verdict and the fresh report render one verdict (324ad230d)."""
 
+    run_ids = []
+
     async def child(cmd, *, env, **_kwargs):
+        run_ids.append(env["BOOLEY_RUN_ID"])
         step = tmp_path / "runtime" / "flow-reports" / "lint" / "1"
         step.mkdir(parents=True, exist_ok=True)
         report = {"flow": "lint", "run_id": env["BOOLEY_RUN_ID"], "report_text": "RESULT: FAIL"}
@@ -641,12 +646,11 @@ def test_job_result_shows_a_captured_verdict_once(monkeypatch, tmp_path):
     text = payload.content[0].text
     assert text.count("RESULT: FAIL") == 1
     assert "report_text:" not in text
-    assert payload.structured_content is not None
     from booley.mcp import _job_dispatch
 
     # Private seam: `result_text` renders a terminal Job for standalone callers (tests/mcp_tools);
     # a call reaches only the card it builds. It must also show the verdict once.
-    run_id = payload.structured_content["reports"][0]["run_id"]
+    (run_id,) = run_ids
     standalone = _job_dispatch.JobManager(server._McpLifetime(None, None))
     assert standalone.result_text(run_id).count("RESULT: FAIL") == 1
 
@@ -1483,38 +1487,45 @@ def _assert_running_text_card(response_kind, results, run_id):
     assert len(stamps[0]) == len(stamps[1]) == 1 and stamps[0] != stamps[1]
 
 
+def _write_owned_sim_record(run_id, root):
+    """A running ``sim`` Job record owned by the caller of an in-process MCP call."""
+    from booley.core.timefmt import utc_now_rfc3339
+    from booley.mcp import job_ownership
+
+    record = jobrec.JobRecord(
+        run_id=run_id,
+        endpoint="sim",
+        started_at=utc_now_rfc3339(),
+        timeout_s=60,
+        pid=os.getpid(),
+        argv=[],
+        owner=job_ownership.caller_for(job_ownership.server_identity()).owner,
+    )
+    jobrec.write_record(record, root=root)
+
+
 def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatch):
     """A record launch blocked in the simulator shows as one live, running target."""
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
-    from booley.core.timefmt import utc_now_rfc3339
     from booley.mcp import _job_dispatch
-    from tests.flows.sim.simulation_record_boundary import PASS_PROCESS, run_simulation_record_sim
+    from tests.flows.sim.simulation_record_boundary import (
+        FAIL_PROCESS,
+        PASS_PROCESS,
+        run_simulation_record_sim,
+    )
 
     run_id = "gated-record-sim"
     call_tool = fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.setenv("BOOLEY_RUN_ID", run_id)
     entered, release = Event(), Event()
 
-    def blocked_launch(_launch):
+    def blocked_launch(launch):
+        if launch.tests == ("broken",):
+            return FAIL_PROCESS
         entered.set()
         assert release.wait(hang_guard_s()), "test failed to release simulator launch"
         return PASS_PROCESS
 
-    from booley.runtime import job_records as jobrec
-
-    jobrec.write_record(
-        jobrec.JobRecord(
-            run_id=run_id,
-            endpoint="sim",
-            started_at=utc_now_rfc3339(),
-            timeout_s=60,
-            pid=os.getpid(),
-            argv=[],
-        ),
-        root=tmp_path / "runtime/jobs",
-    )
+    _write_owned_sim_record(run_id, tmp_path / "runtime/jobs")
     # Private seam: the Flow under test writes its reports to the directory the test gives it;
     # the record points the Job at that directory, which no Job record field carries.
     monkeypatch.setattr(
@@ -1525,9 +1536,9 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             run_simulation_record_sim,
             tmp_path,
             monkeypatch,
-            {"sim": ["smoke"]},
+            {"sim": ["broken", "smoke", "last"], "other": ["smoke"]},
             blocked_launch,
-            target="sim",
+            target="sim,other",
         )
         try:
             assert entered.wait(hang_guard_s()), "simulator launch was not reached"
@@ -1536,13 +1547,15 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             )
             assert payload.structured_content is None
             view = fake.model_view(payload)
-            assert "pending targets ['sim']" in view and "run.log" not in view
+            assert "pending targets ['sim', 'other']" in view and "run.log" not in view
+            owned = asyncio.run(call_tool("booley_poll", {"wait_seconds": 0}, None, None))
+            assert "Progress: 1 of 4 Test Runs finished, 1 failed." in fake.model_view(owned)
             report = _job_dispatch.running_progress(run_id)
             assert report["run_id"] == run_id
             assert report["phase"] == "running"
             assert report["complete"] is False
             assert report["completed_targets"] == []
-            assert report["pending_targets"] == ["sim"]
+            assert report["pending_targets"] == ["sim", "other"]
             assert len(report["active"]) == 1
             active = report["active"][0]
             assert active["stage"] == "executing"
@@ -1552,35 +1565,7 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
         finally:
             release.set()
             # The released run must finish cleanly, not merely stop blocking.
-            assert future.result(timeout=hang_guard_s()).result.exit_code == 0
-
-
-def test_oversized_live_checkpoint_preserves_owned_active_log_pointer():
-    # Private seam: the transport's size bound is a module limit with no public reader.
-    active = {
-        "target": "sim",
-        "stage": "executing",
-        "role": "candidate",
-        "log": {"path": "build/current/run.log", "live": True, "complete": False},
-    }
-    report = {
-        "flow": "sim",
-        "run_id": "current",
-        "phase": "running",
-        "complete": False,
-        "partial": True,
-        "active": [active],
-        "detail": {"completed": "large diagnostic" * report_encoding._MAX_STRUCTURED_REPORT_BYTES},
-    }
-    payload = ReportEncoder.structured_report(report)
-    assert payload["truncated"] is True
-    assert payload["reports"] == []
-    checkpoint = payload
-    assert checkpoint["active"] == [active]
-    assert checkpoint["run_id"] == "current"
-    assert checkpoint["complete"] is False and checkpoint["partial"] is True
-    assert "passed" not in payload and "exit_code" not in checkpoint
-    assert report_encoding._payload_size(payload) <= report_encoding._MAX_STRUCTURED_REPORT_BYTES
+            assert future.result(timeout=hang_guard_s()).result.exit_code == 1
 
 
 class TestMainSweepsStaleScratch:

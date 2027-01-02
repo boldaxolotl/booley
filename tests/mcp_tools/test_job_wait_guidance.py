@@ -25,6 +25,13 @@ def test_poll_surfaces_teach_argument_free_wait(monkeypatch):
         plain = _plain(text)
         assert "no run_id" in plain, name
         assert "first" in plain, name
+    # #8579: every reply that leaves a Job running, and the tool itself, say how to wait.
+    surfaces["attached"] = _job_dispatch.format_job_attached("sim", "sim-1")
+    surfaces["not-owned poll"] = _job_dispatch.format_job_running_poll("sim-1", owned=False)
+    for name, text in surfaces.items():
+        plain = _plain(text).lower()
+        assert "one booley_poll call per message" in plain, name
+        assert "do not wait longer" in plain and "never wait with sleep" in plain, name
     assert "Prefer few long polls" not in poll["description"]
     # e2a45fa2d: advising a fixed wait overrode the Sandbox's configured poll window.
     description = _plain(surfaces["tool description"])

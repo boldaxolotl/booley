@@ -86,7 +86,7 @@ def with_structured_report(
 
     A client may show the model only ``structuredContent``, so structured output must carry
     the text too: ``mirror_text`` copies every text block into its leading ``text`` field
-    once the response is final (``_bootstrap.call_registered_tool``).
+    once the response is final (``_bootstrap.call_registered_tool``). A finished Flow result passes no report.
     """
     return CallToolResult(
         content=list(content), structured_content=structured_from_report(report), is_error=is_error

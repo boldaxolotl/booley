@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -213,9 +214,7 @@ def test_plan_stress_legs(
     assert plan_stress_legs(modules, costs, windows_eligible) == expected
 
 
-def test_cost_charges_recorded_time_and_the_default_per_unrecorded_function(
-    tmp_path: Path,
-) -> None:
+def test_cost_charges_recorded_time_or_the_module_average(tmp_path: Path) -> None:
     module = tmp_path / "tests/test_mixed.py"
     module.parent.mkdir()
     module.write_text(
@@ -236,11 +235,52 @@ def test_cost_charges_recorded_time_and_the_default_per_unrecorded_function(
 
     costs = module_costs(["tests/test_mixed.py"], tmp_path, durations)
 
-    assert costs == {"tests/test_mixed.py": 58.0}
+    assert costs == {"tests/test_mixed.py": 76.0}
     assert module_costs(["tests/test_mixed.py"], tmp_path, None) == {"tests/test_mixed.py": 3.0}
     assert module_costs(["tests/test_mixed.py"], tmp_path, tmp_path / "absent") == {
         "tests/test_mixed.py": 3.0
     }
+
+
+_TWO_CASES = {"tests/test_m.py::test_a[1]": 10.0, "tests/test_m.py::test_a[2]": 20.0}
+_THREE_CASES = '@pytest.mark.parametrize("x", [1, 2, 3])\ndef test_new(x): pass\n'
+
+
+@pytest.mark.parametrize(
+    ("source", "durations", "cost"),
+    [
+        pytest.param("def test_new(): pass\n", _TWO_CASES, 15.0, id="plain"),
+        pytest.param(_THREE_CASES, _TWO_CASES, 45.0, id="parametrized"),
+        pytest.param(
+            '@pytest.mark.parametrize("y", (1, 2))\nclass TestNew:\n'
+            + "".join(f"    {line}\n" for line in _THREE_CASES.splitlines()),
+            _TWO_CASES,
+            90.0,
+            id="stacked-on-a-class",
+        ),
+        pytest.param(
+            '@pytest.mark.parametrize("x", CASES)\ndef test_new(x): pass\n',
+            _TWO_CASES,
+            30.0,
+            id="uncountable",
+        ),
+        pytest.param(_THREE_CASES, {}, 3.0, id="no-recorded-durations"),
+        pytest.param(
+            "def test_new(): pass\n",
+            {"tests/test_m.py::test_a": 0.01},
+            1.0,
+            id="cheap-module-floor",
+        ),
+    ],
+)
+def test_unrecorded_function_is_charged_by_case_count_and_module_average(
+    tmp_path: Path, source: str, durations: dict[str, float], cost: float
+) -> None:
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests/test_m.py").write_bytes(source.encode())
+    (tmp_path / "linux.json").write_bytes(json.dumps(durations).encode())
+
+    assert module_costs(["tests/test_m.py"], tmp_path, tmp_path) == {"tests/test_m.py": cost}
 
 
 @pytest.mark.parametrize("content", [b"not json", b"[]", b'{"t::a": -1}'])

@@ -12,13 +12,14 @@ from typing import Any
 
 from mcp.types import CallToolResult, TextContent
 
-from booley.core.boundary import BoundaryError, require_finite_number
+from booley.core.boundary import BoundaryError, as_dict, require_finite_number
 from booley.core.timefmt import rfc3339_from_datetime
 from booley.mcp import (
     _subprocess_runner,
     call_context,
     catalog,
     endpoint_process,
+    flow_result_text,
     job_ownership,
     job_results,
     measure_tool,
@@ -70,6 +71,12 @@ DEFAULT_JOB_INLINE_WAIT_SECONDS = schema_extractor.DEFAULT_JOB_INLINE_WAIT_SECON
 # Claude Code's 120s default auto-background limit would cut a poll short too;
 # the image ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS must stay above this ceiling.
 POLL_WAIT_SECONDS_MAX = schema_extractor.WAIT_SECONDS_MAX
+
+# Closes every reply that leaves a Job running (#8579).
+_WAIT_RULE = (
+    f"Make one '{catalog.POLL_MCP_TOOL_NAME}' call per message: parallel calls do not wait "
+    "longer. Never wait with 'sleep': it delays seeing finished Jobs."
+)
 
 
 def job_inline_wait_seconds() -> float:
@@ -299,7 +306,7 @@ def format_job_attached(
         f"flight — attached to it instead of starting a duplicate "
         f"(run_id={run_id}). This is NOT the result. It belongs to the agent that "
         f"started it, so call the '{catalog.POLL_MCP_TOOL_NAME}' MCP tool with "
-        f"run_id={run_id} and keep polling until it returns an EXIT_CODE."
+        f"run_id={run_id} and keep polling until it returns an EXIT_CODE. {_WAIT_RULE}"
     )
     return _with_execution_context(message, run_id, record, is_flow=is_flow)
 
@@ -320,9 +327,14 @@ def format_job_running(
         f"'{catalog.POLL_MCP_TOOL_NAME}' with no run_id to get whichever of your Jobs "
         f"finishes first; pass run_id={run_id} only to wait for this Job alone. Keep "
         f"polling until you have its EXIT_CODE. Pass/fail criteria are recorded only "
-        f"when the run actually completes, so do not conclude the step until then."
+        f"when the run actually completes, so do not conclude the step until then. {_WAIT_RULE}"
     )
     return _with_execution_context(message, run_id, record, is_flow=is_flow)
+
+
+def _polled_at() -> str:
+    """The poll time, which keeps unchanged progress from reading as a stalled Job."""
+    return f"Polled at {rfc3339_from_datetime(datetime.now(UTC), microseconds=True)}."
 
 
 def format_job_running_poll(
@@ -345,11 +357,9 @@ def format_job_running_poll(
         f"a poll with no run_id covers only Jobs you started."
     )
     rec = job_record(run_id) or record
-    # The poll time keeps unchanged progress from reading as a stalled Job.
-    polled_at = rfc3339_from_datetime(datetime.now(UTC), microseconds=True)
     message = (
         f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. "
-        f"Polled at {polled_at}. {advice}"
+        f"{_polled_at()} {advice} {_WAIT_RULE}"
     )
     progress = running_progress(run_id)
     if progress is None:
@@ -457,9 +467,22 @@ class JobManager(JobLifecycle):
         result = self.terminal_result(run_id)
         return self._result_card(result, record=self._record_for(run_id))
 
-    @staticmethod
-    def _result_card(result: JobResult, *, record: jobrec.JobRecord | None = None) -> str:
-        """The result text: a ``measure`` Job's own summary layout, else the generic card."""
+    def _is_flow_result(
+        self, record: jobrec.JobRecord | None, report: dict[str, Any] | None
+    ) -> bool:
+        """Whether the Job ran as a Flow: its own report says, else the catalog.
+
+        A Job kept across a restart may name an endpoint since removed or reused.
+        """
+        if report is not None and ("flow" in report or "mcp_tool" in report):
+            return "flow" in report
+        return record is not None and bool(self.is_flow_endpoint(record.endpoint))
+
+    def _result_card(self, result: JobResult, *, record: jobrec.JobRecord | None = None) -> str:
+        """The result text: a ``measure`` Job's own summary layout, else the generic card.
+
+        A Flow's card shows the last queue line and ends by naming the run's files.
+        """
         report = result.report if result.report_fresh else None
         is_measure = (
             report is not None and report.get("endpoint") == measure_tool.MEASURE_ENDPOINT
@@ -473,27 +496,37 @@ class JobManager(JobLifecycle):
                 run_id=None if record is None else record.run_id,
                 work_dir=None if record is None else record.work_dir,
             )
-        return _subprocess_runner.format_mcp_tool_result(
-            result.exit_code, result.stdout, result.stderr, result.report
+        is_flow = self._is_flow_result(record, report)
+        stderr = flow_result_text.keep_last_queue_line(result.stderr) if is_flow else result.stderr
+        card = _subprocess_runner.format_mcp_tool_result(
+            result.exit_code, result.stdout, stderr, result.report
         )
+        if is_flow:
+            card = flow_result_text.restore_queue_line(card, stderr)
+        if not is_flow or report is None:
+            return card
+        run_file = (
+            None if record is None else self._repository.run_file(record.endpoint, record.run_id)
+        )
+        return flow_result_text.name_files(card, report, run_file)
 
     def result_content(self, run_id: str, *, result: JobResult | None = None) -> CallToolResult:
-        """``result_text`` as MCP content, with structuredContent attached.
+        """``result_text`` as MCP content, with structuredContent attached unless a Flow ran.
 
         Only a *fresh* report (one that provably belongs to this run, see
         ``JobRepository.report``) is attached — the structured verdict must vouch for
         the run's outcome, unlike the text card, which may show a non-fresh
-        report with its caveats spelled out.
+        report with its caveats spelled out. A Flow result is text only.
         """
         result = result or self.terminal_result(run_id)
         exit_code, report, report_fresh = result.exit_code, result.report, result.report_fresh
-        content = [
-            TextContent(
-                type="text", text=self._result_card(result, record=self._record_for(run_id))
-            )
-        ]
+        record = self._record_for(run_id)
+        content = [TextContent(type="text", text=self._result_card(result, record=record))]
+        attached = report if report_fresh else None
+        if self._is_flow_result(record, attached):
+            attached = None
         return _subprocess_runner.with_structured_report(
-            content, report if report_fresh else None, is_error=exit_code != 0
+            content, attached, is_error=exit_code != 0
         )
 
 
@@ -520,6 +553,25 @@ def _render_job_poll(
     return _running_poll_content(state.run_id, caller, record=state.record, is_flow=is_flow)
 
 
+def _listed_progress(rec: jobrec.JobRecord) -> str | None:
+    """What a running Job's entry says about its progress: units finished of the total."""
+    if rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
+        progress = running_progress(rec.run_id)
+        return None if progress is None else mcp_job.running_text(rec.endpoint, progress)
+    if rec.endpoint != "sim":
+        return None
+    try:
+        counts = as_dict((running_progress(rec.run_id) or {}).get("test_runs"))
+    except jobrec.JobRecordError as exc:
+        return f"Progress unavailable: {exc}"
+    if counts is None:
+        return None
+    return (
+        f"Progress: {counts.get('finished', 0)} of {counts.get('total', 0)} Test Runs finished, "
+        f"{counts.get('failed', 0)} failed."
+    )
+
+
 def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
     """Trailing block naming the caller's other Jobs; empty when there are none."""
 
@@ -536,11 +588,8 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
         ):
             parts.append(f"report_root={report_root}")
         text = f"- {rec.run_id}: {', '.join(parts)}"
-        progress = (
-            running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
-        )
-        if progress is not None:
-            text = f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
+        if progress := _listed_progress(rec):
+            text = f"{text}. {progress}"
         warning = _coverage_edit_warning(rec)
         return text if warning is None else f"{text}. {warning}"
 
@@ -548,6 +597,9 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
     if outcome.running:
         lines = [line(rec, MCP_JOB_REPOSITORY.phase_for_record(rec)) for rec in outcome.running]
         sections.append("Still running:\n" + "\n".join(lines))
+        sections.append(
+            f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting. {_WAIT_RULE}"
+        )
     return "\n\n".join(sections)
 
 
@@ -565,10 +617,7 @@ def _render_owned_poll(outcome: OwnedPoll, jobs: JobManager, caller: Caller) -> 
             "and none has a result you have not read."
         )
     else:
-        text = (
-            f"RUNNING: none of your Jobs finished within the wait.\n\n{listing}\n\n"
-            f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting."
-        )
+        text = f"RUNNING: none of your Jobs finished within the wait.\n{_polled_at()}\n\n{listing}"
     return _subprocess_runner.text_result(text)
 
 

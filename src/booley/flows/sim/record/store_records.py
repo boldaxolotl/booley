@@ -346,6 +346,7 @@ class RecordWorkExecutor(ABC):
             target["selector"],
             identity=f"{target['vlnv']}#{target['name']}",
             attempt_id=request.attempt_id,
+            work_item=cast(str, request.work_item["work_item_id"]),
         ):
             scope = current_supervised_execution()
             if (

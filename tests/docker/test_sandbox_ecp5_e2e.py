@@ -251,6 +251,38 @@ def test_out_of_context_clock_behind_the_designs_own_buffer(tmp_path: Path) -> N
     assert report["status"]["grade"] == "pass", text
 
 
+_DCSC = "DCSC g (.CLK0(clk), .CLK1(d), .SEL0(1'b1), .SEL1(1'b0), .MODESEL(1'b0), .DCSOUT(ck));"
+_EDGE_CLOCK = """\
+wire p, b, e;
+  EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) pll (.CLKI(clk), .CLKFB(p), .CLKOP(p));
+  ECLKBRIDGECS bridge (.CLK0(p), .SEL(1'b0), .ECSOUT(b));
+  ECLKSYNCB sync (.ECLKI(b), .STOP(1'b0), .ECLKO(e));
+  CLKDIVF #(.DIV("2.0")) div (.CLKI(e), .RST(1'b0), .ALIGNWD(1'b0), .CDIVX(ck));"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("buffer", "refused"),
+    [
+        ("DCCA g (.CLKI(clk), .CE(1'b1), .CLKO(ck));", "DCCA 'g'"),
+        (_DCSC, "DCSC 'g'"),
+        (_EDGE_CLOCK, ""),
+    ],
+    ids=["dcca", "dcsc", "edge-clock"],
+)
+def test_clock_buffer_builds_as_a_whole_chip_and_out_of_context_only_if_it_can(
+    tmp_path: Path, buffer: str, refused: str
+) -> None:
+    rtl = _CHAIN.replace("reg", f"wire ck; {buffer} reg").replace("posedge clk", "posedge ck")
+
+    report, text = _build(tmp_path, rtl, _CLK_100)
+    assert report["status"]["grade"] == "pass", text
+
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend="sv2v, out_of_context: true")
+    assert report["status"]["grade"] == ("error" if refused else "pass"), text
+    assert (f"nextpnr cannot build {refused} with out_of_context: true" in text) is bool(refused)
+
+
 @pytest.mark.slow()
 @pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_multiplier_and_ram_repeat_under_each_frontend(tmp_path: Path, frontend: str) -> None:
@@ -713,3 +745,48 @@ def test_ice40_reuse_and_baseline(tmp_path: Path) -> None:
     assert (delta["current"], delta["baseline"]) == (30, 20), text
     assert [run["cache"]["cached"] for run in (report, again, forced)] == [False, True, False]
     assert again["metrics"] == forced["metrics"] == report["metrics"]
+
+
+# The order in which Yosys reads, elaborates and maps this design changes its LUTs.
+_ICE40_TWO_MACS = """\
+module mac #(parameter W = 8) (input clk, input [W-1:0] a, b, output reg [2*W-1:0] p);
+  always @(posedge clk) p <= a * b + p;
+endmodule
+module top #(parameter W = 16) (input clk, input [15:0] a, b, output reg [31:0] q);
+  wire [31:0] p, r;
+  mac #(W) u(clk, a, b, p);
+  mac #(16) v(clk, a ^ b, p[15:0], r);
+  always @(posedge clk) q <= p ^ r;
+endmodule
+"""
+_ICE40_NATIVE = """\
+cd /work/.booley/build/edalize/fpga; mkdir native; cd native
+source=$(echo ../fpga-fusesoc/*/fpga/src/*)
+yosys -q -p "CHPARAM synth_ice40 -top top -json netlist.json" $source/top.v
+nextpnr-ice40 -q --seed 1 --report report.json --hx8k --package ct256 --json netlist.json \
+  --pcf $source/top.lpf --pcf-allow-unconstrained
+cmp report.json ../fpga/report.json
+"""
+_ICE40_PARAMETER = """\
+    parameters: [W]
+parameters:
+  W: {datatype: int, paramtype: vlogparam, default: 12}
+"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("parameter", "chparam"),
+    [("", ""), (_ICE40_PARAMETER, "chparam -set W 12 top;")],
+    ids=["defaults", "top-parameter"],
+)
+def test_ice40_build_equals_the_native_one(tmp_path: Path, parameter: str, chparam: str) -> None:
+    _write(tmp_path, _ICE40_TWO_MACS, "set_io clk J3\n", part=_HX8K, frontend="verilog")
+    with (tmp_path / "ecp5.core").open("a", encoding="utf-8", newline="\n") as core:
+        core.write(parameter)
+    text = _run_flow(tmp_path, "fpga")
+
+    native = ["bash", "-ec", _ICE40_NATIVE.replace("CHPARAM", chparam)]
+    run = _run_python(tmp_path, "-c", f"import subprocess; subprocess.run({native}, check=True)")
+
+    assert run.returncode == 0, run.stdout + run.stderr + text

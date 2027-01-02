@@ -403,34 +403,51 @@ async def test_argument_free_poll_lists_others_once():
 
 
 @pytest.mark.parametrize(
-    ("tool", "arguments", "markers"),
+    ("tool", "arguments", "markers", "endpoint", "structured"),
     [
-        pytest.param("booley_poll", {"run_id": "done-job"}, ["EXIT_CODE: 0"], id="poll-run-id"),
+        pytest.param(
+            "booley_poll",
+            {"run_id": "done-job"},
+            ["EXIT_CODE: 0"],
+            "reviewer",
+            True,
+            id="poll-run-id",
+        ),
         pytest.param(
             "booley_poll",
             {},
             ["EXIT_CODE: 0", "Result of job done-job:", "Still running:", "live-job"],
+            "reviewer",
+            True,
             id="poll-no-run-id",
         ),
-        pytest.param("booley_report", {"endpoint": "sim"}, ["flow: sim"], id="report"),
+        pytest.param(
+            "booley_poll", {"run_id": "done-job"}, ["EXIT_CODE: 0"], "sim", False, id="poll-flow"
+        ),
+        pytest.param(
+            "booley_report", {"endpoint": "sim"}, ["flow: sim"], "sim", False, id="report"
+        ),
     ],
 )
 @pytest.mark.asyncio
-async def test_structured_view_carries_every_text_block(monkeypatch, tool, arguments, markers):
+async def test_structured_view_carries_every_text_block(
+    monkeypatch, tool, arguments, markers, endpoint, structured
+):
     """A client that shows only ``structuredContent`` still sees the card and the notice."""
     monkeypatch.setenv("BOOLEY_MCP_DEVELOPER_AGENT", "1")
-    _write("done-job")
-    _report("done-job", {"flow": "sim", "passed": True})
+    _write("done-job", endpoint=endpoint)
+    kind = "flow" if endpoint == "sim" else "mcp_tool"
+    _report("done-job", {kind: endpoint, "passed": True}, endpoint=endpoint)
     _write("later-job", endpoint="lint", ended_at="2026-01-01T00:05:00Z")
     _write("live-job", status=jobrec.STATUS_RUNNING, ended_at=None, exit_code=None, pid=4_194_305)
 
     result = await _call(_application(), tool, arguments)
 
-    if tool == "booley_report":  # the report is text only
-        assert result.structured_content is None
-    else:
+    if structured:
         assert result.structured_content is not None
         assert result.structured_content["text"] == _texts(result)
+    else:  # a finished Flow result and a fetched report are text only
+        assert result.structured_content is None
     view = mcp_runner_fake.model_view(result)
     for marker in [*markers, f"{NOTICE} later-job"]:
         assert marker in view

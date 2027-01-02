@@ -1567,7 +1567,10 @@ def build_ecp5(
     """Run the Flow with sv2v, Yosys and nextpnr answering from *files*; *failed* names a
     step that prints a message and exits with a code instead. *baseline* is nextpnr's report
     in the first of two runs, and *versions* what a tool prints as its version."""
+    from tests.flows.baseline_reuse_helpers import install_stub_tool_versions
+
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    tools = install_stub_tool_versions(nextpnr_project.parent, monkeypatch, {})
 
     def build(
         files: dict,
@@ -1586,7 +1589,7 @@ def build_ecp5(
         }
         writes["nextpnr-ice40"] = writes["nextpnr-ecp5"]
         for tool, outputs in writes.items():
-            fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
+            fake = PathToolFake.install(tools, tool, monkeypatch)
             fake.log_file.unlink(missing_ok=True)
             fake.answer("-V", stdout=f"{shown[tool]}\n")
             fake.answer("--version", stderr=f"{shown[tool]}\n")
@@ -1632,6 +1635,34 @@ def test_nextpnr_constraint_behind_the_designs_own_buffer(
 
     assert outcome.exit_code == (EXIT_ERROR if out_of_context else EXIT_SUCCESS)
     assert ("use FREQUENCY NET" in outcome.report_text) is out_of_context
+
+
+_ABORT = "what():  Assertion failure: it->second.pip != PipId() (/src/route/router1.cc:445)"
+_ASSERT = "ERROR: Assert `valid_wires_for_net.count(w)' failed in /src/route/router1.cc:354."
+
+
+@pytest.mark.parametrize(
+    ("gate", "out_of_context", "code", "said", "named"),
+    [
+        (("DCCA", "CLKI", "CLKO"), "true", 134, _ABORT, True),
+        (("DCSC", "CLK0", "DCSOUT"), "true", 134, _ABORT, True),
+        (("DCCA", "CLKI", "CLKO"), "true", 125, _ASSERT, True),
+        (("DCCA", "CLKI", "CLKO"), "true", 125, "ERROR: failed to place PLL 'p'", False),
+        (("DCCA", "CLKI", "CLKO"), "false", 134, _ABORT, False),
+        (("LUT4", "A", "Z"), "true", 134, _ABORT, False),
+    ],
+    ids=["dcca", "dcsc", "dcca-assert-125", "other-error", "whole-chip", "no-buffer"],
+)
+def test_nextpnr_names_a_clock_buffer_it_cannot_build_out_of_context(
+    nextpnr_project: Path, build_ecp5, gate, out_of_context, code, said, named
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {out_of_context}")
+
+    outcome, _ = build_ecp5(_ecp5_answer(gate=gate), ("nextpnr-ecp5", code, said))
+
+    assert outcome.exit_code == EXIT_ERROR, outcome.report_text
+    message = f"nextpnr cannot build {gate[0]} '6' with out_of_context: true; build the whole chip"
+    assert ((message if named else "cannot build") in outcome.report_text) is named
 
 
 def _pll(output: str, **dividers: int) -> dict:
@@ -1681,7 +1712,7 @@ def test_nextpnr_run_reports_utilization_and_timing(
         "mapping": {"placer_seed": 1, "synth_options": options},
     }
     assert report["recipe"]["snapshot"]["flow_options"]["out_of_context"] is out_of_context
-    *_, build = PathToolFake(nextpnr_project.parent / "tools", "nextpnr-ecp5").calls()
+    *_, build = PathToolFake(nextpnr_project.parent / "stub-tools", "nextpnr-ecp5").calls()
     assert ("--out-of-context" in build.args) is out_of_context
     versions = report["provenance"]["producer"]["tool_versions"]
     assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
@@ -2105,11 +2136,13 @@ def test_nextpnr_design_the_tools_refuse_is_never_reused(
     "stored", ["nextpnr", "vivado", "version", "memory-file", "no-slack-keys"]
 )
 def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
-    nextpnr_project: Path, build_ecp5, stored: str
+    nextpnr_project: Path, build_ecp5, monkeypatch: pytest.MonkeyPatch, stored: str
 ) -> None:
     """*stored* is the tool set of the stored run, or the input of it that is unknown."""
     from tests.flows import baseline_reuse_helpers as reuse
 
+    host_vivado = PathToolFake.install(nextpnr_project.parent / "host", "vivado", monkeypatch)
+    host_vivado.answer("-version", stdout="vivado v2025.2\n")
     answer = _ecp5_answer(clk=12, g=12)  # so there is no setup slack to store either
     old = copy.deepcopy(answer["report"])
     old["utilization"] |= {
@@ -2153,6 +2186,7 @@ def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
     assert comparison["baseline_reused"] is (stored in {"nextpnr", "no-slack-keys"})
     assert comparison["deltas"] == report["comparison"]["deltas"]
     assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
+    assert host_vivado.calls() == []
 
 
 @pytest.mark.parametrize(
@@ -2729,6 +2763,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
 ) -> None:
     """A route-not-reached failure keeps ``infra_error`` concise, surfaces the log and
     stderr tail in ``failure_output``, persists ``run.log`` and names the run's directories."""
+    from booley.mcp.flow_result_text import name_files
+
     _write_project_config(tmp_path)
     vivado.answer(
         returncode=1,
@@ -2760,6 +2796,8 @@ def test_route_not_reached_reports_the_failure_and_its_artifacts(
         key: report["artifacts"][key] for key in ("log", "live_dirs")
     }
     assert (tmp_path / report["artifacts"]["log"]).is_file()
+    rows = name_files("", {"flow": "fpga", "detail": outcome.detail}, None)
+    assert "default: impl folder: .booley/build/edalize/fpga/default/top.runs/impl_1" in rows
     assert report["status"]["grade"] == "error"
     assert report["metrics"]["lut_count"] == 10
     progress = _progress(tmp_path)

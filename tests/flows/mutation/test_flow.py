@@ -1207,6 +1207,10 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
     assert {row["category"] for row in result.detail["classified"]} <= _GENERATOR_OPERATORS
     assert lock_dir.parent.exists()  # leftover pre-0.5 scratch tree is ignored, not deleted
     assert not hasattr(workspace, "legacy_runtime_dir")
+    from booley.mcp.flow_result_text import name_files
+
+    rows = name_files("", {"flow": "mutation", "detail": result.detail}, None).splitlines()
+    assert f"mutant logs folder: {result.detail['artifacts']['dirs']['mutant_logs']}" in rows
 
 
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
@@ -2214,6 +2218,8 @@ def test_cancelled_sweep_names_the_baseline_log(tmp_path: Path, monkeypatch) -> 
 
 
 def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) -> None:
+    from booley.mcp.flow_result_text import name_files
+
     def baseline_times_out(index: int | None) -> subprocess.CompletedProcess:
         return _fake_proc(rc=1, stdout="ERROR: Verilator simulation timed out (300s)\n")
 
@@ -2225,6 +2231,8 @@ def test_baseline_that_times_out_is_inconclusive(tmp_path: Path, monkeypatch) ->
     assert fake.runs == [None]  # no Mutant ran
     log = tmp_path / result.detail["artifacts"]["baseline_log"]
     assert "simulation timed out" in log.read_text("utf-8")
+    rows = name_files("", {"flow": "mutation", "detail": result.detail}, None).splitlines()
+    assert f"baseline log: {result.detail['artifacts']['baseline_log']}" in rows
 
 
 @pytest.mark.parametrize(

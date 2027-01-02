@@ -410,6 +410,14 @@ def _assert_distinct_artifact_invocations(
         assert (runtime / mcp_path).is_file()
 
 
+def _report_the_text_names(text: str) -> dict:
+    lines = text.splitlines()
+    (named,) = [line.removeprefix("report: ") for line in lines if line.startswith("report: ")]
+    report = json.loads(Path(named).read_text(encoding="utf-8"))
+    assert f"lite: log: {report['detail']['artifacts']['log_lite']}" in lines
+    return report
+
+
 def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
     import asyncio
     import os
@@ -458,13 +466,13 @@ def test_real_lint_child_through_mcp_matches_cli(runtime, monkeypatch):
         result = await _endpoint_dispatch.dispatch_booley_mcp_tool(
             "lint", {"target": "lite"}, definition, {}, jobs
         )
-        assert result.structured_content is not None, result
-        return result.structured_content["reports"][0]
+        assert result.structured_content is None, result
+        return result.content[0].text
 
     # The inline wait above is the only budget: a hang guard on the scaled policy,
     # since the child is a real Python process whose CPU-bound start-up slows on a
     # loaded host. A hang is also bounded by the job supervisor's own timeout.
-    report = asyncio.run(dispatch())
+    report = _report_the_text_names(asyncio.run(dispatch()))
     assert report["exit_code"] == 0
     assert "criterion_key" not in report and "criterion_met" not in report
     for key in ("flow", "target", "passed", "eda_tool"):

@@ -131,6 +131,14 @@ def _report_for_run_id(
 
     Fallback when the flat ``<endpoint>.json`` belongs to a different run.
     """
+    found = _find_report_for_run_id(endpoint, run_id, report_dirs=report_dirs)
+    return None if found is None else found[1]
+
+
+def _find_report_for_run_id(
+    endpoint: str, run_id: str, *, report_dirs: tuple[Path, ...] | None = None
+) -> tuple[Path, dict[str, Any]] | None:
+    """The numbered ``report.json`` of *run_id* with its content."""
     reports = _endpoint_report_dirs(_locate_job(run_id)) if report_dirs is None else report_dirs
     if not reports:
         return None
@@ -148,10 +156,20 @@ def _report_for_run_id(
             unreadable = unreadable or exc
             continue
         if report is not None and report.get("run_id") == run_id:
-            return report
+            return path, report
     if unreadable is not None:
         raise unreadable
     return None
+
+
+def _find_progress_for_run_id(
+    endpoint: str, run_id: str, report_dirs: tuple[Path, ...]
+) -> tuple[Path, dict[str, Any]] | None:
+    """The run's ``progress.json`` with its content."""
+    try:
+        return read_progress_for_run(report_dirs, endpoint, run_id)
+    except OSError as exc:
+        raise jobrec.JobRecordError(f"Job progress for {run_id} unreadable: {exc}") from exc
 
 
 def _progress_for_run_id(
@@ -161,10 +179,7 @@ def _progress_for_run_id(
     reports = _endpoint_report_dirs(_locate_job(run_id)) if report_dirs is None else report_dirs
     if not reports:
         return None
-    try:
-        found = read_progress_for_run(reports, endpoint, run_id)
-    except OSError as exc:
-        raise jobrec.JobRecordError(f"Job progress for {run_id} unreadable: {exc}") from exc
+    found = _find_progress_for_run_id(endpoint, run_id, reports)
     if found is None:
         return None
     _path, report = found
@@ -453,6 +468,13 @@ class JobRepository:
             return None if job_dir is None else read_progress(job_dir)
         located = self.locate(run_id)
         return _progress_for_run_id(endpoint, run_id, report_dirs=self.report_dirs(located))
+
+    def run_file(self, endpoint: str, run_id: str) -> Path | None:
+        """The run's numbered ``report.json``, else its ``progress.json``, resolved."""
+        dirs = self.report_dirs(self.locate(run_id))
+        found = _find_report_for_run_id(endpoint, run_id, report_dirs=dirs)
+        found = found or _find_progress_for_run_id(endpoint, run_id, dirs)
+        return None if found is None else found[0].resolve()
 
     def report(self, rec: jobrec.JobRecord | None) -> tuple[dict[str, Any] | None, bool]:
         return _job_report(rec, repository=self)

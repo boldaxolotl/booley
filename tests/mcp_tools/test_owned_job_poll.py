@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import re
 import socket
 from pathlib import Path
 
@@ -19,6 +20,7 @@ from mcp.types import CallToolResult
 from starlette.testclient import TestClient
 
 from booley.core.timefmt import utc_now_rfc3339
+from booley.flows import progress_lifecycle
 from booley.mcp import _bootstrap, job_lifecycle, job_ownership
 from booley.mcp import server as mcp_server
 from booley.mcp.agent_thread import AgentThread
@@ -26,7 +28,9 @@ from booley.mcp.job_lifecycle import JobLifecycle
 from booley.runtime import job_records as jobrec
 from booley.runtime.session_paths import session_jobs_dir
 from tests import mcp_runner_fake
+from tests.flows.test_progress_lifecycle import _write_progress
 from tests.mcp_tools.test_mcp_dispatch import _run_id_from
+from tests.sharing_error_support import no_retry_delay, sharing_error
 from tests.time_budget import hang_guard_s
 from tests.uvicorn_support import capture_serving
 
@@ -171,6 +175,7 @@ def test_first_finished_owned_job_returned_with_other_listed(monkeypatch, tmp_pa
     assert run_a in first
     assert "OUT-a" not in first
     assert "OUT-a" in second
+    assert "Never wait with 'sleep'" in first and "Never wait with 'sleep'" not in second
 
 
 @pytest.mark.parametrize("coverage", [False, True], ids=["plain", "coverage"])
@@ -192,10 +197,43 @@ def test_owned_poll_times_out_with_running_list(monkeypatch, tmp_path, coverage)
     assert "RUNNING" in text
     assert run_a in text
     assert "no run_id" in text
+    assert re.search(r"^Polled at \S+Z\.$", text, re.MULTILINE)
+    assert "Never wait with 'sleep'" in text
     assert f"work_dir={Path.cwd()}" in text
     assert "Target a" in text
     assert f"report_root={tmp_path / 'runtime' / 'flow-reports'}" in text
     assert ("before its coverage build has compiled" in text) is coverage
+
+
+def test_unreadable_sim_progress_does_not_hide_a_finished_result(monkeypatch, tmp_path):
+    gates = {"a": asyncio.Event()}
+    _gated(monkeypatch, gates)
+    app, me = _app(monkeypatch, tmp_path), _context()
+
+    async def scenario():
+        run_a = await _submit(app, "a", me)
+        reports = tmp_path / "runtime/flow-reports/sim"
+        _write_progress(reports / "1/progress.json", run_id=run_a)
+        _write_progress(reports / "2/progress.json", run_id="done-1")
+        _write("done-1", owner=_owner(me), ended_at="2026-01-01T00:01:00Z")
+        no_retry_delay(monkeypatch)
+        # No hold on a path reaches the POSIX no-follow open, which takes a bare name.
+        real_open = progress_lifecycle.open_regular_nofollow
+
+        def open_unless_held(path):
+            if path == reports / "1/progress.json":
+                raise sharing_error()
+            return real_open(path)
+
+        monkeypatch.setattr(  # boundary: the OS refusing to open one checkpoint
+            progress_lifecycle, "open_regular_nofollow", open_unless_held
+        )
+        text = _text(await _booley_poll(app, me))
+        gates["a"].set()
+        return text
+
+    text = asyncio.run(scenario())
+    assert "Result of job done-1" in text and "Progress unavailable:" in text
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):

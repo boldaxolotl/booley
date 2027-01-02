@@ -403,22 +403,24 @@ def test_report_tool_is_hidden_outside_the_allowlist(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    ("tool", "arguments", "exit_code", "fresh"),
+    ("tool", "arguments", "exit_code", "fresh", "kind"),
     [
-        pytest.param("sim", {"target": "x"}, 0, True, id="fresh-report-attaches"),
-        pytest.param("sim", {"target": "x"}, 0, False, id="stale-report-stays-text-only"),
-        pytest.param("reviewer", {}, 1, True, id="specialist-exit-1"),
-        pytest.param("reviewer", {}, 2, False, id="specialist-exit-2"),
+        pytest.param("sim", {"target": "x"}, 0, True, "flow", id="fresh-flow-report-named"),
+        pytest.param("sim", {"target": "x"}, 0, False, "flow", id="stale-report-not-named"),
+        pytest.param("reviewer", {}, 1, True, "mcp_tool", id="specialist-exit-1"),
+        pytest.param("reviewer", {}, 2, False, "mcp_tool", id="specialist-exit-2"),
+        pytest.param("reviewer", {}, 0, True, "flow", id="name-reused-by-a-flow"),
+        pytest.param("sim", {"target": "x"}, 0, True, "mcp_tool", id="name-reused-by-another"),
     ],
 )
 def test_job_result_attaches_only_its_own_report(
-    monkeypatch, tmp_path, tool, arguments, exit_code, fresh
+    monkeypatch, tmp_path, tool, arguments, exit_code, fresh, kind
 ):
     """A report predating the Job must not vouch for it; a nonzero exit is an MCP error (#734)."""
 
     async def child(cmd, *, env, **_kwargs):
         stamp = {"run_id": env["BOOLEY_RUN_ID"]} if fresh else {"timestamp": _utc_stamp(-3600)}
-        _seed_report(tmp_path / "runtime", tool, {"flow": tool, "passed": True, **stamp})
+        _seed_report(tmp_path / "runtime", tool, {kind: tool, "passed": True, **stamp})
         return (exit_code, "CHILD OUT", "", False)
 
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
@@ -431,33 +433,31 @@ def test_job_result_attaches_only_its_own_report(
     assert payload.content[0].text.startswith(f"EXIT_CODE: {exit_code}")
     assert "CHILD OUT" in payload.content[0].text
     structured = payload.structured_content
-    assert (structured is not None and structured["passed"]) is fresh
+    assert (structured is not None and structured["passed"]) is (fresh and kind == "mcp_tool")
+    named = f"report: {tmp_path / 'runtime' / 'flow-reports' / tool / '1' / 'report.json'}"
+    assert (named in payload.content[0].text.splitlines()) is (fresh and kind == "flow")
 
 
 @pytest.mark.parametrize(
-    ("tool", "report_fields"),
+    "report_fields",
     [
-        pytest.param("sim", {}, id="inline-finished-submit"),
-        pytest.param("probe", {}, id="inline-endpoint"),
-        pytest.param("probe", {"detail": {"blob": _BIG}}, id="oversized-report"),
+        pytest.param({}, id="inline-endpoint"),
+        pytest.param({"detail": {"blob": _BIG}}, id="oversized-report"),
     ],
 )
-def test_structured_view_carries_card_and_unread_notice(
-    monkeypatch, tmp_path, tool, report_fields
-):
+def test_structured_view_carries_card_and_unread_notice(monkeypatch, tmp_path, report_fields):
     """A client that shows only ``structuredContent`` still sees the card and the notice."""
 
     async def child(cmd, *, env, **_kwargs):
         stamp = env.get("BOOLEY_RUN_ID", "inline-run")
-        _seed_report(tmp_path / "runtime", tool, {"flow": tool, "run_id": stamp, **report_fields})
+        report = {"mcp_tool": "probe", "run_id": stamp, **report_fields}
+        _seed_report(tmp_path / "runtime", "probe", report)
         return (0, "CHILD OUT", "", False)
 
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
-    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID if tool == "sim" else None)
-    app = mcp_runner_fake.dispatcher(
-        monkeypatch, tmp_path, definitions=None if tool == "sim" else [_INLINE_TOOL]
-    )
+    mcp_runner_fake.install(monkeypatch, child)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=[_INLINE_TOOL])
     owner = job_ownership.caller_for(job_ownership.server_identity(), None).owner
     _write_job(
         "earlier-job",
@@ -468,7 +468,7 @@ def test_structured_view_carries_card_and_unread_notice(
         owner=owner,
     )
 
-    payload = mcp_runner_fake.call(app, tool, {})
+    payload = mcp_runner_fake.call(app, "probe", {})
 
     structured = payload.structured_content
     assert structured is not None
@@ -676,7 +676,7 @@ def test_detached_job_is_polled_to_its_result(
     async def child(_cmd, **_kwargs):
         await release.wait()
         # A legacy report: only its timestamp, inside the Job's lifetime, ties it to this run.
-        report = {"flow": "synth", "passed": True, "timestamp": _utc_stamp()}
+        report = {"flow": "synth", "summary": "OURS", "timestamp": _utc_stamp()}
         _seed_report(tmp_path / "runtime", "synth", report)
         return (0, "SYNTH DONE", "", False)
 
@@ -696,8 +696,8 @@ def test_detached_job_is_polled_to_its_result(
     assert _text(polled).startswith(answer)
     if answer != "RUNNING":
         assert "SYNTH DONE" in _text(polled)
-        assert polled.structured_content is not None  # only a report of this run attaches
-        assert polled.structured_content["passed"] is True
+        assert "summary: OURS" in _text(polled)  # the report is judged to be this run's
+        assert polled.structured_content is None
 
 
 _COVERAGE_EDIT_WARNING = (
@@ -1244,47 +1244,154 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
-_PRE_SIM_COUNTS = {"pre_sim_total": 1, "pre_sim_current": 1, "pre_sim_preview_truncated": False}
-_SIM_STUB = {"grade": "pass", "simulation_record_id": "record-1"}
-_FULL_SIM = {
-    "flow": "sim",
-    "passed": True,
-    "detail": {
-        **_PRE_SIM_COUNTS,
-        "pre_sim_lines": ["PRE-SIM ok"],
-        "pre_sim_runs": [{"output": "ok"}],
-        "records": {"sim": {**_SIM_STUB, "observations": [{"test": "t"}]}},
-    },
-}
+_NARRATE = """
+import sys
+from types import SimpleNamespace
+from booley.flows import endpoint_admission, endpoint_cli
+endpoint = SimpleNamespace(name=sys.argv[1], owns_cli_logging=sys.argv[1] != "project_probe")
+endpoint_cli.configure_cli_logging(endpoint)
+for position in (3, 2, 1):
+    endpoint_admission._narrate_line(endpoint, f"queued (position {position}): needs 4 GB")
+"""
+
+# A memory-admitted Project Custom Flow, as the catalog defines it.
+_PROJECT_FLOW = {**_INLINE_TOOL, "name": "project_probe", "is_flow": True, "memory_admitted": True}
 
 
-@pytest.mark.parametrize("entry", ["sim", "booley_poll"])
-def test_sim_completion_sends_the_trimmed_report(app, monkeypatch, tmp_path, entry):
-    """The completion is trimmed; the report on disk stays whole."""
-    reports = tmp_path / "runtime" / "flow-reports"
-    stored = reports / "sim" / "1" / "report.json"
+@functools.cache
+def _queue_stderr(flow: str) -> str:
+    """The stderr of a queued Flow process, with its real CLI logging."""
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).resolve().parents[2] / "src")}
+    return subprocess.run(
+        [sys.executable, "-c", _NARRATE, flow],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=hang_guard_s(),
+    ).stderr
 
-    def store(run_id: str) -> None:
-        _write_report_files(reports, {"sim/1/report.json": {**_FULL_SIM, "run_id": run_id}})
+
+def _synth_detail() -> dict:
+    results = {
+        target: {
+            "artifacts": {
+                "live_dirs": {"build": f"b/{target}", "timing": f"live/{target}"},
+                "timing": f"n/{target}/timing",
+                "baseline_timing": f"n/{target}/baseline_timing",
+            }
+        }
+        for target in ("lite", "big")
+    }
+    return {"implementation": {"results": results}}
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+@pytest.mark.parametrize("entry", ["direct", "booley_poll"])
+@pytest.mark.parametrize("flow", ["sim", "lint", "synth", "fpga", "mutation", "project_probe"])
+def test_finished_flow_result_is_text_naming_its_files(
+    monkeypatch, tmp_path, flow, entry, exit_code
+):
+    """A finished Flow result is text: one queue line, and the files even when output is cut."""
+    stored = tmp_path / "runtime" / "flow-reports" / flow / "1" / "report.json"
+    written: list[bytes] = []
 
     async def child(_cmd, *, env, **_kwargs):
-        store(env["BOOLEY_RUN_ID"])
-        return (0, "DONE", "", False)
+        report = {"flow": flow, "run_id": env["BOOLEY_RUN_ID"]}
+        if flow == "synth":
+            report["detail"] = _synth_detail()
+        _write_report_files(stored.parents[2], {f"{flow}/1/report.json": report})
+        written.append(stored.read_bytes())
+        # An errored run says enough afterwards for the cut to pass the queue lines.
+        later = "diagnostic\n" * 500 if exit_code == 2 else ""
+        return (exit_code, "x" * 13_000, _queue_stderr(flow) + later, False)
 
-    if entry == "sim":
-        monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
-        mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
-        payload = mcp_runner_fake.call(app, "sim", {"target": "sim"})
-    else:
-        _write_job("sim-i", **_FINISHED)
-        store("sim-i")
-        payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    wait = hang_guard_s() if entry == "direct" else 0
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(wait))
+    release = asyncio.Event()
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID, gate=release)
+    definitions = [_PROJECT_FLOW] if flow == "project_probe" else None
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path, definitions=definitions)
+    arguments = {} if flow == "project_probe" else {"target": "x"}
 
-    assert payload.structured_content["reports"][0]["detail"] == {
-        **_PRE_SIM_COUNTS,
-        "records": {"sim": _SIM_STUB},
-    }
-    assert json.loads(stored.read_text(encoding="utf-8"))["detail"] == _FULL_SIM["detail"]
+    async def scenario():
+        if entry == "direct":
+            release.set()
+            return await app(flow, arguments, None, None)
+        run_id = _run_id_from(_text(await app(flow, arguments, None, None)))
+        release.set()
+        return await _poll(app, run_id, hang_guard_s())
+
+    payload = asyncio.run(scenario())
+
+    text = _text(payload)
+    lines = text.splitlines()
+    assert payload.structured_content is None
+    assert text.startswith(f"EXIT_CODE: {exit_code}") and "truncated" in text
+    assert text.count(str(stored.resolve())) == 1
+    assert f"report: {stored.resolve()}" in lines
+    assert text.count("queued (position") == 1 and "queued (position 1)" in text
+    assert stored.read_bytes() == written[0]
+    if flow == "synth":
+        for target in ("lite", "big"):
+            assert f"{target}: build folder: b/{target}" in lines
+            assert f"{target}: timing folder: n/{target}/timing" in lines
+            assert f"{target}: baseline timing folder: n/{target}/baseline_timing" in lines
+        assert "live/" not in text
+
+
+def test_flow_without_a_report_still_shows_one_queue_line(monkeypatch, tmp_path):
+    async def child(_cmd, **_kwargs):
+        return (2, "", _queue_stderr("synth"), False)
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
+
+    text = _text(asyncio.run(app("synth", {"target": "x"}, None, None)))
+
+    assert text.count("queued (position") == 1 and "--- files ---" not in text
+
+
+@pytest.mark.parametrize(
+    ("report", "row"),
+    [
+        pytest.param(
+            {"flow": "sim", "detail": {"standalone": {"log": "b/sweep/run.log"}}},
+            "standalone sweep log: b/sweep/run.log",
+            id="standalone-sweep",
+        ),
+        pytest.param(
+            {"flow": "lint", "detail": {"artifacts": {"report": "r/lint_report.json"}}},
+            "lint report: r/lint_report.json",
+            id="failed-lint",
+        ),
+        pytest.param(
+            {
+                "flow": "sim",
+                "detail": {"a": {"run_logs": {"listed": [{"test_run": "t", "log": "r.log"}]}}},
+            },
+            "a: log of t: r.log",
+            id="sim-checkpoint",
+        ),
+        pytest.param(
+            {
+                "flow": "mutation",
+                "detail": {
+                    "artifacts": {"baseline_build_log": "b.log", "dirs": {"mutant_logs": "m"}}
+                },
+            },
+            "baseline build log: b.log",
+            id="mutation-before-the-sweep",
+        ),
+    ],
+)
+def test_files_section_names_a_path_the_card_left_out(report, row):
+    from booley.mcp import flow_result_text
+
+    assert flow_result_text.name_files("CARD", report, None).splitlines()[-1] == row
 
 
 @pytest.mark.parametrize(
@@ -1329,9 +1436,10 @@ def _write_report_files(reports: Path, files: dict[str, dict]) -> None:
         path.write_text(json.dumps(stamped), encoding="utf-8")
 
 
-_OTHER = {"flow": "sim", "run_id": "sim-other", "passed": False}
-_OURS = {"flow": "sim", "run_id": "sim-i", "passed": True}
+_OTHER = {"flow": "sim", "run_id": "sim-other", "summary": "OTHER"}
+_OURS = {"flow": "sim", "run_id": "sim-i", "summary": "OURS"}
 _CHECKPOINT = {
+    "summary": "CHECKPOINT",
     "flow": "sim",
     "run_id": "sim-i",
     "phase": "current",
@@ -1340,50 +1448,59 @@ _CHECKPOINT = {
     "completed_targets": ["a"],
     "pending_targets": ["b"],
 }
-_PARTIAL = {"partial": True, "completed_targets": ["a"]}
 
 
 @pytest.mark.parametrize(
-    ("record", "files", "shown"),
+    ("record", "files", "shown", "named"),
     [
         # Identity beats the time window: this report has no timestamp at all.
-        pytest.param(_FINISHED, {"sim.json": _OURS}, _OURS, id="identity"),
+        pytest.param(_FINISHED, {"sim.json": _OURS}, "OURS", None, id="identity"),
         # A concurrent run overwrote the flat copy; ours is in its numbered directory.
         pytest.param(
-            _FINISHED, {"sim.json": _OTHER, "sim/2/report.json": _OURS}, _OURS, id="numbered"
+            _FINISHED,
+            {"sim.json": _OTHER, "sim/2/report.json": _OURS},
+            "OURS",
+            "report: sim/2/report.json",
+            id="numbered",
         ),
-        pytest.param(_FINISHED, {"sim.json": _OTHER}, None, id="other-run-only"),
+        pytest.param(_FINISHED, {"sim.json": _OTHER}, None, None, id="other-run-only"),
         pytest.param(
             _FINISHED,
             {"sim.json": _OTHER, "sim/2/progress.json": _CHECKPOINT},
-            _PARTIAL,
+            "CHECKPOINT",
+            "progress: sim/2/progress.json",
             id="killed-matrix",
         ),
         pytest.param(
             _FINISHED,
             {
-                "sim.json": {"flow": "sim", "passed": True, "timestamp": -3600},
+                "sim.json": {"flow": "sim", "summary": "STALE", "timestamp": -3600},
                 "sim/2/progress.json": _CHECKPOINT,
             },
-            _PARTIAL,
+            "CHECKPOINT",
+            "progress: sim/2/progress.json",
             id="stale-legacy-report",
         ),
         # Queued past its budget: the window anchors at the run start, not the submit.
         pytest.param(
             {**_FINISHED, "started_s": -4000, "run_started_s": -300},
-            {"sim.json": {"flow": "sim", "passed": True, "timestamp": -10}},
-            {"passed": True},
+            {"sim.json": {"flow": "sim", "summary": "LEGACY", "timestamp": -10}},
+            "LEGACY",
+            None,
             id="legacy-window",
         ),
         pytest.param(
             {"pid": os.getpid()},
             {"sim/2/progress.json": _CHECKPOINT},
             None,
+            None,
             id="running-checkpoint",
         ),
     ],
 )
-def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, files, shown):
+def test_poll_shows_only_this_runs_report_or_checkpoint(
+    app, tmp_path, record, files, shown, named
+):
     """Reports are matched to a Job by run_id, with a time window for legacy writers."""
     fields = dict(record)
     if "run_started_s" in fields:
@@ -1395,17 +1512,21 @@ def test_poll_shows_only_this_runs_report_or_checkpoint(app, tmp_path, record, f
 
     payload = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i", "wait_seconds": 0})
 
+    text = _text(payload)
+    assert payload.structured_content is None
     if "pid" in record:
-        text = _text(payload)
         lines = text.splitlines()
         assert "completed targets ['a']; pending targets ['b']" in text
         assert "EXIT_CODE:" not in text
         assert f"work_dir: {tmp_path / 'wt'}" in lines
         assert f"report_root: {tmp_path / 'runtime' / 'flow-reports'}" in lines
     if shown is None:
-        assert payload.structured_content is None
+        assert "summary:" not in text
         return
-    assert shown.items() <= payload.structured_content["reports"][0].items()
+    assert f"summary: {shown}" in text
+    if named is not None:
+        label, relative = named.split(" ")
+        assert f"{label} {tmp_path / 'runtime' / 'flow-reports' / relative}" in text.splitlines()
 
 
 def test_handoff_context_uses_explicit_report_root_and_linked_worktree(monkeypatch, tmp_path):
@@ -1735,7 +1856,7 @@ def test_held_report_of_another_run_does_not_hide_this_run(app, monkeypatch, tmp
     found = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-i"})
     absent = mcp_runner_fake.call(app, "booley_poll", {"run_id": "sim-absent"})
 
-    assert found.structured_content["passed"] is True
+    assert "summary: OURS" in _text(found)
     assert absent.is_error
     assert _text(absent).startswith(f"Job report {held} unreadable:")
 

@@ -1,30 +1,46 @@
 """Reading what a nextpnr build's structure check wrote."""
 
 import json
+import shlex
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from booley.flows.fpga.backends.nextpnr import structural as nextpnr_structural
+from tests.time_budget import hang_guard_s
 
 _RECORDED = Path(__file__).resolve().parents[2] / "fixtures/nextpnr_structural/recorded.json"
 _NEXTPNR_STRUCTURES = json.loads(_RECORDED.read_text(encoding="utf-8"))
 
 
+@pytest.mark.parametrize("design", [None, *_NEXTPNR_STRUCTURES])
 def test_nextpnr_ignores_loops_only_for_a_traced_latch_or_loop(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, design: str | None
 ) -> None:
-    monkeypatch.chdir(tmp_path)
-    nextpnr_structural.print_ignore_loops()  # no trace
-    for design, option in [
-        ("carry-chain", ""),
-        ("ring", "--ignore-loops --detailed-timing-report\n"),
-    ]:
-        for name, content in _NEXTPNR_STRUCTURES[design]["files"].items():
-            text = content if isinstance(content, str) else json.dumps(content)
-            (tmp_path / name).write_bytes(text.encode())
-        nextpnr_structural.print_ignore_loops()
-        assert capsys.readouterr().out == option
+    """Every build runs this command, so it must not load Booley's Flows and FuseSoC."""
+    recorded = _NEXTPNR_STRUCTURES[design] if design else {"files": {}, "findings": []}
+    for name, content in recorded["files"].items():
+        text = content if isinstance(content, str) else json.dumps(content)
+        (tmp_path / name).write_bytes(text.encode())
+    python, *arguments = shlex.split(nextpnr_structural.ignore_loops()[len("$(") : -len(")")])
+
+    answer = subprocess.run(
+        [python, "-X", "importtime", *arguments],  # lists each import on stderr
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=hang_guard_s(),
+    )
+
+    looped = any(finding["kind"] != "multi_driven" for finding in recorded["findings"])
+    assert answer.stdout == ("--ignore-loops --detailed-timing-report\n" if looped else "")
+    imported = {
+        line.rpartition("|")[2].split(".")[0].strip() for line in answer.stderr.splitlines()
+    }
+    assert "json" in imported
+    assert imported.isdisjoint({"booley", "fusesoc"})
 
 
 def test_nextpnr_loop_with_no_single_owner_takes_no_waiver(tmp_path: Path) -> None:

@@ -6,7 +6,8 @@ The encoder preserves the historical character-based text tails and JSON byte
 budget. Oversized structured reports fall back to scalar verdict metadata and
 bounded recovery pointers under the 64 KB UTF-8 cap. ``mirror_text`` puts the
 result's text blocks first in the payload and trims the report, never the text,
-to make room. Input reports are never modified.
+to make room. Input reports are never modified. Finished Flow results carry no
+structured report (see ``flow_result_text``).
 """
 
 from __future__ import annotations
@@ -289,63 +290,6 @@ def _fetched_report(report: dict[str, Any], path: Path) -> str:
     return render(_CUT_REPORT_TEXT + tail, after)
 
 
-def _drop_run_logs(report: dict[str, Any], payload: dict[str, Any], budget: int) -> int:
-    """Drop run-log paths, last Target first, until *payload* fits; return how many are left out."""
-    detail = report.get("detail")
-    records = detail.get("records") if isinstance(detail, dict) else None
-    if report.get("flow") != "sim" or not isinstance(records, dict):
-        return 0
-    stubs = [item for item in records.values() if isinstance(item, dict) and "run_logs" in item]
-    for stub in reversed(stubs):
-        if _payload_size(payload) <= budget:
-            break
-        logs = stub["run_logs"]
-        stub["run_logs"] = {"listed": [], "omitted": logs["omitted"] + len(logs["listed"])}
-    return sum(stub["run_logs"]["omitted"] for stub in stubs)
-
-
-def _live_checkpoint_summary(
-    report: dict[str, Any], budget: int = _MAX_STRUCTURED_REPORT_BYTES
-) -> dict[str, Any] | None:
-    """Keep current owned log pointers when completed Target detail exceeds the cap."""
-    active = report.get("active")
-    if report.get("complete") is not False or not isinstance(active, list):
-        return None
-    summary = {
-        key: report[key]
-        for key in ("flow", "run_id", "timestamp", "phase", "complete", "partial")
-        if key in report
-    }
-    summary["active"] = [
-        {key: item[key] for key in ("target", "stage", "role", "operation", "log") if key in item}
-        for item in active
-        if isinstance(item, dict)
-    ]
-    omitted = 0
-    while summary["active"] and _payload_size(summary) > budget // 2:
-        summary["active"].pop()
-        omitted += 1
-    if omitted:
-        summary["omitted_active_entries"] = omitted
-    return summary
-
-
-def _shrink_active(payload: dict[str, Any], budget: int) -> None:
-    """Drop live-checkpoint entries from an already-truncated *payload* until it fits.
-
-    Runs before ``_enforce_structured_budget`` so a second trim keeps the artifact pointers
-    and the checkpoint's other fields instead of clearing everything but the verdict.
-    """
-    active = payload.get("active")
-    if not isinstance(active, list):
-        return
-    omitted = payload.get("omitted_active_entries", 0)
-    while active and _payload_size(payload) > budget:
-        active.pop()
-        omitted += 1
-        payload["omitted_active_entries"] = omitted
-
-
 def _structured_from_report(
     report: dict[str, Any] | None, budget: int = _MAX_STRUCTURED_REPORT_BYTES
 ) -> dict[str, Any] | None:
@@ -366,15 +310,9 @@ def _structured_from_report(
         payload: dict[str, Any] = {"reports": [report]}
         if isinstance(report.get("passed"), bool):
             payload["passed"] = report["passed"]
-        omitted_run_logs = _drop_run_logs(report, payload, budget)
         if _payload_size(payload) > budget:
             # Oversized: keep the cheap scalar verdict, drop the heavy body.
             payload = {"reports": [], "truncated": True}
-            if omitted_run_logs:
-                payload["omitted_run_logs"] = omitted_run_logs
-            live = _live_checkpoint_summary(report, budget)
-            if live is not None:
-                payload.update(live)
             for key in ("flow", "mcp_tool", "target", "exit_code", "run_id"):
                 if report.get(key) is not None:
                     payload[key] = report[key]
@@ -523,6 +461,5 @@ class ReportEncoder:
         rebuilt = _structured_from_report(reports[0], budget) if reports else None
         if rebuilt is None:
             rebuilt = copy.deepcopy(payload)
-            _shrink_active(rebuilt, budget)
             _enforce_structured_budget(rebuilt, budget)
         return {"text": texts, **rebuilt}

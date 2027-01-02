@@ -80,32 +80,6 @@ def test_mirrored_text_trims_the_report_first(text_bytes, report_extra):
         assert trimmed > before["omitted_artifact_entries"]["count"]
 
 
-def test_mirrored_text_shrinks_the_checkpoint_before_the_artifacts():
-    encoder = ReportEncoder()
-    active = [
-        {"target": f"t{i}", "stage": "run", "log": f"logs/{i}-{'x' * 80}.log"} for i in range(400)
-    ]
-    report = {
-        "flow": "sim",
-        "run_id": "run-1",
-        "complete": False,
-        "passed": False,
-        "artifacts": {"log": "run.log"},
-        "active": active,
-        "report_text": "y" * STRUCTURED_LIMIT,
-    }
-    payload = encoder.structured_report(report)
-    assert payload is not None
-    assert payload["active"]
-
-    mirrored = encoder.mirror_text(["t" * 40_000], payload)
-
-    assert mirrored["run_id"] == "run-1"
-    assert mirrored["artifacts"] == {"log": "run.log"}
-    assert mirrored["active"]
-    assert mirrored["omitted_active_entries"] > payload.get("omitted_active_entries", 0)
-
-
 def test_mirrored_text_keeps_a_report_that_fits():
     encoder = ReportEncoder()
     report = _mirror_report(report_blocks={"headline": "Lint: 0 warnings", "sections": []})
@@ -378,26 +352,10 @@ def test_oversized_artifacts_are_bounded_without_mutating_report():
     assert report == before
 
 
-def test_sim_projection_and_live_oversize_keep_nonterminal_semantics():
-    active = {"target": "dut", "stage": "executing", "log": {"path": "run.log", "live": True}}
-    report = {
-        "flow": "sim",
-        "run_id": "live",
-        "complete": False,
-        "partial": True,
-        "phase": "running",
-        "active": [active],
-        "cycle_counts": {"dut": 123},
-        "detail": {"large": "x" * 70000},
-    }
-    before = copy.deepcopy(report)
-    payload = ReportEncoder().structured_report(report)
-    assert payload["active"] == [active]
-    assert payload["complete"] is False and payload["partial"] is True
-    assert "passed" not in payload and "exit_code" not in payload
-    assert report == before
-    small = ReportEncoder().structured_report({"flow": "sim", "cycle_counts": {"dut": 123}})
-    assert small == {"reports": [{"flow": "sim"}]}
+def test_sim_projection_drops_the_cycle_counts():
+    payload = ReportEncoder().structured_report({"flow": "sim", "cycle_counts": {"dut": 123}})
+
+    assert payload == {"reports": [{"flow": "sim"}]}
 
 
 def test_sim_projection_trims_the_preview_and_passing_records():
@@ -482,10 +440,9 @@ def test_sim_projection_trims_the_preview_and_passing_records():
 
 def test_sim_projection_halves_a_passing_multi_target_report():
     captured = Path(__file__).resolve().parents[1] / (
-        "qa/fixtures/taxi_simulation_record/mcp/mcp-sim-response.json"
+        "qa/fixtures/taxi_simulation_record/mcp/flow-reports/sim/1/report.json"
     )
-    response = json.loads(captured.read_text(encoding="utf-8"))
-    report = response["result"]["structuredContent"]["reports"][0]
+    report = json.loads(captured.read_text(encoding="utf-8"))
     # The capture already lacks cycle_counts and metrics: its size was the payload before.
     (record,) = report["detail"]["records"].values()
     report["detail"]["records"] = {f"sim_{index}": record for index in range(3)}
@@ -497,42 +454,6 @@ def test_sim_projection_halves_a_passing_multi_target_report():
     assert [set(item) for item in sent] == [stub_keys] * 3
     before = json.dumps({"reports": [report], "passed": report["passed"]})
     assert len(json.dumps(payload)) * 2 <= len(before)
-
-
-@pytest.mark.parametrize(
-    ("padding", "listed", "truncated"),
-    [(63_500, [1, 0], False), (64_800, [0, 0], False), (70_000, None, True)],
-    ids=["last-target-dropped", "all-dropped", "report-dropped"],
-)
-def test_run_logs_leave_before_the_verdict_and_artifacts(padding, listed, truncated):
-    artifacts = {"simulation": {"path": "targets/dut/simulation.json"}}
-    record = {
-        "grade": "pass",
-        "artifacts": artifacts,
-        "run_logs": {"listed": [{"test_run": "t", "log": "/work/" + "x" * 1_000}], "omitted": 2},
-    }
-    report = {
-        "flow": "sim",
-        "passed": True,
-        "report_text": "x" * padding,
-        "artifacts": {"report": "report.json"},
-        "detail": {"records": {"a": record, "b": copy.deepcopy(record)}},
-    }
-    before = copy.deepcopy(report)
-
-    payload = ReportEncoder.structured_report(report)
-
-    assert report == before
-    assert payload["passed"] is True
-    assert len(json.dumps(payload).encode()) <= STRUCTURED_LIMIT
-    if truncated:
-        assert payload["omitted_run_logs"] == 6
-        assert payload["artifacts"] == {"report": "report.json"}
-        return
-    records = payload["reports"][0]["detail"]["records"].values()
-    assert [len(item["run_logs"]["listed"]) for item in records] == listed
-    assert [item["run_logs"]["omitted"] for item in records] == [3 - count for count in listed]
-    assert all(item["artifacts"] == artifacts for item in records)
 
 
 @pytest.mark.parametrize("report", [None, {}, {"flow": object()}])
