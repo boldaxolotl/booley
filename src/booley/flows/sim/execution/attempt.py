@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import nullcontext
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal
@@ -12,12 +11,14 @@ from booley.core.sharing_retry import replace_file
 from booley.flows.base import SubprocessResult
 from booley.flows.sim.adapter_transport import (
     AdapterResult,
+    AdapterTestResult,
     AdapterTransportError,
     AdapterTransportIdentity,
     partial_result_identity,
     read_adapter_result,
 )
-from booley.flows.sim.live_progress import WorkItemProgress, watch_batch
+from booley.flows.sim.backends.cocotb_results import TIMEOUT_ACTIVE_DETAIL
+from booley.flows.sim.live_progress import BatchStates, watch_test_runs
 
 from .freshness import (
     ArtifactStamp,
@@ -65,7 +66,7 @@ def execute_adapter_attempt(
     partial = partial_result_identity(request.identity)
     partial_before = snapshot_artifact(partial.result_path)
     is_batch = identity.adapter == "cocotb" and len(identity.selected_tests) != 1
-    with watch_batch(lambda: read_batch_progress(partial)) if is_batch else nullcontext():
+    with watch_test_runs((lambda: read_batch_progress(partial)) if is_batch else None):
         process = invoke(list(request.command), timeout=request.timeout_s)
     # Invokers return only after their owned child has been stopped and reaped.
     outcome = _authenticate_attempt(request, process, terminal_before, partial_before)
@@ -84,11 +85,11 @@ def execute_adapter_attempt(
     return outcome
 
 
-def read_batch_progress(identity: AdapterTransportIdentity) -> WorkItemProgress | None:
-    """Count the Test Runs a running Cocotb batch has finished, from its partial result.
+def read_batch_progress(identity: AdapterTransportIdentity) -> BatchStates | None:
+    """The state of each Test of a running Cocotb batch, from its partial result.
 
-    ``None`` when the partial has no count to offer: it is not written yet, names no Test
-    yet, or was published after the simulation, when a pending trace hides the verdicts.
+    ``None`` when the partial has no state to offer: it is not written yet or names no
+    Test yet.
     """
     # Opening a FIFO would block the watcher, and the attempt that joins it.
     if not identity.result_path.is_file():
@@ -97,12 +98,25 @@ def read_batch_progress(identity: AdapterTransportIdentity) -> WorkItemProgress 
         result = read_adapter_result(identity)
     except AdapterTransportError:
         return None
-    if not result.test_results or _published_after_simulation(result):
+    if not result.test_results:
         return None
-    # A Test the batch has not finished reads "timeout" in a partial result.
-    verdicts = [test.verdict for test in result.test_results]
-    failed = verdicts.count("fail")
-    return WorkItemProgress(len(verdicts), verdicts.count("pass") + failed, failed)
+    over = _published_after_simulation(result)
+    return [(test.name, _batch_state(test, over)) for test in result.test_results]
+
+
+def _batch_state(
+    test: AdapterTestResult, over: bool
+) -> Literal["ended", "failed", "running", "waiting"]:
+    """A Test the running batch has not finished reads "timeout" in a partial result.
+
+    Once the simulation is *over* every Test has ended. A pending trace hides which ones
+    passed, but keeps the failures.
+    """
+    if test.verdict == "fail" or (over and test.verdict == "timeout"):
+        return "failed"
+    if over or test.verdict == "pass":
+        return "ended"
+    return "running" if test.detail == TIMEOUT_ACTIVE_DETAIL else "waiting"
 
 
 def _authenticate_attempt(

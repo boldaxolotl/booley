@@ -318,7 +318,14 @@ def recover_timeout_progress(
         for name in selected
         if re.search(rf"cocotb\.regression\s+running\s+{patterns[name]}\s+\(", output)
     ]
-    active = next((name for name in reversed(started) if name not in passed | failed), None)
+    # A Test that skipped itself has ended too.
+    skipped = {
+        name
+        for name in selected
+        if re.search(rf"cocotb\.regression\s+skipping\s+{patterns[name]}(?=:|\s)", output)
+    }
+    ended = passed | failed | skipped
+    active = next((name for name in reversed(started) if name not in ended), None)
     parsed_by_name = {
         name: entry
         for name in selected

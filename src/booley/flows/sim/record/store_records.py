@@ -31,7 +31,7 @@ from booley.flows.sim.execution.contract import (
     SimulationTargetOutcome,
     SimulationTestOutcome,
 )
-from booley.flows.sim.live_progress import attempt_scope
+from booley.flows.sim.live_progress import WorkItemScope, attempt_scope
 from booley.flows.sim.record_files import create_immutable, document_digest, record_reference
 from booley.flows.sim.runtime_inputs import (
     RuntimeInputBinding,
@@ -325,6 +325,14 @@ class PreparedAttempts:
         return run_directory
 
 
+def _work_item_scope(item: Mapping[str, object], selector: str) -> WorkItemScope:
+    def name_test_runs(tests: Sequence[str | None]) -> tuple[str, ...]:
+        bound = observation_test_runs(item, [{"test": test} for test in tests])
+        return tuple(name for name, _fingerprint in bound)
+
+    return WorkItemScope(cast(str, item["work_item_id"]), selector, name_test_runs)
+
+
 class RecordWorkExecutor(ABC):
     """Shared work-item shell for Simulation Record executors."""
 
@@ -346,7 +354,7 @@ class RecordWorkExecutor(ABC):
             target["selector"],
             identity=f"{target['vlnv']}#{target['name']}",
             attempt_id=request.attempt_id,
-            work_item=cast(str, request.work_item["work_item_id"]),
+            work_item=_work_item_scope(request.work_item, target["selector"]),
         ):
             scope = current_supervised_execution()
             if (

@@ -144,7 +144,12 @@ def test_concurrent_attempts_retain_results_and_close_before_late_event(tmp_path
     monkeypatch.setattr(live_progress, "write_progress_json", publish)
 
     def worker(name, release):
-        with install_progress(sink), attempt_scope(name, attempt_id=name):
+        item = live_progress.WorkItemScope(name, name, lambda _tests: (f"{name}@1",))
+        with (
+            install_progress(sink),
+            attempt_scope(name, attempt_id=name, work_item=item),
+            live_progress.watch_test_runs(None),
+        ):
             observe_stage(name, "executing")
             both.wait()
             assert release.wait(hang_guard_s())
@@ -152,6 +157,9 @@ def test_concurrent_attempts_retain_results_and_close_before_late_event(tmp_path
 
     with install_progress(sink), ThreadPoolExecutor(max_workers=2) as pool:
         _checkpoint(path, completed=["active"], coverage=True)
+        sink.count_test_runs(
+            {name: live_progress.WorkItemProgress(name, 1) for name in ("one", "two")}
+        )
         first = pool.submit(worker, "one", first_release)
         second = pool.submit(worker, "two", second_release)
         try:
@@ -161,16 +169,20 @@ def test_concurrent_attempts_retain_results_and_close_before_late_event(tmp_path
             assert doc["phase"] == "running" and len(doc["active"]) == 2
             assert doc["coverage"] is True and doc["completed_targets"] == ["active"]
             assert doc["detail"]["active"] == {"verdict": "pass"}
+            assert {run["name"] for run in doc["test_runs"]["running_named"]} == {"one@1", "two@1"}
             first_release.set()
             first.result(timeout=hang_guard_s())
+            sink.count_test_runs({"one": live_progress.WorkItemProgress("one", 1, 1)})
             doc = json.loads(path.read_text())
             assert doc["phase"] == "running" and len(doc["active"]) == 1
+            runs = doc["test_runs"]
+            assert (runs["total"], runs["finished"], runs["running"]) == (2, 1, 1)
             _checkpoint(path, completed=["active"], coverage=True, phase="aborted")
             second_release.set()
             second.result(timeout=hang_guard_s())
             final = json.loads(path.read_text())
             assert final["phase"] == "aborted" and "active" not in final
-            assert len(writes) <= 9
+            assert len(writes) <= 13
         finally:
             first_release.set()
             second_release.set()
@@ -666,4 +678,8 @@ def test_resumed_record_counts_its_finished_test_runs(tmp_path, monkeypatch):
     record = reports / "sim/1/targets/sim/simulation.json"
     run_simulation_record_sim(tmp_path, monkeypatch, targets, resumed, resume_from=record)
 
-    assert seen[0] == (("b",), {"total": 3, "finished": 1, "failed": 1})
+    tests, runs = seen[0]
+    assert tests == ("b",)
+    assert (runs["total"], runs["finished"], runs["failed"]) == (3, 1, 1)
+    assert runs["failed_named"] == [{"target": "sim", "name": "a@1"}]
+    assert [run["name"] for run in runs["running_named"]] == ["b@1"]

@@ -638,14 +638,15 @@ def test_write_adapter_result_retries_transient_sharing_error(
 @pytest.mark.parametrize(
     ("verdicts", "traced", "expected"),
     [
-        (("pass", "fail", "timeout"), False, (3, 2, 1)),
-        (("inconclusive",), True, None),
+        (("pass", "fail", "timeout"), False, [("a", "ended"), ("b", "failed"), ("c", "waiting")]),
+        (("inconclusive", "fail"), True, [("a", "ended"), ("b", "failed")]),
+        (("timeout",), True, [("a", "failed")]),
         ((), False, None),
         (None, False, None),
     ],
-    ids=["running", "pending-trace", "no-test-yet", "no-file"],
+    ids=["running", "pending-trace", "pending-trace-killed", "no-test-yet", "no-file"],
 )
-def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
+def test_batch_progress_reads_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
     from booley.flows.sim.execution.attempt import read_batch_progress
 
     names = tuple("abc"[: len(verdicts or ())])
@@ -661,20 +662,19 @@ def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, 
         )
         result = AdapterResult(
             passed=False,
-            inconclusive=False,
+            inconclusive="inconclusive" in verdicts,
             sva_errors=0,
             tests=names,
             test_results=tests,
-            termination="timeout",
-            failure_kind="timeout",
+            # A simulation that completed, as opposed to one still running or killed.
+            termination="completed" if "inconclusive" in verdicts else "timeout",
+            failure_kind="design" if "inconclusive" in verdicts else "timeout",
             detail="running",
-            trace=AdapterTraceResult("pending") if traced else None,
+            trace=AdapterTraceResult("incident", detail="pending") if traced else None,
         )
         write_adapter_result(identity, result)
 
-    count = read_batch_progress(identity)
-
-    assert (count and (count.total, count.finished, count.failed)) == expected
+    assert read_batch_progress(identity) == expected
 
 
 def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
@@ -687,10 +687,12 @@ def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
     publish("cocotb.regression m.a failed\n")
     for _ in range(5_000):
         publish("chatter\n")
-    publish("cocotb.regression m.b passed\n")
+    publish("cocotb.regression running m.b (2/2)\n")
+    partial = partial_result_identity(identity)
+    assert read_batch_progress(partial) == [("a", "failed"), ("b", "running")]
 
-    count = read_batch_progress(partial_result_identity(identity))
-    assert count and (count.total, count.finished, count.failed) == (2, 2, 1)
+    publish("cocotb.regression m.b passed\n")
+    assert read_batch_progress(partial) == [("a", "failed"), ("b", "ended")]
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")
