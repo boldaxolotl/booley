@@ -400,7 +400,7 @@ def detail_payload(
     A resolution failure lands under ``"resolved_error"`` instead of raising. Unknown and
     ambiguous *token*\\ s DO raise (:class:`booley.targets.domain.UnknownTargetError`
     / :class:`booley.targets.domain.AmbiguousTargetError`) — their messages already
-    name the candidates. The remaining keyword arguments mirror
+    name the candidates. *fusesoc_cmd*, *env* and *runner* mirror
     :func:`target_setup.resolve_target_handle`.
     """
     root = Path(project_root)

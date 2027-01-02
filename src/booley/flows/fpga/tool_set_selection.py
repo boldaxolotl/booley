@@ -47,7 +47,7 @@ def select_tool_set(tool: str | None, features: frozenset[str], *, target: str) 
 def inspection_setup_options(handle: TargetHandle) -> dict[str, str]:
     """The ``flow_options`` a FuseSoC setup outside the Flow must add to what the Target writes.
 
-    Empty for a Target the Flow would refuse. The Flow's own setup also replaces a written
+    Empty for a ``tool`` the Flow would refuse. The Flow's own setup also replaces a written
     option, but an inspection shows the Target as written.
     """
     tool, features = handle.flow_options_tool, readable_features(handle.project_root)

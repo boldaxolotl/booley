@@ -18,6 +18,7 @@ from tests.harness.doctor_host_support import answer_doctor_commands
 from tests.harness.test_doctor_deep_execution import _deep_run, _project, _sandbox_project
 from tests.harness.test_targets_cmd import _run
 from tests.sandbox_venue_fake import place
+from tests.time_budget import hang_guard_s
 
 _REAL_RUN = subprocess.run  # the Doctor host fake answers commands in its place
 _ECP5 = "tool: nextpnr, part: LFE5U-25F-6BG381C"
@@ -103,7 +104,8 @@ def test_deep_doctor_derives_the_arch_a_nextpnr_target_omits(tmp_path, monkeypat
             return None
         env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[2] / "src")}
         command = [sys.executable, *argv[1:]]
-        ran = _REAL_RUN(command, cwd=tmp_path, env=env, capture_output=True, text=True)
+        run_args = {"cwd": tmp_path, "env": env, "capture_output": True, "text": True}
+        ran = _REAL_RUN(command, timeout=hang_guard_s(), **run_args)
         verdicts = json.loads(ran.stdout.rpartition("[[CORE_RESOLVE_JSON]]")[2])
         errors = {row["selector"]: row.get("err") for row in verdicts}
         keys = {row["selector"]: row["build_key"] for row in json.loads(argv[-1])}
