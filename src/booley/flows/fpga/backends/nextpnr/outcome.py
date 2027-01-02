@@ -26,7 +26,7 @@ from booley.flows.source_paths import ProjectSourcePaths
 from ... import build_cache
 from ...metrics import FpgaMetrics
 from ...tool_set import FpgaBuild
-from . import structural
+from . import loops, structural
 
 NETLIST = "netlist.json"
 REPORT = "report.json"
@@ -349,7 +349,7 @@ def _untimed_multipliers(cells: Mapping[str, Any], drivers: Mapping[object, Any]
         if cell["type"] != "SB_MAC16":
             continue
         clock = cell["connections"].get("CLK")
-        if not clock or not _clock_sources(clock[0], drivers, {}):
+        if not clock or not _clock_sources(clock[0], drivers):
             yield (
                 f"CLK of SB_MAC16 {name!r} is unconnected or constant, so nextpnr judges no path "
                 "into or out of it; connect CLK to a clock, also when the multiplier uses no register"
@@ -464,7 +464,7 @@ def _crossing_slacks(
         clocks = [bits.get(name) for name in names]
         if not targets.keys() >= set(clocks):
             continue
-        sources = [_clock_sources(clock, drivers, {}) for clock in clocks]
+        sources = [_clock_sources(clock, drivers) for clock in clocks]
         roots = [{root for root, _, _ in found} for found in sources]
         common = roots[0] & roots[1]
         # Two clocks may share an enable; the constrained sources are the clocks among them.
@@ -510,33 +510,57 @@ def _budget_ns(
     return source_ns * float(shift % step or step)
 
 
-def _clock_sources(
-    bit: object, drivers: Mapping[object, Any], memo: dict[object, set[_Source]]
-) -> set[_Source]:
-    """The nets clock *bit* comes from, each with its rate against that net and its phase."""
+def _clock_sources(bit: object, drivers: Mapping[object, Any]) -> set[_Source]:
+    """The nets clock *bit* comes from, each with its rate against that net and its phase.
+
+    Each source goes on from net to net until no net gets a new one, so no order matters. In a
+    loop a phase stays within one turn, and a source passes a cell that changes the rate at one
+    rate only: each pass could give another phase or rate without end.
+    """
     if isinstance(bit, str):  # a constant
         return set()
-    if bit in memo:
-        return memo[bit]
-    if bit not in drivers:
-        memo[bit] = {(bit, Fraction(1), Fraction())}
-        return memo[bit]
-    found = memo[bit] = set()  # empty until done, which ends a loop
+    inputs: dict[object, dict[object, set[Fraction]]] = {}
+    readers: dict[object, list[object]] = {bit: []}
+    behind = [bit]
+    while behind:
+        if (net := behind.pop()) in drivers and net not in inputs:
+            inputs[net] = _clock_inputs(net, drivers)
+            behind += inputs[net]
+            for source in inputs[net]:
+                readers.setdefault(source, []).append(net)
+    arcs = ((source, net) for source, nets in readers.items() for net in nets)
+    looped = {net for loop in loops.find_loops(arcs) for net in loop}
+    found: dict[object, set[tuple[Any, ...]]] = {net: set() for net in readers}
+    start = Fraction(1), Fraction(), frozenset()
+    todo: list[tuple[object, tuple[Any, ...]]]
+    todo = [(net, (net, *start)) for net in readers.keys() - drivers.keys()]
+    while todo:
+        net, source = todo.pop()
+        if source in found[net]:
+            continue
+        found[net].add(source)
+        root, rate, turns, passed = source
+        for reader in readers[net]:
+            change, _ = _clock_change(*drivers[reader])
+            if change != 1 and any(reader == cell and rate != at for cell, at in passed):
+                continue
+            after = passed | {(reader, rate)} if change != 1 else passed
+            for shift in inputs[reader][net]:
+                late = turns * change + shift
+                late = late % 1 if reader in looped else late
+                todo.append((reader, (root, rate * change, late, after)))
+    return {(root, rate, turns) for root, rate, turns, _ in found[bit]}
+
+
+def _clock_inputs(bit: object, drivers: Mapping[object, Any]) -> dict[object, set[Fraction]]:
+    """The nets a clock can reach *bit* from through one cell, and the turns each way delays it."""
     cell, output = drivers[bit]
-    rate, shift = _clock_change(cell, output)
     if cell["type"] in (*_LUTS, *_LUT_MUXES):
-        inputs = _lut_shifts(bit, drivers)
-    else:
-        # A sum bit of a carry cell may rise or fall with each input.
-        shifts = {Fraction(), Fraction(1, 2)} if cell["type"] == "CCU2C" else {shift}
-        inputs = dict.fromkeys(_inputs(cell), shifts)
-    for net, shifts in inputs.items():
-        found |= {
-            (root, before * rate, turns * rate + late)
-            for root, before, turns in _clock_sources(net, drivers, memo)
-            for late in shifts
-        }
-    return found
+        return _lut_shifts(bit, drivers)
+    # A sum bit of a carry cell may rise or fall with each input.
+    either = {Fraction(), Fraction(1, 2)}
+    shifts = either if cell["type"] == "CCU2C" else {_clock_change(cell, output)[1]}
+    return {net: shifts for net in _inputs(cell) if not isinstance(net, str)}
 
 
 def _inputs(cell: Mapping[str, Any]) -> list[object]:
@@ -550,11 +574,7 @@ def _inputs(cell: Mapping[str, Any]) -> list[object]:
 
 
 def _lut_nets(bit: object, drivers: Mapping[object, Any]) -> dict[object, None]:
-    """The nets that decide *bit* through the LUT, or the mux and the LUTs it joins, behind it.
-
-    In pin order: :func:`_clock_sources` walks a loop in this order, so a set would make its
-    result depend on the net numbers.
-    """
+    """The nets that decide *bit* through the LUT, or the mux and the LUTs it joins, behind it."""
     cell = drivers[bit][0] if bit in drivers else {"type": ""}
     if cell["type"] in _LUTS:
         return dict.fromkeys(_inputs(cell))
