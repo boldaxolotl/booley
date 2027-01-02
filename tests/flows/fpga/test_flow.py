@@ -1563,7 +1563,10 @@ def build_ecp5(
     """Run the Flow with sv2v, Yosys and nextpnr answering from *files*; *failed* names a
     step that prints a message and exits with a code instead. *baseline* is nextpnr's report
     in the first of two runs, and *versions* what a tool prints as its version."""
+    from tests.flows.baseline_reuse_helpers import install_stub_tool_versions
+
     feature_flags.enable(nextpnr_project / ".booley", "fpga-nextpnr")
+    tools = install_stub_tool_versions(nextpnr_project.parent, monkeypatch, {})
 
     def build(
         files: dict,
@@ -1582,7 +1585,7 @@ def build_ecp5(
         }
         writes["nextpnr-ice40"] = writes["nextpnr-ecp5"]
         for tool, outputs in writes.items():
-            fake = PathToolFake.install(nextpnr_project.parent / "tools", tool, monkeypatch)
+            fake = PathToolFake.install(tools, tool, monkeypatch)
             fake.log_file.unlink(missing_ok=True)
             fake.answer("-V", stdout=f"{shown[tool]}\n")
             fake.answer("--version", stderr=f"{shown[tool]}\n")
@@ -1677,7 +1680,7 @@ def test_nextpnr_run_reports_utilization_and_timing(
         "mapping": {"placer_seed": 1, "synth_options": options},
     }
     assert report["recipe"]["snapshot"]["flow_options"]["out_of_context"] is out_of_context
-    *_, build = PathToolFake(nextpnr_project.parent / "tools", "nextpnr-ecp5").calls()
+    *_, build = PathToolFake(nextpnr_project.parent / "stub-tools", "nextpnr-ecp5").calls()
     assert ("--out-of-context" in build.args) is out_of_context
     versions = report["provenance"]["producer"]["tool_versions"]
     assert versions == {"yosys": "Yosys 0.71+", "nextpnr": "nextpnr-0.11.1"}
@@ -2101,11 +2104,13 @@ def test_nextpnr_design_the_tools_refuse_is_never_reused(
     "stored", ["nextpnr", "vivado", "version", "memory-file", "no-slack-keys"]
 )
 def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
-    nextpnr_project: Path, build_ecp5, stored: str
+    nextpnr_project: Path, build_ecp5, monkeypatch: pytest.MonkeyPatch, stored: str
 ) -> None:
     """*stored* is the tool set of the stored run, or the input of it that is unknown."""
     from tests.flows import baseline_reuse_helpers as reuse
 
+    host_vivado = PathToolFake.install(nextpnr_project.parent / "host", "vivado", monkeypatch)
+    host_vivado.answer("-version", stdout="vivado v2025.2\n")
     answer = _ecp5_answer(clk=12, g=12)  # so there is no setup slack to store either
     old = copy.deepcopy(answer["report"])
     old["utilization"] |= {
@@ -2149,6 +2154,7 @@ def test_nextpnr_baseline_reuses_only_a_matching_stored_run(
     assert comparison["baseline_reused"] is (stored in {"nextpnr", "no-slack-keys"})
     assert comparison["deltas"] == report["comparison"]["deltas"]
     assert comparison["baseline"]["metrics"] == report["comparison"]["baseline"]["metrics"]
+    assert host_vivado.calls() == []
 
 
 @pytest.mark.parametrize(

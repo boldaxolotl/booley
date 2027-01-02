@@ -2,16 +2,20 @@
 
 from __future__ import annotations
 
+import functools
 import json
 import os
+import shutil
 import sys
 from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
+from booley.evidence import measurement_runs
 from booley.evidence.measurement_runs import (
     ToolchainFingerprint,
     collect_toolchain_fingerprint,
@@ -45,7 +49,11 @@ def make_versioned_baseline_project(tmp_path: Path) -> tuple[Path, str, Path]:
 def install_stub_tool_versions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, versions: Mapping[str, str]
 ) -> Path:
-    """Place stub executables on ``PATH`` so ``collect_toolchain_fingerprint`` runs for real."""
+    """Make stub executables the only tools the real ``collect_toolchain_fingerprint`` finds.
+
+    ``PATH`` keeps the host's Git and shell. A host EDA tool must stay hidden: under load it can
+    answer one probe and time out on the next, which reads as another toolchain (#8602).
+    """
     bin_dir = tmp_path / "stub-tools"
     bin_dir.mkdir(parents=True, exist_ok=True)
     for name, version in versions.items():
@@ -57,6 +65,8 @@ def install_stub_tool_versions(
             script.write_text(f"#!/bin/sh\nprintf '%s\\n' '{version}'\n", encoding="utf-8")
             script.chmod(0o755)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    lookup = SimpleNamespace(which=functools.partial(shutil.which, path=str(bin_dir)))
+    monkeypatch.setattr(measurement_runs, "shutil", lookup)  # boundary: EDA tools on the host
     return bin_dir
 
 
