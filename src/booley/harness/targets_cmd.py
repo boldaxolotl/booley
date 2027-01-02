@@ -18,12 +18,17 @@ def _target_detail_payload(
     project_root: Path, selector: str, *, as_json: bool, show_files: bool = False
 ) -> TargetDetailPayload:
     """Resolve Target detail in-Sandbox, or return actionable host metadata."""
+    from booley.flows import fpga
     from booley.flows.synth.recipe import synth_target_tools
     from booley.targets import target_surface
 
     inside_runtime = runtime_context.inside_session_runtime()
     payload = target_surface.detail_payload(
-        project_root, selector, resolve=inside_runtime, synth_tools=synth_target_tools
+        project_root,
+        selector,
+        resolve=inside_runtime,
+        synth_tools=synth_target_tools,
+        setup_options=fpga.inspection_setup_options,
     )
     if inside_runtime:
         return payload

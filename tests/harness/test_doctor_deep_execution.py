@@ -875,7 +875,12 @@ def _run_core_resolve_snippet(worktree, monkeypatch) -> list:
         "resolve_target_handle",
         lambda _handle, *, build_root: build_roots.append(build_root),
     )
-    payload = json.dumps([{"selector": "sim_fast", "build_key": "key"}])
+    rows = [
+        # The fake above is an older Booley's: it refuses this Target's ``setup_options``.
+        {"selector": "fpga", "build_key": "other", "setup_options": {"arch": "ecp5"}},
+        {"selector": "sim_fast", "build_key": "key", "setup_options": {}},
+    ]
+    payload = json.dumps(rows)
     monkeypatch.setattr("sys.argv", ["-c", payload])
 
     # Private: the snippet is source the Sandbox runs; no host entry executes it in-process.

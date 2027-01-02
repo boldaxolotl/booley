@@ -56,6 +56,8 @@ class CoreResolutionRequest:
 
     project_root: Path  # the Project Root whose .core files declare the Targets
     selectors: tuple[str, ...]  # Doctor's seed Target selectors, in matrix order
+    # By selector, the ``flow_options`` its FuseSoC setup needs besides the written ones.
+    setup_options: Mapping[str, Mapping[str, str]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -125,7 +127,7 @@ def _execute(
     catalog: TargetCatalog,
 ) -> tuple[str, ...]:
     """Run the resolver once in the Sandbox and grade what it printed."""
-    payload = json.dumps(_payload(refs), separators=(",", ":"))
+    payload = json.dumps(_payload(refs, request.setup_options), separators=(",", ":"))
     try:
         # The snippet's FuseSoC trees go below ``build/``: create it holding its ``.gitignore``.
         prepare_work_roots(request.project_root)
@@ -190,7 +192,8 @@ def _grade(
 # emit a machine-readable JSON verdict line the owner parses back into checks.
 # Kept as a module constant so the quoting is auditable in one place. The row's
 # relative path is formatted in, so the snippet imports no row that an older
-# Booley installed for ``python3`` lacks.
+# Booley installed for ``python3`` lacks. Such a Booley may also refuse
+# ``setup_options``: only a Target that needs them passes them, and only it then fails.
 _CORE_RESOLVE_RELATIVE = DOCTOR_CORE_RESOLVE.under(PurePosixPath()).as_posix()
 _CORE_RESOLVE_SNIPPET = (
     "import json, os, sys\n"
@@ -209,15 +212,19 @@ _CORE_RESOLVE_SNIPPET = (
     + repr(_CORE_RESOLVE_RELATIVE)
     + " / target['build_key']\n"
     "    try:\n"
-    "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br)\n"
+    "        options = target['setup_options']\n"
+    "        extra = {'setup_options': options} if options else {}\n"
+    "        target_setup.resolve_target_handle(catalog.select(selector), build_root=br, **extra)\n"
     "        out.append({'selector': selector, 'ok': True})\n"
-    "    except FuseSocError as exc:\n"
+    "    except (FuseSocError, TypeError) as exc:\n"
     "        out.append({'selector': selector, 'ok': False, 'err': str(exc)})\n"
     "print('[[CORE_RESOLVE_JSON]]' + json.dumps(out))\n"
 )
 
 
-def _payload(refs: Mapping[str, TargetHandle]) -> list[dict[str, str]]:
+def _payload(
+    refs: Mapping[str, TargetHandle], setup_options: Mapping[str, Mapping[str, str]]
+) -> list[dict[str, object]]:
     """Serialize the immutable selected Target set for the Sandbox."""
     return [
         {
@@ -225,6 +232,7 @@ def _payload(refs: Mapping[str, TargetHandle]) -> list[dict[str, str]]:
             "name": ref.name,
             "vlnv": ref.vlnv,
             "build_key": hashlib.sha256(selector.encode()).hexdigest()[:16],
+            "setup_options": dict(setup_options.get(selector, {})),
         }
         for selector, ref in sorted(refs.items())
     ]

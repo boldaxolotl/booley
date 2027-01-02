@@ -19,7 +19,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -56,9 +56,8 @@ from booley.core.sandbox_layout import (
     T3_BROWSER_VERSION_RECORD,
 )
 from booley.core.timefmt import format_duration
-from booley.flows import runtime_reality, target_test_plan_inspection
+from booley.flows import fpga, runtime_reality, target_test_plan_inspection
 from booley.flows.base import DEFAULT_TIMEOUT_S
-from booley.flows.fpga import vivado_startup
 from booley.flows.invocation import default_timeout_ms
 from booley.flows.sim import selftest_overlay, setup_inspection
 from booley.flows.sim.backends import cocotb_target_checks
@@ -546,11 +545,27 @@ def _run_core_resolution(
     for identifier in identifiers.values():
         tracker.require(identifier)
     result = core_resolution.inspect_core_resolution(
-        core_resolution.CoreResolutionRequest(project.project_root, tuple(selected))
+        core_resolution.CoreResolutionRequest(
+            project.project_root,
+            tuple(selected),
+            _core_setup_options(project.project_root, selected),
+        )
     )
     reporter.diagnostics(result.report)
     for selector in result.completed:
         tracker.completed(identifiers[selector], True)
+
+
+def _core_setup_options(
+    project_root: Path, selectors: Sequence[str]
+) -> dict[str, Mapping[str, str]]:
+    """The setup options of each Target they can be derived for."""
+    catalog = TargetCatalog.build(project_root)
+    options: dict[str, Mapping[str, str]] = {}
+    for selector in selectors:
+        with contextlib.suppress(FuseSocError):  # core resolution reports this Target itself
+            options[selector] = fpga.inspection_setup_options(catalog.select(selector))
+    return options
 
 
 def _track_developer_probe(
@@ -1167,7 +1182,7 @@ def _run_flow_runtime_inspection(
         flow_name=flow_name, targets=tuple(targets), project_root=project.project_root
     )
     if flow_name == "fpga":
-        _diagnostics(vivado_startup.inspect_vivado_startup(request))
+        _diagnostics(fpga.inspect_vivado_startup(request))
     else:
         _diagnostics(runtime_reality.inspect_flow_runtime_reality(request))
 

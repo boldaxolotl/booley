@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
-from booley.config.feature_flags import feature_enabled
+from booley.config.feature_flags import feature_enabled, readable_features
+from booley.fusesoc import core_discovery
+from booley.targets.domain import TargetHandle
 
 from .backends.nextpnr.tool_set import NEXTPNR
 from .backends.vivado.tool_set import VIVADO
@@ -40,3 +42,20 @@ def select_tool_set(tool: str | None, features: frozenset[str], *, target: str) 
             f"accepted values: {', '.join(_available(features))}"
         )
     return _TOOL_SETS[tool] if tool else DEFAULT_TOOL_SET
+
+
+def inspection_setup_options(handle: TargetHandle) -> dict[str, str]:
+    """The ``flow_options`` a FuseSoC setup outside the Flow must add to what the Target writes.
+
+    Empty for a Target the Flow would refuse. The Flow's own setup also replaces a written
+    option, but an inspection shows the Target as written.
+    """
+    tool, features = handle.flow_options_tool, readable_features(handle.project_root)
+    if not is_supported(tool, features):
+        return {}
+    options = select_tool_set(tool, features, target=handle.selector).setup_options(handle)
+    if not options:
+        return {}
+    core = core_discovery.read_core(handle.core_file)
+    written = core_discovery.core_target_flow_options(core, handle.name)
+    return {name: value for name, value in options.items() if not written.get(name)}

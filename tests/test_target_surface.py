@@ -18,6 +18,7 @@ from booley.core import doctor_selftest
 from booley.core.checkout_role import SourceCheckoutProjectError
 from booley.core.file_lock import LockContentionError, acquire_file_lock
 from booley.core.timefmt import parse_timestamp
+from booley.flows.fpga import inspection_setup_options
 from booley.flows.synth.recipe import synth_target_tools
 from booley.harness import targets_view
 from booley.targets import target_surface
@@ -43,7 +44,9 @@ from tests.conftest import symlink_or_skip
 from tests.fusesoc_test_support import fusesoc_setup_runner
 from tests.target_test_support import make_target_handle
 
-detail_payload = functools.partial(_detail_payload, synth_tools=synth_target_tools)
+detail_payload = functools.partial(
+    _detail_payload, synth_tools=synth_target_tools, setup_options=inspection_setup_options
+)
 surface_payload = functools.partial(_surface_payload, synth_tools=synth_target_tools)
 
 

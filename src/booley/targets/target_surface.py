@@ -69,6 +69,11 @@ SynthToolsResolver = Callable[[Mapping[str, object], str], SynthTools]
 :class:`ValueError` for invalid options. The Synthesis Flow owns the rules and
 ``booley.targets`` may not import it, so the composition layer passes it in."""
 
+SetupOptionsResolver = Callable[[TargetHandle], Mapping[str, str]]
+"""Return the ``flow_options`` a Target's FuseSoC setup needs besides the written ones;
+raises :class:`FuseSocError` when they cannot be derived. The ``fpga`` Flow owns the rule,
+so the composition layer passes it in, like :data:`SynthToolsResolver`."""
+
 
 @dataclass(frozen=True)
 class TargetSurface:
@@ -386,6 +391,7 @@ def detail_payload(
     env: Mapping[str, str] | None = None,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     synth_tools: SynthToolsResolver,
+    setup_options: SetupOptionsResolver,
 ) -> TargetDetailPayload:
     """Everything ``booley targets <name>`` shows for one Target.
 
@@ -414,7 +420,12 @@ def detail_payload(
     try:
         with shared_work_root_lease(build_root, timeout_s=_INSPECTION_LEASE_WAIT_S):
             resolved = target_setup.resolve_target_handle(
-                handle, build_root=build_root, fusesoc_cmd=fusesoc_cmd, env=env, runner=runner
+                handle,
+                build_root=build_root,
+                fusesoc_cmd=fusesoc_cmd,
+                env=env,
+                runner=runner,
+                setup_options=setup_options(handle),
             )
     except BuildTreeLeaseError as exc:
         payload["resolved_error"] = str(exc)
