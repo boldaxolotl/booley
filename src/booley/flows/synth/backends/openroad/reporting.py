@@ -13,6 +13,7 @@ from booley.evidence.timing import derive_critical_path_and_fmax
 from booley.flows.synth.timing import (
     DEFAULT_TIMING_REPORT_PATHS,
     PerClockRow,
+    TimingPath,
     UnconstrainedTiming,
     parse_perclock,
     parse_unconstrained_timing,
@@ -114,6 +115,50 @@ def path_clocks_tcl(marker: str, path_expr: str) -> str:
     return "catch {\n" + probe + puts + "}\n"
 
 
+# Names both ends of a timing path for timing_path_tcl. A missing net is the string
+# ``NULL`` or empty and must not reach get_property: even under ``catch``, STA prints
+# an ``[ERROR STA-2201]`` line into the run log. For a port, ``get_cells -of_objects``
+# returns a connected cell, hence the ``is_port`` test.
+PATH_ENDS_PROC_TCL = r"""
+proc booley_path_end {end pin} {
+  set is_port [get_property $pin is_port]
+  set owner [expr {$is_port ? $pin : [get_cells -of_objects $pin]}]
+  set line ""
+  foreach out {Q QN} {
+    set name ""
+    if {!$is_port} {
+      catch {
+        set net [get_nets -of_objects [get_pins -of_objects $owner -filter "name==$out"]]
+        if {$net ni {"" NULL}} { set name [get_property $net full_name] }
+      }
+    }
+    append line " ${end}_$out=$name"
+  }
+  return "$line ${end}_cell=[get_property $owner full_name]"
+}
+""".lstrip()
+
+
+def timing_path_tcl(marker: str, path_expr: str) -> str:
+    """Tcl that prints *marker* with the ends and logic levels of the path *path_expr*.
+
+    Each end gives the nets on its register's ``Q`` and ``QN`` pins, empty when
+    missing, and its cell or port name; :func:`parse_timing_path` picks the name.
+    The path's ``points`` are one pin at each end and two per cell between them.
+    Under ``catch`` and before ``report_checks``, like :func:`path_clocks_tcl`.
+    Needs :data:`PATH_ENDS_PROC_TCL`.
+    """
+    return (
+        "catch {\n"
+        f"set _pp {path_expr}\n"
+        "set _levels [expr {([llength [get_property $_pp points]] - 2) / 2}]\n"
+        f'puts "{marker}: levels=$_levels'
+        "[booley_path_end start [get_property $_pp startpoint]]"
+        '[booley_path_end end [get_property $_pp endpoint]]"\n'
+        "}\n"
+    )
+
+
 def reg2reg_timing_tcl(
     report_path: str | None = None, *, report_paths: int = DEFAULT_TIMING_REPORT_PATHS
 ) -> str:
@@ -161,6 +206,7 @@ def reg2reg_timing_tcl(
         "{ lappend _r2r_slacks [get_property $_p slack] }\n"
         '  puts [format "STA_REG2REG_SLACK_NS: %.6f" [lindex $_r2r_slacks 0]]\n'
         f"{path_clocks_tcl('STA_REG2REG_CLOCKS', '[lindex $_r2r 0]')}"
+        f"{timing_path_tcl('STA_REG2REG_PATH', '[lindex $_r2r 0]')}"
         f"{report_block}"
         "}\n"
     )
@@ -274,6 +320,24 @@ def perclock_timing_tcl() -> str:
     )
 
 
+def parse_timing_path(
+    text: str, marker: str, kind: str, slack_ns: float | None
+) -> TimingPath | None:
+    """The path a :func:`timing_path_tcl` line names, or None when absent or cut short."""
+    match = re.search(
+        rf"^{marker}: levels=(\d+) start_Q=(\S*) start_QN=(\S*) start_cell=(\S+)"
+        r" end_Q=(\S*) end_QN=(\S*) end_cell=(\S+)\n",
+        text,
+        re.MULTILINE,
+    )
+    if match is None or slack_ns is None:
+        return None
+    levels, start_q, start_qn, start_cell, end_q, end_qn, end_cell = match.groups()
+    return TimingPath(
+        kind, start_q or start_qn or start_cell, end_q or end_qn or end_cell, slack_ns, int(levels)
+    )
+
+
 def parse_overall_csv_worst_slack(text: str) -> float | None:
     """Return the minimum slack in Booley's own ``overall.csv.rpt``, if any.
 
@@ -311,6 +375,7 @@ class OpenRoadResults:
     reg2reg_fmax_mhz: float | None
     per_clock: dict[str, PerClockRow]
     unconstrained: UnconstrainedTiming | None
+    worst_paths: tuple[TimingPath, ...]
 
     @property
     def timing_reported(self) -> bool:
@@ -350,6 +415,17 @@ def _reg2reg_fmax(log: str, slack_ns: float) -> float | None:
     return None if fmax_mhz is None else round(fmax_mhz, 3)
 
 
+def _worst_paths(
+    log: str, reg2reg_slack_ns: float | None, worst_slack_ns: float | None
+) -> tuple[TimingPath, ...]:
+    """The worst reg->reg path, then the overall worst path when it is another one."""
+    reg2reg = parse_timing_path(log, "STA_REG2REG_PATH", "reg2reg", reg2reg_slack_ns)
+    overall = parse_timing_path(log, "STA_WORST_PATH", "overall", worst_slack_ns)
+    if reg2reg is not None and overall == reg2reg._replace(kind="overall"):
+        overall = None
+    return tuple(path for path in (reg2reg, overall) if path is not None)
+
+
 def parse_openroad_results(log: str, overall_csv: str | None) -> OpenRoadResults:
     """Read area, instance count and timing from an OpenROAD *log*.
 
@@ -360,13 +436,16 @@ def parse_openroad_results(log: str, overall_csv: str | None) -> OpenRoadResults
     area_um2 = parse_openroad_area(log)
     instance_counts = _INSTANCE_COUNT_RE.findall(log)
     reg2reg = [float(slack) for slack in _REG2REG_SLACK_RE.findall(log)]
+    reg2reg_slack_ns = min(reg2reg) if reg2reg else None
+    worst_slack_ns = _overall_worst_slack(log, overall_csv)
     return OpenRoadResults(
         area_um2=None if area_um2 is None else round(area_um2, 3),
         instance_count=int(instance_counts[-1]) if instance_counts else None,
-        worst_slack_ns=_overall_worst_slack(log, overall_csv),
-        reg2reg_slack_ns=min(reg2reg) if reg2reg else None,
+        worst_slack_ns=worst_slack_ns,
+        reg2reg_slack_ns=reg2reg_slack_ns,
         # The Fmax is the first (worst) path's, which the clocks marker describes.
         reg2reg_fmax_mhz=_reg2reg_fmax(log, reg2reg[0]) if reg2reg else None,
         per_clock=parse_perclock(log),
         unconstrained=parse_unconstrained_timing(log),
+        worst_paths=_worst_paths(log, reg2reg_slack_ns, worst_slack_ns),
     )

@@ -70,6 +70,7 @@ cat > "$work/openroad_dut.v" <<'VERILOG'
 module dut(input wire clk, input wire [7:0] data_i, output wire [7:0] data_o);
   wire buffered_data;
   wire [7:0] unused_qn;
+  wire \u_core.acc[7] , inverted_state, next_state;
   BUF_X1 u_probe_buffer (.A(data_i[0]), .Z(buffered_data));
   DFF_X1 u_probe_register_0 (.D(buffered_data), .CK(clk), .Q(data_o[0]), .QN(unused_qn[0]));
   DFF_X1 u_probe_register_1 (.D(data_i[1]), .CK(clk), .Q(data_o[1]), .QN(unused_qn[1]));
@@ -78,7 +79,11 @@ module dut(input wire clk, input wire [7:0] data_i, output wire [7:0] data_o);
   DFF_X1 u_probe_register_4 (.D(data_i[4]), .CK(clk), .Q(data_o[4]), .QN(unused_qn[4]));
   DFF_X1 u_probe_register_5 (.D(data_i[5]), .CK(clk), .Q(data_o[5]), .QN(unused_qn[5]));
   DFF_X1 u_probe_register_6 (.D(data_i[6]), .CK(clk), .Q(data_o[6]), .QN(unused_qn[6]));
-  DFF_X1 u_probe_register_7 (.D(data_i[7]), .CK(clk), .Q(data_o[7]), .QN(unused_qn[7]));
+  DFF_X1 u_probe_register_7 (.D(data_i[7]), .CK(clk), .Q(\u_core.acc[7] ), .QN(unused_qn[7]));
+  INV_X1 u_probe_output (.A(\u_core.acc[7] ), .ZN(data_o[7]));
+  DFF_X1 u_probe_source (.D(inverted_state), .CK(clk), .QN(inverted_state));
+  INV_X1 u_probe_level (.A(inverted_state), .ZN(next_state));
+  DFF_X1 u_probe_sink (.D(next_state), .CK(clk));
 endmodule
 VERILOG
 
@@ -408,10 +413,14 @@ grep -Fq "BOOLEY_STAGE: repair_timing" "$work/openroad-repair-on.log"
 # paths, the first one matches the worst-slack marker, and the text report
 # lists every CSV endpoint. It is capped to the same paths: the CSV count plus
 # a few near ties (the cap carries a 1e-6 rounding margin).
-python - "$work" <<'PY'
+# The worst paths are named from the real STA objects: the Q net, the QN net of a
+# register without one, the cell name without either, and an output port.
+PYTHONPATH=/booley-source/src python - "$work" <<'PY'
 import re
 import sys
 from pathlib import Path
+
+from booley.flows.synth.backends.openroad.reporting import parse_openroad_results
 
 work = Path(sys.argv[1])
 log = (work / "openroad-repair-on.log").read_text(encoding="utf-8")
@@ -423,6 +432,19 @@ def require(condition, message):
     if not condition:
         sys.exit(f"top-N timing report check failed: {message}")
 
+
+named = [
+    (path.kind, path.start, path.end, path.levels)
+    for path in parse_openroad_results(log, None).worst_paths
+]
+require(
+    named
+    == [
+        ("reg2reg", "inverted_state", "u_probe_sink", 1),
+        ("overall", "u_core.acc[7]", "data_o[7]", 1),
+    ],
+    f"worst paths are {named}",
+)
 
 for csv_name, text_name, marker in (
     ("overall.csv.rpt", "overall.rpt", "STA_WORST_SLACK_NS"),

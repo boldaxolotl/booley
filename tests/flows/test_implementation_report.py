@@ -33,6 +33,7 @@ from booley.flows.synth import implementation_report as synth_impl_report
 from booley.flows.synth.flow import SynthMetrics
 from booley.flows.synth.implementation_report import build_synth_implementation_report
 from booley.flows.synth.mode import SynthMode
+from booley.flows.synth.timing import TimingPath
 from booley.flows.synth.warnings import WarningGroup, WarningSummary
 from booley.flows.synth_waivers import StructuralFinding, StructuralFindingKind
 from booley.runtime.endpoint_execution import EXIT_ERROR, EndpointOutcome
@@ -445,6 +446,7 @@ def _sample_synth_metrics(mode: SynthMode, *, wns_ns: float | None = 0.25) -> Sy
         synth_mode=mode,
         estimated_fmax_mhz=None if physical else 240.0,
         reg2reg_slack_ns=0.45 if physical else None,
+        worst_paths=(TimingPath("reg2reg", "a", "b", 0.45, 3),) if physical else (),
         reg2reg_fmax_mhz=104.7 if physical else None,
         elapsed_s=12.345,
         latches=0,
@@ -531,6 +533,7 @@ def test_synth_baseline_payload_round_trips_metrics_and_reports(
     restored = synth_impl_report.synth_metrics_from_baseline_payload(raw)
 
     assert "artifacts" not in raw and "comparison" not in raw
+    assert "worst_paths" not in raw["conditions"]
     assert restored.qor_detail() == metrics.qor_detail()
     assert restored.structural_detail() == metrics.structural_detail()
     assert restored.synth_waiver_match == metrics.synth_waiver_match

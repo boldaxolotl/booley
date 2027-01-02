@@ -62,6 +62,7 @@ baseline: main
   synth_core   45.2 kGE (36,069.6 µm²)   +2.7%   2,380 ps    +3.5%   420.168 MHz   +0.120 ns     61.0s   PASS
 
   synth_core: 12,345 cells, hold slack +0.020 ns, reg2reg Fmax 420.168 MHz
+  synth_core: worst reg2reg path: u_ctrl.state[1] -> u_core.acc[95], slack +0.120 ns, 41 levels; full path: .booley/build/flow-reports/synth/3/artifacts/synth_synth_core/timing/reg2reg.rpt
   synth_core: log: .booley/build/flow-reports/synth/3/artifacts/synth_synth_core/run.log
 
 RESULT: PASS
@@ -85,7 +86,12 @@ Booley shows its slack and leaves out the critical path and Fmax; for the
 register-to-register path, the note below the table shows its slack instead.
 
 Below the table come the cell count, worst hold slack, the register-to-register
-Fmax, a warning count with the log path, and any failure reason. When the
+Fmax, a warning count with the log path, and any failure reason. In physical
+mode, a line also names the worst path between registers: the register it
+starts at, the register it ends at, its slack, the number of cells between them
+(levels), and the report that holds the full path. A register is named by the
+net it drives, so you can find it in the RTL. When the worst path of the whole
+design is a different one, a second line names that path too. When the
 worst path starts at an input or ends at an output, a note says so: such a
 path's slack depends on the input and output delays in your constraints, not on
 the logic between registers, so fix those constraints rather than the RTL.
@@ -99,7 +105,7 @@ Everything else is in the run's numbered directory (`synth/3/` above; see
 
 | File | What it holds |
 |---|---|
-| `targets/<target>.json` | The Target's results as JSON, all under `implementation`: the numbers of the table under `metrics`, the structure counts under `conditions` and, with `--baseline`, the baseline's numbers under `comparison`. `recipe.snapshot.synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
+| `targets/<target>.json` | The Target's results as JSON, all under `implementation`: the numbers of the table under `metrics`, the structure counts and the named worst paths (`worst_paths`) under `conditions` and, with `--baseline`, the baseline's numbers under `comparison`. `recipe.snapshot.synth_mode_override` (`declared`, `effective`) appears when `--synth-mode` lowered the Target for this run. |
 | `artifacts/synth_<target>/run.log` | The full Yosys and OpenROAD output: every warning and error. |
 | `artifacts/synth_<target>/timing/` | The STA reports, physical mode only (see [`timing_report_paths`](#configuration-flowssynth)). |
 | `artifacts/synth_<target>/baseline_timing/` | With `--baseline` (fresh baseline run): the baseline run's STA reports. Absent when the baseline was reused from a stored Measurement Run. |

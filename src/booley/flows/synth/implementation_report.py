@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Mapping
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from booley.core.boundary import BoundaryError
@@ -135,9 +136,23 @@ def build_synth_implementation_report(
     policy = MetricPolicy(
         delta_metrics=_SYNTH_DELTA_METRICS, required_comparison_metrics=("area_kge",)
     )
+    run = _run(current, fatal_timing=fatal_timing)
+    if current.worst_paths:
+        # Not in _run: a baseline's paths are neither reported nor stored.
+        paths = {
+            path.kind: {
+                "start": path.start,
+                "end": path.end,
+                "slack_ns": path.slack_ns,
+                "levels": path.levels,
+                "report": path.report,
+            }
+            for path in current.worst_paths
+        }
+        run = replace(run, conditions={**run.conditions, "worst_paths": paths})
     return build_implementation_report(
         context,
-        _run(current, fatal_timing=fatal_timing),
+        run,
         _run(baseline, fatal_timing=fatal_timing) if baseline is not None else None,
         policy,
     )
