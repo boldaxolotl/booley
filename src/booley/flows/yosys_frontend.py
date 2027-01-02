@@ -266,6 +266,7 @@ def rtl_frontend_commands(
     slang_options: list[str] | None,
     keep_hierarchy: bool,
     keep_dead_logic: bool = False,
+    defer: bool = False,
 ) -> str:
     """Read RTL and prepare the selected top for synthesis tech-mapping.
 
@@ -279,7 +280,8 @@ def rtl_frontend_commands(
     script splits a ``-D`` value at spaces); ``slang`` hands the raw SystemVerilog (plus
     ``inc_dirs`` / ``defines`` / ``slang_options``) to ``read_slang``.
     *keep_dead_logic* lowers processes without optimizing, so a loop gated by a
-    constant stays.
+    constant stays. *defer* leaves the elaboration of ``sv2v`` and ``verilog`` RTL to the
+    synthesis command, as when Yosys reads the files named on its command line.
     """
     q = quote_yosys_path
     proc = "proc -noopt" if keep_dead_logic else "proc"
@@ -303,7 +305,8 @@ def rtl_frontend_commands(
         hls = f"hierarchy -check -top {design_name}; {proc}; {CHFORMAL_REMOVE}"
     else:
         # sv2v already expanded the includes; neither path takes ``-D`` (see above).
-        options = [f"-I {q(d)}" for d in inc_dirs] if frontend == "verilog" else []
+        options = ["-defer"] if defer else []
+        options += [f"-I {q(d)}" for d in inc_dirs] if frontend == "verilog" else []
         read_src = " ".join(["read_verilog", *options, *(q(f) for f in source_files)])
         chparam_cmd = ""
         if params:
@@ -312,7 +315,8 @@ def rtl_frontend_commands(
                 for name, value in params.items()
             )
             chparam_cmd = f"chparam {set_args} {design_name}; "
-        hls = f"{chparam_cmd}hierarchy -libdir ./ -check -top {design_name}; {proc}"
+        elaborate = "" if defer else f"hierarchy -libdir ./ -check -top {design_name}; {proc}"
+        hls = f"{chparam_cmd}{elaborate}"
     return f"{read_src}; {hls}"
 
 

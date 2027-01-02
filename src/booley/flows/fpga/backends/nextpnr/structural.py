@@ -119,9 +119,11 @@ def synth_commands(
     if ice40:
         loops = f"-specify {loops} {_ICE40_CARRY} %u"
     return [
+        # It elaborates the design itself: doing that first would change nextpnr's results.
+        *([f"{synth} begin:flatten"] if ice40 else []),
         f"write_rtlil {_ELABORATED_IL}",
         *([f"setattr -mod -set keep_hierarchy 1 {' '.join(kept)}"] if kept else []),
-        f"{synth} begin:map_luts",
+        f"{synth} {'flatten' if ice40 else 'begin'}:map_luts",
         f"write_rtlil {_MAPPED_IL}",
         # abc9 breaks each loop once, so it fails on a latch fed by itself and on crossing loops.
         # A LUT of its own is no loop to it. Without a latch or loop this maps nothing.

@@ -285,6 +285,8 @@ class NextpnrToolSet:
             inc_dirs=recipe.include_dirs,
             defines=recipe.defines,
         )
+        ice40 = _is_ice40(recipe.part)
+        defer = ice40 and frontend != "slang"
         read_rtl = yosys_frontend.rtl_frontend_commands(
             inputs,
             recipe.top,
@@ -295,9 +297,9 @@ class NextpnrToolSet:
             slang_options=slang_options,
             keep_hierarchy=frontend == "slang"
             and not yosys_frontend.slang_hierarchy_options(slang_options),
+            defer=defer,
         )
         mapping = recipe.ppa_profile.as_dict()["mapping"]
-        ice40 = _is_ice40(recipe.part)
         synth = structural.synth_commands(
             recipe.top,
             ice40=ice40,
@@ -306,17 +308,19 @@ class NextpnrToolSet:
             netlist=outcome.NETLIST,
             options=mapping["synth_options"],
         )
-        # So a source may instantiate a primitive of the family, such as a PLL.
+        # So a source may instantiate a primitive of the family, such as a PLL. Deferred RTL
+        # meets the cells that synth_ice40 reads.
         cells = "+/ice40/cells_sim.v" if ice40 else "+/ecp5/cells_sim.v +/ecp5/cells_bb.v"
         read_cells = f"read_verilog -lib -specify {cells}"
-        yosys_script = "\n".join([read_cells, read_rtl, *synth, ""])
+        yosys_script = "\n".join([*([] if defer else [read_cells]), read_rtl, *synth, ""])
         (work_root / "synth.ys").write_text(yosys_script, encoding="utf-8", newline="\n")
         check_scripts = structural.write_scripts(work_root, ice40=ice40)
+        run_script = ("-s", "synth.ys") if ice40 else ("-p", "script synth.ys")
         nextpnr, constraints = ("nextpnr-ice40", "pcf") if ice40 else ("nextpnr-ecp5", "lpf")
         commands = [
-            # One command, not `-s`: between top-level commands Yosys collects unused names,
-            # so the split synthesis script would change nextpnr's results.
-            ["yosys", "-l", outcome.YOSYS_LOG, "-p", "script synth.ys"],
+            # Between commands Yosys collects unused names, but not inside `script`, and nextpnr's
+            # results depend on that. Each family runs in the way that equals its native builds.
+            ["yosys", "-l", outcome.YOSYS_LOG, *run_script],
             ["yosys", "-q", "-s", structural.SCRIPT],
             [
                 nextpnr,
