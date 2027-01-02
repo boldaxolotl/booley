@@ -1,0 +1,15 @@
+[[synth_waivers]]
+module = "waived_latch"
+kind = "latch"
+reason = "QA: an accepted latch"
+
+[[synth_waivers]]
+module = "waived_loop"
+kind = "comb_loop"
+reason = "QA: an accepted loop"
+
+# Matches nothing: `multi_top` holds a multi-driven net, which no waiver accepts.
+[[synth_waivers]]
+module = "multi_top"
+kind = "comb_loop"
+reason = "QA: an unused waiver"
