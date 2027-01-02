@@ -251,6 +251,38 @@ def test_out_of_context_clock_behind_the_designs_own_buffer(tmp_path: Path) -> N
     assert report["status"]["grade"] == "pass", text
 
 
+_DCSC = "DCSC g (.CLK0(clk), .CLK1(d), .SEL0(1'b1), .SEL1(1'b0), .MODESEL(1'b0), .DCSOUT(ck));"
+_EDGE_CLOCK = """\
+wire p, b, e;
+  EHXPLLL #(.CLKFB_DIV(1), .CLKOP_DIV(6)) pll (.CLKI(clk), .CLKFB(p), .CLKOP(p));
+  ECLKBRIDGECS bridge (.CLK0(p), .SEL(1'b0), .ECSOUT(b));
+  ECLKSYNCB sync (.ECLKI(b), .STOP(1'b0), .ECLKO(e));
+  CLKDIVF #(.DIV("2.0")) div (.CLKI(e), .RST(1'b0), .ALIGNWD(1'b0), .CDIVX(ck));"""
+
+
+@pytest.mark.slow()
+@pytest.mark.parametrize(
+    ("buffer", "refused"),
+    [
+        ("DCCA g (.CLKI(clk), .CE(1'b1), .CLKO(ck));", "DCCA 'g'"),
+        (_DCSC, "DCSC 'g'"),
+        (_EDGE_CLOCK, ""),
+    ],
+    ids=["dcca", "dcsc", "edge-clock"],
+)
+def test_clock_buffer_builds_as_a_whole_chip_and_out_of_context_only_if_it_can(
+    tmp_path: Path, buffer: str, refused: str
+) -> None:
+    rtl = _CHAIN.replace("reg", f"wire ck; {buffer} reg").replace("posedge clk", "posedge ck")
+
+    report, text = _build(tmp_path, rtl, _CLK_100)
+    assert report["status"]["grade"] == "pass", text
+
+    report, text = _build(tmp_path, rtl, _CLK_100, frontend="sv2v, out_of_context: true")
+    assert report["status"]["grade"] == ("error" if refused else "pass"), text
+    assert (f"nextpnr cannot build {refused} with out_of_context: true" in text) is bool(refused)
+
+
 @pytest.mark.slow()
 @pytest.mark.parametrize("frontend", ["sv2v", "slang", "verilog"])
 def test_multiplier_and_ram_repeat_under_each_frontend(tmp_path: Path, frontend: str) -> None:
