@@ -94,7 +94,7 @@ def _report_env(tmp_path: Path, monkeypatch):
 
 # PID the fake Job child reports: above Linux PID_MAX_LIMIT, so no live process owns it.
 _FAKE_CHILD_PID = 4_194_305
-_STRUCTURED_LIMIT = 64 * 1024  # the structuredContent budget, in JSON bytes
+_STRUCTURED_LIMIT = 64 * 1024  # structuredContent and report text cap, in bytes
 _BIG = "x" * (70 * 1024)  # report text past that budget
 
 # A project-defined endpoint: not memory-admitted, so a call runs it inline.
@@ -325,7 +325,7 @@ def test_report_tool_fetches_the_latest_report(
     assert payload.content[0].text == card
 
 
-_BIG_TARGETS = ("a", "b", "records")
+_BIG_TARGETS = ("a", "b", "records", "artifacts")
 _SIM_BIG = {
     "flow": "sim",
     "report_text": "RESULT: FAIL",

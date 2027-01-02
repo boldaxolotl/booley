@@ -1,6 +1,6 @@
 """SDK-independent report encoding and the MCP output budget policy.
 
-``booley_report`` carries no payload: ``fetched_report`` renders its text under the same cap.
+``booley_report`` carries no payload: ``fetched_report`` renders its text under the 64 KB cap.
 
 The encoder preserves the historical character-based text tails and JSON byte
 budget. Oversized structured reports fall back to scalar verdict metadata and
@@ -22,7 +22,8 @@ logger = logging.getLogger(__name__)
 _DEFAULT_MAX_STDOUT_BYTES = 12_000
 _DEFAULT_MAX_STDERR_BYTES = 4_000
 # Over this, `_structured_from_report` returns `reports: []` and `truncated: true`, keeping the
-# verdict and artifact pointers so the agent can still open the durable report.
+# verdict and artifact pointers so the agent can still open the durable report. The
+# ``booley_report`` text has the same cap.
 _MAX_STRUCTURED_REPORT_BYTES = 64 * 1024
 _FETCHED_HEADER = (
     "flow",
@@ -42,6 +43,7 @@ _CUT_REPORT_TEXT = (
 )
 # The report part keeps at least this much when the mirrored text takes the budget, so the
 # verdict scalars and ``run_id`` always survive; artifact pointers are trimmed last, with a tally.
+# The ``booley_report`` text reserves it for the end of ``report_text``.
 _MIN_RECOVERY_BYTES = 4 * 1024
 
 
@@ -240,6 +242,8 @@ def _fetched_artifact_lines(report: dict[str, Any], budget: int) -> list[str]:
     if report.get("flow") == "sim" and isinstance(detail, dict):
         # Collected apart from the other sources, so a Target may have any name.
         found = _implementation_artifacts({"results": detail.get("records")})
+        # The shared scan would read a Target named ``artifacts`` as the pointers of ``records``.
+        report = {**report, "detail": {k: v for k, v in detail.items() if k != "records"}}
     _merge_artifacts(found, _report_artifacts(report))
     payload: dict[str, Any] = {"artifacts": found} if found else {}
     _enforce_structured_budget(payload, budget)
