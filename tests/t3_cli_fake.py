@@ -1,24 +1,28 @@
 """Stand-in ``t3`` commands for tests (POSIX only: each is a shebang script).
 
-``write_t3_cli`` names threads, logs its calls and can be slow. ``write_t3_server_cli``
-prints the text the pinned T3 Code prints for its server commands (#4781). Tests that run
-code against the real command's output share these instead of each writing its own.
+``write_t3_cli`` names threads and can be slow. ``watch_title_lookups`` records the
+Dashboard's calls of it, or answers them without a process. ``write_t3_server_cli`` prints
+the text the pinned T3 Code prints for its server commands (#4781). Tests that run code
+against the real command's output share these instead of each writing its own.
 """
 
 from __future__ import annotations
 
 import json
 import stat
+import subprocess
 import sys
+import time
 from pathlib import Path
+from typing import Any
+
+import pytest
 
 from tests.time_budget import hang_guard_s
 
 _SCRIPT = """#!{python}
 import json, sys, time
 thread = sys.argv[3]
-with open({log!r}, "a") as log:
-    log.write(thread + "\\n")
 time.sleep({stall})
 title = {titles!r}.get(thread)
 if title is None:
@@ -28,15 +32,48 @@ print(json.dumps({{"thread": {{"threadId": thread, "title": title}}}}))
 """
 
 
-def write_t3_cli(
-    directory: Path, titles: dict[str, str], *, delay_s: float = 0
-) -> tuple[Path, Path]:
-    """Write the CLI, which answers after *delay_s*, and return it with its call log."""
-    cli, log = directory / "t3-fake", directory / "t3-calls.log"
-    text = _SCRIPT.format(python=sys.executable, log=str(log), titles=titles, stall=delay_s)
+def write_t3_cli(directory: Path, titles: dict[str, str], *, delay_s: float = 0) -> Path:
+    """Write the CLI, which answers after *delay_s*, and return it."""
+    cli = directory / "t3-fake"
+    text = _SCRIPT.format(python=sys.executable, titles=titles, stall=delay_s)
     cli.write_bytes(text.encode("utf-8"))
     cli.chmod(cli.stat().st_mode | stat.S_IXUSR)
-    return cli, log
+    return cli
+
+
+def watch_title_lookups(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    titles: dict[str, str] | None = None,
+    cost_s: float = 0,
+    rerun_slow: bool = False,
+) -> list[str]:
+    """Return the threads the Dashboard looks up, on a clock each lookup moves by *cost_s*.
+
+    *titles* answers them without a process. Otherwise the real command runs; with *rerun_slow*,
+    one that a loaded host kept from answering in time starts again, on the same timeout.
+    """
+    from booley.harness.dashboard import thread_titles
+
+    run, now, threads = thread_titles.run_captured_bounded, [0.0], []
+    hang_deadline = time.monotonic() + hang_guard_s()
+
+    def look_up(argv: list[str], **options: Any) -> subprocess.CompletedProcess[str]:
+        threads.append(argv[3])
+        now[0] += cost_s
+        if titles is not None:
+            reply = json.dumps({"thread": {"title": titles[argv[3]]}})
+            return subprocess.CompletedProcess(argv, 0, reply, "")
+        while True:
+            try:
+                return run(argv, **options)
+            except subprocess.TimeoutExpired:
+                if not rerun_slow or time.monotonic() > hang_deadline:
+                    raise
+
+    monkeypatch.setattr(thread_titles, "monotonic", lambda: now[0])  # boundary: the clock
+    monkeypatch.setattr(thread_titles, "run_captured_bounded", look_up)  # boundary: the t3 CLI
+    return threads
 
 
 _SERVER_SCRIPT = """\
