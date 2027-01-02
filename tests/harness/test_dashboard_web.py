@@ -36,7 +36,7 @@ from tests.flows.sim.report_blocks_support import (
 from tests.git_support import git
 from tests.memory_budget_support import DASHBOARD, fail_budget, pin_budget
 from tests.subprocess_budget import run_bounded_child
-from tests.t3_cli_fake import write_t3_cli
+from tests.t3_cli_fake import watch_title_lookups, write_t3_cli
 from tests.time_budget import hang_guard_s, scaled
 from tests.uvicorn_support import capture_serving
 
@@ -1133,7 +1133,7 @@ def test_job_owner_is_the_thread_title_or_a_fallback(world, monkeypatch, tmp_pat
 
     if t3 != "unavailable" and sys.platform == "win32":
         pytest.skip("the t3 fake is a POSIX script")
-    cli, log = write_t3_cli(
+    cli = write_t3_cli(
         tmp_path,
         {"t3-claude-thread-1a2b3c4d": "Fix the UART"},
         delay_s=hang_guard_s() if t3 == "stalled" else 0,
@@ -1144,6 +1144,7 @@ def test_job_owner_is_the_thread_title_or_a_fallback(world, monkeypatch, tmp_pat
     # A stall must outlast the budget; a working lookup keeps the real one, scaled for slow hosts.
     budget = scaled(0.5 if t3 == "stalled" else thread_titles._LOOKUP_BUDGET_S)
     monkeypatch.setattr(thread_titles, "_LOOKUP_BUDGET_S", budget)
+    asked = watch_title_lookups(monkeypatch, rerun_slow=t3 == "available")
 
     with _client(world, monkeypatch) as client:
         owners = [
@@ -1162,34 +1163,19 @@ def test_job_owner_is_the_thread_title_or_a_fallback(world, monkeypatch, tmp_pat
     ]
     # One call per Claude thread over both snapshots (cached; none for Codex), or a single
     # call before T3 Code is given up on.
-    calls = len(log.read_text().split()) if log.exists() else 0
-    assert calls == {"available": 2, "stalled": 1, "unavailable": 0}[t3]
+    assert len(asked) == (2 if t3 == "available" else 1)
 
 
-@pytest.mark.skipif(sys.platform == "win32", reason="the t3 fake is a POSIX script")
-def test_threads_a_snapshot_has_no_time_for_are_titled_by_a_later_one(
-    world, monkeypatch, tmp_path
-):
+def test_threads_a_snapshot_has_no_time_for_are_titled_by_a_later_one(world, monkeypatch):
     from booley.harness.dashboard import thread_titles
 
     titles = {f"t3-thread-{n}": f"Title {n}" for n in range(3)}
     for n, thread in enumerate(titles):
         _job(world, f"run{n}", world.wt, target=f"run{n}", client="claude", thread=thread)
-    cli, log = write_t3_cli(tmp_path, titles)
-    monkeypatch.setenv("T3CODE_CLI_PATH", str(cli))
-    budget = scaled(1.2)
-    monkeypatch.setattr(thread_titles, "_LOOKUP_BUDGET_S", budget)
-    # Each lookup costs a third of the budget on a clock the test moves itself, so a slow host
-    # cannot change how many threads one snapshot has time for.
-    now = [0.0]
-    lookup = thread_titles.run_captured_bounded
-
-    def slow_lookup(*args, **kwargs):
-        now[0] += budget / 3
-        return lookup(*args, **kwargs)
-
-    monkeypatch.setattr(thread_titles, "monotonic", lambda: now[0])
-    monkeypatch.setattr(thread_titles, "run_captured_bounded", slow_lookup)
+    # Each lookup costs a third of the budget, so one snapshot has time for two threads.
+    asked = watch_title_lookups(
+        monkeypatch, titles=titles, cost_s=thread_titles._LOOKUP_BUDGET_S / 3
+    )
 
     with _client(world, monkeypatch) as client:
         rounds = [
@@ -1201,7 +1187,7 @@ def test_threads_a_snapshot_has_no_time_for_are_titled_by_a_later_one(
     # read as a stalled one: the next snapshots title it, each thread looked up once.
     assert rounds[0] != rounds[-1]
     assert rounds[-1] == {f"run{n}": f"Title {n}" for n in range(3)}
-    assert len(log.read_text().split()) == 3
+    assert sorted(asked) == sorted(titles)
 
 
 def test_unfinished_jobs_of_old_sessions_are_listed_and_counted(world, monkeypatch):
