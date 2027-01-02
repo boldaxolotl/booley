@@ -40,10 +40,15 @@ from booley.measurement.run_store import MeasurementStore
 from booley.measurement.verdicts import FlowFailed, FlowValues, evaluate_table
 from booley.runtime import job_records
 from booley.runtime.runtime_context import RuntimeLocation
+from tests.conftest import FeatureFlagHelper
 from tests.flows.sim.test_coverage_record import _POINT_ID
 from tests.flows.sim.test_coverage_waiver_entries import _document, _entry
 from tests.harness.test_checkout_flow import git
-from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
+from tests.measurement.metrics_project_support import (
+    EXAMPLE_METRICS,
+    write_fpga_project,
+    write_metrics_project,
+)
 from tests.path_tool_fake import PathToolFake
 from tests.sandbox_venue_fake import place
 from tests.time_budget import scaled
@@ -222,6 +227,30 @@ def test_validate_lists_every_load_error_and_exits_nonzero(
     assert _measure(monkeypatch, tmp_path, "--validate") == 2
     err = capsys.readouterr().err
     assert [text for text in said if text not in err] == []
+
+
+def test_validate_refuses_a_metric_the_eda_tool_never_reports(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    feature_flags: FeatureFlagHelper,
+) -> None:
+    """Each hold slack entry of a nextpnr table is refused, an unquoted dotted one included."""
+    write_fpga_project(
+        tmp_path,
+        '[fpga_hx8k.fpga]\nwhs_ns_min = 0\n"clk.whs_ns_min" = 0\nrx.whs_ns_min = 0\n'
+        'track = ["whs_ns", "tx.whs_ns"]\n',
+    )
+    feature_flags.enable(tmp_path / ".booley", "fpga-nextpnr")
+
+    assert _measure(monkeypatch, tmp_path, "--validate") == 2
+
+    why = "nextpnr reports no hold slack, so this table cannot bound or track whs_ns"
+    keys = ("whs_ns_min", "clk.whs_ns_min", "whs_ns", "tx.whs_ns", "rx.whs_ns_min")
+    assert capsys.readouterr().err.splitlines() == [
+        *(f"[fpga_hx8k.fpga] {key}: {why}" for key in keys),
+        "ERROR: metrics.toml has 5 load errors",
+    ]
 
 
 @pytest.mark.parametrize(

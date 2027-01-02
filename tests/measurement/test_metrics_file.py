@@ -16,7 +16,12 @@ from booley.measurement.metrics_file import (
     load_metrics_rules,
     parse_metrics_as_written,
 )
-from tests.measurement.metrics_project_support import EXAMPLE_METRICS, write_metrics_project
+from tests.conftest import FeatureFlagHelper
+from tests.measurement.metrics_project_support import (
+    EXAMPLE_METRICS,
+    write_fpga_project,
+    write_metrics_project,
+)
 
 
 def _load(root: Path, text: str) -> MetricsRules:
@@ -759,3 +764,33 @@ def test_coverage_table_unknown_metric_omits_test_counts(tmp_path: Path) -> None
     assert {failed.message, total.message} == {"a `coverage` table declares coverage metrics only"}
     assert failed.corrected_line == "[sim_core.sim]\ntests_failed_max = 0"
     assert total.corrected_line == '[sim_core.sim]\ntrack = ["tests_total"]'
+
+
+def test_a_default_the_eda_tool_never_reports_is_turned_off_per_target(
+    tmp_path: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    """A nextpnr Target needs ``off`` for a hold slack default, which still binds a Vivado Target."""
+    write_fpga_project(tmp_path)
+    feature_flags.enable(tmp_path / ".booley", "fpga-nextpnr")
+    path = tmp_path / ".booley" / "config" / "metrics.toml"
+    defaults = '[defaults.fpga]\nlut_count_max = 9\n"clk.whs_ns_min" = 0.1\n'
+    tables = "[fpga_artix.fpga]\n[fpga_hx8k.fpga]\n"
+    path.write_bytes((defaults + tables).encode())
+    with pytest.raises(MetricsFileError) as raised:
+        load_metrics_rules(tmp_path)
+    (error,) = raised.value.errors
+    assert (error.table, error.key) == ("[fpga_hx8k.fpga]", "clk.whs_ns_min")
+    assert "nextpnr reports no hold slack" in error.message
+    assert error.corrected_line == 'off = ["clk.whs_ns_min"]'
+
+    path.write_bytes((defaults + tables + error.corrected_line + "\n").encode())
+    rules = load_metrics_rules(tmp_path)
+    assert _bounds(_table(rules, "fpga_hx8k", "fpga")) == {"lut_count_max": 9}
+    vivado = _bounds(_table(rules, "fpga_artix", "fpga"))
+    assert vivado == {"lut_count_max": 9, "clk.whs_ns_min": 0.1}
+
+    # A table has one `off`: the line keeps what the table already turns off.
+    path.write_bytes((defaults + tables + 'off = ["lut_count_max"]\n').encode())
+    with pytest.raises(MetricsFileError) as raised:
+        load_metrics_rules(tmp_path)
+    assert raised.value.errors[0].corrected_line == 'off = ["lut_count_max", "clk.whs_ns_min"]'

@@ -41,6 +41,7 @@ class FpgaToolSet(Protocol):
     licensed_tools: tuple[str, ...]  # seats one Job counts
     reuse_tools: frozenset[str]  # versions gate reuse, besides the key's own
     top_comb_loop_note: str
+    unreported_metrics: Mapping[str, str]  # declared metrics the tool never gives, and why
 
     def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:
         """The ``flow_options`` Booley sets for the Target's FuseSoC setup."""

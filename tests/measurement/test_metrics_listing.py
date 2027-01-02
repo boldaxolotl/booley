@@ -16,7 +16,12 @@ from booley.measurement.run_key import KeyedCommit, MeasurementKey
 from booley.measurement.run_store import MeasurementStore
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError, StaleTargetCatalogError, TargetHandle
-from tests.measurement.metrics_project_support import fill_listing, write_listing_project
+from tests.conftest import FeatureFlagHelper
+from tests.measurement.metrics_project_support import (
+    fill_listing,
+    write_fpga_project,
+    write_listing_project,
+)
 from tests.measurement.test_run_store import make_run
 from tests.runtime.test_commit_export import commit_all, git, new_repository
 
@@ -318,3 +323,20 @@ def test_fusesoc_rejected_core_omits_blocks_and_notes_core_once(tmp_path: Path) 
     (only_bad / ".booley" / "config").mkdir(parents=True)
     (only_bad / "bad.core").write_bytes(broken)
     assert listing_of(only_bad) == note
+
+
+def test_a_target_lists_only_what_its_eda_tool_reports(
+    tmp_path: Path, feature_flags: FeatureFlagHelper
+) -> None:
+    project = write_fpga_project(tmp_path)
+    # Flag off, `nextpnr` is an unknown tool and nothing is left out.
+    assert "whs_ns_min" in block(listing_of(project), "[fpga_hx8k.fpga]")
+    feature_flags.enable(project / ".booley", "fpga-nextpnr")
+
+    listing = listing_of(project)
+
+    vivado = block(listing, "[fpga_artix.fpga]")
+    assert "\nwhs_ns_min =  # ns, per-clock" in vivado
+    assert block(listing, "[fpga_hx8k.fpga]").splitlines()[1:] == [
+        line for line in vivado.splitlines()[1:] if "whs_ns" not in line
+    ]

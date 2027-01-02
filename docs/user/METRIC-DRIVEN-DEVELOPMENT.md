@@ -102,6 +102,10 @@ Inside a table:
   metrics and `mutation_score` are percentages from 0 to 100. Every other
   built-in metric is at least 0, except `wns_ns` and `whs_ns`: slack can be
   negative. A bound on a custom metric takes any finite number.
+- A Target takes only metrics that its EDA tool reports, and
+  `booley cheat --metrics` lists them. A bound on any other metric is a load
+  error, also when it comes from `[defaults.<flow>]`; turn that one `off` in the
+  Target's table.
 - A metric reported per clock or per Test takes a prefix, `<clock>.<metric>`
   or `<test>.<metric>`. Booley splits a key on its last dot, and the whole key
   must be quoted: `"clk_i.fmax_mhz_min" = 400`. Unquoted, TOML reads the dot

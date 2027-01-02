@@ -1,8 +1,9 @@
 """List every Target's metrics as ``metrics.toml`` text (``booley cheat --metrics``).
 
 One block per Target and runnable Flow: the ``[<target>.<flow>]`` header and, per
-declared metric, an empty ``<key> =`` line with its unit and kind in a comment, then a
-line with the default of each integer setting the Flow takes.
+declared metric that the Target's EDA tool reports, an empty ``<key> =`` line with its
+unit and kind in a comment, then a line with the default of each integer setting the
+Flow takes.
 The user types a number after each ``=`` they keep and deletes the rest, so every
 printed header and key is one :mod:`booley.measurement.metrics_file` accepts:
 
@@ -27,7 +28,11 @@ from booley.flows.sim.custom_metrics import (
 )
 from booley.flows.target_test_plan import TargetTestPlan
 from booley.flows.target_test_plan_loading import load_checkout_target_test_plan
-from booley.measurement.flow_metrics import flow_settings, table_metric_declarations
+from booley.measurement.flow_metrics import (
+    flow_settings,
+    table_metric_declarations,
+    unreported_metrics,
+)
 from booley.measurement.metrics_file import SIM_METRICS, TABLE_FLOWS, table_header, toml_key
 from booley.measurement.run_store import MeasurementStore
 from booley.targets.catalog import TargetCatalog
@@ -172,7 +177,10 @@ def _flow_block(
 ) -> str:
     """The header and metric lines of one ``[<target>.<flow>]`` table."""
     lines = [table_header(selector, flow)]
-    declarations = table_metric_declarations(flow, custom)
+    unreported = unreported_metrics(flow, handle)
+    declarations = [
+        item for item in table_metric_declarations(flow, custom) if item.name not in unreported
+    ]
     # Only a Flow with per-clock metrics needs the store; reading it parses every stored run.
     clocks = (
         store.clock_names(handle.identity, flow)

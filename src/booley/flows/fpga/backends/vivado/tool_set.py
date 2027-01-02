@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from booley.flows import edam as edam_layer
@@ -60,6 +61,7 @@ class VivadoToolSet:
     licensed_tools: tuple[str, ...] = ("vivado",)
     reuse_tools: frozenset[str] = frozenset({"vivado"})
     top_comb_loop_note = fpga_structural.TOP_COMB_LOOP_NOTE
+    unreported_metrics: Mapping[str, str] = MappingProxyType({})
 
     def setup_options(
         self,
