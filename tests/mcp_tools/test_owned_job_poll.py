@@ -225,7 +225,9 @@ def test_unreadable_sim_progress_does_not_hide_a_finished_result(monkeypatch, tm
                 raise sharing_error()
             return real_open(path)
 
-        monkeypatch.setattr(progress_lifecycle, "open_regular_nofollow", open_unless_held)
+        monkeypatch.setattr(  # boundary: the OS refusing to open one checkpoint
+            progress_lifecycle, "open_regular_nofollow", open_unless_held
+        )
         text = _text(await _booley_poll(app, me))
         gates["a"].set()
         return text
