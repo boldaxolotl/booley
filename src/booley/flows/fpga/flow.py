@@ -659,11 +659,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         for cfg in configs:
             cur = current_results[cfg]
             lines.extend(self._structural_note_lines(cfg, cur))
-            lines.extend(
-                note_line(cfg, "NOTE", f"clock {clock} is unconstrained, so it has no setup slack")
-                for clock, timing in cur.per_clock.items()
-                if timing.period_ns is None and timing.fmax_mhz is not None
-            )
             lines.extend(note_line(cfg, "NOTE", note) for note in cur.timing_notes)
             if cur.failure_output:
                 lines.append(self._format_failure_output(cfg, cur))
