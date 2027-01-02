@@ -632,3 +632,45 @@ def test_write_adapter_result_retries_transient_sharing_error(
 
     assert read_adapter_result(identity) == result
     assert attempts[identity.result_path] == 2
+
+
+@pytest.mark.parametrize(
+    ("verdicts", "traced", "expected"),
+    [
+        (("pass", "fail", "timeout"), False, (3, 2, 1)),
+        (("inconclusive",), True, None),
+        ((), False, None),
+        (None, False, None),
+    ],
+    ids=["running", "pending-trace", "no-test-yet", "no-file"],
+)
+def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
+    from booley.flows.sim.execution.attempt import read_batch_progress
+
+    names = tuple("abc"[: len(verdicts or ())])
+    identity = replace(_identity(tmp_path), selected_tests=names)
+    if verdicts is not None:
+        tests = tuple(
+            AdapterTestResult(
+                name, verdict, 0.0, "d", termination="timeout", failure_kind="timeout"
+            )
+            if verdict == "timeout"
+            else AdapterTestResult(name, verdict, failure_kind="design" * (verdict == "fail"))
+            for name, verdict in zip(names, verdicts, strict=True)
+        )
+        result = AdapterResult(
+            passed=False,
+            inconclusive=False,
+            sva_errors=0,
+            tests=names,
+            test_results=tests,
+            termination="timeout",
+            failure_kind="timeout",
+            detail="running",
+            trace=AdapterTraceResult("pending") if traced else None,
+        )
+        write_adapter_result(identity, result)
+
+    count = read_batch_progress(identity)
+
+    assert (count and (count.total, count.finished, count.failed)) == expected

@@ -71,6 +71,12 @@ DEFAULT_JOB_INLINE_WAIT_SECONDS = schema_extractor.DEFAULT_JOB_INLINE_WAIT_SECON
 # the image ENV CLAUDE_CODE_MCP_AUTO_BACKGROUND_MS must stay above this ceiling.
 POLL_WAIT_SECONDS_MAX = schema_extractor.WAIT_SECONDS_MAX
 
+# Closes every reply that leaves a Job running (#8579).
+_WAIT_RULE = (
+    f"Make one '{catalog.POLL_MCP_TOOL_NAME}' call per message: parallel calls do not wait "
+    "longer. Never wait with 'sleep': it delays seeing finished Jobs."
+)
+
 
 def job_inline_wait_seconds() -> float:
     """Inline wait before a submit hands back a run_id (0 → detach immediately)."""
@@ -308,7 +314,7 @@ def format_job_attached(
         f"flight — attached to it instead of starting a duplicate "
         f"(run_id={run_id}). This is NOT the result. It belongs to the agent that "
         f"started it, so call the '{catalog.POLL_MCP_TOOL_NAME}' MCP tool with "
-        f"run_id={run_id} and keep polling until it returns an EXIT_CODE."
+        f"run_id={run_id} and keep polling until it returns an EXIT_CODE. {_WAIT_RULE}"
     )
     return _with_execution_context(message, run_id, record, is_flow=is_flow)
 
@@ -329,9 +335,14 @@ def format_job_running(
         f"'{catalog.POLL_MCP_TOOL_NAME}' with no run_id to get whichever of your Jobs "
         f"finishes first; pass run_id={run_id} only to wait for this Job alone. Keep "
         f"polling until you have its EXIT_CODE. Pass/fail criteria are recorded only "
-        f"when the run actually completes, so do not conclude the step until then."
+        f"when the run actually completes, so do not conclude the step until then. {_WAIT_RULE}"
     )
     return _with_execution_context(message, run_id, record, is_flow=is_flow)
+
+
+def _polled_at() -> str:
+    """The poll time, which keeps unchanged progress from reading as a stalled Job."""
+    return f"Polled at {rfc3339_from_datetime(datetime.now(UTC), microseconds=True)}."
 
 
 def format_job_running_poll(
@@ -354,11 +365,9 @@ def format_job_running_poll(
         f"a poll with no run_id covers only Jobs you started."
     )
     rec = job_record(run_id) or record
-    # The poll time keeps unchanged progress from reading as a stalled Job.
-    polled_at = rfc3339_from_datetime(datetime.now(UTC), microseconds=True)
     message = (
         f"{_phase_for_job(run_id, rec)}: job {run_id} is still in progress. "
-        f"Polled at {polled_at}. {advice}"
+        f"{_polled_at()} {advice} {_WAIT_RULE}"
     )
     progress = running_progress(run_id)
     if progress is None:
@@ -529,6 +538,25 @@ def _render_job_poll(
     return _running_poll_content(state.run_id, caller, record=state.record, is_flow=is_flow)
 
 
+def _listed_progress(rec: jobrec.JobRecord) -> str | None:
+    """What a running Job's entry says about its progress: units finished of the total."""
+    if rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
+        progress = running_progress(rec.run_id)
+        return None if progress is None else mcp_job.running_text(rec.endpoint, progress)
+    if rec.endpoint != "sim":
+        return None
+    try:
+        counts = (running_progress(rec.run_id) or {}).get("test_runs")
+    except jobrec.JobRecordError as exc:
+        return f"Progress unavailable: {exc}"
+    if not isinstance(counts, dict):
+        return None
+    return (
+        f"Progress: {counts.get('finished', 0)} of {counts.get('total', 0)} Test Runs finished, "
+        f"{counts.get('failed', 0)} failed."
+    )
+
+
 def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
     """Trailing block naming the caller's other Jobs; empty when there are none."""
 
@@ -545,11 +573,8 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
         ):
             parts.append(f"report_root={report_root}")
         text = f"- {rec.run_id}: {', '.join(parts)}"
-        progress = (
-            running_progress(rec.run_id) if rec.endpoint in mcp_job.COMMAND_ENDPOINTS else None
-        )
-        if progress is not None:
-            text = f"{text}. {mcp_job.running_text(rec.endpoint, progress)}"
+        if progress := _listed_progress(rec):
+            text = f"{text}. {progress}"
         warning = _coverage_edit_warning(rec)
         return text if warning is None else f"{text}. {warning}"
 
@@ -557,6 +582,9 @@ def _job_listing(outcome: OwnedPoll, jobs: JobManager | None = None) -> str:
     if outcome.running:
         lines = [line(rec, MCP_JOB_REPOSITORY.phase_for_record(rec)) for rec in outcome.running]
         sections.append("Still running:\n" + "\n".join(lines))
+        sections.append(
+            f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting. {_WAIT_RULE}"
+        )
     return "\n\n".join(sections)
 
 
@@ -574,10 +602,7 @@ def _render_owned_poll(outcome: OwnedPoll, jobs: JobManager, caller: Caller) -> 
             "and none has a result you have not read."
         )
     else:
-        text = (
-            f"RUNNING: none of your Jobs finished within the wait.\n\n{listing}\n\n"
-            f"Call '{catalog.POLL_MCP_TOOL_NAME}' with no run_id again to keep waiting."
-        )
+        text = f"RUNNING: none of your Jobs finished within the wait.\n{_polled_at()}\n\n{listing}"
     return _subprocess_runner.text_result(text)
 
 

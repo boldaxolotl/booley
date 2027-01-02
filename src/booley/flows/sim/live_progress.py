@@ -5,7 +5,7 @@ from __future__ import annotations
 import copy
 import threading
 import uuid
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
@@ -27,6 +27,8 @@ _RESOURCE_PHASES = {
     "postprocessing": "sim_postprocess",
 }
 _STAGES = frozenset(_RESOURCE_PHASES)
+# How often a batch's own verdicts are read while its one simulator process runs.
+_BATCH_READ_SECONDS = 1.0
 
 
 @dataclass(frozen=True)
@@ -40,6 +42,16 @@ class AttemptScope:
     revision: str = ""
     ephemeral_root: Path | None = None
     operation: str = "simulation"
+    work_item: str = ""
+
+
+@dataclass(frozen=True)
+class WorkItemProgress:
+    """The Test Runs of one work item: planned, finished, and finished without a pass."""
+
+    total: int
+    finished: int = 0
+    failed: int = 0
 
 
 _sink: ContextVar[LiveProgressSink | None] = ContextVar("simulation_live_progress", default=None)
@@ -59,6 +71,7 @@ class LiveProgressSink:
         self._active: dict[str, dict[str, object]] = {}
         self._retired: set[str] = set()
         self._logs: dict[str, RunLogIdentity] = {}
+        self._test_runs: dict[str, WorkItemProgress] = {}
         self._closed = False
         self.error: str | None = None
 
@@ -124,11 +137,27 @@ class LiveProgressSink:
             if self._active.pop(key, None) is not None:
                 self._publish_active()
 
+    def count_test_runs(self, counts: Mapping[str, WorkItemProgress]) -> None:
+        """Replace the Test Run counts of the work items *counts* names."""
+        with self._lock:
+            merged = {**self._test_runs, **counts}
+            if self._closed or merged == self._test_runs:
+                return
+            self._test_runs = merged
+            self._publish_active()
+
     def _document(self) -> dict[str, object]:
         assert self._base is not None
         document = copy.deepcopy(self._base)
         document["timestamp"] = utc_now_rfc3339()
         document.pop("active", None)
+        if self._test_runs:
+            counts = self._test_runs.values()
+            document["test_runs"] = {
+                "total": sum(count.total for count in counts),
+                "finished": sum(count.finished for count in counts),
+                "failed": sum(count.failed for count in counts),
+            }
         if self._active and not self._closed:
             document["active"] = list(self._active.values())
             candidate = [item for item in document["active"] if item["role"] == "candidate"]
@@ -182,6 +211,7 @@ def attempt_scope(
     revision: str = "",
     ephemeral_root: Path | None = None,
     operation: str = "simulation",
+    work_item: str = "",
 ) -> Iterator[None]:
     parent = _scope.get()
     nested_parent = (
@@ -201,6 +231,7 @@ def attempt_scope(
         parent.revision if parent else revision,
         parent.ephemeral_root if parent else ephemeral_root.resolve() if ephemeral_root else None,
         operation,
+        parent.work_item if parent else work_item,
     )
     token = _scope.set(scope)
     try:
@@ -265,6 +296,33 @@ def end_phase(target: str, phase: str, *, tests: tuple[str, ...] = ()) -> None:
 def current_progress() -> LiveProgressSink | None:
     """Return the scoped invocation observer, when installed."""
     return _sink.get()
+
+
+@contextmanager
+def watch_batch(read: Callable[[], WorkItemProgress | None]) -> Iterator[None]:
+    """Publish what *read* counts while one process simulates a work item's Test Runs.
+
+    The work item's result, which counts them all at once, exists only after that
+    process ends.
+    """
+    sink, scope = _sink.get(), _scope.get()
+    if sink is None or scope is None or not scope.work_item:
+        yield
+        return
+    stop = threading.Event()
+
+    def watch() -> None:
+        while not stop.wait(_BATCH_READ_SECONDS):
+            if (count := read()) is not None:
+                sink.count_test_runs({scope.work_item: count})
+
+    thread = threading.Thread(target=watch, name="booley-sim-batch-progress", daemon=True)
+    thread.start()
+    try:
+        yield
+    finally:
+        stop.set()
+        thread.join()
 
 
 def prepare_attempt_log(
