@@ -182,8 +182,9 @@ runs.
 
 `flake-stress` charges a test function the files do not list by its module's
 recorded average: per case times the cases in its literal `parametrize` lists,
-or per function when a list is not a literal. In a module with no recorded test
-it charges one second per case. No unlisted function costs less than one second.
+or per function when a list is not a literal. A module with no recorded test
+uses one second as both averages. No unlisted function costs less than one
+second.
 
 Such an estimate can be far too low, so `flake-stress` starts no test later than
 19 minutes into its 25-minute job; the rest is for tests still running and the

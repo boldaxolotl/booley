@@ -14,7 +14,7 @@ from __future__ import annotations
 import re
 import time
 from collections import Counter
-from collections.abc import Sequence
+from collections.abc import Generator, Sequence
 
 import pytest
 from ci_flake_stress import MIN_COUNT
@@ -38,14 +38,18 @@ class _Cutoff:
             self.stopped = now() >= self.deadline
         return True if self.stopped else None  # True claims the test without running it
 
-    @pytest.hookimpl(tryfirst=True)
-    def pytest_runtest_teardown(self, item: pytest.Item) -> None:
+    @pytest.hookimpl(wrapper=True, trylast=True)
+    def pytest_runtest_teardown(self, item: pytest.Item) -> Generator[None]:
         # Decided here, not at the next test: this one is then the worker's last, and the
         # fixtures it shares with later tests end under its timeout and in its report.
         # Left to the worker's exit, their errors would pass and a hang would have no limit.
-        self.stopped = now() >= self.deadline
-        if self.stopped:
-            item.session._setupstate.teardown_exact(None)
+        # Read after the test's own teardown, which can take long enough to pass it.
+        try:
+            yield
+        finally:
+            self.stopped = now() >= self.deadline
+            if self.stopped:
+                item.session._setupstate.teardown_exact(None)
 
 
 class _Report:

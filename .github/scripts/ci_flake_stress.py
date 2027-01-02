@@ -18,8 +18,8 @@ serial budget (``LINUX_BUDGET_SECONDS`` and ``WINDOWS_BUDGET_SECONDS``). Each
 test function costs the larger of its Windows and Linux times in the durations
 the last ``main`` run recorded. One neither records costs its module's recorded
 average, per literal ``parametrize`` case or, when the cases cannot be counted,
-per function; in a module with no records, ``DEFAULT_SECONDS`` per case; never
-less than ``DEFAULT_SECONDS``. Costs are floored per module at
+per function; a module with no records uses ``DEFAULT_SECONDS`` as both
+averages; never less than ``DEFAULT_SECONDS``. Costs are floored per module at
 ``MODULE_FLOOR_SECONDS``. Each leg's count is at most ``MAX_COUNT``. When even
 ``MIN_COUNT`` repeats of a leg's eligible changed modules would exceed its
 budget (a broad refactor), that leg stresses only its eligible added modules;
