@@ -16,8 +16,11 @@ The Windows leg repeats only the changed modules registered as OS-specific.
 Cost cap: Linux and Windows each plan their own repeat count against their own
 serial budget (``LINUX_BUDGET_SECONDS`` and ``WINDOWS_BUDGET_SECONDS``). Each
 test function costs the larger of its Windows and Linux times in the durations
-the last ``main`` run recorded, or ``DEFAULT_SECONDS`` when neither records it,
-floored per module at ``MODULE_FLOOR_SECONDS``. Each leg's count is at most ``MAX_COUNT``. When even
+the last ``main`` run recorded. One neither records costs its module's recorded
+average, per literal ``parametrize`` case or, when the cases cannot be counted,
+per function; a module with no records uses ``DEFAULT_SECONDS`` as both
+averages; never less than ``DEFAULT_SECONDS``. Costs are floored per module at
+``MODULE_FLOOR_SECONDS``. Each leg's count is at most ``MAX_COUNT``. When even
 ``MIN_COUNT`` repeats of a leg's eligible changed modules would exceed its
 budget (a broad refactor), that leg stresses only its eligible added modules;
 if they still do not fit, that leg stresses nothing. ``unstressed`` names the
@@ -49,7 +52,7 @@ MODULE_FLOOR_SECONDS = 5.0
 QUEUE_BRANCH_PREFIX = "mergify/merge-queue/"
 # Both OS legs share the per-function maximum of these pytest-split durations
 # files, which the ``changes`` job downloads from a ``main`` run. A function
-# neither records costs the default.
+# neither records is estimated from its module (see the module docstring).
 DURATIONS_FILES = ("windows.json", "linux.json")
 DEFAULT_SECONDS = 1.0
 # A literal tuple there, read without importing the module.
@@ -140,15 +143,41 @@ def _is_test(node: ast.stmt) -> bool:
     )
 
 
-def _test_functions(tree: ast.Module | None) -> list[str]:
-    """Node-ID suffixes of the test functions pytest collects by default."""
-    names: list[str] = []
+def _case_count(decorators: Iterable[ast.expr]) -> int | None:
+    """Cases that stacked ``parametrize`` decorators make, or None if not all are literal."""
+    total = 1
+    for decorator in decorators:
+        if not (
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "parametrize"
+        ):
+            continue
+        values = decorator.args[1] if len(decorator.args) > 1 else None
+        if not isinstance(values, ast.List | ast.Tuple) or any(
+            isinstance(value, ast.Starred) for value in values.elts
+        ):
+            return None
+        total *= len(values.elts)
+    return total
+
+
+def _test_functions(tree: ast.Module | None) -> list[tuple[str, int | None]]:
+    """Node-ID suffix and case count of each test function pytest collects by default."""
+    functions: list[tuple[str, int | None]] = []
     for node in tree.body if tree else ():
-        if _is_test(node):
-            names.append(node.name)
+        if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef) and _is_test(node):
+            functions.append((node.name, _case_count(node.decorator_list)))
         elif isinstance(node, ast.ClassDef) and node.name.startswith("Test"):
-            names.extend(f"{node.name}::{item.name}" for item in node.body if _is_test(item))
-    return names
+            functions.extend(
+                (
+                    f"{node.name}::{item.name}",
+                    _case_count(node.decorator_list + item.decorator_list),
+                )
+                for item in node.body
+                if isinstance(item, ast.FunctionDef | ast.AsyncFunctionDef) and _is_test(item)
+            )
+    return functions
 
 
 def _load_durations(path: Path) -> dict[str, float]:
@@ -171,29 +200,48 @@ def _load_durations(path: Path) -> dict[str, float]:
     return cast("dict[str, float]", tests)
 
 
-def _recorded_per_function(durations: Mapping[str, float]) -> dict[str, float]:
-    """Sum the parametrized cases of each test function."""
-    recorded: dict[str, float] = {}
+def _recorded_per_function(durations: Mapping[str, float]) -> dict[str, tuple[float, int]]:
+    """Each test function's seconds and case count, summed over its parametrized cases."""
+    recorded: dict[str, tuple[float, int]] = {}
     for node_id, seconds in durations.items():
         function = node_id.split("[", 1)[0]
-        recorded[function] = recorded.get(function, 0.0) + seconds
+        total, cases = recorded.get(function, (0.0, 0))
+        recorded[function] = (total + seconds, cases + 1)
     return recorded
+
+
+def _module_cost(
+    module: str,
+    functions: Iterable[tuple[str, int | None]],
+    recorded: Mapping[str, tuple[float, int]],
+) -> float:
+    """Sum recorded times, estimating the unrecorded functions (see the module docstring)."""
+    known = [value for name, value in recorded.items() if name.split("::", 1)[0] == module]
+    seconds = sum(total for total, _ in known)
+    per_case = seconds / sum(cases for _, cases in known) if known else DEFAULT_SECONDS
+    per_function = seconds / len(known) if known else DEFAULT_SECONDS
+    cost = 0.0
+    for name, count in functions:
+        if (entry := recorded.get(f"{module}::{name}")) is not None:
+            cost += entry[0]
+        else:
+            estimate = per_function if count is None else count * per_case
+            cost += max(DEFAULT_SECONDS, estimate)
+    return cost
 
 
 def module_costs(
     modules: Iterable[str], repo: Path, durations_dir: Path | None
 ) -> dict[str, float]:
     """Estimate each module's serial seconds for one repetition."""
-    recorded: dict[str, float] = {}
+    recorded: dict[str, tuple[float, int]] = {}
     for name in DURATIONS_FILES if durations_dir is not None else ():
         per_function = _recorded_per_function(_load_durations(durations_dir / name))
-        for function, seconds in per_function.items():
-            recorded[function] = max(seconds, recorded.get(function, 0.0))
+        for function, entry in per_function.items():
+            # The slower OS wins, so the cases come with its seconds.
+            recorded[function] = max(entry, recorded.get(function, entry))
     return {
-        module: sum(
-            recorded.get(f"{module}::{name}", DEFAULT_SECONDS)
-            for name in _test_functions(_parse(repo / module))
-        )
+        module: _module_cost(module, _test_functions(_parse(repo / module)), recorded)
         for module in modules
     }
 
