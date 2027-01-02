@@ -103,8 +103,8 @@ def parse_perclock(text: str) -> dict[str, PerClockRow]:
 class TimingPath(NamedTuple):
     """A Target's worst setup path between registers (``reg2reg``) or of all (``overall``).
 
-    ``start`` and ``end`` are the net a register drives, or a port's name. ``levels``
-    counts the cells between the two ends.
+    ``start`` and ``end`` are the net a register drives (its cell name when neither
+    output has a net), or a port's name. ``levels`` counts the cells between the two ends.
     """
 
     kind: str

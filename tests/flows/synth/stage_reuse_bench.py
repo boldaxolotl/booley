@@ -240,6 +240,7 @@ class Bench:
         (timing / "overall.rpt").write_text(f"slack {slack}\n")
         (timing / "overall.csv.rpt").write_text(f"a,b,{slack}\n")
         (timing / "hold.rpt").write_text(f"hold slack {slack}\n")
+        (timing / "reg2reg.rpt").write_text(f"reg2reg slack {slack}\n")
         return None
 
     def run(self, *argv: str, target: str = TARGET) -> tuple[object, dict]:

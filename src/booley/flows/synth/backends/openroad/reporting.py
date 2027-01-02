@@ -180,7 +180,9 @@ def reg2reg_timing_tcl(
     analysis by hand.  ``STA_REG2REG_SLACK_NS`` is always the single worst
     path's slack, whatever ``report_paths`` is. ``STA_REG2REG_CLOCKS`` follows it
     with that path's own clocks (:func:`path_clocks_tcl`), printed before the
-    report because ``report_checks`` frees the path objects.
+    report because ``report_checks`` frees the path objects. So does
+    ``STA_REG2REG_PATH`` (:func:`timing_path_tcl`), which needs the caller to have
+    emitted :data:`PATH_ENDS_PROC_TCL`.
 
     Wrapped in ``catch``: a purely combinational design (no registers) or an
     timer without ``all_registers`` degrades to *no* marker rather than

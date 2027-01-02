@@ -509,6 +509,8 @@ class SynthMetrics:
     unconstrained: UnconstrainedTiming | None = None
     #: The worst reg->reg path and, when it is another one, the overall worst path.
     worst_paths: tuple[TimingPath, ...] = ()
+    #: Report files of ``worst_paths`` that the run did not write.
+    missing_reports: frozenset[str] = frozenset()
     elapsed_s: float = 0.0
     latches: int = 0
     latch_types: dict[str, int] | None = None
@@ -2162,6 +2164,12 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                     )
         metrics.dirs = self._artifact_dirs(target, metrics.synth_mode)
         metrics.timing_dir = metrics.dirs.get("timing", "")
+        timing = self._synth_build_dir(target) / "reports" / "timing"
+        metrics.missing_reports = frozenset(
+            path.report
+            for path in metrics.worst_paths
+            if not ((file := timing / path.report).is_file() and file.stat().st_size)
+        )
         if metrics.termination == "oom":
             logger.warning("Synth %s was killed by the OOM killer", target)
         elif metrics.termination == "resource_killed":
@@ -2878,11 +2886,15 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
 
     @staticmethod
     def _worst_path_lines(tgt: str, cur: SynthMetrics) -> list[str]:
-        """Name each worst setup path and the report that holds it in full."""
+        """Name each worst setup path and, if written, the report that holds it in full."""
         return [
             f"  {tgt}: worst {path.kind} path: {path.start} -> {path.end}, "
-            f"slack {path.slack_ns:+.3f} ns, {path.levels} level{'' if path.levels == 1 else 's'}; "
-            f"full path: {cur.timing_dir}/{path.report}"
+            f"slack {path.slack_ns:+.3f} ns, {path.levels} level{'' if path.levels == 1 else 's'}"
+            + (
+                ""
+                if path.report in cur.missing_reports
+                else f"; full path: {cur.timing_dir}/{path.report}"
+            )
             for path in cur.worst_paths
         ]
 

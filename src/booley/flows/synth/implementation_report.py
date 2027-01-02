@@ -145,7 +145,7 @@ def build_synth_implementation_report(
                 "end": path.end,
                 "slack_ns": path.slack_ns,
                 "levels": path.levels,
-                "report": path.report,
+                **({} if path.report in current.missing_reports else {"report": path.report}),
             }
             for path in current.worst_paths
         }

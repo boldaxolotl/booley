@@ -90,7 +90,8 @@ Fmax, a warning count with the log path, and any failure reason. In physical
 mode, a line also names the worst path between registers: the register it
 starts at, the register it ends at, its slack, the number of cells between them
 (levels), and the report that holds the full path. A register is named by the
-net it drives, so you can find it in the RTL. When the worst path of the whole
+net it drives, so you can find it in the RTL (a register whose outputs have no
+net shows its cell name). When the worst path of the whole
 design is a different one, a second line names that path too. When the
 worst path starts at an input or ends at an output, a note says so: such a
 path's slack depends on the input and output delays in your constraints, not on

@@ -2420,6 +2420,7 @@ _PHYSICAL_FILES = {
     "reports/timing/overall.rpt": "timing report\n",
     "reports/timing/overall.csv.rpt": "",
     "reports/timing/hold.rpt": "hold timing report\n",
+    "reports/timing/reg2reg.rpt": "reg2reg timing report\n",
 }
 
 
@@ -2683,6 +2684,28 @@ _SUMMARY_CASES: dict[str, dict[str, Any]] = {
                     "report": "reg2reg.rpt",
                 }
             },
+        },
+    },
+    # A report_checks that failed leaves no report, so the result names none.
+    "path-report-not-written": {
+        "files": {
+            **_stat_files(6400.0, 100),
+            "openroad.log": _sta(0.12, reg2reg_slack=0.12)
+            + _path("STA_REG2REG_PATH", *_REG2REG_ENDS),
+            **{k: v for k, v in _PHYSICAL_FILES.items() if not k.endswith("/reg2reg.rpt")},
+        },
+        "mode": "physical",
+        "has": ["slack +0.120 ns, 41 levels\n"],
+        "lacks": ["reg2reg.rpt"],
+        "fields": {
+            "worst_paths": {
+                "reg2reg": {
+                    "start": "u_ctrl.state[1]",
+                    "end": "u_core.acc[95]",
+                    "slack_ns": 0.12,
+                    "levels": 41,
+                }
+            }
         },
     },
     "multiclock": {
