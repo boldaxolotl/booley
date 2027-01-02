@@ -27,6 +27,7 @@ from booley.flows.sim.coverage_reference import (
 from booley.flows.sim.coverage_sqlite import open_coverage_sqlite_query
 from booley.flows.sim.custom_metrics import validate_observation_custom_metrics
 from booley.flows.sim.execution.contract import PreSimEvidence, PreSimScopeStoppedError
+from booley.flows.sim.live_progress import WorkItemProgress, current_progress
 from booley.flows.sim.record_layout import COVERAGE_RECORD_DIRECTORY, RECORD_DIRECTORY
 from booley.flows.sim.record_reports import (
     report_link_ancestor,
@@ -636,10 +637,11 @@ class SimulationRecord:
         )
         checkpoint_path = _checkpoint_path(store)
         if request.record_directory is not None:
-            _continued_checkpoint(store, manifest)
+            recovery, _ = _continued_checkpoint(store, manifest)
         elif (recovery := _published_checkpoint(store)) is not None:
             verify_workload(recovery.plan, manifest)
-        else:
+        _count_planned_test_runs(manifest if recovery is None else recovery.plan, recovery)
+        if recovery is None:
             self._publish_initial_checkpoint(store, manifest, request.project_root)
             return checkpoint_path
         if self._manifest_published is not None:
@@ -854,6 +856,8 @@ class SimulationRecord:
                 self._coverage_metadata if coverage is True else None,
             )
             raise SimulationRecordPublicationError(str(exc), failure) from exc
+        if (sink := current_progress()) is not None:
+            sink.count_test_runs({work_item_id: _test_run_count(attempt.item, result.document)})
 
     def _build_settled(
         self, store: SimulatorBundleStore, attempt: ScheduledAttempt
@@ -1077,6 +1081,31 @@ def _observation_failed(observation: Mapping[str, FrozenJson]) -> bool:
         )
         is not StrictGrade.PASS
     )
+
+
+def _count_planned_test_runs(
+    manifest: SimulationRecordManifest, recovery: CheckpointRecovery | None
+) -> None:
+    """Add one Target's Test Runs to the live count, those of a resumed record as finished."""
+    if (sink := current_progress()) is None:
+        return
+    results = {} if recovery is None else {i.work_item_id: i.result for i in recovery.items}
+    items = cast(tuple[Mapping[str, object], ...], manifest.document["work_items"])
+    by_id = {cast(str, item["work_item_id"]): item for item in items}
+    sink.count_test_runs({key: _test_run_count(by_id[key], results.get(key)) for key in by_id})
+
+
+def _test_run_count(
+    item: Mapping[str, object], result: Mapping[str, object] | None
+) -> WorkItemProgress:
+    """Count a work item's Test Runs; an unfiltered batch has those its result discovered."""
+    planned = len(cast(Sequence[object], item["test_runs"]))
+    if result is None:
+        return WorkItemProgress(planned)
+    observations = cast(Sequence[Mapping[str, FrozenJson]], result["observations"])
+    failed = sum(_observation_failed(observation) for observation in observations)
+    total = max(planned, len(observations))
+    return WorkItemProgress(total, total, failed)
 
 
 def _with_oom_kill_reason(result: SimulationResult) -> SimulationResult:

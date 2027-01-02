@@ -335,14 +335,18 @@ def _partial_result_publisher(
         return None
     partial = partial_result_identity(identity)
     lines: deque[str] = deque(maxlen=5_000)
+    # Kept whole, so a chatty batch cannot push an earlier Test's verdict out of the tail.
+    progress: list[str] = []
 
     def publish(line: str) -> None:
         if line:
             lines.append(line)
         if line and "cocotb.regression" not in line:
             return
-        output = "".join(lines)
-        recovered = recover_timeout_progress(output, selected, parse_results_xml(results_file))
+        progress.append(line)
+        recovered = recover_timeout_progress(
+            "".join(progress), selected, parse_results_xml(results_file)
+        )
         names = tuple(selected) or tuple(test.name for test in recovered.tests)
         tests = _adapter_test_results(recovered, names)
         write_adapter_result(
@@ -350,7 +354,7 @@ def _partial_result_publisher(
             AdapterResult(
                 passed=False,
                 inconclusive=False,
-                sva_errors=count_sva_errors(output),
+                sva_errors=count_sva_errors("".join(lines)),
                 tests=names,
                 termination="timeout",
                 failure_kind="timeout",
