@@ -44,7 +44,7 @@ def quarantine_entry(entry: object) -> tuple[str, int] | None:
     return None
 
 
-def _say(text: str) -> None:
+def say(text: str) -> None:
     print(text, flush=True)
     summary = os.environ.get("GITHUB_STEP_SUMMARY")
     if summary:
@@ -53,7 +53,7 @@ def _say(text: str) -> None:
 
 
 def _warn(test_id: str, issue: int) -> None:
-    _say(f"Quarantined test failed again: `{test_id}` (owner issue #{issue})")
+    say(f"Quarantined test failed again: `{test_id}` (owner issue #{issue})")
     # A workflow command puts the warning on the run page; "%" starts its escapes.
     message = f"{test_id} failed again; owner issue #{issue}".replace("%", "%25")
     print(f"::warning title=Quarantined test::{message}", flush=True)
@@ -149,13 +149,13 @@ class _Rerun:
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session: pytest.Session) -> None:
         for test_id in self.passed:
-            _say(f"Passed on rerun: `{test_id}`")
+            say(f"Passed on rerun: `{test_id}`")
         for test_id in self.skipped_again:
-            _say(f"Skipped on rerun: `{test_id}`")
+            say(f"Skipped on rerun: `{test_id}`")
         for test_id, issue in self.held.items():
             _warn(test_id, issue)
         if self.dead_workers:
-            _say(
+            say(
                 f"Worker {', '.join(self.dead_workers)} crashed: "
                 "its coverage data is lost, so the job fails."
             )

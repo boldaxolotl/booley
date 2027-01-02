@@ -2,12 +2,12 @@
 
 Why the `Tests` workflow (`.github/workflows/test.yml`) runs what it runs. The
 job selection itself is code: read `.github/scripts/ci_changes.py` (categories
-and `required_jobs`), `ci_flake_stress.py`, `ci_shard_manifest.py`,
-`ci_test_shards.py`, `ci_pytest_rerun.py`, `ci_flake_ledger.py`, and
-`ci_flaky_quarantine.py` for the mechanics. Local checks and the path from
-branch to `main` are in [CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md),
-the merge queue in [merge-queue.md](../../docs/internals/agents/merge-queue.md),
-Renovate in
+and `required_jobs`), `ci_flake_stress.py`, `ci_flake_stress_cutoff.py`,
+`ci_shard_manifest.py`, `ci_test_shards.py`, `ci_pytest_rerun.py`,
+`ci_flake_ledger.py`, and `ci_flaky_quarantine.py` for the mechanics. Local
+checks and the path from branch to `main` are in
+[CONTRIBUTING.md](../../docs/internals/CONTRIBUTING.md), the merge queue in
+[merge-queue.md](../../docs/internals/agents/merge-queue.md), Renovate in
 [dependency-updates.md](../../docs/internals/agents/dependency-updates.md),
 releases in [RELEASES.md](../../docs/internals/RELEASES.md), and the image
 checks in [session-runtime.toml](../contracts/session-runtime.toml).
@@ -178,7 +178,21 @@ them. Each run takes the newest such artifact of this repository's `main` once
 a changed module's run time from the same files. With no artifact, or for a
 test it does not list, `pytest-split` weighs tests equally (an unlisted test
 gets the mean of the listed tests it collected), so every collected test still
-runs. `flake-stress` then charges one second per test function.
+runs.
+
+`flake-stress` charges a test function the files do not list by its module's
+recorded average: per case times the cases in its literal `parametrize` lists,
+or per function when a list is not a literal. A module with no recorded test
+uses one second as both averages. No unlisted function costs less than one
+second.
+
+Such an estimate can be far too low, so `flake-stress` starts no test later than
+19 minutes into its 25-minute job; the rest is for tests still running and the
+uploads. It queues the first repetition of every test before any second one
+(`--repeat-scope=session`), so the cutoff costs most tests a few repetitions
+instead of costing the last tests all of theirs. `ci_flake_stress_cutoff.py`
+then reports in the step summary how many test runs started. A curtailed job
+passes only when nothing failed and every test ran at least three times.
 
 ## Shard counts and benchmarks
 
