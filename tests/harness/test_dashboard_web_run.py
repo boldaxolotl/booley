@@ -15,6 +15,7 @@ from starlette.testclient import TestClient
 from booley.harness import booley as tlr
 from booley.harness.dashboard import launch, model, run_form
 from booley.harness.dashboard.jobs import JobReader, JobSnapshot
+from booley.harness.dashboard.review import RunFacts
 from booley.harness.dashboard.specialist_form import NO_COVERAGE_RECORDS
 from booley.harness.dashboard.targets import TargetsReader
 from booley.harness.standalone_job import standalone_jobs_dir
@@ -474,6 +475,12 @@ def test_a_refused_auth_check_is_returned_and_not_submitted(world, empty_home, s
     assert spawned == []
 
 
+def _pass_argument_check(monkeypatch):
+    """Accept every run without the check's child process, which an overloaded host can time out."""
+    passed = launch.CheckResult(facts=RunFacts("memory", dry_run=False))
+    monkeypatch.setattr(launch.Launcher, "check", lambda *_args: passed)  # boundary: child process
+
+
 NUL_EXTRA = "--target 'a\x00b'"  # the argument check itself raises on a NUL byte
 CHECK_FAILED = "Argument check failed: embedded null"  # CPython's next word differs by platform
 
@@ -487,9 +494,10 @@ CHECK_FAILED = "Argument check failed: embedded null"  # CPython's next word dif
     ],
 )
 def test_a_run_that_cannot_start_is_a_server_error_with_its_reason(
-    world, spawned, route, extra, reason
+    world, spawned, monkeypatch, route, extra, reason
 ):
     if not extra:
+        _pass_argument_check(monkeypatch)
         standalone_jobs_dir(world.booley).parent.mkdir(parents=True)
         standalone_jobs_dir(world.booley).write_bytes(b"")  # a file where the records belong
     with _client(world) as client:
@@ -1046,7 +1054,10 @@ def test_review_shows_the_checks_facts_and_submit_starts_the_job_listed_as_yours
 
 
 @pytest.mark.parametrize("case", ["refused", "lost"])
-def test_a_failed_submit_shows_on_the_form_and_needs_a_new_review(world, spawned, tmp_path, case):
+def test_a_failed_submit_shows_on_the_form_and_needs_a_new_review(
+    world, spawned, monkeypatch, tmp_path, case
+):
+    _pass_argument_check(monkeypatch)
     if case == "refused":
         standalone_jobs_dir(world.booley).parent.mkdir(parents=True)
         standalone_jobs_dir(world.booley).write_bytes(b"")  # a file where the records belong
