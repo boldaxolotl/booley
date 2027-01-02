@@ -23,6 +23,7 @@ from booley.harness import doctor_ecp5
 _IMAGE_VARIABLE = "BOOLEY_ECP5_E2E_IMAGE"
 _IMAGE = os.environ.get(_IMAGE_VARIABLE, "booley-sandbox")
 _SOURCE = Path(__file__).resolve().parents[2] / "src"
+_ECP5 = "LFE5U-25F-6BG381C"
 _CORE = """\
 CAPI=2:
 name: ::ecp5_e2e:0
@@ -113,7 +114,7 @@ def _write(
     rtl: str,
     lpf: str,
     *,
-    part: str = "LFE5U-25F-6BG381C",
+    part: str = _ECP5,
     frontend: str = "sv2v",
     waiver: tuple[str, str] = ("", ""),
 ) -> None:
@@ -143,7 +144,7 @@ def _build(
     rtl: str,
     lpf: str,
     *args: str,
-    part: str = "LFE5U-25F-6BG381C",
+    part: str = _ECP5,
     frontend: str = "sv2v",
     waiver: tuple[str, str] = ("", ""),
 ) -> tuple[dict, str]:
@@ -397,26 +398,13 @@ module top(input clk, input a, input b, input c, output [1:0] y); held u(a, b, c
 
     assert report["status"]["grade"] == "pass", text
     assert f"WAIVED -- {kind} in held (u): test" in text
-
-
-@pytest.mark.slow()
-def test_missed_path_through_a_waived_clock_gate_fails(tmp_path: Path) -> None:
-    gate = "wire f = clk; wire g; icg u_icg(clk, en, g);"
-    rtl = _CROSSING.replace("CLOCKS", gate).replace("EDGE", "posedge") + (
-        "module icg(input clk, input en, output g); reg l; always @* if (!clk) l = en;"
-        " assign g = clk & l; endmodule\n"
-    )
-    lpf = 'FREQUENCY PORT "clk" 200 MHZ;\nFREQUENCY NET "g" 200 MHZ;\n'
-    report, text = _build(tmp_path, rtl, lpf, waiver=("icg", "latch"))
-
-    assert "WAIVED -- latch in icg (u_icg): test" in text
-    assert report["metrics"]["wns_ns"] < 0, text
+    assert "nextpnr times each loop from one pin only" in text
 
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
     ("part", "constraint"),
-    [("LFE5U-25F-6BG381C", _CLK_100), ("iCE40HX8K-CT256", "set_io clk J3\n")],
+    [(_ECP5, _CLK_100), ("iCE40HX8K-CT256", "set_io clk J3\n")],
     ids=["ecp5", "ice40"],
 )
 def test_waived_build_is_reused_only_under_the_waiver(
@@ -652,39 +640,59 @@ def test_ice40_structure_is_judged_by_its_synth_waiver(
     assert (paste in refused_text) is waivable
 
 
-# A product of registers on ``clk`` ends at a register on the gated clock ``g``.
-_ICE40_WAIVED_GATE = """\
-module icg(input clk, input en, output g, output reg l);
+# A product of registers on ``clk`` ends at a register on the gated clock ``g``. nextpnr lists a
+# path through a latch in full only when it comes to the register first, which is by name.
+_WAIVED_GATE = """\
+module icg(input clk, input en, input d, input open, output g, output reg h);
+  reg l, m;
   always @* if (!clk) l = en;
-  assign g = GATE;
+  always @* if (open) m = d;
+  always @* if (!open) h = m;
+  GATE
 endmodule
-module top(input clk, input en, input [3:0] i, output reg q);
+module top(input clk, input en, input [3:0] i, output reg z);
   reg [31:0] s;
   wire g, held, odd = ^(s[15:0] * s[31:16]);
-  icg u_icg(.clk(clk), .en(en), .g(g), .l());
-  icg u_hold(.clk(s[0]), .en(odd), .g(), .l(held));
+  icg u_icg(.clk(clk), .en(en), .d(odd), .open(s[0]), .g(g), .h(held));
   always @(posedge clk) s <= {s[27:0], i};
-  always @(posedge g) q <= DATA;
+  always @(posedge g) z <= DATA;
 endmodule
 """
+_INVERTING_LATCH = "reg n; always @* if (en) n = ~clk; assign g = n;"
 
 
 @pytest.mark.slow()
 @pytest.mark.parametrize(
-    ("gate", "data", "mhz"),
-    [("clk & l", "odd", 100), ("~(clk & l)", "odd", 50), ("clk & l", "held", 100)],
-    ids=["gate", "inverting-gate", "through-a-latch"],
+    ("part", "gate", "data", "mhz"),
+    [
+        (_HX8K, "assign g = clk & l;", "odd", 100),
+        (_HX8K, "assign g = ~(clk & l);", "odd", 50),
+        (_HX8K, "assign g = clk & l;", "held", 100),
+        (_ECP5, "assign g = ~(clk & l);", "odd", 80),
+        (_ECP5, _INVERTING_LATCH, "odd", 80),
+        (_ECP5, "assign g = clk & l;", "held", 200),
+    ],
+    ids=[
+        "ice40-gate",
+        "ice40-inverting-gate",
+        "ice40-through-latches",
+        "ecp5-inverting-gate",
+        "ecp5-inverting-latch",
+        "ecp5-through-latches",
+    ],
 )
-def test_ice40_missed_path_through_a_waived_module_fails(
-    tmp_path: Path, gate: str, data: str, mhz: int
+def test_missed_path_through_a_waived_module_fails(
+    tmp_path: Path, part: str, gate: str, data: str, mhz: int
 ) -> None:
-    rtl = _ICE40_WAIVED_GATE.replace("GATE", gate).replace("DATA", data)
-    pcf = f"set_frequency clk {mhz}\nset_frequency g {mhz}\n"
-    report, text = _build(tmp_path, rtl, pcf, part=_HX8K, waiver=("icg", "latch"))
+    rtl = _WAIVED_GATE.replace("GATE", gate).replace("DATA", data)
+    constraints = f"set_frequency clk {mhz}\nset_frequency g {mhz}\n"
+    if part == _ECP5:
+        constraints = f'FREQUENCY PORT "clk" {mhz} MHZ;\nFREQUENCY NET "g" {mhz} MHZ;\n'
+    report, text = _build(tmp_path, rtl, constraints, part=part, waiver=("icg", "latch"))
 
     assert "WAIVED -- latch in icg (u_icg): test" in text
-    assert "a path from the clock edge that opens a latch" in text
     assert report["metrics"]["wns_ns"] < 0, text
+    assert "a path from the clock edge that opens a latch" in text
 
 
 @pytest.mark.slow()

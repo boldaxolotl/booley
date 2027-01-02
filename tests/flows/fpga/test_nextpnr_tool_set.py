@@ -14,6 +14,7 @@ from booley.flows.source_paths import ProjectSourcePaths
 _RECORDED = Path(__file__).resolve().parents[2] / "fixtures/nextpnr_structural/recorded.json"
 _PRODUCER = {"version": 1, "run_id": "r", "source_revision": "s", "source_sha256": "h"}
 _BUFFER = {"USER_SIGNAL_TO_GLOBAL_BUFFER": "input", "GLOBAL_BUFFER_OUTPUT": "output"}
+_ICE40_BELS = ("ICESTORM_LC", "ICESTORM_RAM")
 _BELS = ("TRELLIS_COMB", "TRELLIS_FF", "DP16KD", "MULT18X18D")
 
 
@@ -154,14 +155,32 @@ def test_a_clock_named_like_a_global_net_keeps_its_own_row(tmp_path: Path) -> No
     assert (list(metrics.per_clock), metrics.wns_ns) == (list(clocks), -15)
 
 
-def _lut(init: str, *inputs: object) -> dict:
-    """An ``SB_LUT4`` that drives net 4, with the other inputs constant."""
-    pins = [*inputs, "0", "0", "0", "0"][:4]
+def _cell(kind: str, output: str, parameters: dict | None = None, **nets: object) -> dict:
     return {
-        "type": "SB_LUT4",
-        "port_directions": {**dict.fromkeys(("I0", "I1", "I2", "I3"), "input"), "O": "output"},
-        "connections": {**{f"I{index}": [net] for index, net in enumerate(pins)}, "O": [4]},
-        "parameters": {"LUT_INIT": format(int(init, 16), "016b")},
+        "type": kind,
+        "port_directions": dict.fromkeys(nets, "input") | {output: "output"},
+        "connections": {pin: [net] for pin, net in nets.items()},
+        "parameters": parameters or {},
+    }
+
+
+def _lut(init: str, *inputs: object, ecp5: bool = False, output: int = 4) -> dict:
+    """A LUT that drives net *output*, with the other inputs constant."""
+    kind, name, *pins = (
+        ("LUT4", "INIT", "A", "B", "C", "D", "Z")
+        if ecp5
+        else ("SB_LUT4", "LUT_INIT", "I0", "I1", "I2", "I3", "O")
+    )
+    nets = dict(zip(pins, [*[*inputs, "0", "0", "0", "0"][:4], output], strict=True))
+    return _cell(kind, pins[-1], {name: format(int(init, 16), "016b")}, **nets)
+
+
+def _wide(high: str, low: str) -> dict:
+    """A gate on net 4 whose mux picks the constant LUT *high* or *low* by the clock, net 2."""
+    return {
+        "g": _cell("PFUMX", "Z", ALUT=5, BLUT=6, C0=2, Z=4),
+        "high": _lut(high, 9, ecp5=True, output=5),
+        "low": _lut(low, 9, ecp5=True, output=6),
     }
 
 
@@ -174,12 +193,52 @@ def _lut(init: str, *inputs: object) -> dict:
         (_lut("6666", 2, 9), -14.001),  # clk ^ en
         (_lut("E2E2", 9, 2, 4), -4.002),  # a latch that clk opens
         (_lut("D1D1", 2, 9, 4), -14.001),  # a latch that passes ~clk
+        (_lut("7777", 2, 9, ecp5=True), -14.001),
+        (_lut("D1D1", 2, 9, 4, ecp5=True), -14.001),
+        (_wide("AAAA", "0000"), -4.002),  # clk & en
+        (_wide("5555", "FFFF"), -14.001),  # ~(clk & en)
+        ({"g": _cell("CCU2C", "S0", A0=2, B0=9, S0=4)}, -14.001),
+        # Switched to clk for good, with ~clk on the other input.
+        (
+            {
+                "g": _cell(
+                    "DCSC", "DCSOUT", {"DCSMODE": "CLK0"}, CLK0=2, CLK1=5, MODESEL="0", DCSOUT=4
+                ),
+                "other": _lut("5555", 2, ecp5=True, output=5),
+            },
+            -4.002,
+        ),
+        # Four LUTs that share only the clock: 15 inputs.
+        (
+            {
+                "g": _cell("L6MUX21", "Z", D0=20, D1=21, SD=22, Z=4),
+                "low": _cell("PFUMX", "Z", BLUT=23, ALUT=24, C0=27, Z=20),
+                "high": _cell("PFUMX", "Z", BLUT=25, ALUT=26, C0=28, Z=21),
+                **{
+                    str(bit): _lut("8000", 2, bit + 10, bit + 20, bit + 30, ecp5=True, output=bit)
+                    for bit in (23, 24, 25, 26)
+                },
+            },
+            -14.001,
+        ),
     ],
-    ids=["buffer", "gate", "inverting-gate", "either-edge", "latch", "inverting-latch"],
+    ids=[
+        "buffer",
+        "gate",
+        "inverting-gate",
+        "either-edge",
+        "latch",
+        "inverting-latch",
+        "ecp5-inverting-gate",
+        "ecp5-inverting-latch",
+        "ecp5-wide-gate",
+        "ecp5-wide-inverting-gate",
+        "ecp5-sum-bit",
+        "ecp5-clock-switch",
+        "ecp5-too-many-inputs",
+    ],
 )
-def test_ice40_path_to_a_copy_of_its_clock(
-    tmp_path: Path, gate: dict | None, slack: float
-) -> None:
+def test_path_to_a_copy_of_its_clock(tmp_path: Path, gate: dict | None, slack: float) -> None:
     """A 24 ns path from a buffered copy of a 50 MHz clock to another copy."""
     build = _finished_build(tmp_path)
     buffers = {
@@ -190,7 +249,8 @@ def test_ice40_path_to_a_copy_of_its_clock(
         }
         for name, bit in (("f", 3), ("g", 4))
     }
-    buffers["g"] = gate or buffers["g"]
+    if gate:
+        buffers |= gate if "g" in gate else {"g": gate}
     netnames = {name: {"bits": [bit]} for bit, name in enumerate(("clk", "f", "g"), 2)}
     top = {"attributes": {"top": "1"}, "netnames": netnames, "cells": buffers}
     report = {
@@ -208,15 +268,43 @@ def test_ice40_path_to_a_copy_of_its_clock(
     assert metrics.wns_ns == slack
 
 
-@pytest.mark.parametrize(("enable", "noted"), [(3, True), (8, False)], ids=["clock", "signal"])
-def test_ice40_latch_that_a_clock_opens_is_noted(tmp_path: Path, enable: int, noted: bool) -> None:
-    """A latch enabled by the clock of a flip-flop, net 3, or by another signal, net 8."""
+@pytest.mark.parametrize(
+    ("kind", "pin", "enable", "noted", "wide"),
+    [
+        ("SB_DFF", "C", 3, True, False),
+        ("SB_DFF", "C", 8, False, False),
+        ("TRELLIS_FF", "CLK", 3, True, False),
+        ("TRELLIS_FF", "CLK", 8, False, False),
+        ("TRELLIS_DPR16X4", "WCK", 3, True, False),
+        ("DP16KD", "CLKB", 3, True, False),
+        ("MULT18X18D", "CLK0", 3, True, False),
+        ("ODDRX1F", "SCLK", 3, True, False),
+        ("TRELLIS_FF", "CLK", 3, True, True),
+    ],
+)
+def test_latch_that_a_clock_opens_is_noted(
+    tmp_path: Path, kind: str, pin: str, enable: int, noted: bool, wide: bool
+) -> None:
+    """A latch enabled by the clock of a register, net 3, or by another signal, net 8."""
     build = _finished_build(tmp_path)
-    flip_flop = {"type": "SB_DFF", "connections": {"C": [3], "D": [4], "Q": [9]}}
-    cells = {"latch": _lut("E2E2", 9, enable, 4), "flip_flop": flip_flop}
+    ecp5 = not kind.startswith("SB_")
+    # A LUT with its output left open. The C of an ECP5 LUT is no clock.
+    unread = _lut("8888", 9, 9, 8, ecp5=ecp5)
+    del (
+        unread["connections"]["Z" if ecp5 else "O"],
+        unread["port_directions"]["Z" if ecp5 else "O"],
+    )
+    cells = {
+        "latch": _lut("E2E2", 9, enable, 4, ecp5=ecp5),
+        "register": _cell(kind, "Q", {"REG_OUTPUT_CLK": "CLK0"}, **{pin: 3, "D": 4, "Q": 9}),
+        "open": unread,
+    }
+    if wide:  # too wide for one LUT, it feeds itself through a mux
+        cells["latch"] = _cell("PFUMX", "Z", ALUT=9, BLUT=5, C0=enable, Z=4)
+        cells["hold"] = _lut("AAAA", 4, ecp5=True, output=5)
     top = {"attributes": {"top": "1"}, "netnames": {}, "cells": cells}
     report = {
-        "utilization": {"ICESTORM_LC": {"used": 0}, "ICESTORM_RAM": {"used": 0}},
+        "utilization": {bel: {"used": 0} for bel in (_BELS if ecp5 else _ICE40_BELS)},
         "fmax": {},
         "critical_paths": [],
     }
@@ -226,7 +314,7 @@ def test_ice40_latch_that_a_clock_opens_is_noted(tmp_path: Path, enable: int, no
 
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
-    assert ["opens a latch" in note for note in metrics.timing_notes] == [True] * noted
+    assert any("opens a latch" in note for note in metrics.timing_notes) is noted
 
 
 @pytest.mark.parametrize(
@@ -236,11 +324,17 @@ def test_ice40_latch_that_a_clock_opens_is_noted(tmp_path: Path, enable: int, no
         ("g", "source", {"latch": _lut("E2E2", 9, 8, 4)}, 2.0),
         ("g", "clk-to-q", {"latch": _lut("E2E2", 9, 8, 4)}, 17.0),
         # Of a ring of two gates, Fmax knows 2 ns and the list 3 ns.
-        ("f", "clk-to-q", {"a": _lut("7777", 4, 9)}, 17.0),
+        ("f", "clk-to-q", {"a": _lut("7777", 5, 9), "b": _lut("7777", 4, 9, output=5)}, 17.0),
+        (
+            "f",
+            "clk-to-q",
+            {"a": _lut("7777", 5, 9, ecp5=True), "b": _lut("7777", 4, 9, ecp5=True, output=5)},
+            17.0,
+        ),
     ],
-    ids=["listed-path-turns-round", "listed-path-is-whole", "path-missing-from-fmax"],
+    ids=["listed-path-turns-round", "listed-path-is-whole", "path-missing-from-fmax", "ecp5-ring"],
 )
-def test_ice40_path_across_a_loop(
+def test_path_across_a_loop(
     tmp_path: Path, capture: str, start: str, gates: dict, slack: float
 ) -> None:
     """To a register on ``g``, a buffered copy of the 50 MHz clock ``f``, or on ``f`` itself."""
@@ -250,10 +344,6 @@ def test_ice40_path_across_a_loop(
         "port_directions": _BUFFER,
         "connections": {"USER_SIGNAL_TO_GLOBAL_BUFFER": [2], "GLOBAL_BUFFER_OUTPUT": [3]},
     }
-    if "a" in gates:
-        ring = _lut("7777", 4, 9)
-        ring["connections"]["O"] = [5]
-        gates = {"a": _lut("7777", 5, 9), "b": ring}
     netnames = {name: {"bits": [bit]} for bit, name in enumerate(("f", "g"), 2)}
     top = {"attributes": {"top": "1"}, "netnames": netnames, "cells": {"copy": copy, **gates}}
     end = {"cell": "q", "port": "I0"}
