@@ -6,7 +6,7 @@ from collections.abc import Callable, Mapping
 from datetime import UTC, datetime
 from typing import Any
 
-from booley.core.timefmt import parse_timestamp
+from booley.core.timefmt import format_duration, parse_timestamp
 
 
 def progress_line(document: Mapping[str, Any]) -> str | None:
@@ -26,7 +26,8 @@ def _line(document: Mapping[str, Any], runs: Mapping[str, Any]) -> str:
         return f"{run['name']} [{run['target']}]" if many else run["name"]
 
     def timed(run: Mapping[str, str]) -> str:
-        return f"{name(run)} ({_elapsed(run['started_at'])})"
+        running_for = datetime.now(UTC) - parse_timestamp(run["started_at"])
+        return f"{name(run)} ({format_duration(running_for.total_seconds(), whole_minutes=True)})"
 
     text = f"Progress: {runs['finished']} of {runs['total']} Test Runs finished, {runs['failed']} failed"
     if failed := _named(runs, "failed", name):
@@ -46,8 +47,3 @@ def _named(runs: Mapping[str, Any], state: str, render: Callable[[Mapping[str, s
     named = [render(run) for run in runs.get(f"{state}_named", ())]
     more = runs.get(state, 0) - len(named)
     return ", ".join(named) + (f" and {more} more" if named and more else "")
-
-
-def _elapsed(started_at: str) -> str:
-    seconds = max(0, int((datetime.now(UTC) - parse_timestamp(started_at)).total_seconds()))
-    return f"{seconds} s" if seconds < 60 else f"{seconds // 60} min"
