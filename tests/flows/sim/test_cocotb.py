@@ -571,15 +571,27 @@ class TestCocotbDryRun:
         assert preview["work_items"] == 1
 
 
-def _live_test_runs(tmp_path: Path) -> dict[str, int] | None:
+def _live_test_runs(tmp_path: Path) -> tuple[int, int, list[str], list[str]]:
+    """The live total and finished counts, and the failed and the running Test Runs named."""
     path = tmp_path / "reports/sim/1/progress.json"
-    return json.loads(path.read_text(encoding="utf-8")).get("test_runs")
+    runs = json.loads(path.read_text(encoding="utf-8"))["test_runs"]
+    failed, running = (
+        [run["name"] for run in runs[key]] for key in ("failed_named", "running_named")
+    )
+    return runs["total"], runs["finished"], failed, running
 
 
-def _run_batch_and_wait(launch, tmp_path: Path, verdicts: dict[str, str], counts) -> None:
-    """Publish the adapter's mid-run partial and wait for the live count to reach *counts*."""
+def _run_batch_and_wait(launch, tmp_path: Path, verdicts: dict[str, str], expected) -> None:
+    """Publish the adapter's mid-run partial and wait for the live state to reach *expected*."""
     results = tuple(
-        AdapterTestResult(name, verdict, 0.0, "d", termination="timeout", failure_kind="timeout")
+        AdapterTestResult(
+            name,
+            verdict,
+            0.0,
+            cr.TIMEOUT_ACTIVE_DETAIL,
+            termination="timeout",
+            failure_kind="timeout",
+        )
         if verdict == "timeout"
         else AdapterTestResult(name, verdict, 0.0, "d", failure_kind="design")
         if verdict == "fail"
@@ -597,7 +609,6 @@ def _run_batch_and_wait(launch, tmp_path: Path, verdicts: dict[str, str], counts
         test_results=results,
     )
     write_adapter_result(partial_result_identity(work_transport_identity(launch.work)), partial)
-    expected = dict(zip(("total", "finished", "failed"), counts, strict=True))
     deadline = time.monotonic() + hang_guard_s()
     while _live_test_runs(tmp_path) != expected:
         assert time.monotonic() < deadline, _live_test_runs(tmp_path)
@@ -607,7 +618,9 @@ def _run_batch_and_wait(launch, tmp_path: Path, verdicts: dict[str, str], counts
 def test_cocotb_batch_counts_its_finished_tests_while_it_runs(tmp_path, monkeypatch) -> None:
     def launch(launched):
         verdicts = {"test_reset": "pass", "test_count": "fail", "test_fail_assert": "timeout"}
-        _run_batch_and_wait(launched, tmp_path, verdicts, (3, 2, 1))
+        _run_batch_and_wait(
+            launched, tmp_path, verdicts, (3, 2, ["test_count@1"], ["test_fail_assert@1"])
+        )
         return SubprocessResult(returncode=0, stdout=_cocotb_output(_PASSING), duration_s=1.0)
 
     run = run_simulation_record_sim(
@@ -615,12 +628,12 @@ def test_cocotb_batch_counts_its_finished_tests_while_it_runs(tmp_path, monkeypa
     )
 
     assert run.result.exit_code == EXIT_SUCCESS
-    assert _live_test_runs(tmp_path) == {"total": 3, "finished": 3, "failed": 0}
+    assert _live_test_runs(tmp_path) == (3, 3, [], [])
 
 
 def test_unfiltered_cocotb_batch_counts_the_tests_it_discovers(tmp_path, monkeypatch) -> None:
     def launch(launched):
-        _run_batch_and_wait(launched, tmp_path, {"x": "pass", "y": "timeout"}, (2, 1, 0))
+        _run_batch_and_wait(launched, tmp_path, {"x": "pass", "y": "timeout"}, (2, 1, [], ["y@1"]))
         stdout = _cocotb_output([("x", "pass", ""), ("y", "fail", "b"), ("z", "fail", "b")])
         return SubprocessResult(returncode=0, stdout=stdout, duration_s=1.0)
 
@@ -633,4 +646,4 @@ def test_unfiltered_cocotb_batch_counts_the_tests_it_discovers(tmp_path, monkeyp
         target="ccfg",
     )
 
-    assert _live_test_runs(tmp_path) == {"total": 3, "finished": 3, "failed": 2}
+    assert _live_test_runs(tmp_path) == (3, 3, ["y@1", "z@1"], [])

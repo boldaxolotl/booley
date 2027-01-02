@@ -5,11 +5,12 @@ from __future__ import annotations
 import copy
 import threading
 import uuid
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 
 from booley.core.progress_shape import TERMINAL_PHASES
 from booley.core.timefmt import utc_now_rfc3339
@@ -29,6 +30,18 @@ _RESOURCE_PHASES = {
 _STAGES = frozenset(_RESOURCE_PHASES)
 # How often a batch's own verdicts are read while its one simulator process runs.
 _BATCH_READ_SECONDS = 1.0
+# The most Test Runs a checkpoint names; its counts cover the rest.
+_NAMED_FAILED = 5
+_NAMED_RUNNING = 3
+
+
+@dataclass(frozen=True)
+class WorkItemScope:
+    """The work item an attempt runs, and how the Tests it observes name its Test Runs."""
+
+    id: str
+    target: str
+    name_test_runs: Callable[[Sequence[str | None]], tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -42,17 +55,21 @@ class AttemptScope:
     revision: str = ""
     ephemeral_root: Path | None = None
     operation: str = "simulation"
-    work_item: str = ""
+    work_item: WorkItemScope | None = None
 
 
 @dataclass(frozen=True)
 class WorkItemProgress:
-    """The Test Runs of one work item: planned, finished, and finished without a pass."""
+    """The Test Runs of one work item: planned, finished, and the names that did not pass."""
 
+    target: str
     total: int
     finished: int = 0
-    failed: int = 0
+    failed: tuple[str, ...] = ()
 
+
+# Each Test a batch names, in order, with its state.
+BatchStates = Sequence[tuple[str, Literal["passed", "failed", "running", "waiting"]]]
 
 _sink: ContextVar[LiveProgressSink | None] = ContextVar("simulation_live_progress", default=None)
 _scope: ContextVar[AttemptScope | None] = ContextVar("simulation_live_attempt", default=None)
@@ -72,6 +89,9 @@ class LiveProgressSink:
         self._retired: set[str] = set()
         self._logs: dict[str, RunLogIdentity] = {}
         self._test_runs: dict[str, WorkItemProgress] = {}
+        # Every failed Test Run seen, by Target and name, in the order they failed.
+        self._failures: dict[tuple[str, str], None] = {}
+        self._running: dict[str, dict[str, str]] = {}
         self._closed = False
         self.error: str | None = None
 
@@ -85,6 +105,7 @@ class LiveProgressSink:
             if document.get("phase") in TERMINAL_PHASES:
                 self._closed = True
                 self._active.clear()
+                self._running.clear()
             try:
                 write_progress_json(self.path, self._document())
             except (OSError, ValueError, TypeError):
@@ -132,6 +153,7 @@ class LiveProgressSink:
         with self._lock:
             self._retired.add(key)
             self._logs.pop(key, None)
+            self._running.pop(key, None)
             if self._closed:
                 return
             if self._active.pop(key, None) is not None:
@@ -144,6 +166,22 @@ class LiveProgressSink:
             if self._closed or merged == self._test_runs:
                 return
             self._test_runs = merged
+            self._failures |= {
+                (count.target, name): None for count in counts.values() for name in count.failed
+            }
+            self._publish_active()
+
+    def run_test(self, key: str, target: str, name: str | None) -> None:
+        """Show *name* as the Test Run attempt *key* runs, from now unless it already is."""
+        with self._lock:
+            shown = self._running.get(key)
+            if self._closed or key in self._retired or name == (shown and shown["name"]):
+                return
+            if name is None:
+                del self._running[key]
+            else:
+                started = utc_now_rfc3339()
+                self._running[key] = {"target": target, "name": name, "started_at": started}
             self._publish_active()
 
     def _document(self) -> dict[str, object]:
@@ -152,12 +190,7 @@ class LiveProgressSink:
         document["timestamp"] = utc_now_rfc3339()
         document.pop("active", None)
         if self._test_runs:
-            counts = self._test_runs.values()
-            document["test_runs"] = {
-                "total": sum(count.total for count in counts),
-                "finished": sum(count.finished for count in counts),
-                "failed": sum(count.failed for count in counts),
-            }
+            document["test_runs"] = self._test_run_summary()
         if self._active and not self._closed:
             document["active"] = list(self._active.values())
             candidate = [item for item in document["active"] if item["role"] == "candidate"]
@@ -169,6 +202,21 @@ class LiveProgressSink:
         if self.error:
             document["observation_health"] = {"error": self.error}
         return document
+
+    def _test_run_summary(self) -> dict[str, object]:
+        """The counts, the latest failed Test Runs and the longest running ones."""
+        counts = self._test_runs.values()
+        failed = {(count.target, name) for count in counts for name in count.failed}
+        named = [failure for failure in self._failures if failure in failed][-_NAMED_FAILED:]
+        running = sorted(self._running.values(), key=lambda run: run["started_at"])
+        return {
+            "total": sum(count.total for count in counts),
+            "finished": sum(count.finished for count in counts),
+            "failed": sum(len(count.failed) for count in counts),
+            "running": len(running),
+            "failed_named": [{"target": target, "name": name} for target, name in named],
+            "running_named": running[:_NAMED_RUNNING],
+        }
 
     def _record_error(self, error: Exception) -> None:
         self.error = f"{type(error).__name__}: {error}"[-1024:]
@@ -211,7 +259,7 @@ def attempt_scope(
     revision: str = "",
     ephemeral_root: Path | None = None,
     operation: str = "simulation",
-    work_item: str = "",
+    work_item: WorkItemScope | None = None,
 ) -> Iterator[None]:
     parent = _scope.get()
     nested_parent = (
@@ -299,22 +347,30 @@ def current_progress() -> LiveProgressSink | None:
 
 
 @contextmanager
-def watch_batch(read: Callable[[], WorkItemProgress | None]) -> Iterator[None]:
-    """Publish what *read* counts while one process simulates a work item's Test Runs.
+def watch_test_runs(read: Callable[[], BatchStates | None] | None) -> Iterator[None]:
+    """Publish which Test Runs of a work item run and end while its simulator process runs.
 
-    The work item's result, which counts them all at once, exists only after that
-    process ends.
+    *read* gives the states a batch's process reports; the work item's result, which
+    counts them all at once, exists only after that process ends. Without it the
+    process runs the work item's one Test Run.
     """
     sink, scope = _sink.get(), _scope.get()
-    if sink is None or scope is None or not scope.work_item:
+    item = None if scope is None else scope.work_item
+    if sink is None or scope is None or item is None:
+        yield
+        return
+    if read is None:
+        sink.run_test(scope.key, item.target, item.name_test_runs((None,))[0])
         yield
         return
     stop = threading.Event()
 
     def watch() -> None:
-        while not stop.wait(_BATCH_READ_SECONDS):
-            if (count := read()) is not None:
-                sink.count_test_runs({scope.work_item: count})
+        ended = False
+        while not ended:
+            ended = stop.wait(_BATCH_READ_SECONDS)  # read once more: the last Test just ended
+            if (states := read()) is not None:
+                _publish_batch(sink, scope.key, item, states)
 
     thread = threading.Thread(target=watch, name="booley-sim-batch-progress", daemon=True)
     thread.start()
@@ -323,6 +379,18 @@ def watch_batch(read: Callable[[], WorkItemProgress | None]) -> Iterator[None]:
     finally:
         stop.set()
         thread.join()
+
+
+def _publish_batch(
+    sink: LiveProgressSink, key: str, item: WorkItemScope, states: BatchStates
+) -> None:
+    names = item.name_test_runs([test for test, _ in states])
+    runs = [(name, state) for name, (_, state) in zip(names, states, strict=True)]
+    failed = tuple(name for name, state in runs if state == "failed")
+    finished = len(failed) + sum(state == "passed" for _, state in runs)
+    sink.count_test_runs({item.id: WorkItemProgress(item.target, len(runs), finished, failed)})
+    running = next((name for name, state in runs if state == "running"), None)
+    sink.run_test(key, item.target, running)
 
 
 def prepare_attempt_log(

@@ -638,14 +638,14 @@ def test_write_adapter_result_retries_transient_sharing_error(
 @pytest.mark.parametrize(
     ("verdicts", "traced", "expected"),
     [
-        (("pass", "fail", "timeout"), False, (3, 2, 1)),
+        (("pass", "fail", "timeout"), False, [("a", "passed"), ("b", "failed"), ("c", "waiting")]),
         (("inconclusive",), True, None),
         ((), False, None),
         (None, False, None),
     ],
     ids=["running", "pending-trace", "no-test-yet", "no-file"],
 )
-def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
+def test_batch_progress_reads_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
     from booley.flows.sim.execution.attempt import read_batch_progress
 
     names = tuple("abc"[: len(verdicts or ())])
@@ -672,9 +672,7 @@ def test_batch_progress_counts_only_a_running_batch(tmp_path, verdicts, traced, 
         )
         write_adapter_result(identity, result)
 
-    count = read_batch_progress(identity)
-
-    assert (count and (count.total, count.finished, count.failed)) == expected
+    assert read_batch_progress(identity) == expected
 
 
 def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
@@ -687,10 +685,12 @@ def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
     publish("cocotb.regression m.a failed\n")
     for _ in range(5_000):
         publish("chatter\n")
-    publish("cocotb.regression m.b passed\n")
+    publish("cocotb.regression running m.b (2/2)\n")
+    partial = partial_result_identity(identity)
+    assert read_batch_progress(partial) == [("a", "failed"), ("b", "running")]
 
-    count = read_batch_progress(partial_result_identity(identity))
-    assert count and (count.total, count.finished, count.failed) == (2, 2, 1)
+    publish("cocotb.regression m.b passed\n")
+    assert read_batch_progress(partial) == [("a", "failed"), ("b", "passed")]
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")

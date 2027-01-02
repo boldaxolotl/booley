@@ -13,7 +13,8 @@ import tempfile
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Event
+from queue import Queue
+from threading import Semaphore
 from typing import Any
 from unittest.mock import MagicMock
 
@@ -1502,6 +1503,19 @@ def _write_owned_sim_record(run_id, root):
     jobrec.write_record(record, root=root)
 
 
+def _progress_line(call_tool, run_id):
+    """The one progress line both poll forms show, its running seconds masked."""
+    polls = ({"run_id": run_id, "wait_seconds": 0}, {"wait_seconds": 0})
+    views = [
+        fake.model_view(asyncio.run(call_tool("booley_poll", poll, None, None))) for poll in polls
+    ]
+    assert "not a final Flow verdict" in views[0]
+    (line,) = {
+        re.sub(r"\d+ s\)", "N s)", re.search(r"Progress: .*?\)\.", view)[0]) for view in views
+    }
+    return line
+
+
 def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatch):
     """A record launch blocked in the simulator shows as one live, running target."""
     from booley.mcp import _job_dispatch
@@ -1514,13 +1528,14 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
     run_id = "gated-record-sim"
     call_tool = fake.dispatcher(monkeypatch, tmp_path)
     monkeypatch.setenv("BOOLEY_RUN_ID", run_id)
-    entered, release = Event(), Event()
+    entered: Queue[tuple[str, ...]] = Queue()
+    release = Semaphore(0)
 
     def blocked_launch(launch):
         if launch.tests == ("broken",):
             return FAIL_PROCESS
-        entered.set()
-        assert release.wait(hang_guard_s()), "test failed to release simulator launch"
+        entered.put(launch.tests)
+        assert release.acquire(timeout=hang_guard_s()), "test failed to release simulator launch"
         return PASS_PROCESS
 
     _write_owned_sim_record(run_id, tmp_path / "runtime/jobs")
@@ -1539,29 +1554,35 @@ def test_registered_poll_observes_blocked_simulation_record(tmp_path, monkeypatc
             target="sim,other",
         )
         try:
-            assert entered.wait(hang_guard_s()), "simulator launch was not reached"
+            assert entered.get(timeout=hang_guard_s()) == ("smoke",)
             payload = asyncio.run(
                 call_tool("booley_poll", {"run_id": run_id, "wait_seconds": 0}, None, None)
             )
             assert payload.structured_content is None
             view = fake.model_view(payload)
             assert "pending targets ['sim', 'other']" in view and "run.log" not in view
-            owned = asyncio.run(call_tool("booley_poll", {"wait_seconds": 0}, None, None))
-            assert "Progress: 1 of 4 Test Runs finished, 1 failed." in fake.model_view(owned)
+            assert _progress_line(call_tool, run_id) == (
+                "Progress: 1 of 4 Test Runs finished, 1 failed (broken@1 [sim]); "
+                "running: smoke@1 [sim] (N s)."
+            )
             report = _job_dispatch.running_progress(run_id)
             assert report["run_id"] == run_id
-            assert report["phase"] == "running"
-            assert report["complete"] is False
+            assert (report["phase"], report["complete"]) == ("running", False)
             assert report["completed_targets"] == []
             assert report["pending_targets"] == ["sim", "other"]
-            assert len(report["active"]) == 1
-            active = report["active"][0]
+            (active,) = report["active"]
             assert active["stage"] == "executing"
             assert active["log"]["live"] is True
             assert Path(active["log"]["path"]).parts[-2:] == ("execution-evidence", "run.log")
             assert "passed" not in report
+            release.release()
+            assert entered.get(timeout=hang_guard_s()) == ("last",)
+            assert _progress_line(call_tool, run_id) == (
+                "Progress: 2 of 4 Test Runs finished, 1 failed (broken@1 [sim]); "
+                "running: last@1 [sim] (N s)."
+            )
         finally:
-            release.set()
+            release.release(4)
             # The released run must finish cleanly, not merely stop blocking.
             assert future.result(timeout=hang_guard_s()).result.exit_code == 1
 

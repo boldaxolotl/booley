@@ -58,8 +58,10 @@ it keeps running as a background Job and the call returns a `run_id`. With
 several Jobs running, call `booley_poll` with no `run_id`: it returns the
 result of whichever Job you started finishes first and says which others are
 still running, or that there is nothing to wait for. Pass a `run_id` to wait for
-one specific Job. Jobs started by another Booley UI thread, another Codex
-conversation, or a nested Specialist are not included. Every Booley MCP tool
+one specific Job. For a running `sim` Job, either call also says how many Test
+Runs have finished, which ones failed, and which are running and for how long.
+Jobs started by another Booley UI thread, another Codex conversation, or a
+nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not
 polled yet (up to ten, then a count of the rest; input prompts carry none).
 Calls the Developer Agent makes back to back share one inline wait, so a turn

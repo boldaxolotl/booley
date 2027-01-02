@@ -1099,13 +1099,14 @@ def _test_run_count(
     item: Mapping[str, object], result: Mapping[str, object] | None
 ) -> WorkItemProgress:
     """Count a work item's Test Runs; an unfiltered batch has those its result discovered."""
+    target = cast(Mapping[str, str], item["target"])["selector"]
     planned = len(cast(Sequence[object], item["test_runs"]))
     if result is None:
-        return WorkItemProgress(planned)
+        return WorkItemProgress(target, planned)
     observations = cast(Sequence[Mapping[str, FrozenJson]], result["observations"])
-    failed = sum(_observation_failed(observation) for observation in observations)
+    failed = tuple(str(seen["test_run"]) for seen in observations if _observation_failed(seen))
     total = max(planned, len(observations))
-    return WorkItemProgress(total, total, failed)
+    return WorkItemProgress(target, total, total, failed)
 
 
 def _with_oom_kill_reason(result: SimulationResult) -> SimulationResult:

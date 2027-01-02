@@ -7,6 +7,7 @@ import json
 import logging
 import re
 import socket
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -19,8 +20,9 @@ except ImportError:
 from mcp.types import CallToolResult
 from starlette.testclient import TestClient
 
-from booley.core.timefmt import utc_now_rfc3339
+from booley.core.timefmt import rfc3339_from_datetime, utc_now_rfc3339
 from booley.flows import progress_lifecycle
+from booley.flows.sim import live_progress
 from booley.mcp import _bootstrap, job_lifecycle, job_ownership
 from booley.mcp import server as mcp_server
 from booley.mcp.agent_thread import AgentThread
@@ -229,11 +231,76 @@ def test_unreadable_sim_progress_does_not_hide_a_finished_result(monkeypatch, tm
             progress_lifecycle, "open_regular_nofollow", open_unless_held
         )
         text = _text(await _booley_poll(app, me))
+        alone = await _booley_poll(app, me, 0, run_id=run_a)
         gates["a"].set()
-        return text
+        return text, alone
 
-    text = asyncio.run(scenario())
+    text, alone = asyncio.run(scenario())
     assert "Result of job done-1" in text and "Progress unavailable:" in text
+    assert not alone.is_error
+    assert "is still in progress" in _text(alone) and "Progress unavailable:" in _text(alone)
+
+
+def _publish_lanes(path, failed: int, minutes: list[int], stage: str, monkeypatch) -> None:
+    """Checkpoint *failed* failures, and one lane at *stage* since each of *minutes* ago."""
+    ago = [0]
+    monkeypatch.setattr(  # boundary: the clock that stamps when a Test Run started
+        live_progress,
+        "utc_now_rfc3339",
+        lambda: rfc3339_from_datetime(datetime.now(UTC) - timedelta(minutes=ago[0], seconds=5)),
+    )
+    sink = live_progress.LiveProgressSink(path, path.parent, "sim-live")
+    sink.checkpoint(
+        progress_lifecycle.progress_document(
+            flow="sim",
+            run_id="sim-live",
+            phase="running",
+            targets=["top"],
+            completed_targets=[],
+            detail={},
+        )
+    )
+    count = live_progress.WorkItemProgress
+    lanes = {f"r{age}": count("top", 1) for age in minutes}
+    sink.count_test_runs(lanes)
+    if failed:
+        # The batch, planned after "last", fails first and passes one more Test Run at the end.
+        early = tuple(f"f{i}@1" for i in range(failed - 1))
+        sink.count_test_runs({"last": count("top", 1), "batch": count("top", failed)})
+        sink.count_test_runs({"batch": count("top", failed, failed - 1, early)})
+        sink.count_test_runs({"last": count("top", 1, 1, (f"f{failed - 1}@1",))})
+        sink.count_test_runs({"batch": count("top", failed, failed, early)})
+    for key, age in zip(lanes, minutes, strict=True):
+        ago[0] = age
+        sink.observe(live_progress.AttemptScope("top", key), stage, None, "", None)
+        if stage == "executing":
+            sink.run_test(key, "top", f"{key}@1")
+
+
+@pytest.mark.parametrize(
+    ("failed", "minutes", "stage", "line"),
+    [
+        (
+            7,
+            [3, 50, 1, 12, 4],
+            "executing",
+            "8 of 13 Test Runs finished, 7 failed (f2@1, f3@1, f4@1, f5@1, f6@1 and 2 more); "
+            "running: r50@1 (50 min), r12@1 (12 min), r4@1 (4 min) and 2 more.",
+        ),
+        (0, [0], "building", "0 of 1 Test Runs finished, 0 failed; building top."),
+    ],
+    ids=["limits", "building"],
+)
+def test_poll_names_failed_and_running_test_runs(
+    monkeypatch, tmp_path, failed, minutes, stage, line
+):
+    app, me = _app(monkeypatch, tmp_path), _context()
+    _write("sim-live", owner=_owner(me), status="running", exit_code=None)
+    path = tmp_path / "runtime/flow-reports/sim/1/progress.json"
+    _publish_lanes(path, failed, minutes, stage, monkeypatch)
+
+    for poll in ({}, {"run_id": "sim-live"}):
+        assert f"Progress: {line}" in _text(asyncio.run(_booley_poll(app, me, 0, **poll)))
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):
