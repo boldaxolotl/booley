@@ -215,7 +215,9 @@ class NextpnrToolSet:
     top_comb_loop_note = ""
 
     def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:
-        """The ``arch`` Edalize requires, from the part the Target writes."""
+        """The ``arch`` Edalize's ``generic`` flow requires, from the part the Target writes."""
+        if handle.flow != "generic":  # ``trellis`` fixes ``arch`` and refuses it as an argument
+            return {}
         core = core_discovery.read_core(handle.core_file)
         part = core_discovery.core_target_flow_option(core, handle.name, "part")
         return {"arch": "ice40" if _is_ice40(str(part)) else "ecp5"}

@@ -467,8 +467,6 @@ class FpgaImplFlow(ImplementationFlow[FpgaRequest, FpgaMetrics]):
         work_dir = Path(self.args.work_dir)
         selected_root = build_root or work_root_for(work_dir, self.name, target, variant="fusesoc")
         handle = self._target_handle(target)
-        if handle.flow != "generic":  # only Edalize's generic flow asks; ``trellis`` fixes arch
-            setup_options = {}
         if build_root is None:
             core_export_root = selected_root / Vlnv(handle.vlnv).sanitized_name
             if core_export_root.exists():
