@@ -278,17 +278,8 @@ class McpJobRepository(job_results.JobRepository):
 MCP_JOB_REPOSITORY = McpJobRepository()
 
 
-def latest_report(
-    endpoint: str | None = None,
-    *,
-    located: job_results.LocatedJob | None = None,
-    context: CallContext | None = None,
-) -> dict[str, Any] | None:
-    return MCP_JOB_REPOSITORY.latest_report(endpoint, located=located, context=context)
-
-
 def try_read_report() -> dict[str, Any] | None:
-    return latest_report()
+    return MCP_JOB_REPOSITORY.latest_report()
 
 
 def job_record(run_id: str) -> jobrec.JobRecord | None:

@@ -164,34 +164,16 @@ def dispatch_targets(arguments: dict[str, Any]) -> CallToolResult:
     return _subprocess_runner.text_result(_json.dumps(payload, indent=2))
 
 
-def _format_report_card(
-    report: dict[str, Any] | None, endpoint: str | None, *, context: CallContext | None = None
-) -> str:
-    """Render a fetched run report (or a helpful not-found message)."""
-    if report is None:
-        which = f" for endpoint {endpoint!r}" if endpoint else ""
-        available = _job_dispatch.MCP_JOB_REPOSITORY.available_report_endpoints(context=context)
-        hint = (
-            f" Reports on disk: {', '.join(available)}."
-            if available
-            else " No endpoint reports have been written in this run yet."
-        )
-        return f"No completed run report found{which}.{hint}"
-
-    header_fields = ("flow", "mcp_tool", "target", "passed", "exit_code", "timestamp", "elapsed_s")
-    lines = [
-        f"{field}: {report[field]}"
-        for field in header_fields
-        if report.get(field) not in (None, "")
-    ]
-    detail = report.get("detail")
-    if isinstance(detail, dict) and detail:
-        lines.append(f"detail: {json.dumps(detail)}")
-    card = "```text\n" + "\n".join(lines) + "\n```"
-    report_text = report.get("report_text")
-    if report_text:
-        card += f"\n--- report ---\n{report_text}"
-    return card
+def _missing_report_message(endpoint: str | None, context: CallContext) -> str:
+    """Say that no run report was found, and which endpoints have one."""
+    which = f" for endpoint {endpoint!r}" if endpoint else ""
+    available = _job_dispatch.MCP_JOB_REPOSITORY.available_report_endpoints(context=context)
+    hint = (
+        f" Reports on disk: {', '.join(available)}."
+        if available
+        else " No endpoint reports have been written in this run yet."
+    )
+    return f"No completed run report found{which}.{hint}"
 
 
 def dispatch_report(arguments: dict[str, Any]) -> CallToolResult:
@@ -203,13 +185,15 @@ def dispatch_report(arguments: dict[str, Any]) -> CallToolResult:
         return _subprocess_runner.error_result(work_dir_error)
     context = resolve_call_context(arguments)
     try:
-        report = _job_dispatch.latest_report(endpoint, context=context)
+        found = _job_dispatch.MCP_JOB_REPOSITORY.latest_report_with_path(endpoint, context=context)
     except jobrec.JobRecordError as exc:
         return _subprocess_runner.error_result(str(exc))
-    content = [
-        TextContent(type="text", text=_format_report_card(report, endpoint, context=context))
-    ]
-    return _subprocess_runner.with_structured_report(content, report)
+    if found is None:
+        return _subprocess_runner.text_result(_missing_report_message(endpoint, context))
+    path, report = found
+    return _subprocess_runner.text_result(
+        _subprocess_runner.REPORT_ENCODER.fetched_report(report, path)
+    )
 
 
 async def dispatch_bwave(
