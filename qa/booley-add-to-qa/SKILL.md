@@ -29,9 +29,9 @@ run.
    and its timebox; the `AREAS.md` line if a capability is new. Wait for
    approval.
 3. **Apply.** Edit the mission and `AREAS.md` in one worktree and branch per
-   `AGENTS.md`. Keep the mission's areas in priority order and its primary
-   areas within its budget (8 hours; `gui`: 4 hours); if the addition pushes
-   it over, say which area should shrink. Add any new fixture, prompt, or
+   `AGENTS.md`. Keep the mission's areas in priority order and its primary areas
+   within its budget (8 hours; `gui` and `nextpnr`: 4 hours); if the addition
+   pushes it over, say which area should shrink. Add any new fixture, prompt, or
    `metrics.toml` file next to the mission and reference it by relative path;
    shared coverage fixtures belong in `qa/shared/coverage/`.
 4. **Check.** Run `python -m pytest tests/qa/test_missions.py`. It checks
