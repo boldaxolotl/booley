@@ -268,13 +268,22 @@ def _a_clock_opens_a_latch(cells: Mapping[str, Any], drivers: Mapping[object, An
     A latch is a LUT, or a mux and the LUTs it joins, that feeds itself.
     """
 
+    def sources(net: object) -> Iterable[object]:
+        if net not in drivers:
+            return ()
+        cell = drivers[net][0]
+        if cell["type"] not in (*_LUTS, *_LUT_MUXES):
+            return _inputs(cell)
+        # As :func:`_clock_sources`, which drops a pin that changes nothing.
+        return (source for source, shifts in _lut_shifts(net, drivers).items() if shifts)
+
     def roots(nets: Iterable[object]) -> set[object]:
         seen: set[object] = set()
         todo = [*nets]
         while todo:
             if (net := todo.pop()) not in seen:
                 seen.add(net)
-                todo += _inputs(drivers[net][0]) if net in drivers else ()
+                todo += sources(net)
         return {net for net in seen - drivers.keys() if not isinstance(net, str)}
 
     luts = {
@@ -492,15 +501,20 @@ def _inputs(cell: Mapping[str, Any]) -> list[object]:
     return [(cell["connections"].get(pin) or ["0"])[0] for pin in pins]
 
 
-def _lut_nets(bit: object, drivers: Mapping[object, Any]) -> set[object]:
-    """The nets that decide *bit* through the LUT, or the mux and the LUTs it joins, behind it."""
+def _lut_nets(bit: object, drivers: Mapping[object, Any]) -> dict[object, None]:
+    """The nets that decide *bit* through the LUT, or the mux and the LUTs it joins, behind it.
+
+    In pin order: :func:`_clock_sources` walks a loop in this order, so a set would make its
+    result depend on the net numbers.
+    """
     cell = drivers[bit][0] if bit in drivers else {"type": ""}
     if cell["type"] in _LUTS:
-        return set(_inputs(cell))
+        return dict.fromkeys(_inputs(cell))
     if cell["type"] in _LUT_MUXES:
         *joined, select = _inputs(cell)
-        return {select}.union(*(_lut_nets(net, drivers) for net in joined))
-    return {bit}
+        nets = [net for source in joined for net in _lut_nets(source, drivers)]
+        return dict.fromkeys([*nets, select])
+    return {bit: None}
 
 
 def _lut_value(bit: object, drivers: Mapping[object, Any], values: Mapping[object, int]) -> int:
@@ -529,7 +543,7 @@ def _lut_shifts(bit: object, drivers: Mapping[object, Any]) -> dict[object, set[
     to try.
     """
     nets = _lut_nets(bit, drivers)
-    inputs = [net for net in nets - {bit} if not isinstance(net, str)]
+    inputs = [net for net in nets if net != bit and not isinstance(net, str)]
 
     if len(inputs) > 12:
         return {net: {Fraction(), Fraction(1, 2)} for net in inputs}

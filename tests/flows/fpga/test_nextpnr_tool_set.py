@@ -195,6 +195,9 @@ def _wide(high: str, low: str) -> dict:
         (_lut("D1D1", 2, 9, 4), -14.001),  # a latch that passes ~clk
         (_lut("7777", 2, 9, ecp5=True), -14.001),
         (_lut("D1D1", 2, 9, 4, ecp5=True), -14.001),
+        (_lut("6666", 2, "0"), -4.002),  # clk ^ a pin tied low
+        # clk & b, where b = ~(g & en) | t: a loop of two gates.
+        ({"g": _lut("8888", 2, 8), "b": _lut("F7F7", 4, 9, 10, output=8)}, -14.001),
         (_wide("AAAA", "0000"), -4.002),  # clk & en
         (_wide("5555", "FFFF"), -14.001),  # ~(clk & en)
         ({"g": _cell("CCU2C", "S0", A0=2, B0=9, S0=4)}, -14.001),
@@ -231,6 +234,8 @@ def _wide(high: str, low: str) -> dict:
         "inverting-latch",
         "ecp5-inverting-gate",
         "ecp5-inverting-latch",
+        "tied-pin",
+        "loop",
         "ecp5-wide-gate",
         "ecp5-wide-inverting-gate",
         "ecp5-sum-bit",
@@ -302,19 +307,51 @@ def test_latch_that_a_clock_opens_is_noted(
     if wide:  # too wide for one LUT, it feeds itself through a mux
         cells["latch"] = _cell("PFUMX", "Z", ALUT=9, BLUT=5, C0=enable, Z=4)
         cells["hold"] = _lut("AAAA", 4, ecp5=True, output=5)
+
+    assert _latch_noted(build, cells, ecp5) is noted
+
+
+def _latch_noted(build: FpgaBuild, cells: dict, ecp5: bool) -> bool:
+    """Whether a build of *cells* says that nextpnr skips the edge that opens a latch."""
     top = {"attributes": {"top": "1"}, "netnames": {}, "cells": cells}
     report = {
         "utilization": {bel: {"used": 0} for bel in (_BELS if ecp5 else _ICE40_BELS)},
         "fmax": {},
         "critical_paths": [],
     }
-    (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
-    (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
-    (tmp_path / outcome.NEXTPNR_LOG).write_text("", "utf-8")
+    (build.work_root / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
+    (build.work_root / outcome.REPORT).write_text(json.dumps(report), "utf-8")
+    (build.work_root / outcome.NEXTPNR_LOG).write_text("", "utf-8")
 
     metrics, _ = NEXTPNR.read_run(build, SubprocessResult(0), ProjectSourcePaths())
 
-    assert any("opens a latch" in note for note in metrics.timing_notes) is noted
+    return any("opens a latch" in note for note in metrics.timing_notes)
+
+
+@pytest.mark.parametrize(
+    ("enable", "noted"),
+    [
+        # en, on a LUT that also has the clock on a pin its table ignores.
+        ({"gate": _lut("AAAA", 8, 3, output=6)}, False),
+        # The clock behind more LUTs in a row than Python recurses into.
+        (
+            {str(n): _lut("AAAA", n - 1 if n > 100 else 3, output=n) for n in range(100, 1300)}
+            | {"gate": _lut("AAAA", 1299, output=6)},
+            True,
+        ),
+    ],
+    ids=["ignored-pin", "long-chain"],
+)
+def test_latch_sees_a_clock_only_through_pins_that_matter(
+    tmp_path: Path, enable: dict, noted: bool
+) -> None:
+    """A latch enabled by net 6, beside a register on the clock, net 3."""
+    cells = {
+        "latch": _lut("E2E2", 9, 6, 4),
+        "register": _cell("SB_DFF", "Q", C=3, D=4, Q=9),
+        **enable,
+    }
+    assert _latch_noted(_finished_build(tmp_path), cells, ecp5=False) is noted
 
 
 @pytest.mark.parametrize(
