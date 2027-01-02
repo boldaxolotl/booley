@@ -8,6 +8,7 @@ import shlex
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from booley.core.boundary import BoundaryError
@@ -213,6 +214,9 @@ class NextpnrToolSet:
     # A build without a known version of its nextpnr has no reuse key, which also declines it.
     reuse_tools: frozenset[str] = frozenset({"yosys"})
     top_comb_loop_note = ""
+    unreported_metrics: Mapping[str, str] = MappingProxyType(
+        {"whs_ns": "nextpnr reports no hold slack"}
+    )
 
     def setup_options(self, handle: TargetHandle) -> Mapping[str, str]:
         """The ``arch`` Edalize's ``generic`` flow requires, from the part the Target writes."""

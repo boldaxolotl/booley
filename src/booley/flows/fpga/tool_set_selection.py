@@ -44,16 +44,22 @@ def select_tool_set(tool: str | None, features: frozenset[str], *, target: str) 
     return _TOOL_SETS[tool] if tool else DEFAULT_TOOL_SET
 
 
+def target_tool_set(handle: TargetHandle) -> FpgaToolSet | None:
+    """The tool set *handle* builds with; None for a ``tool`` the Flow would refuse."""
+    tool, features = handle.flow_options_tool, readable_features(handle.project_root)
+    if not is_supported(tool, features):
+        return None
+    return select_tool_set(tool, features, target=handle.selector)
+
+
 def inspection_setup_options(handle: TargetHandle) -> dict[str, str]:
     """The ``flow_options`` a FuseSoC setup outside the Flow must add to what the Target writes.
 
     Empty for a ``tool`` the Flow would refuse. The Flow's own setup also replaces a written
     option, but an inspection shows the Target as written.
     """
-    tool, features = handle.flow_options_tool, readable_features(handle.project_root)
-    if not is_supported(tool, features):
-        return {}
-    options = select_tool_set(tool, features, target=handle.selector).setup_options(handle)
+    tool_set = target_tool_set(handle)
+    options = tool_set.setup_options(handle) if tool_set else {}
     if not options:
         return {}
     core = core_discovery.read_core(handle.core_file)

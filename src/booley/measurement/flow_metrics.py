@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from booley.flows import fpga
 from booley.flows.fpga.metrics import FPGA_METRIC_DECLARATIONS
 from booley.flows.fpga.metrics import report_metric_values as _fpga_values
 from booley.flows.lint.flow import LINT_METRIC_DECLARATIONS
@@ -25,6 +26,7 @@ from booley.flows.sim.metrics import (
 )
 from booley.flows.synth.flow import SYNTH_METRIC_DECLARATIONS
 from booley.flows.synth.flow import report_metric_values as _synth_values
+from booley.targets.domain import TargetHandle
 
 # The Flow's ``metrics.toml`` table name -> its declarations. Elaboration Check has no table.
 _DECLARATIONS_BY_FLOW: dict[str, tuple[MetricDeclaration, ...]] = {
@@ -87,6 +89,12 @@ def table_metric_declarations(
     if flow != "coverage":
         return declared
     return tuple(item for item in declared if item.name in COVERAGE_METRIC_NAMES.values())
+
+
+def unreported_metrics(flow: str, handle: TargetHandle) -> Mapping[str, str]:
+    """The *flow* metrics that the EDA tool of *handle* never reports, each with the reason."""
+    tool_set = fpga.target_tool_set(handle) if flow == "fpga" else None
+    return tool_set.unreported_metrics if tool_set else {}
 
 
 def report_metric_values(

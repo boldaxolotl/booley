@@ -105,3 +105,16 @@ def fill_listing(listing: str, value: int = 1) -> str:
 
 SYNTH = "[synth_core.synth]\n"
 AREA = "area_kge_max = 60\n"
+
+_FPGA_CORE = (
+    "CAPI=2:\nname: ::fpga_two:0\ntargets:\n"
+    "  fpga_hx8k:\n    flow_options: {tool: nextpnr, part: iCE40HX8K-CT256}\n    toplevel: top\n"
+    "  fpga_artix:\n    flow_options: {tool: vivado, part: xc7a35tcpg236-1}\n    toplevel: top\n"
+)
+
+
+def write_fpga_project(root: Path, metrics: str | None = None) -> Path:
+    """The metrics Project with one nextpnr Target, ``fpga_hx8k``, and one Vivado, ``fpga_artix``."""
+    write_metrics_project(root, metrics)
+    (root / "fpga_two.core").write_bytes(_FPGA_CORE.encode())
+    return root

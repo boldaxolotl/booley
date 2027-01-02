@@ -7,6 +7,8 @@ integer settings a Flow declares (a ``mutation`` table's ``count`` and ``seed``)
 its last dot; the prefix is a clock for a per-clock metric and a test selector
 for a per-test metric, as the Flow declares (ADR 0092, issue #3045).
 ``[sim_metrics.<name>]`` declares a custom per-test metric for ``sim`` tables.
+A Target's table takes no bound or ``track`` entry on a metric its EDA tool never
+reports, and turns ``off`` each such default bound.
 
 :func:`load_metrics_rules` reads the file of any checkout, collects *every*
 load error, and raises them together so ``booley measure --validate`` can list
@@ -44,6 +46,7 @@ from booley.measurement.flow_metrics import (
     flows_with_metric_declarations,
     metric_declarations,
     table_metric_declarations,
+    unreported_metrics,
 )
 from booley.targets.catalog import TargetCatalog
 from booley.targets.domain import FuseSocError
@@ -287,6 +290,8 @@ class _Loader:
         self._catalog: TargetCatalog | None = None
         self._catalog_failed = False
         self._plans: dict[str, TargetTestPlan | str] = {}
+        # Per table header, the metrics the Target's EDA tool never reports, with the reason.
+        self._unreported: dict[str, Mapping[str, str]] = {}
 
     def error(
         self, table: str, key: str | None, message: str, corrected: str | None = None
@@ -371,7 +376,7 @@ class _Loader:
         header = table_header(target, flow)
         if not self._flow_known(header, flow):
             return None
-        identity = self._resolve_target(header, target)
+        identity = self._resolve_target(header, target, flow)
         if identity is None:
             return None
         if (identity, flow) in identities:
@@ -381,9 +386,10 @@ class _Loader:
         before = len(self.errors)
         parsed = self._parse_body(header, flow, body, identity)
         self._coverage_only(header, table_header(target, "sim"), flow, parsed)
+        default_body = defaults.get(flow, _Body([], [], [], []))
+        self._refuse_unreported_defaults(header, flow, parsed, default_body.bounds)
         if len(self.errors) != before:
             return None
-        default_body = defaults.get(flow, _Body([], [], [], []))
         rules = self._effective(header, parsed, default_body.bounds)
         if rules is None:
             return None
@@ -398,7 +404,7 @@ class _Loader:
         custom = tuple(metric for metric in self.custom if metric.name in named)
         return TableRules(target, identity, flow, rules[0], rules[1], settings, custom)
 
-    def _resolve_target(self, header: str, target: str) -> str | None:
+    def _resolve_target(self, header: str, target: str, flow: str) -> str | None:
         """The identity (``vlnv#name``) a Target key selects, or ``None`` after an error."""
         if self.checkout is None:
             return target
@@ -413,10 +419,38 @@ class _Loader:
             self.error("", None, str(exc))
             return None
         try:
-            return self._catalog.select(target).identity
+            handle = self._catalog.select(target)
         except FuseSocError as exc:
             self.error(header, None, str(exc))
             return None
+        self._unreported[header] = unreported_metrics(flow, handle)
+        return handle.identity
+
+    def _refuse_unreported(self, header: str, key: str, metric: str) -> bool:
+        """Record an error and return ``True`` when the table's Target never reports *metric*."""
+        reason = self._unreported.get(header, {}).get(metric)
+        if reason is None:
+            return False
+        self.error(header, key, f"{reason}, so this table cannot bound or track {metric}")
+        return True
+
+    def _refuse_unreported_defaults(
+        self, header: str, flow: str, parsed: _Body, defaults: list[Bound]
+    ) -> None:
+        """Refuse each default bound on such a metric that the table does not turn ``off``."""
+        unreported = self._unreported.get(header, {})
+        off = {ref.address for ref in parsed.off}
+        refused = [b for b in defaults if b.metric in unreported and _address_of(b) not in off]
+        # One `off` holds them all: TOML refuses a second one in the table. An entry that
+        # names no default bound stays out, or the line would not load.
+        named = {_address_of(bound) for bound in defaults}
+        kept = [ref.key for ref in parsed.off if ref.address in named]
+        keys = [*kept, *(bound.key for bound in refused)]
+        line = f"off = {json.dumps(keys, ensure_ascii=False).translate(_TOML_KEY_ESCAPES)}"
+        for bound in refused:
+            defaults_header = table_header("defaults", flow)
+            message = f"{unreported[bound.metric]}; turn off this bound of `{defaults_header}`"
+            self.error(header, bound.key, message, line)
 
     # --- one table's keys -------------------------------------------------------------
 
@@ -542,6 +576,8 @@ class _Loader:
         self, header: str, flow: str, ref: _Ref, value: object, out: _Body
     ) -> None:
         """Validate *value* for *ref* and append the resulting bound to *out*."""
+        if self._refuse_unreported(header, ref.key, ref.metric):
+            return
         assert ref.limit is not None  # a bound key always ends in _max or _min
         try:
             number = require_finite_number_value(value, field=ref.key)
@@ -595,7 +631,7 @@ class _Loader:
                     continue
                 if key == "off":
                     out.off.append(ref)
-                else:
+                elif not self._refuse_unreported(header, entry, ref.metric):
                     out.tracked.append(TrackedMetric(entry, ref.metric, ref.prefix, ref.test_run))
 
     def _parse_notes(
