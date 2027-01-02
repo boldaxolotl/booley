@@ -72,7 +72,7 @@ with the tool versions; compare such numbers only between two runs.
 | `setup_slack`, `crit_path` | The columns of the result table |
 | `area_by_module` | The area list, in this order |
 | `waived`, `critical`, `unused_waivers` | The `WAIVED`, `CRITICAL` and unused-waiver `NOTE` lines, as module and kind |
-| `message` | Text in the error or in the `RESULT` line |
+| `message` | Text anywhere in the terminal output: the error, the `RESULT` line, a note such as `OVERRIDE`, or a `Status` cell |
 
 `synth_no_sdc` stops before it has a result table or a `RESULT` line: its
 `ERROR` is the message and exit code 2.
@@ -94,7 +94,7 @@ the second run unless the relation gives its own.
 | `baseline` | The second run uses `--baseline`, and there is no separate plain run. `unedited`: leave the edit uncommitted and compare with `HEAD`. `edited`: commit the edit, return to the committed fixture and compare with that commit |
 | `reuse` | Per stage, `reused` or `runs`; a stage left out is not judged |
 | `moves` | `registers` and `gates` as a number are the difference from the plain run. `up`, `down` or `same` is a direction; for `area_delta` it is the sign of the Δ column |
-| `facts` | As above; null or an empty list means the line must be absent |
+| `facts` | As above; null, `false` or an empty list means the line must be absent |
 | `rule` | `doc` is `docs/user/FLOW-SYNTH.md`, `flag` the `synth-yosys-reuse` contract |
 
 - Restore the committed fixture before each relation. An edit whose `file` is

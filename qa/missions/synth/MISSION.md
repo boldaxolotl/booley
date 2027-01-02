@@ -14,8 +14,9 @@ hand. Everything runs in the Sandbox and needs no license. The
 - Fixture Project: `../../shared/synth/project`, with its expected results in
   `../../shared/synth/expected.json`.
 - The issued Sandbox with the managed PDK. No agent CLI credentials are needed.
-- Budget: 4 h: 240 minutes, of which 30 staging (no contingency). Areas run in
-  priority order; log areas not reached as skipped. A fixture run takes
+- Budget: 4 h: 240 minutes, of which 30 staging (no contingency). Areas run
+  one at a time in one checkout, in priority order, because they share each
+  Target's reuse slots; log areas not reached as skipped. A fixture run takes
   seconds.
 
 ## Staging the fixture (~30 min)
@@ -32,7 +33,8 @@ hand. Everything runs in the Sandbox and needs no license. The
    If Booley refuses the name as an unknown Feature Flag, take the lines out
    again and skip this step: the flag is gone, and the candidate's own
    `FLOW-SYNTH.md` says whether Yosys reuse is part of every run. If it says
-   so, the Yosys checks apply as written.
+   so, the Yosys checks apply as written; if not, only the OpenROAD column
+   applies.
 3. Start every area from this commit.
 
 ## Mission-specific rules
@@ -71,8 +73,8 @@ Try:
   start, end and slack against the line, and the same for the overall path in
   `overall.rpt`.
 - `late_input_on_time` and `constrained_input`.
-- `area_list_option` on `synth_area` against the plain run of
-  `synth_area_modules`.
+- `area_list_option` on `synth_area`. Its area list also matches the one of a
+  plain run of `synth_area_modules`.
 Look for: a path that names a cell where the RTL has a register, a second line
 that repeats the first, a missing or stale note, counts that do not fit the
 lists, shares that do not fit the instances.
@@ -95,8 +97,8 @@ Try:
 - `logical_run`, `physical_after_logical`, `physical_after_logical_edit`.
 - `logical_run_no_sdc` on `synth_no_sdc`.
 - `raise_logical` on `synth_area`.
-- After `logical_run`, open `synth_reuse.json` in the flow reports: it records
-  the declared and the effective mode.
+- After `logical_run`, open `targets/synth_reuse.json` in that run's
+  directory: it records the declared and the effective mode.
 Look for: a logical result presented as a physical one, a physical run that
 reports the logical numbers, a refusal that does not say what is allowed.
 
