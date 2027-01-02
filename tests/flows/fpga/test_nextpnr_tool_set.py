@@ -558,7 +558,7 @@ _FALLING = (
     ("clock", "attribute", "nets", "log", "named"),
     [
         ("INV", f"{1:032b}", {"q": [5], "r": [5]}, _DROPPED, "'r'"),
-        ("INV", "1", {"u.r": [5, 6]}, "", "'u.r'"),
+        ("INV", "1", {"dbg": [5], "u.r": [5, 6]}, "", "'u.r'"),
         ("CLK", "1", {"r": [5]}, "", ""),
         ("INV", f"{0:032b}", {"r": [5]}, "", ""),
     ],
@@ -571,7 +571,10 @@ def test_ecp5_io_register_on_the_falling_edge_is_an_error(
     register = _cell("TRELLIS_FF", "Q", {"CLKMUX": clock}, CLK=2, DI=4, Q=5)
     register["attributes"] = {"syn_useioff": attribute}
     top = {"attributes": {"top": "1"}, "ports": {"q": {}}, "cells": {"r_Q": register}}
-    top["netnames"] = {name: {"bits": bits} for name, bits in nets.items()}
+    own = {"syn_useioff": attribute}  # kept by the register's net, not by its alias "dbg"
+    top["netnames"] = {
+        n: {"bits": b, "attributes": {} if n == "dbg" else own} for n, b in nets.items()
+    }
     (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
     (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")
     NEXTPNR.store(build, min_mtime=None, producer_evidence={**_PRODUCER, "recipe_sha256": "c"})

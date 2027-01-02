@@ -381,8 +381,11 @@ def _falling_io_registers(top: Mapping[str, Any]) -> Iterator[str]:
     }
     nets, ports = top["netnames"], top.get("ports", {})
     names: dict[object, str] = {}
-    # The register's own name, not that of the port it drives, where Yosys keeps both.
-    for name in sorted(nets, key=lambda name: (name in ports, name)):
+    # The register's own net keeps the attribute; an alias of it does not. Where Yosys dropped
+    # that net, any other name is better than a port's.
+    for name in sorted(
+        nets, key=lambda n: ("syn_useioff" not in nets[n].get("attributes", {}), n in ports, n)
+    ):
         for bit in outputs.intersection(nets[name]["bits"]):
             names.setdefault(bit, name)
     if names:
