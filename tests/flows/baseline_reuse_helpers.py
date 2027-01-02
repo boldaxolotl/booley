@@ -53,6 +53,7 @@ def install_stub_tool_versions(
 
     ``PATH`` keeps the host's Git and shell. A host EDA tool must stay hidden: under load it can
     answer one probe and time out on the next, which reads as another toolchain (#8602).
+    ``probe_tool_version`` is limited too, so install tool fakes in the returned directory.
     """
     bin_dir = tmp_path / "stub-tools"
     bin_dir.mkdir(parents=True, exist_ok=True)
