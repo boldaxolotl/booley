@@ -79,7 +79,7 @@ def _ok_for_all(payload):
 
 def _inspect(root: Path, selectors):
     owner = _owner()
-    return owner.inspect_core_resolution(owner.CoreResolutionRequest(root, tuple(selectors)))
+    return owner.inspect_core_resolution(owner.CoreResolutionRequest(root, tuple(selectors), {}))
 
 
 def _rows(result):
@@ -105,12 +105,14 @@ def test_resolving_target_passes_and_sends_canonical_payload(tmp_path, monkeypat
             "name": "smoke",
             "vlnv": "::first:0",
             "build_key": "7c673222a152d616",
+            "setup_options": {},
         },
         {
             "selector": "second#smoke",
             "name": "smoke",
             "vlnv": "::second:0",
             "build_key": "a33eba0162e0e258",
+            "setup_options": {},
         },
     ]
     assert sandbox.built[0][3] == json.dumps(expected, separators=(",", ":"))
