@@ -59,7 +59,8 @@ several Jobs running, call `booley_poll` with no `run_id`: it returns the
 result of whichever Job you started finishes first and says which others are
 still running, or that there is nothing to wait for. Pass a `run_id` to wait for
 one specific Job. For a running `sim` Job, either call also says how many Test
-Runs have finished, which ones failed, and which are running and for how long.
+Runs have finished and failed. It names the latest five that failed and the
+three that have run longest, with their running time, and counts the rest.
 Jobs started by another Booley UI thread, another Codex conversation, or a
 nested Specialist are not included. Every Booley MCP tool
 response ends with one line for each finished Job you started but have not

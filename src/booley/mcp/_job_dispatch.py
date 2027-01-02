@@ -545,7 +545,7 @@ def _render_job_poll(
 
 
 def _listed_progress(rec: jobrec.JobRecord) -> str | None:
-    """What a running Job's entry says about its progress: units finished of the total."""
+    """What a running Job's entry says about its progress."""
     if rec.endpoint in mcp_job.COMMAND_ENDPOINTS:
         progress = running_progress(rec.run_id)
         return None if progress is None else mcp_job.running_text(rec.endpoint, progress)

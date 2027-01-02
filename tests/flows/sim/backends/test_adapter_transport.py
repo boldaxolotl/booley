@@ -638,12 +638,13 @@ def test_write_adapter_result_retries_transient_sharing_error(
 @pytest.mark.parametrize(
     ("verdicts", "traced", "expected"),
     [
-        (("pass", "fail", "timeout"), False, [("a", "passed"), ("b", "failed"), ("c", "waiting")]),
-        (("inconclusive",), True, None),
+        (("pass", "fail", "timeout"), False, [("a", "ended"), ("b", "failed"), ("c", "waiting")]),
+        (("inconclusive", "fail"), True, [("a", "ended"), ("b", "failed")]),
+        (("timeout",), True, [("a", "failed")]),
         ((), False, None),
         (None, False, None),
     ],
-    ids=["running", "pending-trace", "no-test-yet", "no-file"],
+    ids=["running", "pending-trace", "pending-trace-killed", "no-test-yet", "no-file"],
 )
 def test_batch_progress_reads_only_a_running_batch(tmp_path, verdicts, traced, expected) -> None:
     from booley.flows.sim.execution.attempt import read_batch_progress
@@ -661,14 +662,15 @@ def test_batch_progress_reads_only_a_running_batch(tmp_path, verdicts, traced, e
         )
         result = AdapterResult(
             passed=False,
-            inconclusive=False,
+            inconclusive="inconclusive" in verdicts,
             sva_errors=0,
             tests=names,
             test_results=tests,
-            termination="timeout",
-            failure_kind="timeout",
+            # A simulation that completed, as opposed to one still running or killed.
+            termination="completed" if "inconclusive" in verdicts else "timeout",
+            failure_kind="design" if "inconclusive" in verdicts else "timeout",
             detail="running",
-            trace=AdapterTraceResult("pending") if traced else None,
+            trace=AdapterTraceResult("incident", detail="pending") if traced else None,
         )
         write_adapter_result(identity, result)
 
@@ -690,7 +692,7 @@ def test_batch_progress_survives_a_chatty_batch(tmp_path) -> None:
     assert read_batch_progress(partial) == [("a", "failed"), ("b", "running")]
 
     publish("cocotb.regression m.b passed\n")
-    assert read_batch_progress(partial) == [("a", "failed"), ("b", "passed")]
+    assert read_batch_progress(partial) == [("a", "failed"), ("b", "ended")]
 
 
 @pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="needs a FIFO")

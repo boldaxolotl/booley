@@ -88,8 +88,8 @@ def execute_adapter_attempt(
 def read_batch_progress(identity: AdapterTransportIdentity) -> BatchStates | None:
     """The state of each Test of a running Cocotb batch, from its partial result.
 
-    ``None`` when the partial has no state to offer: it is not written yet, names no Test
-    yet, or was published after the simulation, when a pending trace hides the verdicts.
+    ``None`` when the partial has no state to offer: it is not written yet or names no
+    Test yet.
     """
     # Opening a FIFO would block the watcher, and the attempt that joins it.
     if not identity.result_path.is_file():
@@ -98,15 +98,24 @@ def read_batch_progress(identity: AdapterTransportIdentity) -> BatchStates | Non
         result = read_adapter_result(identity)
     except AdapterTransportError:
         return None
-    if not result.test_results or _published_after_simulation(result):
+    if not result.test_results:
         return None
-    return [(test.name, _batch_state(test)) for test in result.test_results]
+    over = _published_after_simulation(result)
+    return [(test.name, _batch_state(test, over)) for test in result.test_results]
 
 
-def _batch_state(test: AdapterTestResult) -> Literal["passed", "failed", "running", "waiting"]:
-    """A Test the batch has not finished reads "timeout" in a partial result."""
-    if test.verdict in {"pass", "fail"}:
-        return "passed" if test.verdict == "pass" else "failed"
+def _batch_state(
+    test: AdapterTestResult, over: bool
+) -> Literal["ended", "failed", "running", "waiting"]:
+    """A Test the running batch has not finished reads "timeout" in a partial result.
+
+    Once the simulation is *over* every Test has ended. A pending trace hides which ones
+    passed, but keeps the failures.
+    """
+    if test.verdict == "fail" or (over and test.verdict == "timeout"):
+        return "failed"
+    if over or test.verdict == "pass":
+        return "ended"
     return "running" if test.detail == TIMEOUT_ACTIVE_DETAIL else "waiting"
 
 

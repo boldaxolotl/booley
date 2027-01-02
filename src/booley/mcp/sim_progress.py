@@ -11,9 +11,15 @@ from booley.core.timefmt import parse_timestamp
 
 def progress_line(document: Mapping[str, Any]) -> str | None:
     """What a poll says about the Test Runs of *document*; ``None`` when it counts none."""
-    runs = document.get("test_runs")
-    if runs is None:
+    if "test_runs" not in document:
         return None
+    try:
+        return _line(document, document["test_runs"])
+    except (AttributeError, KeyError, TypeError, ValueError):
+        return "Progress unavailable: malformed Test Run counts."
+
+
+def _line(document: Mapping[str, Any], runs: Mapping[str, Any]) -> str:
     many = len(document["targets"]) > 1
 
     def name(run: Mapping[str, str]) -> str:

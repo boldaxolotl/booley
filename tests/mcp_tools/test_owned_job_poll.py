@@ -241,8 +241,11 @@ def test_unreadable_sim_progress_does_not_hide_a_finished_result(monkeypatch, tm
     assert "is still in progress" in _text(alone) and "Progress unavailable:" in _text(alone)
 
 
-def _publish_lanes(path, failed: int, minutes: list[int], stage: str, monkeypatch) -> None:
-    """Checkpoint *failed* failures, and one lane at *stage* since each of *minutes* ago."""
+def _publish_lanes(path, failed: int, minutes: list[int], stages: str, monkeypatch) -> None:
+    """Checkpoint *failed* failures, and one lane since each of *minutes* ago.
+
+    *stages* names the lanes' stages in turn, repeating for the remaining lanes.
+    """
     ago = [0]
     monkeypatch.setattr(  # boundary: the clock that stamps when a Test Run started
         live_progress,
@@ -270,15 +273,16 @@ def _publish_lanes(path, failed: int, minutes: list[int], stage: str, monkeypatc
         sink.count_test_runs({"batch": count("top", failed, failed - 1, early)})
         sink.count_test_runs({"last": count("top", 1, 1, (f"f{failed - 1}@1",))})
         sink.count_test_runs({"batch": count("top", failed, failed, early)})
-    for key, age in zip(lanes, minutes, strict=True):
-        ago[0] = age
+    names = stages.split()
+    for index, (key, age) in enumerate(zip(lanes, minutes, strict=True)):
+        ago[0], stage = age, names[index % len(names)]
         sink.observe(live_progress.AttemptScope("top", key), stage, None, "", None)
         if stage == "executing":
             sink.run_test(key, "top", f"{key}@1")
 
 
 @pytest.mark.parametrize(
-    ("failed", "minutes", "stage", "line"),
+    ("failed", "minutes", "stages", "line"),
     [
         (
             7,
@@ -288,19 +292,36 @@ def _publish_lanes(path, failed: int, minutes: list[int], stage: str, monkeypatc
             "running: r50@1 (50 min), r12@1 (12 min), r4@1 (4 min) and 2 more.",
         ),
         (0, [0], "building", "0 of 1 Test Runs finished, 0 failed; building top."),
+        (0, [0], "preparing", "0 of 1 Test Runs finished, 0 failed; preparing top."),
+        (0, [1, 0], "preparing building", "0 of 2 Test Runs finished, 0 failed; building top."),
     ],
-    ids=["limits", "building"],
+    ids=["limits", "building", "preparing", "build-first"],
 )
 def test_poll_names_failed_and_running_test_runs(
-    monkeypatch, tmp_path, failed, minutes, stage, line
+    monkeypatch, tmp_path, failed, minutes, stages, line
 ):
     app, me = _app(monkeypatch, tmp_path), _context()
     _write("sim-live", owner=_owner(me), status="running", exit_code=None)
     path = tmp_path / "runtime/flow-reports/sim/1/progress.json"
-    _publish_lanes(path, failed, minutes, stage, monkeypatch)
+    _publish_lanes(path, failed, minutes, stages, monkeypatch)
 
     for poll in ({}, {"run_id": "sim-live"}):
         assert f"Progress: {line}" in _text(asyncio.run(_booley_poll(app, me, 0, **poll)))
+
+
+@pytest.mark.parametrize("runs", [[], {"total": 1}], ids=["not-an-object", "missing-counts"])
+def test_malformed_test_run_counts_do_not_fail_the_poll(monkeypatch, tmp_path, runs):
+    app, me = _app(monkeypatch, tmp_path), _context()
+    _write("sim-live", owner=_owner(me), status="running", exit_code=None)
+    path = tmp_path / "runtime/flow-reports/sim/1/progress.json"
+    _publish_lanes(path, 0, [0], "building", monkeypatch)
+    document = json.loads(path.read_text(encoding="utf-8")) | {"test_runs": runs}
+    path.write_text(json.dumps(document), encoding="utf-8")
+
+    for poll in ({}, {"run_id": "sim-live"}):
+        result = asyncio.run(_booley_poll(app, me, 0, **poll))
+        assert not result.is_error
+        assert "Progress unavailable: malformed Test Run counts." in _text(result)
 
 
 def test_unread_finished_job_returns_immediately(monkeypatch, tmp_path):

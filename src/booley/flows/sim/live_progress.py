@@ -69,7 +69,7 @@ class WorkItemProgress:
 
 
 # Each Test a batch names, in order, with its state.
-BatchStates = Sequence[tuple[str, Literal["passed", "failed", "running", "waiting"]]]
+BatchStates = Sequence[tuple[str, Literal["ended", "failed", "running", "waiting"]]]
 
 _sink: ContextVar[LiveProgressSink | None] = ContextVar("simulation_live_progress", default=None)
 _scope: ContextVar[AttemptScope | None] = ContextVar("simulation_live_attempt", default=None)
@@ -387,7 +387,7 @@ def _publish_batch(
     names = item.name_test_runs([test for test, _ in states])
     runs = [(name, state) for name, (_, state) in zip(names, states, strict=True)]
     failed = tuple(name for name, state in runs if state == "failed")
-    finished = len(failed) + sum(state == "passed" for _, state in runs)
+    finished = len(failed) + sum(state == "ended" for _, state in runs)
     sink.count_test_runs({item.id: WorkItemProgress(item.target, len(runs), finished, failed)})
     running = next((name for name, state in runs if state == "running"), None)
     sink.run_test(key, item.target, running)
