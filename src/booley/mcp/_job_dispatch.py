@@ -501,6 +501,8 @@ class JobManager(JobLifecycle):
         card = _subprocess_runner.format_mcp_tool_result(
             result.exit_code, result.stdout, stderr, result.report
         )
+        if is_flow:
+            card = flow_result_text.restore_queue_line(card, stderr)
         if not is_flow or report is None:
             return card
         run_file = (

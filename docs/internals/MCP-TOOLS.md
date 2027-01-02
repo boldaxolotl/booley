@@ -41,9 +41,10 @@ unchanged progress does not read as a stalled Job.
 The finished result of a built-in or Custom Flow carries text only, whether it
 passed, failed, or ended in an error. After the output, a `files` section names
 the run's numbered `report.json`, once, and the folders and logs an agent opens
-next, such as a `synth` Target's build and timing folders. Cutting long output
-never removes them. Booley shows only the last of a Job's repeated queue lines;
-`job.log` keeps them all.
+next, such as a `synth` Target's build and timing folders. A run killed before
+its report names its `progress.json` instead; a run that left neither has no
+section. Cutting long output never removes these paths. Booley shows only the
+last of a Job's repeated queue lines; `job.log` keeps them all.
 
 A Custom Flow's `detail` is in its report file, not in the result. Put what the
 agent must see at once in `report_text`.

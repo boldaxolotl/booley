@@ -1113,8 +1113,6 @@ def test_queued_call_hands_back_run_id_and_poll_follows_the_job(monkeypatch, tmp
 
 _FINISHED = {"status": "done", "exit_code": 0}
 
-_FINISHED = {"status": "done", "exit_code": 0}
-
 _NARRATE = """
 import sys
 from types import SimpleNamespace
@@ -1173,7 +1171,9 @@ def test_finished_flow_result_is_text_naming_its_files(
             report["detail"] = _synth_detail()
         _write_report_files(stored.parents[2], {f"{flow}/1/report.json": report})
         written.append(stored.read_bytes())
-        return (exit_code, "x" * 13_000, _queue_stderr(flow), False)
+        # An errored run says enough afterwards for the cut to pass the queue lines.
+        later = "diagnostic\n" * 500 if exit_code == 2 else ""
+        return (exit_code, "x" * 13_000, _queue_stderr(flow) + later, False)
 
     monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
     wait = hang_guard_s() if entry == "direct" else 0
@@ -1210,6 +1210,20 @@ def test_finished_flow_result_is_text_naming_its_files(
         assert "live/" not in text
 
 
+def test_flow_without_a_report_still_shows_one_queue_line(monkeypatch, tmp_path):
+    async def child(_cmd, **_kwargs):
+        return (2, "", _queue_stderr("synth"), False)
+
+    monkeypatch.setenv("BOOLEY_SLOTS_DIR", str(tmp_path / "runtime" / "jobs" / "slots"))
+    monkeypatch.setenv("BOOLEY_MCP_JOB_INLINE_WAIT_SECONDS", str(hang_guard_s()))
+    mcp_runner_fake.install(monkeypatch, child, pid=_FAKE_CHILD_PID)
+    app = mcp_runner_fake.dispatcher(monkeypatch, tmp_path)
+
+    text = _text(asyncio.run(app("synth", {"target": "x"}, None, None)))
+
+    assert text.count("queued (position") == 1 and "--- files ---" not in text
+
+
 @pytest.mark.parametrize(
     ("report", "row"),
     [
@@ -1222,6 +1236,24 @@ def test_finished_flow_result_is_text_naming_its_files(
             {"flow": "lint", "detail": {"artifacts": {"report": "r/lint_report.json"}}},
             "lint report: r/lint_report.json",
             id="failed-lint",
+        ),
+        pytest.param(
+            {
+                "flow": "sim",
+                "detail": {"a": {"run_logs": {"listed": [{"test_run": "t", "log": "r.log"}]}}},
+            },
+            "a: log of t: r.log",
+            id="sim-checkpoint",
+        ),
+        pytest.param(
+            {
+                "flow": "mutation",
+                "detail": {
+                    "artifacts": {"baseline_build_log": "b.log", "dirs": {"mutant_logs": "m"}}
+                },
+            },
+            "baseline build log: b.log",
+            id="mutation-before-the-sweep",
         ),
     ],
 )

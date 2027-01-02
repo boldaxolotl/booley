@@ -30,6 +30,12 @@ def keep_last_queue_line(stderr: str) -> str:
     return "".join(line for index, line in enumerate(lines) if index not in dropped)
 
 
+def restore_queue_line(card: str, stderr: str) -> str:
+    """*card* with the queue line of *stderr* again, if the output cut removed it."""
+    queued = next((line for line in stderr.splitlines() if _QUEUE_LINE.match(line)), "")
+    return f"{card}\n{queued}" if queued not in card else card
+
+
 def name_files(card: str, report: dict[str, Any], run_file: Path | None) -> str:
     """*card* with a trailing ``files`` section naming what *report* points at.
 
@@ -75,7 +81,8 @@ def _implementation_rows(report: dict[str, Any], _card: str) -> list[str]:
 def _sim_rows(report: dict[str, Any], card: str) -> list[str]:
     detail = _mapping(report.get("detail"))
     rows: list[str] = []
-    for target, record in _mapping(detail.get("records")).items():
+    # A `progress.json` holds the records directly under `detail`.
+    for target, record in _mapping(detail.get("records") or detail).items():
         logs = _mapping(_mapping(record).get("run_logs"))
         for item in logs.get("listed") or []:
             run = _mapping(item)
@@ -104,17 +111,19 @@ def _lint_rows(report: dict[str, Any], card: str) -> list[str]:
 
 
 def _mutation_rows(report: dict[str, Any], _card: str) -> list[str]:
-    artifacts = _mapping(_mapping(report.get("detail")).get("artifacts"))
-    return _path_rows(
-        [
-            ("baseline log", artifacts.get("baseline_log")),
-            ("baseline build log", artifacts.get("baseline_build_log")),
-            ("mutant logs folder", _mapping(artifacts.get("dirs")).get("mutant_logs")),
-        ]
-    )
+    detail = _mapping(report.get("detail"))
+    artifacts = _mapping(detail.get("artifacts"))
+    labelled: list[tuple[str, object]] = [
+        ("baseline log", artifacts.get("baseline_log")),
+        ("baseline build log", artifacts.get("baseline_build_log")),
+    ]
+    # Without a Mutant tally no sweep ran, and the folder holds an earlier run's logs.
+    if "total_scored" in detail:
+        labelled.append(("mutant logs folder", _mapping(artifacts.get("dirs")).get("mutant_logs")))
+    return _path_rows(labelled)
 
 
-# A Project-defined Flow has no entry: only its report file is named.
+# A Custom Flow has no entry: only its report file is named.
 _FLOW_ROWS: dict[str, Callable[[dict[str, Any], str], list[str]]] = {
     "fpga": _implementation_rows,
     "lint": _lint_rows,

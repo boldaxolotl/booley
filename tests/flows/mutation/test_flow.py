@@ -1207,6 +1207,10 @@ def test_leftover_lock_file_is_ignored(tmp_path: Path, monkeypatch) -> None:
     assert {row["category"] for row in result.detail["classified"]} <= _GENERATOR_OPERATORS
     assert lock_dir.parent.exists()  # leftover pre-0.5 scratch tree is ignored, not deleted
     assert not hasattr(workspace, "legacy_runtime_dir")
+    from booley.mcp.flow_result_text import name_files
+
+    rows = name_files("", {"flow": "mutation", "detail": result.detail}, None).splitlines()
+    assert f"mutant logs folder: {result.detail['artifacts']['dirs']['mutant_logs']}" in rows
 
 
 def test_a_smaller_count_drops_what_an_earlier_larger_run_left(
