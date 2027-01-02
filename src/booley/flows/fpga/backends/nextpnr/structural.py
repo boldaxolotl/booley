@@ -9,7 +9,6 @@ driver in the elaborated design names the owner.
 
 from __future__ import annotations
 
-import json
 import re
 import shlex
 import sys
@@ -17,8 +16,9 @@ from collections.abc import Collection, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
-import booley
 from booley.flows import synth_waivers, yosys_frontend
+
+from . import loops
 
 _Kind = synth_waivers.StructuralFindingKind
 _Finding = synth_waivers.StructuralFinding
@@ -43,10 +43,6 @@ _COMBINATIONAL = (
 _ICE40_COMBINATIONAL = f"{_GATES} t:SB_LUT4 t:SB_CARRY t:SB_GB t:SB_MAC16 %u %u %u %u"
 # Yosys keeps each iCE40 carry and the LUT beside it in one cell until after abc9.
 _ICE40_CARRY = "t:$__ICE40_CARRY_WRAPPER"
-# The only inputs of these cells with a path to an output: a memory write waits for the clock.
-_ARC_INPUTS = {"TRELLIS_DPR16X4": ("RAD",), "DCCA": ("CLKI",), "DCSC": ("CLK0", "CLK1")}
-_ARC_INPUTS["SB_MAC16"] = ("A", "B", "C", "D", "CI", "ACCUMCI", "SIGNEXTIN")
-_ARC_INPUTS["SB_MAC16"] += ("ADDSUBTOP", "ADDSUBBOT", "OLOADTOP", "OLOADBOT")
 # The cells nextpnr times a path through, and those where one pin leads to several outputs.
 _ONE_OUTPUT = ("SB_LUT4", "SB_CARRY", "SB_GB", "LUT4", "PFUMX", "L6MUX21", "DCCA", "DCSC")
 _MORE_OUTPUTS = ("CCU2C", "TRELLIS_DPR16X4", "MULT18X18D")
@@ -176,29 +172,15 @@ def write_scripts(work_root: Path, *, ice40: bool) -> dict[str, str]:
 
 def ignore_loops() -> str:
     """Shell text for nextpnr's loop options, when Booley's own trace has a loop."""
-    program = (
-        "import sys; sys.path.insert(0, sys.argv[1]); "
-        f"from {__package__} import structural; structural.print_ignore_loops()"
-    )
-    source = Path(booley.__file__).parents[1].as_posix()
-    return f"$({shlex.join([Path(sys.executable).as_posix(), '-c', program, source])})"
-
-
-def print_ignore_loops() -> None:
-    """In the build directory: nextpnr refuses every loop, and each latch is one by then.
-
-    The path it then lists as the worst may go round a loop instead of back to the register,
-    so Booley also asks for the timing of each endpoint.
-    """
-    findings = read_findings(Path(), None) or ()
-    if any(finding.kind in (_Kind.LATCH, _Kind.COMB_LOOP) for finding in findings):
-        print("--ignore-loops --detailed-timing-report")
+    # Run by path: an import would load Booley's Flows and FuseSoC in every build.
+    command = [Path(sys.executable).as_posix(), "-I", Path(loops.__file__).as_posix(), STRUCTURE]
+    return f"$({shlex.join(command)})"
 
 
 def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...] | None:
     """One finding per latch bit, loop and multi-driven net; None when the check did not finish."""
     try:  # structure.ys writes this file last, so the other two are complete
-        _, mapped = _read_top(work_root / STRUCTURE)
+        _, mapped = loops.read_top(work_root / STRUCTURE)
     except (OSError, ValueError):
         return None
     conflicts = _CONFLICT_RE.findall((work_root / _DRIVERS).read_text(encoding="utf-8"))
@@ -216,11 +198,6 @@ def read_findings(work_root: Path, frontend: str | None) -> tuple[_Finding, ...]
     return tuple(sorted(findings, key=lambda f: (f.kind, f.instance or "", f.instances)))
 
 
-def _read_top(path: Path) -> tuple[str, dict[str, Any]]:
-    ((name, module),) = json.loads(path.read_text(encoding="utf-8"))["modules"].items()
-    return name, module
-
-
 def _scope(cell: Mapping[str, Any]) -> _Scope:
     """The instance ``flatten`` moved *cell* out of; empty for the top module."""
     attributes = cell["attributes"]
@@ -228,17 +205,11 @@ def _scope(cell: Mapping[str, Any]) -> _Scope:
     return tuple(path.split())
 
 
-def _outputs(cell: Mapping[str, Any]) -> Iterator[tuple[str, list[Any]]]:
-    for port, direction in cell["port_directions"].items():
-        if direction == "output":
-            yield port, cell["connections"][port]
-
-
 class _Rtl:
     """The elaborated design: the cell that drives each net, and the nets that hold a value."""
 
     def __init__(self, path: Path, frontend: str | None) -> None:
-        top, module = _read_top(path)
+        top, module = loops.read_top(path)
         self.cells: dict[str, Any] = module["cells"]
         self._modules: dict[_Scope, str | None] = {(): top if frontend else None} | {
             tuple(cell["attributes"].get("hdlname", name).split()): yosys_frontend.definition_name(
@@ -255,7 +226,7 @@ class _Rtl:
             for index, bit in enumerate(net["bits"])
         }
         self.drivers = _drivers(self.cells.values())
-        holds = _loops(arc for cell in self.cells.values() for arc in _hold_arcs(cell))
+        holds = loops.find_loops(arc for cell in self.cells.values() for arc in _hold_arcs(cell))
         scopes = [{_scope(self.drivers[bit]) for bit in loop} for loop in holds]
         # The instance whose latch a net is, by the net; slang only.
         self.held = {
@@ -284,7 +255,7 @@ class _Rtl:
 
 
 def _drivers(cells: Iterable[Mapping[str, Any]]) -> dict[Any, Mapping[str, Any]]:
-    return {bit: cell for cell in cells for _, bits in _outputs(cell) for bit in bits}
+    return {bit: cell for cell in cells for _, bits in loops.cell_outputs(cell) for bit in bits}
 
 
 def _sources(cell: Mapping[str, Any]) -> set[str]:
@@ -327,36 +298,14 @@ def _mapped_findings(mapped: Mapping[str, Any], rtl: _Rtl) -> Iterator[_Finding]
             for owner in matched or (named if len(named) < 2 else {None}) or {block}
         }
 
-    arcs: list[tuple[Any, Any]] = []
-    for cell in mapped["cells"].values():
-        if cell["type"].startswith("$_DLATCH"):
-            yield rtl.finding(_Kind.LATCH, owners(cell["connections"]["Q"]))
-        else:
-            arcs += _arcs(cell)
+    latches, arcs = loops.latches_and_arcs(mapped["cells"].values())
+    for latch in latches:
+        yield rtl.finding(_Kind.LATCH, owners(latch["connections"]["Q"]))
     held = {bit: rtl.held[net] for bit in drivers for net in names[bit] & rtl.held.keys()}
-    for _, owner in {held[bit] for loop in _loops(arcs) for bit in loop if bit in held}:
+    for _, owner in {held[bit] for loop in loops.find_loops(arcs) for bit in loop if bit in held}:
         yield rtl.finding(_Kind.LATCH, {owner})
-    for loop in _loops(arc for arc in arcs if held.keys().isdisjoint(arc)):
+    for loop in loops.find_loops(arc for arc in arcs if held.keys().isdisjoint(arc)):
         yield rtl.finding(_Kind.COMB_LOOP, owners(loop))
-
-
-def _arcs(cell: Mapping[str, Any]) -> Iterator[tuple[Any, Any]]:
-    """Each input bit of a combinational *cell* with each output bit it reaches."""
-    kind, directions = cell["type"], cell["port_directions"]
-    for sink, sinks in _outputs(cell):
-        for source, sources in cell["connections"].items():
-            if directions[source] != "input":
-                continue
-            if kind == "CCU2C" and sink == "S0" and source.endswith("1"):
-                continue  # the first sum bit comes before the second lane
-            if kind in _ARC_INPUTS and source not in _ARC_INPUTS[kind]:
-                continue
-            if kind == "MULT18X18D" and source[0] not in "AB":
-                continue
-            reached = sinks
-            if kind == "SB_MAC16":
-                reached = _unregistered(cell["parameters"], source, sink, sinks)
-            yield from ((s, t) for s in sources for t in reached)
 
 
 def nextpnr_cuts_a_loop(cells: Iterable[Mapping[str, Any]]) -> bool:
@@ -370,8 +319,8 @@ def nextpnr_cuts_a_loop(cells: Iterable[Mapping[str, Any]]) -> bool:
     carries = [cell["connections"].values() for cell in cells if cell["type"] == "SB_CARRY"]
     branching = {bit for ports in carries for bits in ports for bit in bits}
     branching |= _drivers(cell for cell in cells if cell["type"] in _MORE_OUTPUTS).keys()
-    loops = _loops(arc for cell in cells for arc in _arcs(cell))
-    return any(len(loop) > 1 or loop[0] in branching for loop in loops)
+    found = loops.find_loops(arc for cell in cells for arc in loops.cell_arcs(cell))
+    return any(len(loop) > 1 or loop[0] in branching for loop in found)
 
 
 def _nextpnr_times_through(cell: Mapping[str, Any]) -> bool:
@@ -382,46 +331,3 @@ def _nextpnr_times_through(cell: Mapping[str, Any]) -> bool:
         inputs = {"REG_INPUTA_CLK", "REG_INPUTB_CLK"}
         return "REG_OUTPUT_CLK" not in clocks and not inputs <= clocks
     return cell["type"] in (*_ONE_OUTPUT, *_MORE_OUTPUTS)
-
-
-def _unregistered(
-    parameters: Mapping[str, str], source: str, sink: str, sinks: list[Any]
-) -> list[Any]:
-    """The bits of output *sink* of an ``SB_MAC16`` that *source* reaches without a register."""
-    value = {name: int(bits, 2) for name, bits in parameters.items()}
-    pipelined = source in "AB" and any(on for name, on in value.items() if "MULT_REG" in name)
-    if pipelined or value.get(f"{source}_REG"):
-        return []
-    if sink != "O":
-        return sinks
-    halves = (("BOTOUTPUT_SELECT", sinks[:16]), ("TOPOUTPUT_SELECT", sinks[16:]))
-    return [bit for name, half in halves if value.get(name) != 1 for bit in half]
-
-
-def _loops(arcs: Iterable[tuple[Any, Any]]) -> list[list[int]]:
-    """The groups of net bits that reach one another through *arcs*."""
-    after: dict[int, set[int]] = {}
-    before: dict[int, set[int]] = {}
-    for source, sink in arcs:
-        if isinstance(source, int) and isinstance(sink, int):  # not a constant
-            after.setdefault(source, set()).add(sink)
-            before.setdefault(sink, set()).add(source)
-    unseen = set(after)
-    order = [bit for root in after for bit in _walk(root, after, unseen)]
-    unseen = set(order)
-    groups = [_walk(root, before, unseen) for root in reversed(order)]
-    return [group for group in groups if len(group) > 1 or (group and group[0] in after[group[0]])]
-
-
-def _walk(root: int, arcs: Mapping[int, set[int]], unseen: set[int]) -> list[int]:
-    """The *unseen* bits *root* reaches, each after those it reaches; they are seen then."""
-    order: list[int] = []
-    todo = [(root, False)]
-    while todo:
-        bit, done = todo.pop()
-        if done:
-            order.append(bit)
-        elif bit in unseen:
-            unseen.remove(bit)
-            todo += [(bit, True), *((other, False) for other in arcs.get(bit, ()))]
-    return order
