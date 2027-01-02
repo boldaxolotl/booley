@@ -529,7 +529,9 @@ def _clock_sources(bit: object, drivers: Mapping[object, Any]) -> set[_Source]:
             for source in inputs[net]:
                 readers.setdefault(source, []).append(net)
     arcs = ((source, net) for source, nets in readers.items() for net in nets)
-    loop_of = {net: number for number, loop in enumerate(loops.find_loops(arcs)) for net in loop}
+    loop_of: dict[object, int] = {
+        net: number for number, loop in enumerate(loops.find_loops(arcs)) for net in loop
+    }
     found: dict[object, set[tuple[Any, ...]]] = {net: set() for net in readers}
     start = Fraction(1), Fraction(), frozenset()
     todo: list[tuple[object, tuple[Any, ...]]]
