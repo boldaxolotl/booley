@@ -750,7 +750,7 @@ _SESSION_6 = tuple(f"tests/session/test_m{i}.py" for i in range(6))
             ],
             {
                 "linux.json": {
-                    f"tests/session/test_win.py::test_case_{i}": 400.0 if i == 0 else 0.0
+                    f"tests/session/test_win.py::test_case_{i}": 400.0 if i == 0 else 1.0
                     for i in range(10)
                 }
             },
