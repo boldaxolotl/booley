@@ -77,6 +77,10 @@ _REJECTED_RE = re.compile(
     r"|Warning: Cell \S+ is a latch of type ).*$",
     re.MULTILINE,
 )
+# Out of context, nextpnr-ecp5 0.11.1 routes the net of such a buffer as a global one, and then
+# its router stops on that route. The edge clock buffers (ECLKSYNCB, ECLKBRIDGECS) do build.
+_WHOLE_CHIP_BUFFERS = ("DCCA", "DCSC")
+_ROUTER_ASSERT_RE = re.compile(r"\bAssert(?:ion failure:| `).*\brouter1\.cc:\d+")
 
 
 def _metrics_of(build: FpgaBuild) -> FpgaMetrics:
@@ -136,7 +140,7 @@ def read_run(
             metrics.returncode = 2
             metrics.infra_error = f"nextpnr {REPORT} is missing or unreadable: {exc!r}"
     else:
-        _apply_failure(metrics, result, project_paths)
+        _apply_failure(metrics, build, result, project_paths)
     return metrics, f"{result.stdout}\n{result.stderr}"
 
 
@@ -545,8 +549,26 @@ def _ice40_pll(kind: str, parameters: Mapping[str, str], output: str) -> tuple[F
     return rate, Fraction(select == "SHIFTREG_90deg", 4)
 
 
+def _whole_chip_buffers_error(build: FpgaBuild, text: str) -> str:
+    """Name the clock buffers that stopped the router of an out-of-context build, if any did."""
+    if not (build.out_of_context and _ROUTER_ASSERT_RE.search(text)):
+        return ""
+    buffers = ", ".join(
+        f"{cell['type']} {name!r}"
+        for name, cell in _read_top(build.work_root / NETLIST)["cells"].items()
+        if cell["type"] in _WHOLE_CHIP_BUFFERS
+    )
+    return buffers and (
+        f"nextpnr cannot build {buffers} with out_of_context: true; build the whole chip "
+        "(out_of_context: false) or leave the clock buffer out of the out-of-context Target"
+    )
+
+
 def _apply_failure(
-    metrics: FpgaMetrics, result: SubprocessResult, project_paths: ProjectSourcePaths
+    metrics: FpgaMetrics,
+    build: FpgaBuild,
+    result: SubprocessResult,
+    project_paths: ProjectSourcePaths,
 ) -> None:
     """Apply design-vs-infrastructure ownership to a run that did not finish."""
     text = project_paths.project_text(f"{result.stdout}\n{result.stderr}")
@@ -561,4 +583,6 @@ def _apply_failure(
         return
     metrics.returncode = 2
     metrics.failure_output = "\n".join(text.strip().splitlines()[-40:])
-    metrics.infra_error = failure.reason if failure else first_tool_diagnostic(text)
+    metrics.infra_error = _whole_chip_buffers_error(build, text) or (
+        failure.reason if failure else first_tool_diagnostic(text)
+    )

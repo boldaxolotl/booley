@@ -1630,6 +1630,33 @@ def test_nextpnr_constraint_behind_the_designs_own_buffer(
     assert ("use FREQUENCY NET" in outcome.report_text) is out_of_context
 
 
+_ABORT = "what():  Assertion failure: it->second.pip != PipId() (/src/route/router1.cc:445)"
+_ASSERT = "ERROR: Assert `valid_wires_for_net.count(w)' failed in /src/route/router1.cc:354."
+
+
+@pytest.mark.parametrize(
+    ("gate", "out_of_context", "code", "said", "named"),
+    [
+        (("DCCA", "CLKI", "CLKO"), "true", 134, _ABORT, True),
+        (("DCSC", "CLK0", "DCSOUT"), "true", 134, _ABORT, True),
+        (("DCCA", "CLKI", "CLKO"), "true", 125, _ASSERT, True),
+        (("DCCA", "CLKI", "CLKO"), "true", 125, "ERROR: failed to place PLL 'p'", False),
+        (("DCCA", "CLKI", "CLKO"), "false", 134, _ABORT, False),
+    ],
+    ids=["dcca", "dcsc", "dcca-without-load", "other-error", "whole-chip"],
+)
+def test_nextpnr_names_a_clock_buffer_it_cannot_build_out_of_context(
+    nextpnr_project: Path, build_ecp5, gate, out_of_context, code, said, named
+) -> None:
+    _edit(nextpnr_project, _ECP5, f"{_ECP5}, out_of_context: {out_of_context}")
+
+    outcome, _ = build_ecp5(_ecp5_answer(gate=gate), ("nextpnr-ecp5", code, said))
+
+    assert outcome.exit_code == EXIT_ERROR, outcome.report_text
+    message = f"nextpnr cannot build {gate[0]} '6' with out_of_context: true; build the whole chip"
+    assert (message in outcome.report_text) is named
+
+
 def _pll(output: str, **dividers: int) -> dict:
     """``g`` as an *output* of a PLL on clock pin ``a``, with its ``<name>_DIV`` values."""
     parameters = {f"{name}_DIV": format(value, "b") for name, value in dividers.items()}
