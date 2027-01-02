@@ -14,4 +14,9 @@ if {$_ec ne "NULL"} {
 }
 puts "STA_REG2REG_CLOCKS: same_clock=$_same capture_period_ns=$_cap"
 }
+catch {
+set _pp [lindex $_r2r 0]
+set _levels [expr {([llength [get_property $_pp points]] - 2) / 2}]
+puts "STA_REG2REG_PATH: levels=$_levels[booley_path_end start [get_property $_pp startpoint]][booley_path_end end [get_property $_pp endpoint]]"
+}
 }

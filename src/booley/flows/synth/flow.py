@@ -120,7 +120,12 @@ from booley.flows.synth.backends.yosys.structure import (
 from booley.flows.synth.cli import SynthArguments
 from booley.flows.synth.mode import SynthMode
 from booley.flows.synth.request import SynthRequest
-from booley.flows.synth.timing import DEFAULT_TIMING_REPORT_PATHS, PerClockRow, UnconstrainedTiming
+from booley.flows.synth.timing import (
+    DEFAULT_TIMING_REPORT_PATHS,
+    PerClockRow,
+    TimingPath,
+    UnconstrainedTiming,
+)
 from booley.flows.synth.warnings import WarningSummary
 from booley.flows.terminal_progress import ProgressText, observe_logs, observe_source_names
 from booley.flows.tool_runs import setup_runner
@@ -502,6 +507,10 @@ class SynthMetrics:
     # What the authored SDC leaves untimed. None when no check ran (logical mode,
     # or OpenROAD did not reach it); zero counts mean it ran and found nothing.
     unconstrained: UnconstrainedTiming | None = None
+    #: The worst reg->reg path and, when it is another one, the overall worst path.
+    worst_paths: tuple[TimingPath, ...] = ()
+    #: Report files of ``worst_paths`` that the run did not write.
+    missing_reports: frozenset[str] = frozenset()
     elapsed_s: float = 0.0
     latches: int = 0
     latch_types: dict[str, int] | None = None
@@ -530,6 +539,8 @@ class SynthMetrics:
     # per-target Edalize work dir), written on pass AND fail. Empty when the
     # run never produced output to persist (e.g. resolution failure).
     log_path: str = ""
+    #: Project-relative directory of the STA reports: the published copy, else the live one.
+    timing_dir: str = ""
     #: Work-dir-relative directories holding this run's artifacts (``build``,
     #: ``timing``). The report names directories, not a file inventory — see
     #: :mod:`booley.flows.artifacts`.
@@ -906,6 +917,7 @@ def _stage_metrics(results: StageResults, elapsed_s: float, mode: SynthMode) -> 
         reg2reg_slack_ns=openroad.reg2reg_slack_ns if openroad else None,
         reg2reg_fmax_mhz=openroad.reg2reg_fmax_mhz if openroad else None,
         unconstrained=openroad.unconstrained if openroad else None,
+        worst_paths=openroad.worst_paths if openroad else (),
         synth_mode=mode,
         elapsed_s=elapsed_s,
         latches=results.latch_mentions if inventory is None else sum(inventory.values()),
@@ -2151,6 +2163,13 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                         "could not publish numbered synth log for %s", target, exc_info=True
                     )
         metrics.dirs = self._artifact_dirs(target, metrics.synth_mode)
+        metrics.timing_dir = metrics.dirs.get("timing", "")
+        timing = self._synth_build_dir(target) / "reports" / "timing"
+        metrics.missing_reports = frozenset(
+            path.report
+            for path in metrics.worst_paths
+            if not ((file := timing / path.report).is_file() and file.stat().st_size)
+        )
         if metrics.termination == "oom":
             logger.warning("Synth %s was killed by the OOM killer", target)
         elif metrics.termination == "resource_killed":
@@ -2338,7 +2357,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                 f"numbered synth timing evidence for {slug}",
             )
             if published:
-                evidence["timing"] = published
+                evidence["timing"] = current.timing_dir = published
         if has_baseline:
             evidence.update(self._baseline_timing_pointer(target))
         return evidence
@@ -2695,6 +2714,7 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
                     "run did not complete; do not use these numbers as final QoR",
                 )
             )
+        lines.extend(self._worst_path_lines(tgt, cur))
         lines.extend(self._area_note_lines(tgt, cur))
         if not cur.structural_checks_complete and (
             cur.latches or cur.comb_loops or cur.multi_driven or cur.process_count
@@ -2863,6 +2883,20 @@ class AsicSynthesizeFlow(ImplementationFlow[SynthRequest, SynthMetrics]):
         elif cur.reg2reg_slack_ns is not None:
             parts.append(f"reg2reg slack {cur.reg2reg_slack_ns:+.3f} ns")
         return f"  {tgt}: {', '.join(parts)}" if parts else None
+
+    @staticmethod
+    def _worst_path_lines(tgt: str, cur: SynthMetrics) -> list[str]:
+        """Name each worst setup path and, if written, the report that holds it in full."""
+        return [
+            f"  {tgt}: worst {path.kind} path: {path.start} -> {path.end}, "
+            f"slack {path.slack_ns:+.3f} ns, {path.levels} level{'' if path.levels == 1 else 's'}"
+            + (
+                ""
+                if path.report in cur.missing_reports
+                else f"; full path: {cur.timing_dir}/{path.report}"
+            )
+            for path in cur.worst_paths
+        ]
 
     def _summary_table_lines(
         self,

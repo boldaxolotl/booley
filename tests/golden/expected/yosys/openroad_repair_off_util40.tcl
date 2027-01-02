@@ -34,6 +34,22 @@ puts "BOOLEY_STAGE: sta_report"
 report_design_area
 puts [format "OPENROAD_INSTANCE_COUNT: %d" [llength [[ord::get_db_block] getInsts]]]
 write_verilog {openroad_dut.v}
+proc booley_path_end {end pin} {
+  set is_port [get_property $pin is_port]
+  set owner [expr {$is_port ? $pin : [get_cells -of_objects $pin]}]
+  set line ""
+  foreach out {Q QN} {
+    set name ""
+    if {!$is_port} {
+      catch {
+        set net [get_nets -of_objects [get_pins -of_objects $owner -filter "name==$out"]]
+        if {$net ni {"" NULL}} { set name [get_property $net full_name] }
+      }
+    }
+    append line " ${end}_$out=$name"
+  }
+  return "$line ${end}_cell=[get_property $owner full_name]"
+}
 set paths [find_timing_paths -path_delay max -sort_by_slack -group_path_count 10]
 set csv_out [open {<WORK>/reports/timing/overall.csv.rpt} w]
 set slacks {}
@@ -58,6 +74,13 @@ if {$_ec ne "NULL"} {
   if {$_sc ne "NULL" && $_sc eq $_ec} { set _same 1 }
 }
 puts "STA_WORST_CLOCKS: same_clock=$_same capture_period_ns=$_cap"
+}
+if {![catch {all_registers} _regs] && [llength $_regs] > 0} {
+catch {
+set _pp [lindex $paths 0]
+set _levels [expr {([llength [get_property $_pp points]] - 2) / 2}]
+puts "STA_WORST_PATH: levels=$_levels[booley_path_end start [get_property $_pp startpoint]][booley_path_end end [get_property $_pp endpoint]]"
+}
 }
 }
 if {[llength $slacks] > 0} {
@@ -122,6 +145,11 @@ if {$_ec ne "NULL"} {
   if {$_sc ne "NULL" && $_sc eq $_ec} { set _same 1 }
 }
 puts "STA_REG2REG_CLOCKS: same_clock=$_same capture_period_ns=$_cap"
+}
+catch {
+set _pp [lindex $_r2r 0]
+set _levels [expr {([llength [get_property $_pp points]] - 2) / 2}]
+puts "STA_REG2REG_PATH: levels=$_levels[booley_path_end start [get_property $_pp startpoint]][booley_path_end end [get_property $_pp endpoint]]"
 }
   catch {report_checks -path_delay max -sort_by_slack -group_path_count 10 -from [all_registers] -to [all_registers] -format full -slack_max [expr {[lindex $_r2r_slacks end] + 1e-6}] > {<WORK>/reports/timing/reg2reg.rpt}}
 }

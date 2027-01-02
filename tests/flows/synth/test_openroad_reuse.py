@@ -73,9 +73,11 @@ def test_openroad_gets_the_job_thread_share_without_changing_the_reuse_key(bench
 
 
 def test_unchanged_rerun_reuses_openroad_with_producer_label(bench: Bench) -> None:
-    _, first = bench.run_fresh()
+    fresh, first = bench.run_fresh()
     outcome, second = bench.run_hit()
 
+    path_line = "core: worst reg2reg path: a -> b, slack +2.001 ns, 2 levels; full path: "
+    assert path_line in fresh.report_text and path_line in outcome.report_text
     producer = first["provenance"]["producer"]["run_id"]
     assert _without_volatile(second) == _without_volatile(first)
     assert second["cache"]["openroad_reuse"]["producer_run_id"] == producer

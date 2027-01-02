@@ -549,6 +549,15 @@ class TestOpenRoadResults:
                 {"worst_slack_ns": None, "reg2reg_fmax_mhz": 666.667, "timing_reported": True},
                 id="reg2reg-without-overall",
             ),
+            # Q net, else QN net, else cell name. A line cut short by a kill names no path.
+            pytest.param(
+                _REG2REG + "STA_REG2REG_PATH: levels=3 start_Q= start_QN=_2360_ start_cell=_48_"
+                " end_Q= end_QN= end_cell=u_a/_49_\n"
+                "STA_WORST_SLACK_NS: 0.1\nSTA_WORST_PATH: levels=3 start_Q=a start_QN=",
+                None,
+                {"worst_paths": (("reg2reg", "_2360_", "u_a/_49_", 0.5, 3),)},
+                id="path-name-fallbacks",
+            ),
             pytest.param(
                 "no markers here",
                 None,
