@@ -240,6 +240,47 @@ def _wide(high: str, low: str) -> dict:
             | {"g": _lut("AAAA", 1299)},
             -4.002,
         ),
+        # g halves b = ~~clk & c, whose pin c = b changes nothing: a turn late, as f halves clk.
+        (
+            {
+                "f": _cell("CLKDIVF", "CDIVX", CLKI=2, CDIVX=3),
+                "n": _lut("5555", 2, output=10),
+                "x": _lut("5555", 10, output=11),
+                "b": _lut("AAAA", 11, 13, output=12),
+                "c": _lut("AAAA", 12, output=13),
+                "g": _cell("CLKDIVF", "CDIVX", CLKI=12, CDIVX=4),
+            },
+            -14.001,
+        ),
+        # More halvings, each on one of two ways, than histories of them would fit in memory.
+        (
+            {
+                f"{way}{n}": _cell("CLKDIVF", "CDIVX", CLKI=100 + 3 * n if n else 2, CDIVX=net)
+                for n in range(40)
+                for way, net in (("l", 101 + 3 * n), ("r", 102 + 3 * n))
+            }
+            | {
+                str(n): _lut("EEEE", 101 + 3 * n, 102 + 3 * n, output=103 + 3 * n)
+                for n in range(40)
+            }
+            | {"g": _lut("AAAA", 220)},
+            -24.0,
+        ),
+        # clk & p & q, where p and q are PLL copies of it 1/1016 and 1/1000 of a turn late.
+        (
+            {"g": _lut("8080", 2, 7, 8, ecp5=True)}
+            | {
+                str(net): _cell(
+                    "EHXPLLL",
+                    "CLKOS",
+                    {"CLKOP_DIV": div, "CLKOS_DIV": div, "CLKOS_FPHASE": "001"},
+                    CLKI=4,
+                    CLKOS=net,
+                )
+                for net, div in ((7, f"{127:b}"), (8, f"{125:b}"))
+            },
+            -23.98,
+        ),
     ],
     ids=[
         "buffer",
@@ -259,6 +300,9 @@ def _wide(high: str, low: str) -> dict:
         "ecp5-loop-with-a-divider",
         "ecp5-loop-that-restores-the-rate",
         "long-chain",
+        "ignored-pin",
+        "many-dividers",
+        "ecp5-loops-with-phase-shifts",
     ],
 )
 def test_path_to_a_copy_of_its_clock(tmp_path: Path, gate: dict | None, slack: float) -> None:
@@ -305,7 +349,9 @@ def _path_to_a_copy(tmp_path: Path, gate: dict | None, *edges: str) -> FpgaMetri
             {"from": f"{edge} f", "to": "posedge g", "path": [{"delay": 24.0}]} for edge in edges
         ],
     }
-    log = "".join(f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in ("clk", "g"))
+    log = "".join(
+        f"Info: constraining clock net '{net}' to 50.00 MHz\n" for net in ("clk", "f", "g")
+    )
     (tmp_path / outcome.NETLIST).write_text(json.dumps({"modules": {"top": top}}), "utf-8")
     (tmp_path / outcome.REPORT).write_text(json.dumps(report), "utf-8")
     (tmp_path / outcome.NEXTPNR_LOG).write_text(log, "utf-8")

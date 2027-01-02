@@ -514,8 +514,8 @@ def _clock_sources(bit: object, drivers: Mapping[object, Any]) -> set[_Source]:
     """The nets clock *bit* comes from, each with its rate against that net and its phase.
 
     Each source goes on from net to net until no net gets a new one, so no order matters. In a
-    loop a phase stays within one turn, and a source passes a cell that changes the rate at one
-    rate only: each pass could give another phase or rate without end.
+    loop a phase stays within one turn, a source passes a cell that changes the rate at one rate
+    only, and a PLL output that shifts the phase once: each pass could give a new rate or phase.
     """
     if isinstance(bit, str):  # a constant
         return set()
@@ -529,7 +529,7 @@ def _clock_sources(bit: object, drivers: Mapping[object, Any]) -> set[_Source]:
             for source in inputs[net]:
                 readers.setdefault(source, []).append(net)
     arcs = ((source, net) for source, nets in readers.items() for net in nets)
-    looped = {net for loop in loops.find_loops(arcs) for net in loop}
+    loop_of = {net: number for number, loop in enumerate(loops.find_loops(arcs)) for net in loop}
     found: dict[object, set[tuple[Any, ...]]] = {net: set() for net in readers}
     start = Fraction(1), Fraction(), frozenset()
     todo: list[tuple[object, tuple[Any, ...]]]
@@ -541,13 +541,17 @@ def _clock_sources(bit: object, drivers: Mapping[object, Any]) -> set[_Source]:
         found[net].add(source)
         root, rate, turns, passed = source
         for reader in readers[net]:
-            change, _ = _clock_change(*drivers[reader])
-            if change != 1 and any(reader == cell and rate != at for cell, at in passed):
-                continue
-            after = passed | {(reader, rate)} if change != 1 else passed
+            change, delay = _clock_change(*drivers[reader])
+            loop = loop_of.get(reader)
+            # A walk never returns to a loop it left: forgetting it merges equal sources.
+            after = passed if loop == loop_of.get(net) else frozenset()
+            if loop is not None and (change != 1 or delay):
+                if any(reader == cell and (delay or rate != at) for cell, at in after):
+                    continue
+                after |= {(reader, rate)}
             for shift in inputs[reader][net]:
                 late = turns * change + shift
-                late = late % 1 if reader in looped else late
+                late = late if loop is None else late % 1
                 todo.append((reader, (root, rate * change, late, after)))
     return {(root, rate, turns) for root, rate, turns, _ in found[bit]}
 
@@ -556,7 +560,8 @@ def _clock_inputs(bit: object, drivers: Mapping[object, Any]) -> dict[object, se
     """The nets a clock can reach *bit* from through one cell, and the turns each way delays it."""
     cell, output = drivers[bit]
     if cell["type"] in (*_LUTS, *_LUT_MUXES):
-        return _lut_shifts(bit, drivers)
+        # An input that changes nothing is no way for a clock, and closes no loop.
+        return {net: shifts for net, shifts in _lut_shifts(bit, drivers).items() if shifts}
     # A sum bit of a carry cell may rise or fall with each input.
     either = {Fraction(), Fraction(1, 2)}
     shifts = either if cell["type"] == "CCU2C" else {_clock_change(cell, output)[1]}
